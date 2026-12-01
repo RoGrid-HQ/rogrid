@@ -1,7 +1,11 @@
+pub mod adapters;
 pub mod config;
+pub mod dev;
 pub mod diagnostics;
+pub mod eject;
 pub mod emitter;
 pub mod fs_util;
+pub mod init;
 pub mod ir;
 pub mod parser;
 pub mod roblox_api;
@@ -10,25 +14,27 @@ pub mod traits;
 
 use std::path::{Path, PathBuf};
 
+use crate::adapters::{create_package_manager, create_sync_backend, PackageSyncReport};
 use crate::config::RoGridConfig;
 use crate::diagnostics::Diagnostic;
 use crate::emitter::EmitOutput;
 use crate::ir::ProjectIR;
-use crate::traits::create_sync_backend;
 
 pub struct CheckResult {
     pub config: RoGridConfig,
     pub ir: ProjectIR,
     pub emitted: EmitOutput,
+    pub package_report: PackageSyncReport,
 }
 
 pub struct BuildResult {
     pub check: CheckResult,
     pub output_path: PathBuf,
+    pub notices: Vec<String>,
 }
 
 /// Runs `rogrid check`: loads `rogrid.toml`, parses & validates all modules/types/boundaries,
-/// and emits `.rogrid/` (runtime, validators, stubs, project.json, sourcemap.json, root `.luaurc`).
+/// and emits `.rogrid/` (runtime, validators, stubs, default.project.json, sourcemap.json, root `.luaurc`).
 pub fn check_project(project_root: &Path) -> Result<CheckResult, Vec<Diagnostic>> {
     let config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
     let ir = parser::parse_project(project_root, &config)?;
@@ -38,11 +44,14 @@ pub fn check_project(project_root: &Path) -> Result<CheckResult, Vec<Diagnostic>
             format!("failed to emit `.rogrid/` artifacts: {e}"),
         )]
     })?;
+    let pm = create_package_manager(config.effective_package_manager());
+    let package_report = pm.post_emit_typegen(project_root, &emitted.sourcemap_json, &config);
 
     Ok(CheckResult {
         config,
         ir,
         emitted,
+        package_report,
     })
 }
 
@@ -54,10 +63,14 @@ pub fn build_project(
     let check = check_project(project_root)?;
     let output_path = output_override
         .unwrap_or_else(|| check.config.output_rbxl_path(project_root));
-    let backend = create_sync_backend(check.config.sync.backend);
-    backend
-        .build(&check.emitted.project_json, &output_path)
+    let backend = create_sync_backend(check.config.effective_sync_backend());
+    let notices = backend
+        .build(&check.emitted.project_json, &output_path, &check.ir)
         .map_err(|d| vec![d])?;
 
-    Ok(BuildResult { check, output_path })
+    Ok(BuildResult {
+        check,
+        output_path,
+        notices,
+    })
 }

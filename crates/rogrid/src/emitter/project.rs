@@ -25,6 +25,7 @@ pub fn emit_project_files(
 }
 
 fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<()> {
+    let pm = crate::adapters::create_package_manager(config.effective_package_manager());
     let mut aliases = Map::new();
     aliases.insert("server".to_string(), json!(config.paths.server));
     aliases.insert("client".to_string(), json!(config.paths.client));
@@ -32,14 +33,19 @@ fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<()> {
     aliases.insert("rogrid".to_string(), json!(".rogrid/stubs/rogrid"));
     aliases.insert("net".to_string(), json!(".rogrid/stubs/net"));
 
-    if project_root.join(&config.paths.packages).exists() {
-        aliases.insert("packages".to_string(), json!(config.paths.packages));
+    if let Some(pkg_dir) = pm.packages_dir(project_root, config) {
+        let rel = pkg_dir
+            .strip_prefix(project_root)
+            .map(fs_util::to_posix)
+            .unwrap_or_else(|_| config.resolved_packages_rel());
+        aliases.insert("packages".to_string(), json!(rel));
     }
-    if project_root.join(&config.paths.server_packages).exists() {
-        aliases.insert(
-            "serverpackages".to_string(),
-            json!(config.paths.server_packages),
-        );
+    if let Some(spkg_dir) = pm.server_packages_dir(project_root, config) {
+        let rel = spkg_dir
+            .strip_prefix(project_root)
+            .map(fs_util::to_posix)
+            .unwrap_or_else(|_| config.resolved_server_packages_rel());
+        aliases.insert("serverpackages".to_string(), json!(rel));
     }
 
     let doc = json!({
@@ -51,30 +57,37 @@ fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<()> {
     Ok(())
 }
 
-fn emit_rojo_project_json(
-    ir: &ProjectIR,
+pub fn build_rojo_project_json_value(
+    project_name: &str,
+    project_root: &Path,
     config: &RoGridConfig,
-    rogrid_dir: &Path,
-) -> Result<()> {
+    out_prefix: &str,
+    pkg_parent_prefix: &str,
+) -> Value {
+    let pm = crate::adapters::create_package_manager(config.effective_package_manager());
     let mut rep_storage = Map::new();
     rep_storage.insert("$className".to_string(), json!("ReplicatedStorage"));
     rep_storage.insert(
         "RoGrid".to_string(),
-        json!({ "$path": "out/ReplicatedStorage/RoGrid" }),
+        json!({ "$path": format!("{out_prefix}/ReplicatedStorage/RoGrid") }),
     );
     rep_storage.insert(
         "Shared".to_string(),
-        json!({ "$path": "out/ReplicatedStorage/Shared" }),
+        json!({ "$path": format!("{out_prefix}/ReplicatedStorage/Shared") }),
     );
     rep_storage.insert(
         "Net".to_string(),
-        json!({ "$path": "out/ReplicatedStorage/Net" }),
+        json!({ "$path": format!("{out_prefix}/ReplicatedStorage/Net") }),
     );
 
-    if ir.project_root.join(&config.paths.packages).exists() {
+    if let Some(pkg_dir) = pm.packages_dir(project_root, config) {
+        let rel = pkg_dir
+            .strip_prefix(project_root)
+            .map(fs_util::to_posix)
+            .unwrap_or_else(|_| config.resolved_packages_rel());
         rep_storage.insert(
             "Packages".to_string(),
-            json!({ "$path": format!("../{}", config.paths.packages) }),
+            json!({ "$path": format!("{pkg_parent_prefix}{rel}") }),
         );
     }
 
@@ -85,17 +98,20 @@ fn emit_rojo_project_json(
         "ServerScriptService".to_string(),
         json!({
             "$className": "ServerScriptService",
-            "RoGridBoot": { "$path": "out/ServerScriptService/RoGridBoot.server.luau" },
-            "Server": { "$path": "out/ServerScriptService/Server" }
+            "$path": format!("{out_prefix}/ServerScriptService")
         }),
     );
 
-    if ir.project_root.join(&config.paths.server_packages).exists() {
+    if let Some(spkg_dir) = pm.server_packages_dir(project_root, config) {
+        let rel = spkg_dir
+            .strip_prefix(project_root)
+            .map(fs_util::to_posix)
+            .unwrap_or_else(|_| config.resolved_server_packages_rel());
         tree.insert(
             "ServerStorage".to_string(),
             json!({
                 "$className": "ServerStorage",
-                "ServerPackages": { "$path": format!("../{}", config.paths.server_packages) }
+                "ServerPackages": { "$path": format!("{pkg_parent_prefix}{rel}") }
             }),
         );
     }
@@ -106,8 +122,7 @@ fn emit_rojo_project_json(
             "$className": "StarterPlayer",
             "StarterPlayerScripts": {
                 "$className": "StarterPlayerScripts",
-                "RoGridBoot": { "$path": "out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau" },
-                "Client": { "$path": "out/StarterPlayer/StarterPlayerScripts/Client" }
+                "$path": format!("{out_prefix}/StarterPlayer/StarterPlayerScripts")
             }
         }),
     );
@@ -121,10 +136,24 @@ fn emit_rojo_project_json(
         }
     }
 
-    let project = json!({
-        "name": ir.project_name,
+    json!({
+        "name": project_name,
         "tree": Value::Object(tree)
-    });
+    })
+}
+
+fn emit_rojo_project_json(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    rogrid_dir: &Path,
+) -> Result<()> {
+    let project = build_rojo_project_json_value(
+        &ir.project_name,
+        &ir.project_root,
+        config,
+        "out",
+        "../",
+    );
     let pretty = serde_json::to_string_pretty(&project)?;
     fs::write(rogrid_dir.join("default.project.json"), format!("{pretty}\n"))?;
     Ok(())

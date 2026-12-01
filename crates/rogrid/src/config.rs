@@ -11,11 +11,38 @@ pub struct RoGridConfig {
     pub project: ProjectConfig,
     pub paths: PathsConfig,
     pub network: NetworkConfig,
-    pub sync: SyncConfig,
+    /// Supports both `[sync] backend = "rojo"` and top-level `sync = "rojo"`.
+    pub sync: SyncConfigField,
+    /// Supports both `[packages] manager = "wally"` and top-level `package_manager = "wally"`.
     pub packages: PackagesConfig,
-    /// Optional Rojo tree escape hatch merged into `.rogrid/project.json` under `tree`.
+    #[serde(default)]
+    pub package_manager: Option<PackageManagerKind>,
+    /// Optional Rojo tree escape hatch merged into `.rogrid/default.project.json` under `tree`.
     #[serde(default)]
     pub tree: Option<toml::Value>,
+}
+
+/// Accepts either `sync = "rojo"` (string shorthand) or `[sync]\nbackend = "rojo"` (table).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum SyncConfigField {
+    Shorthand(SyncBackendKind),
+    Table(SyncConfig),
+}
+
+impl Default for SyncConfigField {
+    fn default() -> Self {
+        Self::Table(SyncConfig::default())
+    }
+}
+
+impl SyncConfigField {
+    pub fn backend(&self) -> SyncBackendKind {
+        match self {
+            SyncConfigField::Shorthand(kind) => *kind,
+            SyncConfigField::Table(tbl) => tbl.backend,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -32,8 +59,10 @@ pub struct PathsConfig {
     pub server: String,
     pub client: String,
     pub shared: String,
-    pub packages: String,
-    pub server_packages: String,
+    /// Optional override for shared packages folder (defaults based on `package_manager`).
+    pub packages: Option<String>,
+    /// Optional override for server-only packages folder (defaults based on `package_manager`).
+    pub server_packages: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -49,12 +78,22 @@ pub struct SyncConfig {
     pub backend: SyncBackendKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncBackendKind {
     Rojo,
     Argon,
     Studio,
+}
+
+impl SyncBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncBackendKind::Rojo => "rojo",
+            SyncBackendKind::Argon => "argon",
+            SyncBackendKind::Studio => "studio",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -63,12 +102,22 @@ pub struct PackagesConfig {
     pub manager: PackageManagerKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum PackageManagerKind {
     None,
     Wally,
     Pesde,
+}
+
+impl PackageManagerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PackageManagerKind::None => "none",
+            PackageManagerKind::Wally => "wally",
+            PackageManagerKind::Pesde => "pesde",
+        }
+    }
 }
 
 impl Default for RoGridConfig {
@@ -77,8 +126,9 @@ impl Default for RoGridConfig {
             project: ProjectConfig::default(),
             paths: PathsConfig::default(),
             network: NetworkConfig::default(),
-            sync: SyncConfig::default(),
+            sync: SyncConfigField::default(),
             packages: PackagesConfig::default(),
+            package_manager: None,
             tree: None,
         }
     }
@@ -100,8 +150,8 @@ impl Default for PathsConfig {
             server: "src/server".to_string(),
             client: "src/client".to_string(),
             shared: "src/shared".to_string(),
-            packages: "Packages".to_string(),
-            server_packages: "ServerPackages".to_string(),
+            packages: None,
+            server_packages: None,
         }
     }
 }
@@ -139,7 +189,7 @@ impl RoGridConfig {
                 "RG001",
                 format!("missing `rogrid.toml` in {}", project_root.display()),
             )
-            .with_help("create a `rogrid.toml` file in your project root"));
+            .with_help("run `rogrid init` or create a `rogrid.toml` file in your project root"));
         }
 
         let raw = fs::read_to_string(&config_path).map_err(|e| {
@@ -174,6 +224,36 @@ impl RoGridConfig {
         }
 
         Ok(cfg)
+    }
+
+    pub fn effective_sync_backend(&self) -> SyncBackendKind {
+        self.sync.backend()
+    }
+
+    pub fn effective_package_manager(&self) -> PackageManagerKind {
+        self.package_manager.unwrap_or(self.packages.manager)
+    }
+
+    /// Relative path to shared packages directory (used for `@packages/*`).
+    pub fn resolved_packages_rel(&self) -> String {
+        if let Some(explicit) = &self.paths.packages {
+            return explicit.clone();
+        }
+        match self.effective_package_manager() {
+            PackageManagerKind::Pesde => "roblox_packages".to_string(),
+            PackageManagerKind::Wally | PackageManagerKind::None => "Packages".to_string(),
+        }
+    }
+
+    /// Relative path to server-only packages directory (used for `@serverpackages/*`).
+    pub fn resolved_server_packages_rel(&self) -> String {
+        if let Some(explicit) = &self.paths.server_packages {
+            return explicit.clone();
+        }
+        match self.effective_package_manager() {
+            PackageManagerKind::Pesde => "roblox_server_packages".to_string(),
+            PackageManagerKind::Wally | PackageManagerKind::None => "ServerPackages".to_string(),
+        }
     }
 
     pub fn output_rbxl_path(&self, project_root: &Path) -> PathBuf {

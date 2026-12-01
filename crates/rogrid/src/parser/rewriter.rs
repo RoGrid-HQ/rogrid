@@ -186,11 +186,16 @@ pub fn rewrite_module(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut net_imports: Vec<NetImportRef> = Vec::new();
 
+    let pm = crate::adapters::create_package_manager(config.effective_package_manager());
     let server_root = project_root.join(&config.paths.server);
     let client_root = project_root.join(&config.paths.client);
     let shared_root = project_root.join(&config.paths.shared);
-    let packages_root = project_root.join(&config.paths.packages);
-    let server_packages_root = project_root.join(&config.paths.server_packages);
+    let packages_root = pm
+        .packages_dir(project_root, config)
+        .unwrap_or_else(|| project_root.join(config.resolved_packages_rel()));
+    let server_packages_root = pm
+        .server_packages_dir(project_root, config)
+        .unwrap_or_else(|| project_root.join(config.resolved_server_packages_rel()));
 
     for occ in finder.found {
         let req = occ.raw_literal.as_str();
