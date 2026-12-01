@@ -117,6 +117,37 @@ Notifications.show.fireExcept(player, "Someone joined")
 
 Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[RG012]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
 
+### World Tag Behaviors & Studio Place Sync (`RoGrid.tag`)
+
+Attach typed Luau behaviors directly to `CollectionService`-tagged objects in Studio without placing scripts inside `Workspace`:
+
+```luau
+--!strict
+-- src/server/world/Door.luau (auto-loaded before main.luau; no return needed)
+local RoGrid = require("@rogrid")
+
+RoGrid.tag("Door", function(door: Model)
+	local prompt = door:WaitForChild("ProximityPrompt") :: ProximityPrompt
+	local conn = prompt.Triggered:Connect(function(player: Player)
+		-- open door
+	end)
+
+	-- Optional cleanup runs automatically when untagged or removed
+	return function()
+		conn:Disconnect()
+	end
+end)
+```
+
+Point `project.place` in `rogrid.toml` at your Studio `.rbxl` or `.rbxlx` file to sync `Workspace`, `StarterGui`, `ServerStorage`, and Studio `CollectionService` tags straight into `.rogrid/sourcemap.json` and typed `WorldTag` autocomplete — with zero Studio plugins:
+
+```toml
+[project]
+name = "my-game"
+place = "map.rbxl"              # Optional: .rbxl or .rbxlx saved from Roblox Studio
+extra_tags = ["RuntimeSpawned"] # Optional: tags created purely at runtime
+```
+
 See the complete runnable reference project in [examples/basic](examples/basic/README.md).
 
 ---

@@ -51,6 +51,10 @@ impl SyncConfigField {
 pub struct ProjectConfig {
     pub name: String,
     pub out: Option<String>,
+    /// Optional path to a Studio-authored `.rbxl` or `.rbxlx` place file for world sourcemap & tag sync.
+    pub place: Option<String>,
+    /// Additional CollectionService tag names created purely at runtime.
+    pub extra_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -126,6 +130,8 @@ impl Default for ProjectConfig {
         Self {
             name: "rogrid-game".to_string(),
             out: None,
+            place: None,
+            extra_tags: Vec::new(),
         }
     }
 }
@@ -250,5 +256,13 @@ impl RoGridConfig {
             .clone()
             .unwrap_or_else(|| format!("{}.rbxl", self.project.name));
         project_root.join(filename)
+    }
+
+    pub fn place_path(&self, project_root: &Path) -> Option<PathBuf> {
+        self.project
+            .place
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|rel| project_root.join(rel))
     }
 }

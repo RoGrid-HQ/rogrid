@@ -66,12 +66,12 @@ pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput>
             fs::create_dir_all(parent)?;
         }
 
-        // Entry scripts (`src/server/main.luau` / `src/client/main.luau`) are required as ModuleScripts
-        // by `RoGridBoot.*`. Append `\nreturn nil\n` at the VERY END if they don't already end with
-        // a return statement — preserving line numbers 1..N 1:1 with `src/`.
-        let is_entry_main =
-            (m.realm == Realm::Server || m.realm == Realm::Client) && m.module_path == "main";
-        let content = if is_entry_main && !m.has_top_level_return {
+        // Entry scripts (`src/server/main.luau` / `src/client/main.luau`) and tag behavior modules
+        // are required as ModuleScripts by `RoGridBoot.*`. Append `\nreturn nil\n` at the VERY END
+        // if they don't already end with a return statement — preserving line numbers 1..N 1:1 with `src/`.
+        let is_auto_booted = (m.realm == Realm::Server || m.realm == Realm::Client)
+            && (m.module_path == "main" || !m.tags.is_empty());
+        let content = if is_auto_booted && !m.has_top_level_return {
             if m.rewritten_source.ends_with('\n') {
                 format!("{}return nil\n", m.rewritten_source)
             } else {
