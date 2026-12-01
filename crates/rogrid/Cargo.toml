@@ -1,0 +1,23 @@
+[package]
+name = "rogrid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Next.js for Luau Roblox games — typed RPC, zero boilerplate, automatic runtime validation"
+
+[[bin]]
+name = "rogrid"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+full_moon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile = "3.19"
