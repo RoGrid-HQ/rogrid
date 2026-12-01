@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Rokit (Rojo & Lune)
+        uses: paradoxum-games/setup-rokit@v3
+        with:
+          cache: true
+          token: ${{ github.token }}
+
+      - name: Verify toolchain
+        run: |
+          rojo --version
+          lune --version
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run Luau runtime tests
+        run: lune run runtime/tests/runtime.spec.luau
+
+      - name: Check and build examples/basic
+        run: |
+          cargo run -p rogrid -- check examples/basic
+          cargo run -p rogrid -- build examples/basic
+
+      - name: Run examples/basic E2E verification
+        run: lune run runtime/tests/e2e_example.spec.luau
