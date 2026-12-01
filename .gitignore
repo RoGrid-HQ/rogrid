@@ -1,4 +1,5 @@
 /target/
+.rogrid/
 **/.rogrid/
 *.rbxl
 *.rbxlx

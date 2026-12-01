@@ -1,12 +1,12 @@
 --!strict
--- End-to-end verification of RoGrid's generated playground output & built `.rbxl` place file.
+-- End-to-end verification of RoGrid's generated output and built `.rbxl` for `examples/basic`.
 
 local fs = require("@lune/fs")
 local process = require("@lune/process")
 local roblox = require("@lune/roblox")
 
-local Schema = require("../../playground/.rogrid/out/ReplicatedStorage/RoGrid/Schema")
-local Validators = require("../../playground/.rogrid/out/ReplicatedStorage/RoGrid/Validators")
+local Schema = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid/Schema")
+local Validators = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid/Validators")
 
 local passed = 0
 local failed = 0
@@ -28,7 +28,7 @@ local function expect(cond: boolean, msg: string)
 	end
 end
 
-test("Generated Schema.luau loads and has revision & all playground endpoints", function()
+test("Generated Schema.luau loads and contains all examples/basic endpoints", function()
 	expect(type(Schema.revision) == "string" and #Schema.revision == 16, "expected 16-char hex revision")
 	expect(Schema.maxInFlightDefault == 16, "expected maxInFlightDefault = 16")
 	expect(Schema.server["Lobby"] ~= nil, "expected Lobby server module")
@@ -111,8 +111,8 @@ test("Generated Schema.luau validators enforce strict runtime rules", function()
 	expect(Schema.client["ui/Notifications"]["toast"].validateArgs("Hi", "urgent") == false, "expected invalid priority to fail")
 end)
 
-test("Built playground.rbxl deserializes cleanly with expected DataModel tree", function()
-	local raw = fs.readFile("playground/playground.rbxl")
+test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataModel tree", function()
+	local raw = fs.readFile("examples/basic/basic.rbxl")
 	local gameModel = roblox.deserializePlace(raw)
 
 	local repStorage = gameModel:FindFirstChild("ReplicatedStorage")
@@ -162,7 +162,7 @@ test("Built playground.rbxl deserializes cleanly with expected DataModel tree", 
 	)
 end)
 
-print(`\nPlayground E2E Test Summary: {passed} passed, {failed} failed`)
+print(`\nExample E2E Test Summary: {passed} passed, {failed} failed`)
 if failed > 0 then
 	process.exit(1)
 end
