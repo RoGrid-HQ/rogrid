@@ -1,4 +1,0 @@
-[workspace]
-members = ["crates/*", "xtask"]
-default-members = ["crates/rogrid"]
-resolver = "3"
