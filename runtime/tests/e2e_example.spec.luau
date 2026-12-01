@@ -39,6 +39,7 @@ test("Generated Schema.luau loads and contains all examples/basic endpoints", fu
 	expect(Schema.server["Lobby"]["uploadBadge"] ~= nil, "expected Lobby.uploadBadge")
 	expect(Schema.client["ui/Notifications"]["show"] ~= nil, "expected ui/Notifications.show")
 	expect(Schema.client["ui/Notifications"]["toast"] ~= nil, "expected ui/Notifications.toast")
+	expect(Schema.serverTags ~= nil and Schema.serverTags["Coin"] == "BasePart", "expected Coin -> BasePart tag guard")
 end)
 
 test("Generated Schema.luau validators enforce strict runtime rules", function()
@@ -146,6 +147,8 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 	expect(serverMain ~= nil and serverMain.ClassName == "ModuleScript", "missing Server.main ModuleScript")
 	local serverLobby = serverFolder:FindFirstChild("Lobby")
 	expect(serverLobby ~= nil and serverLobby.ClassName == "ModuleScript", "missing Server.Lobby ModuleScript")
+	local coinMod = serverFolder:FindFirstChild("world") and serverFolder.world:FindFirstChild("Coin")
+	expect(coinMod ~= nil and coinMod.ClassName == "ModuleScript", "missing Server.world.Coin ModuleScript")
 
 	local starterPlayer = gameModel:FindFirstChild("StarterPlayer")
 	expect(starterPlayer ~= nil, "missing StarterPlayer")

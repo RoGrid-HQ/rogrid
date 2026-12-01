@@ -45,6 +45,7 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
 
     if rows.is_empty() {
         writeln!(out, "  (no public RoGrid endpoints declared)").unwrap();
+        append_world_tags_summary(ir, &mut out);
         return out;
     }
 
@@ -89,5 +90,70 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
         .unwrap();
     }
 
+    append_world_tags_summary(ir, &mut out);
     out
+}
+
+fn append_world_tags_summary(ir: &ProjectIR, out: &mut String) {
+    let mut tag_rows: Vec<(String, String, String, String)> = Vec::new();
+    for m in &ir.modules {
+        if m.realm == Realm::Shared {
+            continue;
+        }
+        for tb in &m.tags {
+            tag_rows.push((
+                m.realm.as_str().to_string(),
+                tb.tag.clone(),
+                tb.expected_class
+                    .clone()
+                    .unwrap_or_else(|| "Instance".to_string()),
+                m.module_path.clone(),
+            ));
+        }
+    }
+
+    if tag_rows.is_empty() {
+        return;
+    }
+
+    writeln!(out, "\nWorld Tags ({})", tag_rows.len()).unwrap();
+    let w_realm = tag_rows
+        .iter()
+        .map(|r| r.0.len())
+        .max()
+        .unwrap_or(5)
+        .max("REALM".len());
+    let w_tag = tag_rows
+        .iter()
+        .map(|r| r.1.len())
+        .max()
+        .unwrap_or(3)
+        .max("TAG".len());
+    let w_cls = tag_rows
+        .iter()
+        .map(|r| r.2.len())
+        .max()
+        .unwrap_or(5)
+        .max("CLASS".len());
+
+    writeln!(
+        out,
+        "  {:<w_realm$}  {:<w_tag$}  {:<w_cls$}  MODULE",
+        "REALM", "TAG", "CLASS"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  {:-<w_realm$}  {:-<w_tag$}  {:-<w_cls$}  ------",
+        "", "", ""
+    )
+    .unwrap();
+    for (realm, tag, cls, module_path) in tag_rows {
+        writeln!(
+            out,
+            "  {:<w_realm$}  {:<w_tag$}  {:<w_cls$}  {}",
+            realm, tag, cls, module_path
+        )
+        .unwrap();
+    }
 }

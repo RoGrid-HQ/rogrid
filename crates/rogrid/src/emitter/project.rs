@@ -251,74 +251,112 @@ fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<()> {
     let server_ep_mods = ir.server_endpoint_modules();
     let client_ep_mods = ir.client_endpoint_modules();
 
+    let mut root_children: Vec<Value> = vec![
+        json!({
+            "name": "ReplicatedStorage",
+            "className": "ReplicatedStorage",
+            "children": [
+                {
+                    "name": "RoGrid",
+                    "className": "ModuleScript",
+                    "filePaths": [".rogrid/stubs/rogrid/init.luau"]
+                },
+                {
+                    "name": "Shared",
+                    "className": "Folder",
+                    "children": build_realm_tree(&shared_mods, &ir.project_root)
+                },
+                {
+                    "name": "Net",
+                    "className": "Folder",
+                    "children": [
+                        {
+                            "name": "Server",
+                            "className": "Folder",
+                            "children": build_net_stub_tree(&server_ep_mods, ".rogrid/stubs/net/server")
+                        },
+                        {
+                            "name": "Client",
+                            "className": "Folder",
+                            "children": build_net_stub_tree(&client_ep_mods, ".rogrid/stubs/net/client")
+                        }
+                    ]
+                }
+            ]
+        }),
+        json!({
+            "name": "ServerScriptService",
+            "className": "ServerScriptService",
+            "children": [
+                {
+                    "name": "Server",
+                    "className": "Folder",
+                    "children": build_realm_tree(&server_mods, &ir.project_root)
+                }
+            ]
+        }),
+        json!({
+            "name": "StarterPlayer",
+            "className": "StarterPlayer",
+            "children": [
+                {
+                    "name": "StarterPlayerScripts",
+                    "className": "StarterPlayerScripts",
+                    "children": [
+                        {
+                            "name": "Client",
+                            "className": "Folder",
+                            "children": build_realm_tree(&client_mods, &ir.project_root)
+                        }
+                    ]
+                }
+            ]
+        }),
+    ];
+
+    // Merge Studio place DataModel services (Workspace, StarterGui, ServerStorage, user assets in
+    // ReplicatedStorage, etc.) without overwriting RoGrid's own `src/` script nodes.
+    for world_service in &ir.world.services {
+        merge_world_node_into_children(&mut root_children, world_service);
+    }
+
     let sourcemap = json!({
         "name": ir.project_name,
         "className": "DataModel",
-        "children": [
-            {
-                "name": "ReplicatedStorage",
-                "className": "ReplicatedStorage",
-                "children": [
-                    {
-                        "name": "RoGrid",
-                        "className": "ModuleScript",
-                        "filePaths": [".rogrid/stubs/rogrid/init.luau"]
-                    },
-                    {
-                        "name": "Shared",
-                        "className": "Folder",
-                        "children": build_realm_tree(&shared_mods, &ir.project_root)
-                    },
-                    {
-                        "name": "Net",
-                        "className": "Folder",
-                        "children": [
-                            {
-                                "name": "Server",
-                                "className": "Folder",
-                                "children": build_net_stub_tree(&server_ep_mods, ".rogrid/stubs/net/server")
-                            },
-                            {
-                                "name": "Client",
-                                "className": "Folder",
-                                "children": build_net_stub_tree(&client_ep_mods, ".rogrid/stubs/net/client")
-                            }
-                        ]
-                    }
-                ]
-            },
-            {
-                "name": "ServerScriptService",
-                "className": "ServerScriptService",
-                "children": [
-                    {
-                        "name": "Server",
-                        "className": "Folder",
-                        "children": build_realm_tree(&server_mods, &ir.project_root)
-                    }
-                ]
-            },
-            {
-                "name": "StarterPlayer",
-                "className": "StarterPlayer",
-                "children": [
-                    {
-                        "name": "StarterPlayerScripts",
-                        "className": "StarterPlayerScripts",
-                        "children": [
-                            {
-                                "name": "Client",
-                                "className": "Folder",
-                                "children": build_realm_tree(&client_mods, &ir.project_root)
-                            }
-                        ]
-                    }
-                ]
-            }
-        ]
+        "children": root_children
     });
 
     let pretty = serde_json::to_string_pretty(&sourcemap)?;
     fs::write(rogrid_dir.join("sourcemap.json"), format!("{pretty}\n"))?;
     Ok(())
+}
+
+fn merge_world_node_into_children(
+    existing_children: &mut Vec<Value>,
+    world_node: &crate::world::WorldNode,
+) {
+    if let Some(existing) = existing_children
+        .iter_mut()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(world_node.name.as_str()))
+    {
+        // Never replace a RoGrid-managed script node (one carrying `filePaths`) or reserved script container.
+        if existing.get("filePaths").is_some() {
+            return;
+        }
+        if world_node.children.is_empty() {
+            return;
+        }
+        if let Some(obj) = existing.as_object_mut() {
+            let children_val = obj
+                .entry("children".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = children_val.as_array_mut() {
+                for child in &world_node.children {
+                    merge_world_node_into_children(arr, child);
+                }
+            }
+        }
+    } else {
+        existing_children.push(world_node.to_sourcemap_json());
+    }
 }

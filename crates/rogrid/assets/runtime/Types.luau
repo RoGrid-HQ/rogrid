@@ -52,6 +52,8 @@ export type RuntimeSchema = {
 	maxInFlightDefault: number?,
 	server: { [string]: { [string]: ServerEndpointSchema } },
 	client: { [string]: { [string]: ClientEndpointSchema } },
+	serverTags: { [string]: string }?,
+	clientTags: { [string]: string }?,
 }
 
 export type ServerEventProxy = {
@@ -80,6 +82,7 @@ export type TaskLike = {
 export type RuntimeEnv = {
 	ReplicatedStorage: any?,
 	Players: any?,
+	CollectionService: any?,
 	InstanceNew: ((className: string) -> any)?,
 	task: TaskLike?,
 	warn: ((...any) -> ())?,

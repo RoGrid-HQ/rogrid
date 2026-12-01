@@ -11,6 +11,7 @@ pub mod parser;
 pub mod roblox_api;
 pub mod summary;
 pub mod traits;
+pub mod world;
 
 use std::path::{Path, PathBuf};
 
