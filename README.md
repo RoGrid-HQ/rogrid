@@ -150,6 +150,23 @@ name = "my-game"
 
 ---
 
+## Editor Support
+
+RoGrid works in **any editor** that supports `luau-lsp` — including VS Code, Cursor, Windsurf, Zed, Neovim, and Helix — because it emits standard root `.luaurc` aliases and a Rojo-compatible `.rogrid/sourcemap.json`.
+
+- **VS Code & forks (Cursor, Windsurf, etc.):** `rogrid init` writes `.vscode/settings.json` automatically to point `luau-lsp` at `.rogrid/sourcemap.json` and hide `.rogrid/out/` from search and LSP indexing.
+- **Neovim, Zed, Helix & other LSP clients:** Point your `luau-lsp` configuration at `.rogrid/sourcemap.json` (and disable Rojo sourcemap autogeneration):
+
+```json
+{
+  "luau-lsp.sourcemap.sourcemapFile": ".rogrid/sourcemap.json",
+  "luau-lsp.sourcemap.autogenerate": false,
+  "luau-lsp.ignoreGlobs": [".rogrid/out/**"]
+}
+```
+
+---
+
 ## License
 
 [MIT](LICENSE)
