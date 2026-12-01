@@ -3,7 +3,12 @@ name = "rogrid"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage = "https://github.com/RoGrid-HQ/rogrid"
+readme = "../../README.md"
 description = "Next.js for Luau Roblox games — typed RPC, zero boilerplate, automatic runtime validation"
+keywords = ["roblox", "luau", "rojo", "rpc", "gamedev"]
+categories = ["command-line-utilities", "development-tools", "game-development"]
 
 [[bin]]
 name = "rogrid"

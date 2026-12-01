@@ -44,18 +44,17 @@ pub fn collect_luau_files(root: &Path) -> Vec<PathBuf> {
     }
     let mut files = Vec::new();
     for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
-        if entry.file_type().is_file() {
-            if entry
+        if entry.file_type().is_file()
+            && entry
                 .path()
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e == "luau")
-            {
-                files.push(entry.into_path());
-            }
+        {
+            files.push(entry.into_path());
         }
     }
-    files.sort_by(|a, b| to_posix(a).cmp(&to_posix(b)));
+    files.sort_by_key(|a| to_posix(a));
     files
 }
 

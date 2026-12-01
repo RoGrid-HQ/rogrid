@@ -3,15 +3,15 @@ use std::path::Path;
 use std::process::Command;
 
 use rogrid::adapters::{
-    create_package_manager, create_sync_backend, parse_semver_triple, StudioScriptSyncAdapter,
+    StudioScriptSyncAdapter, create_package_manager, create_sync_backend, parse_semver_triple,
 };
 use rogrid::config::{PackageManagerKind, RoGridConfig, SyncBackendKind};
 use rogrid::dev::{
-    run_build_cycle, run_dev, should_trigger_rebuild, BuildCycleOutcome, DevOptions,
-    CLIENT_ERROR_OVERLAY_REL, SERVER_ERROR_OVERLAY_REL,
+    BuildCycleOutcome, CLIENT_ERROR_OVERLAY_REL, DevOptions, SERVER_ERROR_OVERLAY_REL,
+    run_build_cycle, run_dev, should_trigger_rebuild,
 };
-use rogrid::eject::{eject_project, EjectOptions};
-use rogrid::init::{init_project, InitOptions};
+use rogrid::eject::{EjectOptions, eject_project};
+use rogrid::init::{InitOptions, init_project};
 use rogrid::{build_project, check_project};
 use tempfile::TempDir;
 
@@ -48,10 +48,9 @@ fn init_scaffolds_project_vscode_settings_stubs_and_builds_rbxl() {
     assert!(target.join(".rogrid/stubs/net/client/Banner.luau").exists());
 
     // Verify `.vscode/settings.json` hides `.rogrid/out/` and wires Luau-LSP sourcemap
-    let vscode: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(target.join(".vscode/settings.json")).unwrap(),
-    )
-    .unwrap();
+    let vscode: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(target.join(".vscode/settings.json")).unwrap())
+            .unwrap();
     assert_eq!(
         vscode["luau-lsp.sourcemap.sourcemapFile"],
         ".rogrid/sourcemap.json"
@@ -68,7 +67,10 @@ fn init_scaffolds_project_vscode_settings_stubs_and_builds_rbxl() {
         pm: None,
         yes: true,
     });
-    assert!(second.is_err(), "re-initializing existing project must fail");
+    assert!(
+        second.is_err(),
+        "re-initializing existing project must fail"
+    );
 
     // End-to-end `rogrid check` and `rogrid build` via real Rojo
     check_project(&target).expect("initialized project should pass check");
@@ -91,16 +93,20 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
     })
     .unwrap();
 
-    let ejected = eject_project(&target, EjectOptions { force: false })
-        .expect("eject should succeed");
+    let ejected =
+        eject_project(&target, EjectOptions { force: false }).expect("eject should succeed");
     assert!(ejected.files_copied >= 10);
     assert!(target.join("default.project.json").exists());
-    assert!(target
-        .join("ejected/ReplicatedStorage/RoGrid/init.luau")
-        .exists());
-    assert!(target
-        .join("ejected/ServerScriptService/RoGridBoot.server.luau")
-        .exists());
+    assert!(
+        target
+            .join("ejected/ReplicatedStorage/RoGrid/init.luau")
+            .exists()
+    );
+    assert!(
+        target
+            .join("ejected/ServerScriptService/RoGridBoot.server.luau")
+            .exists()
+    );
 
     // Without --force, second eject refuses to overwrite
     assert!(eject_project(&target, EjectOptions { force: false }).is_err());
@@ -119,7 +125,10 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
         .arg(&out_rbxl)
         .status()
         .expect("rojo must be installed");
-    assert!(status.success(), "standalone ejected project must build via rojo");
+    assert!(
+        status.success(),
+        "standalone ejected project must build via rojo"
+    );
     assert!(out_rbxl.exists());
 }
 
@@ -171,7 +180,10 @@ local _ = Hello
         },
     )
     .expect("run_dev --once should not panic");
-    assert!(!dev_ok, "run_dev --once should return false on compile error");
+    assert!(
+        !dev_ok,
+        "run_dev --once should return false on compile error"
+    );
 
     // Verify Studio Error Overlay scripts exist with formatted RG012 diagnostic
     let server_overlay = fs::read_to_string(root.join(SERVER_ERROR_OVERLAY_REL)).unwrap();
@@ -214,20 +226,44 @@ fn watcher_filter_ignores_generated_and_vcs_paths() {
     let root = tmp.path();
 
     // Must trigger rebuild
-    assert!(should_trigger_rebuild(root, &root.join("src/server/Lobby.luau")));
+    assert!(should_trigger_rebuild(
+        root,
+        &root.join("src/server/Lobby.luau")
+    ));
     assert!(should_trigger_rebuild(root, &root.join("rogrid.toml")));
-    assert!(should_trigger_rebuild(root, &root.join("Packages/Signal/init.luau")));
-    assert!(should_trigger_rebuild(root, &root.join("roblox_packages/Promise.luau")));
+    assert!(should_trigger_rebuild(
+        root,
+        &root.join("Packages/Signal/init.luau")
+    ));
+    assert!(should_trigger_rebuild(
+        root,
+        &root.join("roblox_packages/Promise.luau")
+    ));
 
     // Must NOT trigger rebuild (prevents infinite rebuild loops!)
-    assert!(!should_trigger_rebuild(root, &root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau")));
-    assert!(!should_trigger_rebuild(root, &root.join(".rogrid/sourcemap.json")));
+    assert!(!should_trigger_rebuild(
+        root,
+        &root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau")
+    ));
+    assert!(!should_trigger_rebuild(
+        root,
+        &root.join(".rogrid/sourcemap.json")
+    ));
     assert!(!should_trigger_rebuild(root, &root.join(".luaurc")));
     assert!(!should_trigger_rebuild(root, &root.join(".git/index")));
-    assert!(!should_trigger_rebuild(root, &root.join("target/debug/rogrid.exe")));
-    assert!(!should_trigger_rebuild(root, &root.join(".vscode/settings.json")));
+    assert!(!should_trigger_rebuild(
+        root,
+        &root.join("target/debug/rogrid.exe")
+    ));
+    assert!(!should_trigger_rebuild(
+        root,
+        &root.join(".vscode/settings.json")
+    ));
     assert!(!should_trigger_rebuild(root, &root.join("my-game.rbxl")));
-    assert!(!should_trigger_rebuild(root, &root.join("ejected/default.project.json")));
+    assert!(!should_trigger_rebuild(
+        root,
+        &root.join("ejected/default.project.json")
+    ));
 }
 
 #[test]
@@ -245,7 +281,11 @@ package_manager = "pesde"
 name = "pesde-game"
 "#,
     );
-    write_file(pesde_dir.path(), "roblox_packages/Signal.luau", "return {}\n");
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/Signal.luau",
+        "return {}\n",
+    );
     write_file(
         pesde_dir.path(),
         "roblox_server_packages/DataStore.luau",
@@ -267,17 +307,17 @@ local _ = DataStore
     assert_eq!(cfg.effective_package_manager(), PackageManagerKind::Pesde);
 
     let res = check_project(pesde_dir.path()).expect("pesde project should compile");
-    let luaurc: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(pesde_dir.path().join(".luaurc")).unwrap(),
-    )
-    .unwrap();
+    let luaurc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(pesde_dir.path().join(".luaurc")).unwrap())
+            .unwrap();
     assert_eq!(luaurc["aliases"]["packages"], "roblox_packages");
-    assert_eq!(luaurc["aliases"]["serverpackages"], "roblox_server_packages");
+    assert_eq!(
+        luaurc["aliases"]["serverpackages"],
+        "roblox_server_packages"
+    );
 
-    let proj: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(res.emitted.project_json).unwrap(),
-    )
-    .unwrap();
+    let proj: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(res.emitted.project_json).unwrap()).unwrap();
     assert_eq!(
         proj["tree"]["ReplicatedStorage"]["Packages"]["$path"],
         "../roblox_packages"
@@ -310,7 +350,11 @@ name = "wally-game"
 "#,
     );
     write_file(wally_dir.path(), "Packages/Promise.luau", "return {}\n");
-    write_file(wally_dir.path(), "ServerPackages/ProfileStore.luau", "return {}\n");
+    write_file(
+        wally_dir.path(),
+        "ServerPackages/ProfileStore.luau",
+        "return {}\n",
+    );
     write_file(
         wally_dir.path(),
         "src/server/main.luau",
@@ -323,19 +367,22 @@ local _ = ProfileStore
     );
 
     let wally_res = check_project(wally_dir.path()).expect("wally project should compile");
-    let wally_luaurc: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(wally_dir.path().join(".luaurc")).unwrap(),
-    )
-    .unwrap();
+    let wally_luaurc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(wally_dir.path().join(".luaurc")).unwrap())
+            .unwrap();
     assert_eq!(wally_luaurc["aliases"]["packages"], "Packages");
     assert_eq!(wally_luaurc["aliases"]["serverpackages"], "ServerPackages");
 
     let pm = create_package_manager(PackageManagerKind::Wally);
     assert_eq!(pm.name(), "wally");
-    assert!(pm.packages_dir(wally_dir.path(), &wally_res.config).is_some());
-    assert!(pm
-        .server_packages_dir(wally_dir.path(), &wally_res.config)
-        .is_some());
+    assert!(
+        pm.packages_dir(wally_dir.path(), &wally_res.config)
+            .is_some()
+    );
+    assert!(
+        pm.server_packages_dir(wally_dir.path(), &wally_res.config)
+            .is_some()
+    );
 }
 
 #[test]

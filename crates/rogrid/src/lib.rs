@@ -14,7 +14,7 @@ pub mod traits;
 
 use std::path::{Path, PathBuf};
 
-use crate::adapters::{create_package_manager, create_sync_backend, PackageSyncReport};
+use crate::adapters::{PackageSyncReport, create_package_manager, create_sync_backend};
 use crate::config::RoGridConfig;
 use crate::diagnostics::Diagnostic;
 use crate::emitter::EmitOutput;
@@ -61,8 +61,8 @@ pub fn build_project(
     output_override: Option<PathBuf>,
 ) -> Result<BuildResult, Vec<Diagnostic>> {
     let check = check_project(project_root)?;
-    let output_path = output_override
-        .unwrap_or_else(|| check.config.output_rbxl_path(project_root));
+    let output_path =
+        output_override.unwrap_or_else(|| check.config.output_rbxl_path(project_root));
     let backend = create_sync_backend(check.config.effective_sync_backend());
     let notices = backend
         .build(&check.emitted.project_json, &output_path, &check.ir)

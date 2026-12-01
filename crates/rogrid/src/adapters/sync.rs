@@ -100,10 +100,10 @@ pub fn parse_semver_triple(version_output: &str) -> Option<(u32, u32, u32)> {
             .unwrap_or("");
         let clean = base.trim_end_matches(|c: char| !c.is_ascii_digit());
         let mut parts = clean.split('.');
-        if let (Some(maj), Some(min), Some(pat)) = (parts.next(), parts.next(), parts.next()) {
-            if let (Ok(a), Ok(b), Ok(c)) = (maj.parse(), min.parse(), pat.parse()) {
-                return Some((a, b, c));
-            }
+        if let (Some(maj), Some(min), Some(pat)) = (parts.next(), parts.next(), parts.next())
+            && let (Ok(a), Ok(b), Ok(c)) = (maj.parse(), min.parse(), pat.parse())
+        {
+            return Some((a, b, c));
         }
     }
     None
@@ -135,26 +135,28 @@ impl SyncBackend for RojoAdapter {
         ir: &ProjectIR,
     ) -> Result<Vec<String>, Diagnostic> {
         let mut notices = Vec::new();
-        if ir_uses_content_type(ir) {
-            if let Some(ver) = Self::detect_version() {
-                if ver < (7, 7, 1) {
-                    notices.push(format!(
+        if ir_uses_content_type(ir)
+            && let Some(ver) = Self::detect_version()
+            && ver < (7, 7, 1)
+        {
+            notices.push(format!(
                         "note: detected Rojo {}.{}.{}; Rojo 7.7.1+ is recommended when serializing Roblox `Content` types",
                         ver.0, ver.1, ver.2
                     ));
-                }
-            }
         }
 
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    Diagnostic::error(
-                        "RG030",
-                        format!("failed to create output directory {}: {e}", parent.display()),
-                    )
-                })?;
-            }
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Diagnostic::error(
+                    "RG030",
+                    format!(
+                        "failed to create output directory {}: {e}",
+                        parent.display()
+                    ),
+                )
+            })?;
         }
 
         let output = Command::new("rojo")
@@ -226,15 +228,18 @@ impl SyncBackend for ArgonAdapter {
         output_path: &Path,
         _ir: &ProjectIR,
     ) -> Result<Vec<String>, Diagnostic> {
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    Diagnostic::error(
-                        "RG030",
-                        format!("failed to create output directory {}: {e}", parent.display()),
-                    )
-                })?;
-            }
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Diagnostic::error(
+                    "RG030",
+                    format!(
+                        "failed to create output directory {}: {e}",
+                        parent.display()
+                    ),
+                )
+            })?;
         }
 
         let output = Command::new("argon")
@@ -342,16 +347,9 @@ impl SyncBackend for StudioScriptSyncAdapter {
         // Ensure all three target service directories exist cleanly on disk.
         let _ = std::fs::create_dir_all(out_dir.join("ReplicatedStorage"));
         let _ = std::fs::create_dir_all(out_dir.join("ServerScriptService"));
-        let _ = std::fs::create_dir_all(
-            out_dir
-                .join("StarterPlayer")
-                .join("StarterPlayerScripts"),
-        );
+        let _ = std::fs::create_dir_all(out_dir.join("StarterPlayer").join("StarterPlayerScripts"));
 
-        Ok((
-            SyncProcess::none("studio"),
-            Self::instructions(out_dir),
-        ))
+        Ok((SyncProcess::none("studio"), Self::instructions(out_dir)))
     }
 }
 

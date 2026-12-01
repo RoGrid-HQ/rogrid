@@ -7,6 +7,7 @@ use crate::diagnostics::Diagnostic;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct RoGridConfig {
     pub project: ProjectConfig,
     pub paths: PathsConfig,
@@ -120,20 +121,6 @@ impl PackageManagerKind {
     }
 }
 
-impl Default for RoGridConfig {
-    fn default() -> Self {
-        Self {
-            project: ProjectConfig::default(),
-            paths: PathsConfig::default(),
-            network: NetworkConfig::default(),
-            sync: SyncConfigField::default(),
-            packages: PackagesConfig::default(),
-            package_manager: None,
-            tree: None,
-        }
-    }
-}
-
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
@@ -203,10 +190,11 @@ impl RoGridConfig {
         })?;
 
         if cfg.project.name.trim().is_empty() {
-            return Err(
-                Diagnostic::error("RG001", "`project.name` in `rogrid.toml` cannot be empty")
-                    .with_file(config_path),
-            );
+            return Err(Diagnostic::error(
+                "RG001",
+                "`project.name` in `rogrid.toml` cannot be empty",
+            )
+            .with_file(config_path));
         }
         if !cfg.network.default_timeout.is_finite() || cfg.network.default_timeout <= 0.0 {
             return Err(Diagnostic::error(
@@ -216,11 +204,10 @@ impl RoGridConfig {
             .with_file(config_path));
         }
         if cfg.network.max_in_flight == 0 {
-            return Err(Diagnostic::error(
-                "RG001",
-                "`network.max_in_flight` must be at least 1",
-            )
-            .with_file(config_path));
+            return Err(
+                Diagnostic::error("RG001", "`network.max_in_flight` must be at least 1")
+                    .with_file(config_path),
+            );
         }
 
         Ok(cfg)

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use full_moon::LuaVersion;
 use full_moon::ast::{
     Ast, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, Index, LastStmt,
     Parameter, Prefix, Stmt, Suffix, TableConstructor, Var, VarExpression,
@@ -12,7 +13,6 @@ use full_moon::ast::{
 use full_moon::node::Node;
 use full_moon::tokenizer::TokenType;
 use full_moon::visitors::Visitor;
-use full_moon::LuaVersion;
 
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, SourceSpan};
@@ -21,8 +21,8 @@ use crate::ir::{
     EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, Realm, TypeIR,
 };
 use crate::parser::types::{
-    extract_ident, node_span, register_type_decl, resolve_type_info, token_span, ModuleTypeTable,
-    TypeIndex,
+    ModuleTypeTable, TypeIndex, extract_ident, node_span, register_type_decl, resolve_type_info,
+    token_span,
 };
 
 struct ParsedFile {
@@ -78,11 +78,7 @@ pub fn parse_project(
                     let mut d = Diagnostic::error("RG002", format!("Luau syntax error: {err}"))
                         .with_file(file.clone());
                     let range = err.range();
-                    d = d.with_span(SourceSpan::new(
-                        range.0.line(),
-                        range.0.character(),
-                        1,
-                    ));
+                    d = d.with_span(SourceSpan::new(range.0.line(), range.0.character(), 1));
                     diagnostics.push(d);
                 }
                 continue;
@@ -252,10 +248,7 @@ struct RoGridCallCollector<'a> {
 impl<'a> Visitor for RoGridCallCollector<'a> {
     fn visit_function_call(&mut self, call: &FunctionCall) {
         if let Some((method_name, span)) = match_rogrid_call_head(call, self.alias) {
-            let start_byte = call
-                .range()
-                .map(|(s, _)| s.bytes())
-                .unwrap_or(0);
+            let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
             self.calls.push((start_byte, span, method_name));
         }
     }
@@ -323,26 +316,23 @@ fn extract_module_endpoints(
             Stmt::Assignment(assign) => {
                 let vars: Vec<_> = assign.variables().iter().collect();
                 let exprs: Vec<_> = assign.expressions().iter().collect();
-                if vars.len() == 1 && exprs.len() == 1 {
-                    if let (
-                        Var::Expression(var_expr),
-                        Expression::FunctionCall(call),
-                    ) = (vars[0], exprs[0])
-                    {
-                        if extract_rogrid_call_args(call, rogrid_alias).is_some() {
-                            if let Some((table_name, field_name)) =
-                                extract_simple_table_field(var_expr)
-                            {
-                                if pf.returned_ident.as_deref() == Some(table_name.as_str()) {
-                                    if let Some((start, _)) = call.range() {
-                                        recognized_call_bytes.insert(start.bytes());
-                                    }
-                                    candidates.push((field_name, call));
-                                } else {
-                                    if let Some((start, _)) = call.range() {
-                                        recognized_call_bytes.insert(start.bytes());
-                                    }
-                                    let mut d = Diagnostic::error(
+                if vars.len() == 1
+                    && exprs.len() == 1
+                    && let (Var::Expression(var_expr), Expression::FunctionCall(call)) =
+                        (vars[0], exprs[0])
+                    && extract_rogrid_call_args(call, rogrid_alias).is_some()
+                    && let Some((table_name, field_name)) = extract_simple_table_field(var_expr)
+                {
+                    if pf.returned_ident.as_deref() == Some(table_name.as_str()) {
+                        if let Some((start, _)) = call.range() {
+                            recognized_call_bytes.insert(start.bytes());
+                        }
+                        candidates.push((field_name, call));
+                    } else {
+                        if let Some((start, _)) = call.range() {
+                            recognized_call_bytes.insert(start.bytes());
+                        }
+                        let mut d = Diagnostic::error(
                                         "RG022",
                                         format!(
                                             "endpoint `{table_name}.{field_name}` is assigned to `{table_name}`, which is not the returned module table"
@@ -350,13 +340,10 @@ fn extract_module_endpoints(
                                     )
                                     .with_file(pf.source_file.clone())
                                     .with_help(format!("return `{table_name}` at the bottom of the module"));
-                                    if let Some(span) = node_span(call) {
-                                        d = d.with_span(span);
-                                    }
-                                    diagnostics.push(d);
-                                }
-                            }
+                        if let Some(span) = node_span(call) {
+                            d = d.with_span(span);
                         }
+                        diagnostics.push(d);
                     }
                 }
             }
@@ -366,15 +353,15 @@ fn extract_module_endpoints(
                 let exprs: Vec<_> = assign.expressions().iter().collect();
                 if names.len() == 1 && exprs.len() == 1 {
                     let local_name = extract_ident(names[0]);
-                    if pf.returned_ident.as_deref() == Some(local_name.as_str()) {
-                        if let Expression::TableConstructor(tbl) = exprs[0] {
-                            collect_table_constructor_endpoints(
-                                tbl,
-                                rogrid_alias,
-                                &mut recognized_call_bytes,
-                                &mut candidates,
-                            );
-                        }
+                    if pf.returned_ident.as_deref() == Some(local_name.as_str())
+                        && let Expression::TableConstructor(tbl) = exprs[0]
+                    {
+                        collect_table_constructor_endpoints(
+                            tbl,
+                            rogrid_alias,
+                            &mut recognized_call_bytes,
+                            &mut candidates,
+                        );
                     }
                 }
             }
@@ -383,17 +370,16 @@ fn extract_module_endpoints(
     }
 
     // Form 3: `return { foo = RoGrid.event(...) }`
-    if pf.returns_inline_table {
-        if let Some(LastStmt::Return(ret)) = pf.ast.nodes().last_stmt() {
-            if let Some(Expression::TableConstructor(tbl)) = ret.returns().iter().next() {
-                collect_table_constructor_endpoints(
-                    tbl,
-                    rogrid_alias,
-                    &mut recognized_call_bytes,
-                    &mut candidates,
-                );
-            }
-        }
+    if pf.returns_inline_table
+        && let Some(LastStmt::Return(ret)) = pf.ast.nodes().last_stmt()
+        && let Some(Expression::TableConstructor(tbl)) = ret.returns().iter().next()
+    {
+        collect_table_constructor_endpoints(
+            tbl,
+            rogrid_alias,
+            &mut recognized_call_bytes,
+            &mut candidates,
+        );
     }
 
     // Walk the ENTIRE AST to catch ANY unrecognized/dynamic/nested `RoGrid.*(...)` call!
@@ -407,9 +393,9 @@ fn extract_module_endpoints(
             continue;
         }
         let msg = match method_name.as_str() {
-            "event" | "unreliable" | "request" => format!(
-                "dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed"
-            ),
+            "event" | "unreliable" | "request" => {
+                format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed")
+            }
             other => format!("unknown `RoGrid.{other}(...)` call"),
         };
         diagnostics.push(
@@ -429,9 +415,12 @@ fn extract_module_endpoints(
 
         let Some((method_name, func_args)) = extract_rogrid_call_args(call, rogrid_alias) else {
             diagnostics.push(
-                Diagnostic::error("RG016", format!("malformed `RoGrid.*` call for `{ep_name}`"))
-                    .with_file(pf.source_file.clone())
-                    .with_span(call_span),
+                Diagnostic::error(
+                    "RG016",
+                    format!("malformed `RoGrid.*` call for `{ep_name}`"),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
             );
             continue;
         };
@@ -459,9 +448,7 @@ fn extract_module_endpoints(
             diagnostics.push(
                 Diagnostic::error(
                     "RG015",
-                    format!(
-                        "cannot declare `RoGrid.{method_name}` inside `src/shared/`"
-                    ),
+                    format!("cannot declare `RoGrid.{method_name}` inside `src/shared/`"),
                 )
                 .with_file(pf.source_file.clone())
                 .with_span(call_span)
@@ -490,7 +477,10 @@ fn extract_module_endpoints(
             diagnostics.push(
                 Diagnostic::error(
                     "RG017",
-                    format!("duplicate endpoint `{ep_name}` in module `{}`", pf.module_path),
+                    format!(
+                        "duplicate endpoint `{ep_name}` in module `{}`",
+                        pf.module_path
+                    ),
                 )
                 .with_file(pf.source_file.clone())
                 .with_span(call_span),
@@ -594,7 +584,9 @@ fn extract_module_endpoints(
                     diagnostics.push(
                         Diagnostic::error(
                             "RG020",
-                            format!("variadic `...` parameter is not allowed in endpoint `{ep_name}`"),
+                            format!(
+                                "variadic `...` parameter is not allowed in endpoint `{ep_name}`"
+                            ),
                         )
                         .with_file(pf.source_file.clone())
                         .with_span(token_span(tok)),
@@ -773,15 +765,14 @@ fn collect_table_constructor_endpoints<'a>(
     candidates: &mut Vec<(String, &'a FunctionCall)>,
 ) {
     for field in tbl.fields().iter() {
-        if let Field::NameKey { key, value, .. } = field {
-            if let Expression::FunctionCall(call) = value.as_ref() {
-                if extract_rogrid_call_args(call, rogrid_alias).is_some() {
-                    if let Some((start, _)) = call.range() {
-                        recognized.insert(start.bytes());
-                    }
-                    candidates.push((extract_ident(key), call));
-                }
+        if let Field::NameKey { key, value, .. } = field
+            && let Expression::FunctionCall(call) = value.as_ref()
+            && extract_rogrid_call_args(call, rogrid_alias).is_some()
+        {
+            if let Some((start, _)) = call.range() {
+                recognized.insert(start.bytes());
             }
+            candidates.push((extract_ident(key), call));
         }
     }
 }
@@ -824,12 +815,11 @@ fn parse_options_table(
                     .with_span(key_span)
                 })?;
                 if !val.is_finite() || val <= 0.0 {
-                    return Err(Diagnostic::error(
-                        "RG018",
-                        "`timeout` must be greater than 0",
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(key_span));
+                    return Err(
+                        Diagnostic::error("RG018", "`timeout` must be greater than 0")
+                            .with_file(source_file.to_path_buf())
+                            .with_span(key_span),
+                    );
                 }
                 opts.timeout = Some(val);
             }

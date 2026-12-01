@@ -2,10 +2,10 @@ pub mod packages;
 pub mod sync;
 
 pub use packages::{
-    create_package_manager, NonePackageManager, PackageManager, PackageSyncReport,
-    PesdePackageManager, WallyPackageManager,
+    NonePackageManager, PackageManager, PackageSyncReport, PesdePackageManager,
+    WallyPackageManager, create_package_manager,
 };
 pub use sync::{
-    create_sync_backend, ir_uses_content_type, parse_semver_triple, ArgonAdapter, RojoAdapter,
-    StudioScriptSyncAdapter, SyncBackend, SyncProcess,
+    ArgonAdapter, RojoAdapter, StudioScriptSyncAdapter, SyncBackend, SyncProcess,
+    create_sync_backend, ir_uses_content_type, parse_semver_triple,
 };

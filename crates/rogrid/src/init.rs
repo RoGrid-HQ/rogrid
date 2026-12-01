@@ -2,11 +2,11 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::config::{PackageManagerKind, SyncBackendKind};
 use crate::diagnostics::Diagnostic;
-use crate::{check_project, CheckResult};
+use crate::{CheckResult, check_project};
 
 #[derive(Debug, Clone)]
 pub struct InitOptions {
@@ -110,7 +110,9 @@ fn resolve_init_choices(
                 other => {
                     return Err(Diagnostic::error(
                         "RG001",
-                        format!("unknown sync backend `{other}`; expected `rojo`, `argon`, or `studio`"),
+                        format!(
+                            "unknown sync backend `{other}`; expected `rojo`, `argon`, or `studio`"
+                        ),
                     ));
                 }
             }
@@ -128,7 +130,9 @@ fn resolve_init_choices(
                 other => {
                     return Err(Diagnostic::error(
                         "RG001",
-                        format!("unknown package manager `{other}`; expected `none`, `pesde`, or `wally`"),
+                        format!(
+                            "unknown package manager `{other}`; expected `none`, `pesde`, or `wally`"
+                        ),
                     ));
                 }
             }
@@ -160,14 +164,13 @@ pub fn init_project(options: InitOptions) -> Result<InitResult, Vec<Diagnostic>>
     let project_root = crate::fs_util::canonicalize_clean(&target_dir);
 
     if project_root.join("rogrid.toml").exists() {
-        return Err(vec![Diagnostic::error(
-            "RG001",
-            format!(
-                "`rogrid.toml` already exists in {}",
-                project_root.display()
-            ),
-        )
-        .with_help("choose an empty directory or edit the existing `rogrid.toml`")]);
+        return Err(vec![
+            Diagnostic::error(
+                "RG001",
+                format!("`rogrid.toml` already exists in {}", project_root.display()),
+            )
+            .with_help("choose an empty directory or edit the existing `rogrid.toml`"),
+        ]);
     }
 
     // 1. rogrid.toml
@@ -378,7 +381,10 @@ fn write_vscode_settings(project_root: &Path) -> Result<(), Vec<Diagnostic>> {
     {
         ignore_globs.push(json!(".rogrid/out/**"));
     }
-    obj.insert("luau-lsp.ignoreGlobs".to_string(), Value::Array(ignore_globs));
+    obj.insert(
+        "luau-lsp.ignoreGlobs".to_string(),
+        Value::Array(ignore_globs),
+    );
 
     let mut search_exclude = obj
         .get("search.exclude")

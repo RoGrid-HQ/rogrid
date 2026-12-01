@@ -33,24 +33,28 @@ pub fn eject_project(
 
     if !options.force {
         if ejected_dir.exists() {
-            return Err(vec![Diagnostic::error(
-                "RG030",
-                format!(
-                    "`{}` already exists; refusing to overwrite without `--force`",
-                    ejected_dir.display()
-                ),
-            )
-            .with_help("re-run with `rogrid eject --force` to overwrite")]);
+            return Err(vec![
+                Diagnostic::error(
+                    "RG030",
+                    format!(
+                        "`{}` already exists; refusing to overwrite without `--force`",
+                        ejected_dir.display()
+                    ),
+                )
+                .with_help("re-run with `rogrid eject --force` to overwrite"),
+            ]);
         }
         if project_json.exists() {
-            return Err(vec![Diagnostic::error(
-                "RG030",
-                format!(
-                    "`{}` already exists; refusing to overwrite without `--force`",
-                    project_json.display()
-                ),
-            )
-            .with_help("re-run with `rogrid eject --force` to overwrite")]);
+            return Err(vec![
+                Diagnostic::error(
+                    "RG030",
+                    format!(
+                        "`{}` already exists; refusing to overwrite without `--force`",
+                        project_json.display()
+                    ),
+                )
+                .with_help("re-run with `rogrid eject --force` to overwrite"),
+            ]);
         }
     }
 

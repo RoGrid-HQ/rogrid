@@ -208,14 +208,16 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     assert!(!sourcemap_raw.contains(".rogrid/out"));
 
     // 7. Embedded runtime exists
-    assert!(dir
-        .path()
-        .join(".rogrid/out/ReplicatedStorage/RoGrid/init.luau")
-        .exists());
-    assert!(dir
-        .path()
-        .join(".rogrid/out/ReplicatedStorage/RoGrid/Validators.luau")
-        .exists());
+    assert!(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/init.luau")
+            .exists()
+    );
+    assert!(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Validators.luau")
+            .exists()
+    );
 
     // 8. Check Server & Client auto-boot scripts
     let server_boot = fs::read_to_string(
@@ -276,10 +278,11 @@ local _ = Notifications
 
     let diags = check_project(dir.path()).err().expect("should fail RG012");
     let d = expect_error_code(&diags, "RG012");
-    assert!(d
-        .help
-        .as_deref()
-        .is_some_and(|h| h.contains("@net/client/ui/Notifications")));
+    assert!(
+        d.help
+            .as_deref()
+            .is_some_and(|h| h.contains("@net/client/ui/Notifications"))
+    );
 }
 
 #[test]
@@ -584,14 +587,28 @@ local _ = Lobby
 
     check_project(dir.path()).expect("module-local types should compile cleanly");
 
-    let stub =
-        fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Lobby.luau")).unwrap();
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Lobby.luau")).unwrap();
     // Module-local types must be expanded inline so there are NO dangling type names in the stub
-    assert!(!stub.contains("LocalPayload"), "dangling LocalPayload in stub:\n{stub}");
-    assert!(!stub.contains("LocalStatus"), "dangling LocalStatus in stub:\n{stub}");
-    assert!(stub.contains("read count: number"), "expected expanded record field in stub:\n{stub}");
-    assert!(stub.contains("label: string?"), "expected expanded optional field in stub:\n{stub}");
-    assert!(stub.contains("\"fast\" | \"safe\""), "expected expanded union in stub:\n{stub}");
+    assert!(
+        !stub.contains("LocalPayload"),
+        "dangling LocalPayload in stub:\n{stub}"
+    );
+    assert!(
+        !stub.contains("LocalStatus"),
+        "dangling LocalStatus in stub:\n{stub}"
+    );
+    assert!(
+        stub.contains("read count: number"),
+        "expected expanded record field in stub:\n{stub}"
+    );
+    assert!(
+        stub.contains("label: string?"),
+        "expected expanded optional field in stub:\n{stub}"
+    );
+    assert!(
+        stub.contains("\"fast\" | \"safe\""),
+        "expected expanded union in stub:\n{stub}"
+    );
     // Meanwhile `@shared/Types` named reference stays ergonomic
     assert!(stub.contains("local Types = require(\"@shared/Types\")"));
     assert!(stub.contains("loadout: Types.Loadout"));

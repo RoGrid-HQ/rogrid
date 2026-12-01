@@ -1,22 +1,25 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use notify_debouncer_mini::notify::RecursiveMode;
-use notify_debouncer_mini::{new_debouncer, DebouncedEventBatch};
+use notify_debouncer_mini::{DebouncedEventBatch, new_debouncer};
 
-use crate::adapters::{create_package_manager, create_sync_backend, PackageSyncReport, SyncProcess};
+use crate::adapters::{
+    PackageSyncReport, SyncProcess, create_package_manager, create_sync_backend,
+};
 use crate::config::RoGridConfig;
-use crate::diagnostics::{render_diagnostics, Diagnostic};
+use crate::diagnostics::{Diagnostic, render_diagnostics};
 use crate::emitter::project::build_rojo_project_json_value;
 use crate::summary::format_endpoint_summary;
-use crate::{check_project, CheckResult};
+use crate::{CheckResult, check_project};
 
-pub const SERVER_ERROR_OVERLAY_REL: &str = ".rogrid/out/ServerScriptService/RoGridDevError.server.luau";
+pub const SERVER_ERROR_OVERLAY_REL: &str =
+    ".rogrid/out/ServerScriptService/RoGridDevError.server.luau";
 pub const CLIENT_ERROR_OVERLAY_REL: &str =
     ".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridDevError.client.luau";
 
@@ -39,7 +42,7 @@ impl Default for DevOptions {
 
 pub enum BuildCycleOutcome {
     Ok {
-        check: CheckResult,
+        check: Box<CheckResult>,
         duration_ms: u128,
         pkg_report: PackageSyncReport,
     },
@@ -69,9 +72,7 @@ pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic
     let rogrid_dir = project_root.join(".rogrid");
     let out_dir = rogrid_dir.join("out");
     let sss_dir = out_dir.join("ServerScriptService");
-    let sps_dir = out_dir
-        .join("StarterPlayer")
-        .join("StarterPlayerScripts");
+    let sps_dir = out_dir.join("StarterPlayer").join("StarterPlayerScripts");
     let rep_dir = out_dir.join("ReplicatedStorage");
 
     fs::create_dir_all(&sss_dir)?;
@@ -101,13 +102,8 @@ pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic
     let project_json_path = rogrid_dir.join("default.project.json");
     if !project_json_path.exists() {
         let cfg = RoGridConfig::load_from_dir(project_root).unwrap_or_default();
-        let proj = build_rojo_project_json_value(
-            &cfg.project.name,
-            project_root,
-            &cfg,
-            "out",
-            "../",
-        );
+        let proj =
+            build_rojo_project_json_value(&cfg.project.name, project_root, &cfg, "out", "../");
         let pretty = serde_json::to_string_pretty(&proj)?;
         fs::write(&project_json_path, format!("{pretty}\n"))?;
     }
@@ -139,7 +135,7 @@ pub fn run_build_cycle(project_root: &Path) -> BuildCycleOutcome {
                 pm.post_emit_typegen(project_root, &check.emitted.sourcemap_json, &check.config);
             let duration_ms = start.elapsed().as_millis();
             BuildCycleOutcome::Ok {
-                check,
+                check: Box::new(check),
                 duration_ms,
                 pkg_report,
             }
@@ -195,19 +191,19 @@ fn should_trigger_rel(rel: &Path) -> bool {
         return false;
     }
 
-    if let Some(ext) = rel.extension().and_then(|e| e.to_str()) {
-        if matches!(
+    if let Some(ext) = rel.extension().and_then(|e| e.to_str())
+        && matches!(
             ext,
             "rbxl" | "rbxlx" | "rbxm" | "rbxmx" | "tmp" | "swp" | "bak"
-        ) {
-            return false;
-        }
+        )
+    {
+        return false;
     }
 
-    if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
-        if name.ends_with('~') {
-            return false;
-        }
+    if let Some(name) = rel.file_name().and_then(|n| n.to_str())
+        && name.ends_with('~')
+    {
+        return false;
     }
 
     // Rebuild on config/manifest changes or source/package changes
@@ -225,7 +221,11 @@ fn should_trigger_rel(rel: &Path) -> bool {
     )
 }
 
-fn print_cycle_outcome(outcome: &BuildCycleOutcome, last_revision: &mut Option<String>, first: bool) {
+fn print_cycle_outcome(
+    outcome: &BuildCycleOutcome,
+    last_revision: &mut Option<String>,
+    first: bool,
+) {
     match outcome {
         BuildCycleOutcome::Ok {
             check,

@@ -51,25 +51,24 @@ impl Visitor for RequireFinder {
             _ => None,
         };
 
-        if let Some(tok) = str_tok {
-            if let TokenType::StringLiteral {
+        if let Some(tok) = str_tok
+            && let TokenType::StringLiteral {
                 literal,
                 quote_type,
                 ..
             } = tok.token_type()
-            {
-                let quote_char = match quote_type {
-                    full_moon::tokenizer::StringLiteralQuoteType::Single => '\'',
-                    _ => '"',
-                };
-                self.found.push(RequireOccurrence {
-                    raw_literal: literal.to_string(),
-                    quote_char,
-                    start_byte: tok.token().start_position().bytes(),
-                    end_byte: tok.token().end_position().bytes(),
-                    token: tok.clone(),
-                });
-            }
+        {
+            let quote_char = match quote_type {
+                full_moon::tokenizer::StringLiteralQuoteType::Single => '\'',
+                _ => '"',
+            };
+            self.found.push(RequireOccurrence {
+                raw_literal: literal.to_string(),
+                quote_char,
+                start_byte: tok.token().start_position().bytes(),
+                end_byte: tok.token().end_position().bytes(),
+                token: tok.clone(),
+            });
         }
     }
 }
@@ -114,10 +113,7 @@ fn compute_client_relative_path(
         &from_parts[..from_parts.len() - 1]
     };
 
-    let target_parts: Vec<&str> = target_module
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let target_parts: Vec<&str> = target_module.split('/').filter(|s| !s.is_empty()).collect();
 
     // Special case: if `from_is_init` and target is a child inside `from_module` (e.g. `ui/init.luau` -> `ui/Helper`),
     // in Roblox `@self/Helper` resolves children of the init ModuleScript itself.
@@ -169,6 +165,7 @@ pub struct RewriteOutput {
 
 /// Rewrites all `@alias` string literals inside `require("...")` while preserving
 /// exact line numbers, comments, and formatting 1:1 with `src/`.
+#[allow(clippy::too_many_arguments)]
 pub fn rewrite_module(
     source: &str,
     ast: &Ast,
@@ -218,7 +215,9 @@ pub fn rewrite_module(
                         diagnostics.push(
                             Diagnostic::error(
                                 "RG010",
-                                format!("invalid `@rogrid` subpath `{req}`; use `require(\"@rogrid\")`"),
+                                format!(
+                                    "invalid `@rogrid` subpath `{req}`; use `require(\"@rogrid\")`"
+                                ),
                             )
                             .with_file(source_file.to_path_buf())
                             .with_span(span),
@@ -302,9 +301,7 @@ pub fn rewrite_module(
                             diagnostics.push(
                                 Diagnostic::error(
                                     "RG012",
-                                    format!(
-                                        "client module cannot import server module `{req}`"
-                                    ),
+                                    format!("client module cannot import server module `{req}`"),
                                 )
                                 .with_file(source_file.to_path_buf())
                                 .with_span(span)
@@ -351,8 +348,7 @@ pub fn rewrite_module(
                                 span,
                                 &mut diagnostics,
                             ) {
-                                let rel =
-                                    compute_client_relative_path(module_path, is_init, sub);
+                                let rel = compute_client_relative_path(module_path, is_init, sub);
                                 edits.push(ByteEdit {
                                     start: occ.start_byte,
                                     end: occ.end_byte,
@@ -364,9 +360,7 @@ pub fn rewrite_module(
                             diagnostics.push(
                                 Diagnostic::error(
                                     "RG012",
-                                    format!(
-                                        "server module cannot import client module `{req}`"
-                                    ),
+                                    format!("server module cannot import client module `{req}`"),
                                 )
                                 .with_file(source_file.to_path_buf())
                                 .with_span(span)
@@ -449,9 +443,7 @@ pub fn rewrite_module(
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "RG012",
-                                        format!(
-                                            "shared module cannot import network view `{req}`"
-                                        ),
+                                        format!("shared module cannot import network view `{req}`"),
                                     )
                                     .with_file(source_file.to_path_buf())
                                     .with_span(span),
@@ -502,9 +494,7 @@ pub fn rewrite_module(
                                 diagnostics.push(
                                     Diagnostic::error(
                                         "RG012",
-                                        format!(
-                                            "shared module cannot import network view `{req}`"
-                                        ),
+                                        format!("shared module cannot import network view `{req}`"),
                                     )
                                     .with_file(source_file.to_path_buf())
                                     .with_span(span),
@@ -647,7 +637,7 @@ pub fn rewrite_module(
     }
 
     // Apply edits from right to left so earlier byte offsets stay valid.
-    edits.sort_by(|a, b| b.start.cmp(&a.start));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.start));
     let mut rewritten = source.to_string();
     for edit in edits {
         if edit.start <= edit.end && edit.end <= rewritten.len() {
@@ -700,7 +690,10 @@ fn check_module_exists(
             diagnostics.push(
                 Diagnostic::error(
                     "RG011",
-                    format!("module `{full_req}` not found (expected under `{}`)", fs_util::to_posix(base_dir)),
+                    format!(
+                        "module `{full_req}` not found (expected under `{}`)",
+                        fs_util::to_posix(base_dir)
+                    ),
                 )
                 .with_file(source_file.to_path_buf())
                 .with_span(span),
@@ -717,7 +710,7 @@ pub fn extract_top_level_requires(ast: &Ast) -> Vec<(String, String)> {
         if let full_moon::ast::Stmt::LocalAssignment(assign) = stmt {
             let names: Vec<_> = assign.names().iter().collect();
             let exprs: Vec<_> = assign.expressions().iter().collect();
-            for (name_tok, expr) in names.into_iter().zip(exprs.into_iter()) {
+            for (name_tok, expr) in names.into_iter().zip(exprs) {
                 if let Expression::FunctionCall(call) = expr {
                     let is_require = match call.prefix() {
                         Prefix::Name(tok) => tok.token().to_string().trim() == "require",
@@ -728,15 +721,13 @@ pub fn extract_top_level_requires(ast: &Ast) -> Vec<(String, String)> {
                     }
                     if let Some(Suffix::Call(full_moon::ast::Call::AnonymousCall(args))) =
                         call.suffixes().next()
+                        && let Some(str_tok) = extract_single_string_arg(args)
+                        && let TokenType::StringLiteral { literal, .. } = str_tok.token_type()
                     {
-                        if let Some(str_tok) = extract_single_string_arg(args) {
-                            if let TokenType::StringLiteral { literal, .. } = str_tok.token_type() {
-                                out.push((
-                                    name_tok.token().to_string().trim().to_string(),
-                                    literal.to_string(),
-                                ));
-                            }
-                        }
+                        out.push((
+                            name_tok.token().to_string().trim().to_string(),
+                            literal.to_string(),
+                        ));
                     }
                 }
             }
@@ -750,10 +741,9 @@ pub fn resolve_alias_to_key(raw: &str) -> Option<(Realm, String)> {
         Some((Realm::Shared, rest.to_string()))
     } else if let Some(rest) = raw.strip_prefix("@server/") {
         Some((Realm::Server, rest.to_string()))
-    } else if let Some(rest) = raw.strip_prefix("@client/") {
-        Some((Realm::Client, rest.to_string()))
     } else {
-        None
+        raw.strip_prefix("@client/")
+            .map(|rest| (Realm::Client, rest.to_string()))
     }
 }
 
@@ -779,9 +769,6 @@ mod tests {
             compute_client_relative_path("ui", true, "ui/Notifications"),
             "@self/Notifications"
         );
-        assert_eq!(
-            compute_client_relative_path("ui", true, "main"),
-            "./main"
-        );
+        assert_eq!(compute_client_relative_path("ui", true, "main"), "./main");
     }
 }

@@ -33,10 +33,10 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub severity: Severity,
     pub message: String,
-    pub file: Option<PathBuf>,
+    pub file: Option<Box<PathBuf>>,
     pub span: Option<SourceSpan>,
-    pub help: Option<String>,
-    pub note: Option<String>,
+    pub help: Option<Box<str>>,
+    pub note: Option<Box<str>>,
 }
 
 impl Diagnostic {
@@ -65,7 +65,7 @@ impl Diagnostic {
     }
 
     pub fn with_file(mut self, file: PathBuf) -> Self {
-        self.file = Some(file);
+        self.file = Some(Box::new(file));
         self
     }
 
@@ -75,12 +75,12 @@ impl Diagnostic {
     }
 
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
-        self.help = Some(help.into());
+        self.help = Some(help.into().into_boxed_str());
         self
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
-        self.note = Some(note.into());
+        self.note = Some(note.into().into_boxed_str());
         self
     }
 
@@ -100,16 +100,16 @@ impl Diagnostic {
             let display_path = file.display().to_string().replace('\\', "/");
             if let Some(span) = self.span {
                 writeln!(out, "  --> {}:{}:{}", display_path, span.line, span.column).unwrap();
-                if let Ok(content) = fs::read_to_string(file) {
-                    if let Some(line_text) = content.lines().nth(span.line.saturating_sub(1)) {
-                        let line_num = span.line.to_string();
-                        let pad = " ".repeat(line_num.len());
-                        writeln!(out, " {pad} |").unwrap();
-                        writeln!(out, " {line_num} | {line_text}").unwrap();
-                        let col_pad = " ".repeat(span.column.saturating_sub(1));
-                        let carets = "^".repeat(span.length.max(1));
-                        writeln!(out, " {pad} | {col_pad}{carets}").unwrap();
-                    }
+                if let Ok(content) = fs::read_to_string(file.as_ref())
+                    && let Some(line_text) = content.lines().nth(span.line.saturating_sub(1))
+                {
+                    let line_num = span.line.to_string();
+                    let pad = " ".repeat(line_num.len());
+                    writeln!(out, " {pad} |").unwrap();
+                    writeln!(out, " {line_num} | {line_text}").unwrap();
+                    let col_pad = " ".repeat(span.column.saturating_sub(1));
+                    let carets = "^".repeat(span.length.max(1));
+                    writeln!(out, " {pad} | {col_pad}{carets}").unwrap();
                 }
             } else {
                 writeln!(out, "  --> {}", display_path).unwrap();

@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use full_moon::ast::luau::{
-    IndexedTypeInfo, TypeDeclaration, TypeFieldKey, TypeInfo,
-};
+use full_moon::ast::luau::{IndexedTypeInfo, TypeDeclaration, TypeFieldKey, TypeInfo};
 use full_moon::node::Node;
 use full_moon::tokenizer::{TokenReference, TokenType};
 
@@ -72,11 +70,7 @@ pub fn unquote_string_token(tok: &TokenReference) -> Option<String> {
     }
 }
 
-pub fn register_type_decl(
-    table: &mut ModuleTypeTable,
-    decl: &TypeDeclaration,
-    is_exported: bool,
-) {
+pub fn register_type_decl(table: &mut ModuleTypeTable, decl: &TypeDeclaration, is_exported: bool) {
     let name = extract_ident(decl.type_name());
     let has_generics = decl.generics().is_some();
     table.types.insert(
@@ -115,6 +109,7 @@ pub fn resolve_type_info(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_inner(
     index: &TypeIndex,
     current_key: &(Realm, String),
@@ -148,51 +143,49 @@ fn resolve_inner(
                 "nil" => Ok(TypeIR::Nil),
                 "any" | "unknown" | "never" | "thread" | "userdata" => Err(make_err(
                     "RG020",
-                    format!(
-                        "type `{name}` is not allowed in RoGrid network endpoint signatures"
-                    ),
+                    format!("type `{name}` is not allowed in RoGrid network endpoint signatures"),
                     Some("replace it with a concrete, runtime-validatable Luau or Roblox type"),
                 )),
                 _ => {
                     // 1. Local type alias in current module
-                    if let Some(mod_table) = index.modules.get(current_key) {
-                        if let Some(decl) = mod_table.types.get(&name) {
-                            if decl.has_generics {
-                                return Err(make_err(
-                                    "RG020",
-                                    format!(
-                                        "generic type `{name}` is not supported in RoGrid network endpoints"
-                                    ),
-                                    Some("use a concrete non-generic type alias instead"),
-                                ));
-                            }
-                            let visit_key =
-                                format!("{}:{}::{}", current_key.0.as_str(), current_key.1, name);
-                            if !visiting.insert(visit_key.clone()) {
-                                return Err(make_err(
-                                    "RG020",
-                                    format!(
-                                        "recursive type alias `{name}` is not supported in RoGrid endpoints"
-                                    ),
-                                    None,
-                                ));
-                            }
-                            if record_imports {
-                                *used_local_alias = true;
-                            }
-                            let res = resolve_inner(
-                                index,
-                                current_key,
-                                &decl.type_info,
-                                &mod_table.file,
-                                visiting,
-                                used_shared_imports,
-                                used_local_alias,
-                                false,
-                            );
-                            visiting.remove(&visit_key);
-                            return res;
+                    if let Some(mod_table) = index.modules.get(current_key)
+                        && let Some(decl) = mod_table.types.get(&name)
+                    {
+                        if decl.has_generics {
+                            return Err(make_err(
+                                "RG020",
+                                format!(
+                                    "generic type `{name}` is not supported in RoGrid network endpoints"
+                                ),
+                                Some("use a concrete non-generic type alias instead"),
+                            ));
                         }
+                        let visit_key =
+                            format!("{}:{}::{}", current_key.0.as_str(), current_key.1, name);
+                        if !visiting.insert(visit_key.clone()) {
+                            return Err(make_err(
+                                "RG020",
+                                format!(
+                                    "recursive type alias `{name}` is not supported in RoGrid endpoints"
+                                ),
+                                None,
+                            ));
+                        }
+                        if record_imports {
+                            *used_local_alias = true;
+                        }
+                        let res = resolve_inner(
+                            index,
+                            current_key,
+                            &decl.type_info,
+                            &mod_table.file,
+                            visiting,
+                            used_shared_imports,
+                            used_local_alias,
+                            false,
+                        );
+                        visiting.remove(&visit_key);
+                        return res;
                     }
 
                     // 2. Roblox DataType (Vector3, CFrame, Color3, Content, UDim2, etc.)
@@ -512,12 +505,7 @@ fn resolve_inner(
                 }
             }
 
-            let visit_key = format!(
-                "{}:{}::{}",
-                target_key.0.as_str(),
-                target_key.1,
-                item_name
-            );
+            let visit_key = format!("{}:{}::{}", target_key.0.as_str(), target_key.1, item_name);
             if !visiting.insert(visit_key.clone()) {
                 return Err(make_err(
                     "RG020",

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Result;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::config::RoGridConfig;
 use crate::fs_util;
@@ -13,11 +13,7 @@ use crate::ir::{ModuleIR, ProjectIR, Realm};
 /// 1. Single root `.luaurc` (NEVER nested `.luaurc`).
 /// 2. `.rogrid/project.json` (Rojo 7.7+ compatible, with optional `rogrid.toml` `[tree]` merge).
 /// 3. `.rogrid/sourcemap.json` mapped directly to `src/` (NOT `.rogrid/out/`).
-pub fn emit_project_files(
-    ir: &ProjectIR,
-    config: &RoGridConfig,
-    rogrid_dir: &Path,
-) -> Result<()> {
+pub fn emit_project_files(ir: &ProjectIR, config: &RoGridConfig, rogrid_dir: &Path) -> Result<()> {
     emit_root_luaurc(&ir.project_root, config)?;
     emit_rojo_project_json(ir, config, rogrid_dir)?;
     emit_sourcemap_json(ir, rogrid_dir)?;
@@ -128,12 +124,11 @@ pub fn build_rojo_project_json_value(
     );
 
     // Optional `tree` escape hatch from `rogrid.toml`
-    if let Some(toml_tree) = &config.tree {
-        if let Ok(json_tree) = serde_json::to_value(toml_tree) {
-            if let Value::Object(extra_map) = json_tree {
-                merge_json_objects(&mut tree, extra_map);
-            }
-        }
+    if let Some(toml_tree) = &config.tree
+        && let Ok(json_tree) = serde_json::to_value(toml_tree)
+        && let Value::Object(extra_map) = json_tree
+    {
+        merge_json_objects(&mut tree, extra_map);
     }
 
     json!({
@@ -142,20 +137,14 @@ pub fn build_rojo_project_json_value(
     })
 }
 
-fn emit_rojo_project_json(
-    ir: &ProjectIR,
-    config: &RoGridConfig,
-    rogrid_dir: &Path,
-) -> Result<()> {
-    let project = build_rojo_project_json_value(
-        &ir.project_name,
-        &ir.project_root,
-        config,
-        "out",
-        "../",
-    );
+fn emit_rojo_project_json(ir: &ProjectIR, config: &RoGridConfig, rogrid_dir: &Path) -> Result<()> {
+    let project =
+        build_rojo_project_json_value(&ir.project_name, &ir.project_root, config, "out", "../");
     let pretty = serde_json::to_string_pretty(&project)?;
-    fs::write(rogrid_dir.join("default.project.json"), format!("{pretty}\n"))?;
+    fs::write(
+        rogrid_dir.join("default.project.json"),
+        format!("{pretty}\n"),
+    )?;
     Ok(())
 }
 
@@ -222,11 +211,7 @@ fn build_realm_tree(modules: &[&ModuleIR], project_root: &Path) -> Vec<Value> {
             .source_file
             .strip_prefix(project_root)
             .unwrap_or(&m.source_file);
-        let segs: Vec<&str> = m
-            .module_path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let segs: Vec<&str> = m.module_path.split('/').filter(|s| !s.is_empty()).collect();
         root.insert(&segs, fs_util::to_posix(rel));
     }
     root.to_sourcemap_children()
@@ -235,11 +220,7 @@ fn build_realm_tree(modules: &[&ModuleIR], project_root: &Path) -> Vec<Value> {
 fn build_net_stub_tree(modules: &[&ModuleIR], prefix: &str) -> Vec<Value> {
     let mut root = TreeNode::default();
     for m in modules {
-        let segs: Vec<&str> = m
-            .module_path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let segs: Vec<&str> = m.module_path.split('/').filter(|s| !s.is_empty()).collect();
         let stub_path = if m.is_init {
             format!("{prefix}/{}/init.luau", m.module_path)
         } else {

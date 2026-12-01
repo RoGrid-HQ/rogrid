@@ -4,10 +4,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use rogrid::config::{PackageManagerKind, SyncBackendKind};
-use rogrid::dev::{run_dev, DevOptions};
+use rogrid::dev::{DevOptions, run_dev};
 use rogrid::diagnostics::render_diagnostics;
-use rogrid::eject::{eject_project, EjectOptions};
-use rogrid::init::{init_project, InitOptions};
+use rogrid::eject::{EjectOptions, eject_project};
+use rogrid::init::{InitOptions, init_project};
 use rogrid::summary::format_endpoint_summary;
 
 #[derive(Parser)]
@@ -112,10 +112,12 @@ fn main() -> ExitCode {
                         res.sync.as_str(),
                         res.pm.as_str()
                     );
-                    println!("  generated: .luaurc, .vscode/settings.json, .rogrid/stubs/, .rogrid/sourcemap.json");
+                    println!(
+                        "  generated: .luaurc, .vscode/settings.json, .rogrid/stubs/, .rogrid/sourcemap.json"
+                    );
                     print!("\n{}", format_endpoint_summary(&res.check.ir));
                     println!("\nNext steps:");
-                    if dir != PathBuf::from(".") {
+                    if dir != *"." {
                         println!("  cd {}", dir.display());
                     }
                     println!("  rogrid dev");

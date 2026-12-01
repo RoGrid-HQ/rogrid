@@ -107,15 +107,15 @@ fn render_endpoint_schema(buf: &mut String, ep: &EndpointDef) {
         param_validators.join(", ")
     )
     .unwrap();
-    if ep.kind == EndpointKind::Request {
-        if let Some(ret_ty) = &ep.return_type {
-            writeln!(
-                buf,
-                "\t\t\t\tvalidateReturn = {},",
-                render_validator_expr(ret_ty)
-            )
-            .unwrap();
-        }
+    if ep.kind == EndpointKind::Request
+        && let Some(ret_ty) = &ep.return_type
+    {
+        writeln!(
+            buf,
+            "\t\t\t\tvalidateReturn = {},",
+            render_validator_expr(ret_ty)
+        )
+        .unwrap();
     }
     writeln!(buf, "\t\t\t}},").unwrap();
 }

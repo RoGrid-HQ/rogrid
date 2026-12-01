@@ -92,12 +92,14 @@ fn collect_datatypes_from_value(val: &serde_json::Value, out: &mut BTreeSet<Stri
             if let (Some(cat), Some(name)) = (
                 map.get("Category").and_then(|v| v.as_str()),
                 map.get("Name").and_then(|v| v.as_str()),
-            ) {
-                if cat == "DataType" && !name.is_empty() && name != "Tuple" && name != "Objects" {
-                    let clean = name.trim_end_matches('?');
-                    if clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                        out.insert(clean.to_string());
-                    }
+            ) && cat == "DataType"
+                && !name.is_empty()
+                && name != "Tuple"
+                && name != "Objects"
+            {
+                let clean = name.trim_end_matches('?');
+                if clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    out.insert(clean.to_string());
                 }
             }
         }
@@ -123,12 +125,12 @@ fn generate_roblox_api_rs(dump: &ApiDump, source_label: &str) -> String {
         classes.insert(cls.name.clone(), super_name);
 
         for member in &cls.members {
-            if let Some(vt) = &member.value_type {
-                if vt.category == "DataType" {
-                    let clean = vt.name.trim_end_matches('?');
-                    if clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                        datatypes.insert(clean.to_string());
-                    }
+            if let Some(vt) = &member.value_type
+                && vt.category == "DataType"
+            {
+                let clean = vt.name.trim_end_matches('?');
+                if clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    datatypes.insert(clean.to_string());
                 }
             }
             if let Some(rt) = &member.return_type {
@@ -164,12 +166,7 @@ fn generate_roblox_api_rs(dump: &ApiDump, source_label: &str) -> String {
     )
     .unwrap();
     writeln!(buf, "// Source: {source_label}").unwrap();
-    writeln!(
-        buf,
-        "// Dump schema version: {}",
-        dump.version.unwrap_or(0)
-    )
-    .unwrap();
+    writeln!(buf, "// Dump schema version: {}", dump.version.unwrap_or(0)).unwrap();
     writeln!(buf, "// Do not edit by hand.\n").unwrap();
     writeln!(buf, "#![allow(dead_code)]\n").unwrap();
 
