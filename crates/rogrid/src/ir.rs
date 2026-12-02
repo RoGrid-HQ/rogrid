@@ -42,6 +42,22 @@ impl EndpointKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StateKind {
+    Global,
+    Player,
+}
+
+impl StateKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StateKind::Global => "state",
+            StateKind::Player => "playerState",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PropertyAccess {
     ReadWrite,
@@ -135,6 +151,52 @@ impl TypeIR {
                 .join(" | "),
         }
     }
+
+    /// Renders a deeply `read`-only Luau type expression for client `@net/server/*` state views.
+    pub fn to_readonly_luau_type(&self) -> String {
+        match self {
+            TypeIR::Boolean => "boolean".to_string(),
+            TypeIR::Number => "number".to_string(),
+            TypeIR::String => "string".to_string(),
+            TypeIR::Buffer => "buffer".to_string(),
+            TypeIR::Nil => "nil".to_string(),
+            TypeIR::LiteralBool(b) => b.to_string(),
+            TypeIR::LiteralString(s) => format!("{s:?}"),
+            TypeIR::LiteralNumber(n) => n.clone(),
+            TypeIR::RobloxDataType(dt) => dt.clone(),
+            TypeIR::RobloxInstance(cls) => cls.clone(),
+            TypeIR::RobloxEnum(e) => format!("Enum.{e}"),
+            TypeIR::RobloxEnumItem {
+                enum_name,
+                item_name,
+            } => format!("Enum.{enum_name}.{item_name}"),
+            TypeIR::Optional(inner) => match inner.as_ref() {
+                TypeIR::Union(_) => format!("({})?", inner.to_readonly_luau_type()),
+                _ => format!("{}?", inner.to_readonly_luau_type()),
+            },
+            TypeIR::Array(elem) => format!("{{ read {} }}", elem.to_readonly_luau_type()),
+            TypeIR::Map { key, value } => format!(
+                "{{ read [{}]: {} }}",
+                key.to_readonly_luau_type(),
+                value.to_readonly_luau_type()
+            ),
+            TypeIR::Record(fields) => {
+                if fields.is_empty() {
+                    return "{}".to_string();
+                }
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("read {}: {}", f.name, f.ty.to_readonly_luau_type()))
+                    .collect();
+                format!("{{ {} }}", parts.join(", "))
+            }
+            TypeIR::Union(variants) => variants
+                .iter()
+                .map(TypeIR::to_readonly_luau_type)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +226,15 @@ pub struct EndpointDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateDef {
+    pub name: String,
+    pub kind: StateKind,
+    pub value_type: TypeIR,
+    pub display_type: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagBindingDef {
     pub tag: String,
     /// Optional expected Roblox Instance class name from the handler's parameter type annotation (e.g. `Model`, `BasePart`).
@@ -186,6 +257,8 @@ pub struct ModuleIR {
     pub rewritten_source: String,
     /// Public RoGrid endpoints discovered in this module.
     pub endpoints: Vec<EndpointDef>,
+    /// Replicated state declarations (`RoGrid.state` / `RoGrid.playerState`) discovered in this module.
+    pub states: Vec<StateDef>,
     /// `RoGrid.tag(...)` world behavior bindings discovered in this module.
     pub tags: Vec<TagBindingDef>,
     /// Shared module imports referenced in endpoint type annotations: local var name -> `@shared/...`.
@@ -217,10 +290,26 @@ impl ProjectIR {
             return_type: &'a Option<TypeIR>,
         }
 
-        let mut items: Vec<CanonicalEndpoint<'_>> = Vec::new();
+        #[derive(Serialize)]
+        struct CanonicalState<'a> {
+            realm: Realm,
+            module_path: &'a str,
+            name: &'a str,
+            kind: StateKind,
+            value_type: &'a TypeIR,
+        }
+
+        #[derive(Serialize)]
+        struct CanonicalSchema<'a> {
+            endpoints: Vec<CanonicalEndpoint<'a>>,
+            states: Vec<CanonicalState<'a>>,
+        }
+
+        let mut endpoints: Vec<CanonicalEndpoint<'_>> = Vec::new();
+        let mut states: Vec<CanonicalState<'_>> = Vec::new();
         for m in modules {
             for ep in &m.endpoints {
-                items.push(CanonicalEndpoint {
+                endpoints.push(CanonicalEndpoint {
                     realm: m.realm,
                     module_path: &m.module_path,
                     name: &ep.name,
@@ -229,16 +318,31 @@ impl ProjectIR {
                     return_type: &ep.return_type,
                 });
             }
+            for st in &m.states {
+                states.push(CanonicalState {
+                    realm: m.realm,
+                    module_path: &m.module_path,
+                    name: &st.name,
+                    kind: st.kind,
+                    value_type: &st.value_type,
+                });
+            }
         }
-        items.sort_by(|a, b| {
+        endpoints.sort_by(|a, b| {
+            a.realm
+                .cmp(&b.realm)
+                .then_with(|| a.module_path.cmp(b.module_path))
+                .then_with(|| a.name.cmp(b.name))
+        });
+        states.sort_by(|a, b| {
             a.realm
                 .cmp(&b.realm)
                 .then_with(|| a.module_path.cmp(b.module_path))
                 .then_with(|| a.name.cmp(b.name))
         });
 
-        let canonical_json =
-            serde_json::to_string(&items).expect("canonical schema serialization cannot fail");
+        let canonical_json = serde_json::to_string(&CanonicalSchema { endpoints, states })
+            .expect("canonical schema serialization cannot fail");
         // Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars.
         let mut hash: u64 = 0xcbf29ce484222325;
         for byte in canonical_json.as_bytes() {
@@ -252,6 +356,23 @@ impl ProjectIR {
         self.modules
             .iter()
             .filter(|m| m.realm == Realm::Server && !m.endpoints.is_empty())
+            .collect()
+    }
+
+    pub fn server_state_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::Server && !m.states.is_empty())
+            .collect()
+    }
+
+    /// All server modules exposing public endpoints and/or replicated state on `@net/server/*`.
+    pub fn server_net_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| {
+                m.realm == Realm::Server && (!m.endpoints.is_empty() || !m.states.is_empty())
+            })
             .collect()
     }
 
@@ -290,6 +411,10 @@ impl ProjectIR {
 
     pub fn total_tags(&self) -> usize {
         self.modules.iter().map(|m| m.tags.len()).sum()
+    }
+
+    pub fn total_states(&self) -> usize {
+        self.modules.iter().map(|m| m.states.len()).sum()
     }
 
     pub fn total_endpoints(&self) -> usize {

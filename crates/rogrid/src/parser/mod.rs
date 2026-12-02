@@ -18,8 +18,8 @@ use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, SourceSpan};
 use crate::fs_util;
 use crate::ir::{
-    EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, Realm,
-    TagBindingDef, TypeIR,
+    EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, PropertyAccess,
+    Realm, StateDef, StateKind, TagBindingDef, TypeIR,
 };
 use crate::parser::types::{
     ModuleTypeTable, TypeIndex, extract_ident, node_span, register_type_decl, resolve_type_info,
@@ -159,16 +159,17 @@ pub fn parse_project(
         }
 
         let mut endpoints: Vec<EndpointDef> = Vec::new();
+        let mut states: Vec<StateDef> = Vec::new();
         let mut tags: Vec<TagBindingDef> = Vec::new();
         let mut type_imports: BTreeMap<String, String> = BTreeMap::new();
 
         if let Some(rogrid_alias) = &pf.rogrid_alias {
-            let (eps, found_tags, used_imports, ep_diags) =
-                extract_module_declarations(&pf, rogrid_alias, &type_index);
-            endpoints = eps;
-            tags = found_tags;
-            type_imports = used_imports;
-            diagnostics.extend(ep_diags);
+            let decls = extract_module_declarations(&pf, rogrid_alias, &type_index);
+            endpoints = decls.endpoints;
+            states = decls.states;
+            tags = decls.tags;
+            type_imports = decls.type_imports;
+            diagnostics.extend(decls.diagnostics);
         }
 
         modules.push(ModuleIR {
@@ -179,27 +180,29 @@ pub fn parse_project(
             has_top_level_return: pf.has_top_level_return,
             rewritten_source: rw.rewritten_source,
             endpoints,
+            states,
             tags,
             type_imports,
         });
     }
 
     // Pass 3: Verify every `@net/server/<M>` and `@net/client/<M>` import targets a module
-    // that actually declares at least one RoGrid endpoint (otherwise no proxy module is emitted).
-    let modules_with_endpoints: HashSet<(Realm, &str)> = modules
+    // that actually declares at least one RoGrid endpoint or replicated state.
+    let modules_with_net_exports: HashSet<(Realm, &str)> = modules
         .iter()
-        .filter(|m| !m.endpoints.is_empty())
+        .filter(|m| !m.endpoints.is_empty() || !m.states.is_empty())
         .map(|m| (m.realm, m.module_path.as_str()))
         .collect();
 
     for (source_file, net_ref) in &all_net_imports {
-        if !modules_with_endpoints.contains(&(net_ref.target_realm, net_ref.target_module.as_str()))
+        if !modules_with_net_exports
+            .contains(&(net_ref.target_realm, net_ref.target_module.as_str()))
         {
             diagnostics.push(
                 Diagnostic::error(
                     "RG014",
                     format!(
-                        "network import `{}` targets {} module `{}` which declares no RoGrid endpoints",
+                        "network import `{}` targets {} module `{}` which declares no RoGrid endpoints or replicated state",
                         net_ref.raw_req,
                         net_ref.target_realm.as_str(),
                         net_ref.target_module
@@ -208,7 +211,7 @@ pub fn parse_project(
                 .with_file(source_file.clone())
                 .with_span(net_ref.span)
                 .with_help(
-                    "declare at least one `RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request` endpoint in that module, or remove the `@net/*` import",
+                    "declare at least one `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState` in that module, or remove the `@net/*` import",
                 ),
             );
         }
@@ -310,12 +313,13 @@ fn extract_rogrid_call_args<'a>(
     Some((extract_ident(name), args))
 }
 
-type ModuleDeclarations = (
-    Vec<EndpointDef>,
-    Vec<TagBindingDef>,
-    BTreeMap<String, String>,
-    Vec<Diagnostic>,
-);
+struct ModuleDeclarations {
+    endpoints: Vec<EndpointDef>,
+    states: Vec<StateDef>,
+    tags: Vec<TagBindingDef>,
+    type_imports: BTreeMap<String, String>,
+    diagnostics: Vec<Diagnostic>,
+}
 
 fn extract_module_declarations(
     pf: &ParsedFile,
@@ -323,6 +327,7 @@ fn extract_module_declarations(
     type_index: &TypeIndex,
 ) -> ModuleDeclarations {
     let mut endpoints = Vec::new();
+    let mut states = Vec::new();
     let mut tags = Vec::new();
     let mut used_imports = BTreeMap::new();
     let mut diagnostics = Vec::new();
@@ -427,19 +432,30 @@ fn extract_module_declarations(
         if recognized_call_bytes.contains(&start_byte) {
             continue;
         }
-        let msg = match method_name.as_str() {
-            "event" | "unreliable" | "request" | "tag" => {
-                format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed")
-            }
-            other => format!("unknown `RoGrid.{other}(...)` call"),
+        let (msg, help) = match method_name.as_str() {
+            "state" => (
+                "dynamic or non-top-level `RoGrid.state(...)` call is not allowed".to_string(),
+                "declare global state at module top level as `<Module>.state = RoGrid.state(function(): MyState ... end)`, or use `RoGrid.playerState(...)` at module top level for per-player state",
+            ),
+            "playerState" => (
+                "dynamic or non-top-level `RoGrid.playerState(...)` call is not allowed"
+                    .to_string(),
+                "declare per-player state statically at module top level as `<Module>.data = RoGrid.playerState(function(player: Player): MyPlayerData ... end)`",
+            ),
+            "event" | "unreliable" | "request" | "tag" => (
+                format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed"),
+                "declare endpoints/state statically at module top level on the returned module table, or tags at top level as `RoGrid.tag(\"Tag\", function(inst: Model) ... end)`",
+            ),
+            other => (
+                format!("unknown `RoGrid.{other}(...)` call"),
+                "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.tag`",
+            ),
         };
         diagnostics.push(
             Diagnostic::error("RG016", msg)
                 .with_file(pf.source_file.clone())
                 .with_span(span)
-                .with_help(
-                    "declare endpoints as `<Module>.<name> = RoGrid.event(...)` or tags at top level as `RoGrid.tag(\"Tag\", function(inst: Model) ... end)`",
-                ),
+                .with_help(help),
         );
     }
 
@@ -592,6 +608,29 @@ fn extract_module_declarations(
             continue;
         };
 
+        // Dispatch `RoGrid.state` and `RoGrid.playerState` declarations
+        if method_name == "state" || method_name == "playerState" {
+            let state_kind = if method_name == "state" {
+                StateKind::Global
+            } else {
+                StateKind::Player
+            };
+            if let Some(st) = validate_state_declaration(
+                pf,
+                &ep_name,
+                state_kind,
+                func_args,
+                call_span,
+                type_index,
+                &current_key,
+                &mut seen_names,
+                &mut diagnostics,
+            ) {
+                states.push(st);
+            }
+            continue;
+        }
+
         let kind = match method_name.as_str() {
             "event" => EndpointKind::Event,
             "unreliable" => EndpointKind::Unreliable,
@@ -600,11 +639,13 @@ fn extract_module_declarations(
                 diagnostics.push(
                     Diagnostic::error(
                         "RG016",
-                        format!("unknown `RoGrid.{other}` endpoint constructor"),
+                        format!("unknown `RoGrid.{other}` declaration"),
                     )
                     .with_file(pf.source_file.clone())
                     .with_span(call_span)
-                    .with_help("use `RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request`"),
+                    .with_help(
+                        "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`",
+                    ),
                 );
                 continue;
             }
@@ -908,7 +949,365 @@ fn extract_module_declarations(
         });
     }
 
-    (endpoints, tags, used_imports, diagnostics)
+    ModuleDeclarations {
+        endpoints,
+        states,
+        tags,
+        type_imports: used_imports,
+        diagnostics,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_state_declaration(
+    pf: &ParsedFile,
+    state_name: &str,
+    kind: StateKind,
+    func_args: &FunctionArgs,
+    call_span: SourceSpan,
+    type_index: &TypeIndex,
+    current_key: &(Realm, String),
+    seen_names: &mut HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<StateDef> {
+    let ctor_name = kind.as_str();
+
+    // Realm check: replicated state is strictly server-authoritative
+    if pf.realm != Realm::Server {
+        let help = match pf.realm {
+            Realm::Client => {
+                "declare replicated state under `src/server/` and read/watch it from the client via `@net/server/...`"
+            }
+            Realm::Shared => "move replicated state declarations into `src/server/`",
+            Realm::Server => unreachable!(),
+        };
+        diagnostics.push(
+            Diagnostic::error(
+                "RG015",
+                format!(
+                    "cannot declare `RoGrid.{ctor_name}` inside `src/{}/`",
+                    pf.realm.as_str()
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span)
+            .with_help(help),
+        );
+        return None;
+    }
+
+    if !seen_names.insert(state_name.to_string()) {
+        diagnostics.push(
+            Diagnostic::error(
+                "RG017",
+                format!(
+                    "duplicate RoGrid export `{state_name}` in module `{}`",
+                    pf.module_path
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span),
+        );
+        return None;
+    }
+
+    let FunctionArgs::Parentheses { arguments, .. } = func_args else {
+        diagnostics.push(
+            Diagnostic::error(
+                "RG016",
+                format!("`RoGrid.{ctor_name}` must be called with parentheses"),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span),
+        );
+        return None;
+    };
+
+    let arg_list: Vec<&Expression> = arguments.iter().collect();
+    if arg_list.len() != 1 {
+        diagnostics.push(
+            Diagnostic::error(
+                "RG016",
+                format!(
+                    "`RoGrid.{ctor_name}` expects exactly 1 initializer function argument, found {}",
+                    arg_list.len()
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span),
+        );
+        return None;
+    }
+
+    let func_body: &FunctionBody = match arg_list[0] {
+        Expression::Function(f) => f.body(),
+        _ => {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG016",
+                    format!(
+                        "`RoGrid.{ctor_name}` argument must be an inline `function(...) ... end` literal"
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            return None;
+        }
+    };
+
+    if func_body.generics().is_some() {
+        diagnostics.push(
+            Diagnostic::error(
+                "RG020",
+                format!("generic initializer function is not supported on `RoGrid.{ctor_name}` `{state_name}`"),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span),
+        );
+        return None;
+    }
+
+    let raw_params: Vec<&Parameter> = func_body.parameters().iter().collect();
+    let raw_types: Vec<Option<&full_moon::ast::luau::TypeSpecifier>> =
+        func_body.type_specifiers().collect();
+
+    match kind {
+        StateKind::Global => {
+            if !raw_params.is_empty() {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG016",
+                        format!(
+                            "`RoGrid.state` initializer for `{state_name}` must take 0 parameters (found {})",
+                            raw_params.len()
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(call_span)
+                    .with_help("use `RoGrid.playerState(function(player: Player): ... end)` for per-player state"),
+                );
+                return None;
+            }
+        }
+        StateKind::Player => {
+            if raw_params.len() != 1 {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG019",
+                        format!(
+                            "`RoGrid.playerState` initializer for `{state_name}` must take exactly one parameter `player: Player`"
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(call_span)
+                    .with_help("declare `RoGrid.playerState(function(player: Player): MyPlayerData ... end)`"),
+                );
+                return None;
+            }
+            match raw_params[0] {
+                Parameter::Name(name_tok) => {
+                    let Some(Some(type_spec)) = raw_types.first() else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG019",
+                                format!(
+                                    "`RoGrid.playerState` parameter `{}` must be annotated as `Player`",
+                                    extract_ident(name_tok)
+                                ),
+                            )
+                            .with_file(pf.source_file.clone())
+                            .with_span(token_span(name_tok)),
+                        );
+                        return None;
+                    };
+                    match resolve_type_info(
+                        type_index,
+                        current_key,
+                        type_spec.type_info(),
+                        &pf.source_file,
+                    ) {
+                        Ok(res) if res.ty == TypeIR::RobloxInstance("Player".to_string()) => {}
+                        Ok(res) => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "RG019",
+                                    format!(
+                                        "`RoGrid.playerState` parameter must have type `Player` (found `{}`)",
+                                        res.ty.to_luau_type()
+                                    ),
+                                )
+                                .with_file(pf.source_file.clone())
+                                .with_span(token_span(name_tok)),
+                            );
+                            return None;
+                        }
+                        Err(diag) => {
+                            diagnostics.push(diag);
+                            return None;
+                        }
+                    }
+                }
+                _ => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "RG019",
+                            format!(
+                                "`RoGrid.playerState` initializer for `{state_name}` must declare `player: Player`"
+                            ),
+                        )
+                        .with_file(pf.source_file.clone())
+                        .with_span(call_span),
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Require explicit return type annotation
+    let Some(ret_spec) = func_body.return_type() else {
+        diagnostics.push(
+            Diagnostic::error(
+                "RG020",
+                format!(
+                    "`RoGrid.{ctor_name}` `{state_name}` must declare an explicit return type annotation"
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span)
+            .with_help(format!(
+                "annotate the factory return type, e.g. `RoGrid.{ctor_name}(function(...): MyState ... end)`"
+            )),
+        );
+        return None;
+    };
+
+    let ret_info = ret_spec.type_info();
+    let res = match resolve_type_info(type_index, current_key, ret_info, &pf.source_file) {
+        Ok(r) => r,
+        Err(diag) => {
+            diagnostics.push(diag);
+            return None;
+        }
+    };
+
+    // Compile-time state type checks:
+    // 1. Top-level record fields MUST NOT be marked `read` (so `.update(function(s) ... end)` can mutate drafts).
+    let mut state_type_ok = true;
+    if let TypeIR::Record(fields) = &res.ty {
+        for field in fields {
+            if field.access == PropertyAccess::Read {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG023",
+                        format!(
+                            "top-level field `{}` on `RoGrid.{ctor_name}` `{state_name}` is marked `read`, so `.update()` drafts cannot mutate it",
+                            field.name
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(node_span(ret_info).unwrap_or(call_span))
+                    .with_help(
+                        "remove `read` on top-level state fields (nested value types may still use `read`)",
+                    ),
+                );
+                state_type_ok = false;
+            }
+        }
+    }
+
+    // 2. Replicable-type check: map keys MUST be `string` (explicitly catches `{ [Player]: T }`).
+    let ret_span = node_span(ret_info).unwrap_or(call_span);
+    if !validate_replicable_state_type(&res.ty, state_name, &pf.source_file, ret_span, diagnostics)
+    {
+        state_type_ok = false;
+    }
+
+    if !state_type_ok {
+        return None;
+    }
+
+    let display_type = if res.used_local_alias {
+        res.ty.to_luau_type()
+    } else {
+        clean_type_display(&ret_info.to_string())
+    };
+
+    Some(StateDef {
+        name: state_name.to_string(),
+        kind,
+        value_type: res.ty,
+        display_type,
+        line: call_span.line,
+    })
+}
+
+fn validate_replicable_state_type(
+    ty: &TypeIR,
+    state_name: &str,
+    source_file: &Path,
+    span: SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    match ty {
+        TypeIR::Map { key, value } => {
+            let mut ok = true;
+            if *key.as_ref() != TypeIR::String {
+                let key_desc = key.to_luau_type();
+                let help = if *key.as_ref() == TypeIR::RobloxInstance("Player".to_string()) {
+                    "use `{ [string]: T }` keyed by `tostring(player.UserId)`".to_string()
+                } else {
+                    "use `{ [string]: T }` with string keys (for players, key by `tostring(player.UserId)`)"
+                        .to_string()
+                };
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG023",
+                        format!(
+                            "map key type `{key_desc}` is not replicable in RoGrid state `{state_name}`"
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(span)
+                    .with_help(help),
+                );
+                ok = false;
+            }
+            if !validate_replicable_state_type(value, state_name, source_file, span, diagnostics) {
+                ok = false;
+            }
+            ok
+        }
+        TypeIR::Optional(inner) | TypeIR::Array(inner) => {
+            validate_replicable_state_type(inner, state_name, source_file, span, diagnostics)
+        }
+        TypeIR::Record(fields) => {
+            let mut ok = true;
+            for f in fields {
+                if !validate_replicable_state_type(
+                    &f.ty,
+                    state_name,
+                    source_file,
+                    span,
+                    diagnostics,
+                ) {
+                    ok = false;
+                }
+            }
+            ok
+        }
+        TypeIR::Union(variants) => {
+            let mut ok = true;
+            for v in variants {
+                if !validate_replicable_state_type(v, state_name, source_file, span, diagnostics) {
+                    ok = false;
+                }
+            }
+            ok
+        }
+        _ => true,
+    }
 }
 
 fn extract_simple_table_field(var_expr: &VarExpression) -> Option<(String, String)> {

@@ -117,6 +117,56 @@ Notifications.show.fireExcept(player, "Someone joined")
 
 Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[RG012]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
 
+### Replicated State (`RoGrid.state` & `RoGrid.playerState`)
+
+Declare server-authoritative global state (replicated to all players) and private per-player state (replicated only to its owning `Player`) with automatic delta batching, late-joiner hydration, and causal ordering ahead of reliable events and request replies:
+
+```luau
+-- Server (src/server/Match.luau & src/server/Profile.luau)
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Match = {}
+Match.state = RoGrid.state(function(): Types.MatchState
+	return { phase = "lobby", timeLeft = 30, mapName = "Arena" }
+end)
+Match.state.update(function(s)
+	s.timeLeft -= 1 -- mutates cloned draft in place (no return, no yield)
+end)
+
+local Profile = {}
+Profile.data = RoGrid.playerState(function(player: Player): Types.PlayerData
+	return { loaded = false, coins = 0, inventory = {} }
+end)
+Profile.data.update(player, function(d)
+	d.coins += 50
+end)
+
+-- Client (src/client/main.luau — read-only view, hydrated before client/main.luau runs)
+local MatchNet = require("@net/server/Match")
+local ProfileNet = require("@net/server/Profile")
+
+local current = MatchNet.state.get()
+local conn = ProfileNet.data.watch(function(data, previous)
+	-- Fires immediately once with `(value, nil)`, then on every future change
+	coinsLabel.Text = `Coins: {data.coins}`
+end)
+conn:Disconnect()
+```
+
+> **Note:** `RoGrid.playerState` is sent to its owning player's client. Never store server-only secrets (such as anti-cheat flags or internal moderation notes) in `playerState`.
+
+### Which Primitive When?
+
+| Primitive | Direction / Scope | Use When |
+| :--- | :--- | :--- |
+| `RoGrid.event` | Reliable client↔server | Something happened (button clicked, round started, toast shown) |
+| `RoGrid.unreliable` | Unreliable client↔server | Frequent or transient updates (aim direction, movement ticks) |
+| `RoGrid.request` | Client → server RPC | Asking the server for an answer (purchase item, fetch loadout) |
+| `RoGrid.state` | Server → all clients | Shared global truth (match phase, timer, leaderboard) |
+| `RoGrid.playerState` | Server → owning client | Private player truth (coins, inventory, settings) |
+| `RoGrid.tag` | Server or client world | Attaching lifecycle behavior to `CollectionService`-tagged Studio objects |
+
 ### World Tag Behaviors & Studio Place Sync (`RoGrid.tag`)
 
 Attach typed Luau behaviors directly to `CollectionService`-tagged objects in Studio without placing scripts inside `Workspace`:

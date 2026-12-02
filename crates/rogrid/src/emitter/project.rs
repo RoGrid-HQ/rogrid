@@ -248,7 +248,7 @@ fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<()> {
         .filter(|m| m.realm == Realm::Client)
         .collect();
 
-    let server_ep_mods = ir.server_endpoint_modules();
+    let server_net_mods = ir.server_net_modules();
     let client_ep_mods = ir.client_endpoint_modules();
 
     let mut root_children: Vec<Value> = vec![
@@ -273,7 +273,7 @@ fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<()> {
                         {
                             "name": "Server",
                             "className": "Folder",
-                            "children": build_net_stub_tree(&server_ep_mods, ".rogrid/stubs/net/server")
+                            "children": build_net_stub_tree(&server_net_mods, ".rogrid/stubs/net/server")
                         },
                         {
                             "name": "Client",

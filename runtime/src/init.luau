@@ -2,6 +2,7 @@
 
 local Types = require("@self/Types")
 local Validators = require("@self/Validators")
+local State = require("@self/State")
 
 export type Validator = Types.Validator
 export type TupleValidator = Types.TupleValidator
@@ -12,6 +13,11 @@ export type EventMarker<T = (...any) -> ()> = Types.EventMarker<T>
 export type UnreliableMarker<T = (...any) -> ()> = Types.UnreliableMarker<T>
 export type RequestMarker<T = (...any) -> any> = Types.RequestMarker<T>
 export type EndpointMarker = Types.EndpointMarker
+export type StateSchema = Types.StateSchema
+export type StateHandle<T = any> = Types.StateHandle<T>
+export type PlayerStateHandle<T = any> = Types.PlayerStateHandle<T>
+export type StateConnection = Types.StateConnection
+export type ClientStateProxy<T = any> = Types.ClientStateProxy<T>
 export type ServerEndpointSchema = Types.ServerEndpointSchema
 export type ClientEndpointSchema = Types.ClientEndpointSchema
 export type RuntimeSchema = Types.RuntimeSchema
@@ -23,8 +29,13 @@ export type RuntimeEnv = Types.RuntimeEnv
 local ROOT_FOLDER_NAME = "__RoGridNet"
 local SERVER_FOLDER_NAME = "Server"
 local CLIENT_FOLDER_NAME = "Client"
+local STATE_REMOTE_NAME = "__RoGridState"
 local DEFAULT_MAX_IN_FLIGHT = 16
 local DEFAULT_REQUEST_TIMEOUT = 10
+local HELLO_RATE_WINDOW = 10
+local HELLO_RATE_MAX = 3
+local HYDRATION_RETRY_INTERVAL = 3
+local HYDRATION_WARN_TIMEOUT = 5
 
 type PendingResolver = (ok: boolean, payload: any) -> ()
 
@@ -36,10 +47,28 @@ type RequestRemoteState = {
 local injectedEnv: RuntimeEnv? = nil
 local inFlight: { [any]: number } = {}
 local playerRemovingConnection: any = nil
+local heartbeatConnection: any = nil
+local stateServerConnection: any = nil
+local stateClientConnection: any = nil
 local requestRemoteStates: { [any]: RequestRemoteState } = {}
 local tagConnections: { any } = {}
 local activeTagClasses: { [string]: string }? = nil
 local nextRequestId = 0
+
+-- Server replicated state registries
+local serverStateRemote: any = nil
+local globalStates: { [string]: any } = {}
+local playerStates: { [string]: any } = {}
+local playerLifecycle: { [any]: "active" | "leaving" | "left" } = {}
+local hydratedPlayers: { [any]: boolean } = {}
+local helloRateState: { [any]: { count: number, windowStart: number } } = {}
+
+-- Client replicated state store
+local clientHydrated = false
+local clientHydrationWaiters: { thread } = {}
+local clientGlobalStore: { [string]: any } = {}
+local clientPlayerStore: { [string]: any } = {}
+local clientWatchers: { [string]: { (value: any, previous: any?) -> () } } = {}
 
 local function clearRuntimeState()
 	table.clear(inFlight)
@@ -48,6 +77,24 @@ local function clearRuntimeState()
 			playerRemovingConnection:Disconnect()
 		end)
 		playerRemovingConnection = nil
+	end
+	if heartbeatConnection ~= nil then
+		pcall(function()
+			heartbeatConnection:Disconnect()
+		end)
+		heartbeatConnection = nil
+	end
+	if stateServerConnection ~= nil then
+		pcall(function()
+			stateServerConnection:Disconnect()
+		end)
+		stateServerConnection = nil
+	end
+	if stateClientConnection ~= nil then
+		pcall(function()
+			stateClientConnection:Disconnect()
+		end)
+		stateClientConnection = nil
 	end
 	for _, state in pairs(requestRemoteStates) do
 		if state.connection ~= nil then
@@ -65,6 +112,41 @@ local function clearRuntimeState()
 	table.clear(tagConnections)
 	activeTagClasses = nil
 	nextRequestId = 0
+
+	serverStateRemote = nil
+	table.clear(globalStates)
+	table.clear(playerStates)
+	table.clear(playerLifecycle)
+	table.clear(hydratedPlayers)
+	table.clear(helloRateState)
+
+	clientHydrated = false
+	table.clear(clientHydrationWaiters)
+	table.clear(clientGlobalStore)
+	table.clear(clientPlayerStore)
+	table.clear(clientWatchers)
+end
+
+local function getClock(): number
+	if injectedEnv ~= nil and injectedEnv.clock ~= nil then
+		return injectedEnv.clock()
+	end
+	return os.clock()
+end
+
+local function getHeartbeat(): any
+	if injectedEnv ~= nil and injectedEnv.Heartbeat ~= nil then
+		return injectedEnv.Heartbeat
+	end
+	if game ~= nil then
+		local ok, runService = pcall(function()
+			return (game :: any):GetService("RunService")
+		end)
+		if ok and runService ~= nil then
+			return runService.Heartbeat
+		end
+	end
+	return nil
 end
 
 local function getReplicatedStorage(): any
@@ -316,6 +398,460 @@ function RoGrid.tag(
 	end
 end
 
+local function isPlayerCurrentlyInGame(player: any): boolean
+	if playerLifecycle[player] == "leaving" or playerLifecycle[player] == "left" then
+		return false
+	end
+	if playerLifecycle[player] == "active" then
+		return true
+	end
+	local ok, playersList = pcall(function()
+		return getPlayers():GetPlayers()
+	end)
+	if ok and type(playersList) == "table" then
+		for _, p in ipairs(playersList) do
+			if p == player then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+--- Flushes all pending global and per-player state deltas to hydrated clients.
+--- Automatically called on Heartbeat and synchronously before any reliable RoGrid event/request send.
+local function flushStates()
+	local remote = serverStateRemote
+	if remote == nil then
+		return
+	end
+
+	-- 1. Flush global states
+	local globalBatch: { any } = {}
+	for key, record in pairs(globalStates) do
+		if record._isDirty() then
+			local patch = record._consumePatch()
+			if patch ~= nil then
+				table.insert(globalBatch, {
+					scope = "global",
+					key = key,
+					replace = patch.replace,
+					value = patch.value,
+					set = patch.set,
+					remove = patch.remove,
+				})
+			end
+		end
+	end
+
+	if #globalBatch > 0 then
+		for player in pairs(hydratedPlayers) do
+			if playerLifecycle[player] ~= "left" then
+				remote:FireClient(player, "delta", globalBatch)
+			end
+		end
+	end
+
+	-- 2. Flush private per-player states (ONLY to each player's own client!)
+	local perPlayerBatches: { [any]: { any } } = {}
+	for key, record in pairs(playerStates) do
+		record._collectDirtyPatches(key, hydratedPlayers, perPlayerBatches)
+	end
+
+	for player, batch in pairs(perPlayerBatches) do
+		if #batch > 0 and hydratedPlayers[player] and playerLifecycle[player] ~= "left" then
+			remote:FireClient(player, "delta", batch)
+		end
+	end
+end
+
+function RoGrid.state<T>(factory: () -> T): StateHandle<T>
+	assert(type(factory) == "function", "RoGrid.state expects an initializer function")
+
+	local initialRaw = State.runSyncNoYield("RoGrid.state factory", factory)
+	local current: any = State.deepFreeze(State.deepClone(initialRaw))
+	local lastSent: any = current
+	local dirty = false
+	local inUpdate = false
+	local validator: Validator? = nil
+	local stateLabel = "state"
+
+	local handle: any = {}
+	handle.__rogrid_state = true
+	handle.kind = "state" :: "state"
+
+	function handle.get(maybeSelf: any): T
+		if maybeSelf == handle then
+			error("RoGrid: use state.get() with a dot (.), not a colon (:)", 2)
+		end
+		return current
+	end
+
+	function handle.set(nextState: T)
+		if (nextState :: any) == handle then
+			error("RoGrid: use state.set(nextState) with a dot (.), not a colon (:)", 2)
+		end
+		if inUpdate then
+			error("RoGrid: cannot call .set() inside .update()", 2)
+		end
+		if validator ~= nil then
+			local ok, err = validator(nextState)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: invalid value passed to %s.set(): %s",
+						stateLabel,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		current = State.deepFreeze(State.deepClone(nextState))
+		dirty = true
+	end
+
+	function handle.update(mutator: (draft: T) -> ())
+		if (mutator :: any) == handle then
+			error("RoGrid: use state.update(fn) with a dot (.), not a colon (:)", 2)
+		end
+		assert(type(mutator) == "function", "RoGrid: state.update expects a function")
+		if inUpdate then
+			error("RoGrid: nested/re-entrant .update() on the same state is not allowed", 2)
+		end
+
+		local draft = State.deepClone(current)
+		inUpdate = true
+		local ok, ret = pcall(State.runSyncNoYield, stateLabel .. ".update", mutator, draft)
+		inUpdate = false
+
+		if not ok then
+			error(ret, 2)
+		end
+		if ret ~= nil then
+			error(
+				"RoGrid: update() mutates the draft in place and must not return a value; use .set() to replace the whole state",
+				2
+			)
+		end
+		if validator ~= nil then
+			local validOk, validErr = validator(draft)
+			if not validOk then
+				error(
+					string.format(
+						"RoGrid: invalid state after %s.update(): %s",
+						stateLabel,
+						tostring(validErr)
+					),
+					2
+				)
+			end
+		end
+
+		current = State.deepFreeze(draft)
+		dirty = true
+	end
+
+	function handle._bind(key: string, validateValue: Validator?)
+		stateLabel = key
+		validator = validateValue
+		if validator ~= nil then
+			local ok, err = validator(current)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: initial value from %s factory failed validation: %s",
+						key,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		lastSent = current
+		dirty = false
+		globalStates[key] = handle
+	end
+
+	function handle._getSnapshot(): any
+		return current
+	end
+
+	function handle._isDirty(): boolean
+		return dirty
+	end
+
+	function handle._consumePatch(): State.StatePatch?
+		dirty = false
+		local patch = State.computePatch(lastSent, current)
+		lastSent = current
+		return patch
+	end
+
+	return table.freeze(handle) :: StateHandle<T>
+end
+
+function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T>
+	assert(type(factory) == "function", "RoGrid.playerState expects an initializer function")
+
+	type PlayerEntry = {
+		current: any,
+		lastSent: any,
+		dirty: boolean,
+		inUpdate: boolean,
+	}
+
+	local entries: { [any]: PlayerEntry } = {}
+	local validator: Validator? = nil
+	local stateLabel = "playerState"
+
+	local handle: any = {}
+	handle.__rogrid_state = true
+	handle.kind = "playerState" :: "playerState"
+
+	local function assertDotAndPlayer(player: any, methodName: string)
+		if player == handle then
+			error(
+				string.format(
+					"RoGrid: use playerState.%s(player, ...) with a dot (.), not a colon (:)",
+					methodName
+				),
+				3
+			)
+		end
+		if player == nil or not checkInstanceClass(player, "Player") then
+			error(
+				string.format(
+					"RoGrid: %s.%s expects a Player as its first argument",
+					stateLabel,
+					methodName
+				),
+				3
+			)
+		end
+	end
+
+	local function ensureEntry(player: any): PlayerEntry?
+		local existing = entries[player]
+		if existing ~= nil then
+			return existing
+		end
+		if not isPlayerCurrentlyInGame(player) then
+			return nil
+		end
+		local initialRaw = State.runSyncNoYield(stateLabel .. " factory", factory, player)
+		if validator ~= nil then
+			local ok, err = validator(initialRaw)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: initial value from %s factory failed validation: %s",
+						stateLabel,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		local frozen = State.deepFreeze(State.deepClone(initialRaw))
+		local entry: PlayerEntry = {
+			current = frozen,
+			lastSent = nil,
+			dirty = false,
+			inUpdate = false,
+		}
+		entries[player] = entry
+		playerLifecycle[player] = "active"
+		return entry
+	end
+
+	function handle.get(player: any): T
+		assertDotAndPlayer(player, "get")
+		local existing = entries[player]
+		if existing ~= nil then
+			return existing.current
+		end
+		local entry = ensureEntry(player)
+		if entry == nil then
+			error(
+				string.format(
+					"RoGrid: cannot read %s for player '%s' who has already left",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		return entry.current
+	end
+
+	function handle.set(player: any, nextState: T)
+		assertDotAndPlayer(player, "set")
+		if
+			playerLifecycle[player] == "leaving"
+			or playerLifecycle[player] == "left"
+			or (entries[player] == nil and not isPlayerCurrentlyInGame(player))
+		then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring %s.set() for player '%s' who has already left",
+					stateLabel,
+					tostring(player)
+				)
+			)
+			return
+		end
+
+		local entry = ensureEntry(player)
+		if entry == nil then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring %s.set() for player '%s' who has already left",
+					stateLabel,
+					tostring(player)
+				)
+			)
+			return
+		end
+		if entry.inUpdate then
+			error("RoGrid: cannot call .set() inside .update()", 2)
+		end
+		if validator ~= nil then
+			local ok, err = validator(nextState)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: invalid value passed to %s.set(): %s",
+						stateLabel,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		entry.current = State.deepFreeze(State.deepClone(nextState))
+		entry.dirty = true
+	end
+
+	function handle.update(player: any, mutator: (draft: T) -> ())
+		assertDotAndPlayer(player, "update")
+		assert(type(mutator) == "function", "RoGrid: playerState.update expects a function")
+		if
+			playerLifecycle[player] == "leaving"
+			or playerLifecycle[player] == "left"
+			or (entries[player] == nil and not isPlayerCurrentlyInGame(player))
+		then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring %s.update() for player '%s' who has already left",
+					stateLabel,
+					tostring(player)
+				)
+			)
+			return
+		end
+
+		local entry = ensureEntry(player)
+		if entry == nil then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring %s.update() for player '%s' who has already left",
+					stateLabel,
+					tostring(player)
+				)
+			)
+			return
+		end
+		if entry.inUpdate then
+			error("RoGrid: nested/re-entrant .update() on the same state is not allowed", 2)
+		end
+
+		local draft = State.deepClone(entry.current)
+		entry.inUpdate = true
+		local ok, ret = pcall(State.runSyncNoYield, stateLabel .. ".update", mutator, draft)
+		entry.inUpdate = false
+
+		if not ok then
+			error(ret, 2)
+		end
+		if ret ~= nil then
+			error(
+				"RoGrid: update() mutates the draft in place and must not return a value; use .set() to replace the whole state",
+				2
+			)
+		end
+		if validator ~= nil then
+			local validOk, validErr = validator(draft)
+			if not validOk then
+				error(
+					string.format(
+						"RoGrid: invalid state after %s.update(): %s",
+						stateLabel,
+						tostring(validErr)
+					),
+					2
+				)
+			end
+		end
+
+		entry.current = State.deepFreeze(draft)
+		entry.dirty = true
+	end
+
+	function handle._bind(key: string, validateValue: Validator?)
+		stateLabel = key
+		validator = validateValue
+		playerStates[key] = handle
+	end
+
+	function handle._getSnapshotForPlayer(player: any): any
+		local entry = ensureEntry(player)
+		if entry == nil then
+			return nil
+		end
+		entry.lastSent = entry.current
+		entry.dirty = false
+		return entry.current
+	end
+
+	function handle._collectDirtyPatches(
+		key: string,
+		hydrated: { [any]: boolean },
+		outBatches: { [any]: { any } }
+	)
+		for player, entry in pairs(entries) do
+			if entry.dirty and hydrated[player] and playerLifecycle[player] ~= "left" then
+				entry.dirty = false
+				local patch = if entry.lastSent == nil
+					then { replace = true, value = State.deepClone(entry.current) }
+					else State.computePatch(entry.lastSent, entry.current)
+				entry.lastSent = entry.current
+				if patch ~= nil then
+					local batch = outBatches[player]
+					if batch == nil then
+						batch = {}
+						outBatches[player] = batch
+					end
+					table.insert(batch, {
+						scope = "player",
+						key = key,
+						replace = patch.replace,
+						value = patch.value,
+						set = patch.set,
+						remove = patch.remove,
+					})
+				end
+			end
+		end
+	end
+
+	function handle._dropPlayer(player: any)
+		entries[player] = nil
+	end
+
+	return table.freeze(handle) :: PlayerStateHandle<T>
+end
+
 local internal = {}
 
 function internal.setEnv(env: RuntimeEnv)
@@ -382,12 +918,92 @@ function internal.initServer(schema: RuntimeSchema)
 		end
 	end
 
+	local stateRemote = createInstance("RemoteEvent")
+	stateRemote.Name = STATE_REMOTE_NAME
+	stateRemote.Parent = root
+	serverStateRemote = stateRemote
+
 	root.Parent = replicatedStorage
+
+	-- Handle pull-handshake snapshot requests with per-player rate limiting (anti-DoS)
+	stateServerConnection = stateRemote.OnServerEvent:Connect(function(player: any, msgType: any)
+		if msgType ~= "hello" then
+			return
+		end
+		if playerLifecycle[player] == "leaving" or playerLifecycle[player] == "left" then
+			return
+		end
+
+		local now = getClock()
+		local rl = helloRateState[player]
+		if rl == nil or (now - rl.windowStart) >= HELLO_RATE_WINDOW then
+			helloRateState[player] = { count = 1, windowStart = now }
+		else
+			if rl.count >= HELLO_RATE_MAX then
+				logWarn(
+					string.format(
+						"[RoGrid] Rate-limited repeated state snapshot handshake from %s",
+						tostring(player)
+					)
+				)
+				return
+			end
+			rl.count += 1
+		end
+
+		-- Flush any pending global deltas to existing players before adding this joiner,
+		-- so the joiner receives a clean snapshot without a duplicate delta on the next flush.
+		local snapOk, snapErr = pcall(function()
+			flushStates()
+			local globalSnap: { [string]: any } = {}
+			for key, gs in pairs(globalStates) do
+				globalSnap[key] = State.deepClone(gs._getSnapshot())
+			end
+			local playerSnap: { [string]: any } = {}
+			for key, ps in pairs(playerStates) do
+				playerSnap[key] = State.deepClone(ps._getSnapshotForPlayer(player))
+			end
+			hydratedPlayers[player] = true
+			if playerLifecycle[player] == nil then
+				playerLifecycle[player] = "active"
+			end
+			stateRemote:FireClient(player, "snapshot", {
+				global = globalSnap,
+				player = playerSnap,
+			})
+		end)
+		if not snapOk then
+			logWarn("[RoGrid] Failed to build state snapshot for " .. tostring(player) .. ": " .. tostring(snapErr))
+		end
+	end)
+
+	-- Batch & replicate state deltas on Heartbeat
+	local hb = getHeartbeat()
+	if hb ~= nil then
+		heartbeatConnection = hb:Connect(flushStates)
+	end
 
 	local players = getPlayers()
 	playerRemovingConnection = players.PlayerRemoving:Connect(function(player: any)
 		inFlight[player] = nil
+		hydratedPlayers[player] = nil
+		helloRateState[player] = nil
+		-- Mark leaving immediately so late async writes warn & no-op, while keeping `.get(player)`
+		-- readable during user `PlayerRemoving` / `BindToClose` save handlers before deferred cleanup.
+		playerLifecycle[player] = "leaving"
+		local t = getTask()
+		local deferFn = t.defer or t.spawn
+		deferFn(function()
+			playerLifecycle[player] = "left"
+			for _, ps in pairs(playerStates) do
+				ps._dropPlayer(player)
+			end
+		end)
 	end)
+end
+
+function internal.flushStates()
+	flushStates()
 end
 
 function internal.registerServerModule(
@@ -396,8 +1012,55 @@ function internal.registerServerModule(
 	schema: RuntimeSchema
 )
 	local moduleEndpoints = if schema.server ~= nil then schema.server[modulePath] else nil
+	local moduleGlobalStates = if schema.state ~= nil then schema.state[modulePath] else nil
+	local modulePlayerStates = if schema.playerState ~= nil
+		then schema.playerState[modulePath]
+		else nil
+
+	if moduleEndpoints == nil and moduleGlobalStates == nil and modulePlayerStates == nil then
+		logWarn(
+			string.format("[RoGrid] No server endpoints or state in schema for module '%s'", modulePath)
+		)
+		return
+	end
+
+	-- Bind replicated global states for this module
+	if moduleGlobalStates ~= nil then
+		for stateName, stSchema in pairs(moduleGlobalStates) do
+			local handle = moduleTable[stateName]
+			assert(
+				type(handle) == "table"
+					and handle.__rogrid_state == true
+					and handle.kind == "state",
+				string.format(
+					"RoGrid server state '%s::%s' is missing or not a valid RoGrid.state handle",
+					modulePath,
+					stateName
+				)
+			)
+			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+		end
+	end
+
+	-- Bind replicated per-player states for this module
+	if modulePlayerStates ~= nil then
+		for stateName, stSchema in pairs(modulePlayerStates) do
+			local handle = moduleTable[stateName]
+			assert(
+				type(handle) == "table"
+					and handle.__rogrid_state == true
+					and handle.kind == "playerState",
+				string.format(
+					"RoGrid server playerState '%s::%s' is missing or not a valid RoGrid.playerState handle",
+					modulePath,
+					stateName
+				)
+			)
+			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+		end
+	end
+
 	if moduleEndpoints == nil then
-		logWarn(string.format("[RoGrid] No server endpoints in schema for module '%s'", modulePath))
 		return
 	end
 
@@ -567,6 +1230,7 @@ function internal.registerServerModule(
 						end
 					end
 
+					flushStates()
 					remote:FireClient(player, requestId, true, result)
 				end)
 			end)
@@ -624,6 +1288,141 @@ function internal.initClient(schema: RuntimeSchema)
 		)
 	end
 	activeTagClasses = schema.clientTags
+
+	-- Hydrate replicated state via pull handshake on __RoGridState before any client code runs
+	local hasAnyState = false
+	if schema.state ~= nil then
+		for _ in pairs(schema.state) do
+			hasAnyState = true
+			break
+		end
+	end
+	if not hasAnyState and schema.playerState ~= nil then
+		for _ in pairs(schema.playerState) do
+			hasAnyState = true
+			break
+		end
+	end
+
+	if not hasAnyState then
+		clientHydrated = true
+		return
+	end
+
+	local stateRemote = root:WaitForChild(STATE_REMOTE_NAME)
+	if stateClientConnection ~= nil then
+		pcall(function()
+			stateClientConnection:Disconnect()
+		end)
+		stateClientConnection = nil
+	end
+
+	local function notifyWatchers(storeKey: string, nextVal: any, prevVal: any)
+		local list = clientWatchers[storeKey]
+		if list == nil then
+			return
+		end
+		local snapshotList = table.clone(list)
+		local t = getTask()
+		for _, cb in ipairs(snapshotList) do
+			t.spawn(function()
+				local ok, err = pcall(cb, nextVal, prevVal)
+				if not ok then
+					logWarn(
+						string.format(
+							"[RoGrid] Error in state watcher for '%s': %s",
+							storeKey,
+							tostring(err)
+						)
+					)
+				end
+			end)
+		end
+	end
+
+	stateClientConnection = stateRemote.OnClientEvent:Connect(function(msgType: any, payload: any)
+		if msgType == "snapshot" and type(payload) == "table" then
+			if type(payload.global) == "table" then
+				for key, val in pairs(payload.global) do
+					clientGlobalStore[key] = State.deepFreeze(State.deepClone(val))
+				end
+			end
+			if type(payload.player) == "table" then
+				for key, val in pairs(payload.player) do
+					clientPlayerStore[key] = State.deepFreeze(State.deepClone(val))
+				end
+			end
+			if not clientHydrated then
+				clientHydrated = true
+				local waiters = table.clone(clientHydrationWaiters)
+				table.clear(clientHydrationWaiters)
+				local t = getTask()
+				for _, waiter in ipairs(waiters) do
+					if coroutine.status(waiter) == "suspended" then
+						t.spawn(waiter)
+					end
+				end
+			end
+		elseif msgType == "delta" and type(payload) == "table" then
+			-- Strictly ignore deltas arriving before initial snapshot hydration
+			if not clientHydrated then
+				return
+			end
+			for _, entry in ipairs(payload) do
+				if type(entry) == "table" and type(entry.key) == "string" then
+					local store = if entry.scope == "player"
+						then clientPlayerStore
+						else clientGlobalStore
+					local prevVal = store[entry.key]
+					local nextVal = State.applyPatch(prevVal, entry)
+					store[entry.key] = nextVal
+					if not State.deepEqual(prevVal, nextVal) then
+						local watchKey = tostring(entry.scope) .. ":" .. entry.key
+						notifyWatchers(watchKey, nextVal, prevVal)
+					end
+				end
+			end
+		end
+	end)
+
+	-- Pull initial snapshot with retry & visible warning if server doesn't respond
+	local t = getTask()
+	local running = coroutine.running()
+	local warnThread: thread? = t.delay(HYDRATION_WARN_TIMEOUT, function()
+		if not clientHydrated then
+			logWarn(
+				"[RoGrid] Infinite yield possible waiting for initial replicated state snapshot from server"
+			)
+		end
+	end)
+
+	stateRemote:FireServer("hello")
+
+	if not clientHydrated then
+		local retryThread: thread? = t.spawn(function()
+			while not clientHydrated do
+				if t.wait ~= nil then
+					t.wait(HYDRATION_RETRY_INTERVAL)
+				else
+					break
+				end
+				if not clientHydrated then
+					stateRemote:FireServer("hello")
+				end
+			end
+		end)
+
+		table.insert(clientHydrationWaiters, running)
+		coroutine.yield()
+
+		if retryThread ~= nil then
+			pcall(t.cancel, retryThread)
+		end
+	end
+
+	if warnThread ~= nil then
+		pcall(t.cancel, warnThread)
+	end
 end
 
 function internal.registerClientModule(
@@ -834,12 +1633,21 @@ function internal.createClientEventProxy(
 
 	return table.freeze({
 		fire = function(player: any, ...: any)
+			if kind == "event" then
+				flushStates()
+			end
 			resolveRemote():FireClient(player, ...)
 		end,
 		fireAll = function(...: any)
+			if kind == "event" then
+				flushStates()
+			end
 			resolveRemote():FireAllClients(...)
 		end,
 		fireExcept = function(excludedPlayer: any, ...: any)
+			if kind == "event" then
+				flushStates()
+			end
 			local remote = resolveRemote()
 			local players = getPlayers():GetPlayers()
 			for _, player in ipairs(players) do
@@ -849,12 +1657,107 @@ function internal.createClientEventProxy(
 			end
 		end,
 		fireList = function(players: { any }, ...: any)
+			if kind == "event" then
+				flushStates()
+			end
 			local remote = resolveRemote()
 			for _, player in ipairs(players) do
 				remote:FireClient(player, ...)
 			end
 		end,
 	})
+end
+
+local function waitForClientHydration()
+	if clientHydrated then
+		return
+	end
+	local t = getTask()
+	local running = coroutine.running()
+	local warnThread: thread? = t.delay(HYDRATION_WARN_TIMEOUT, function()
+		if not clientHydrated then
+			logWarn(
+				"[RoGrid] Infinite yield possible waiting for replicated state hydration (did RoGridBoot.client run?)"
+			)
+		end
+	end)
+	table.insert(clientHydrationWaiters, running)
+	coroutine.yield()
+	if warnThread ~= nil then
+		pcall(t.cancel, warnThread)
+	end
+end
+
+local function createClientStateProxy(
+	scope: "global" | "player",
+	modulePath: string,
+	stateName: string
+): ClientStateProxy<any>
+	local key = makeRemoteName(modulePath, stateName)
+	local watchKey = scope .. ":" .. key
+	local store = if scope == "player" then clientPlayerStore else clientGlobalStore
+
+	return table.freeze({
+		get = function(): any
+			waitForClientHydration()
+			return store[key]
+		end,
+		watch = function(fn: (value: any, previous: any?) -> ()): StateConnection
+			assert(type(fn) == "function", "RoGrid: state.watch expects a callback function")
+			waitForClientHydration()
+
+			local list = clientWatchers[watchKey]
+			if list == nil then
+				list = {}
+				clientWatchers[watchKey] = list
+			end
+			table.insert(list, fn)
+
+			-- Fire immediately once with `(currentValue, nil)`
+			local currentValue = store[key]
+			local ok, err = pcall(fn, currentValue, nil)
+			if not ok then
+				logWarn(
+					string.format(
+						"[RoGrid] Error in initial state watcher for '%s': %s",
+						watchKey,
+						tostring(err)
+					)
+				)
+			end
+
+			local disconnected = false
+			return table.freeze({
+				Disconnect = function(_self: any)
+					if disconnected then
+						return
+					end
+					disconnected = true
+					local currentList = clientWatchers[watchKey]
+					if currentList ~= nil then
+						local idx = table.find(currentList, fn)
+						if idx ~= nil then
+							table.remove(currentList, idx)
+						end
+					end
+				end,
+			})
+		end,
+	})
+end
+
+function internal.createGlobalStateProxy(
+	modulePath: string,
+	stateName: string
+): ClientStateProxy<any>
+	return createClientStateProxy("global", modulePath, stateName)
+end
+
+function internal.createPlayerStateProxy(
+	modulePath: string,
+	stateName: string
+): ClientStateProxy<any>
+	return createClientStateProxy("player", modulePath, stateName)
 end
 
 RoGrid._internal = table.freeze(internal)

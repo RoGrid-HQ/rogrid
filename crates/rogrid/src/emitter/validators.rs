@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::ir::{EndpointDef, EndpointKind, ProjectIR, TypeIR};
+use crate::ir::{EndpointDef, EndpointKind, ProjectIR, StateKind, TypeIR};
 
 /// Renders a Luau string literal safely escaped for generated `.luau` files.
 pub fn luau_string_literal(s: &str) -> String {
@@ -152,6 +152,60 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         writeln!(buf, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
         for ep in &m.endpoints {
             render_endpoint_schema(&mut buf, ep);
+        }
+        writeln!(buf, "\t\t}},").unwrap();
+    }
+    writeln!(buf, "\t}},").unwrap();
+
+    // Emit global replicated state schemas
+    writeln!(buf, "\tstate = {{").unwrap();
+    for m in ir.server_state_modules() {
+        let globals: Vec<_> = m
+            .states
+            .iter()
+            .filter(|s| s.kind == StateKind::Global)
+            .collect();
+        if globals.is_empty() {
+            continue;
+        }
+        writeln!(buf, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        for st in globals {
+            writeln!(buf, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
+            writeln!(buf, "\t\t\t\tkind = \"state\",").unwrap();
+            writeln!(
+                buf,
+                "\t\t\t\tvalidateValue = {},",
+                render_validator_expr(&st.value_type)
+            )
+            .unwrap();
+            writeln!(buf, "\t\t\t}},").unwrap();
+        }
+        writeln!(buf, "\t\t}},").unwrap();
+    }
+    writeln!(buf, "\t}},").unwrap();
+
+    // Emit private per-player replicated state schemas
+    writeln!(buf, "\tplayerState = {{").unwrap();
+    for m in ir.server_state_modules() {
+        let player_states: Vec<_> = m
+            .states
+            .iter()
+            .filter(|s| s.kind == StateKind::Player)
+            .collect();
+        if player_states.is_empty() {
+            continue;
+        }
+        writeln!(buf, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        for st in player_states {
+            writeln!(buf, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
+            writeln!(buf, "\t\t\t\tkind = \"playerState\",").unwrap();
+            writeln!(
+                buf,
+                "\t\t\t\tvalidateValue = {},",
+                render_validator_expr(&st.value_type)
+            )
+            .unwrap();
+            writeln!(buf, "\t\t\t}},").unwrap();
         }
         writeln!(buf, "\t\t}},").unwrap();
     }

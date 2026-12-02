@@ -180,6 +180,9 @@ type MockEnv = {
 	ReplicatedStorage: any,
 	Players: any,
 	CollectionService: any,
+	Heartbeat: any,
+	clock: () -> number,
+	advanceClock: (dt: number) -> (),
 	InstanceNew: (className: string) -> any,
 	task: any,
 	warn: (...any) -> (),
@@ -437,10 +440,20 @@ local function createMockEnv(): MockEnv
 		end
 	end
 
+	local heartbeat = createSignal()
+	local mockNow = 100
+
 	local env: MockEnv = {
 		ReplicatedStorage = replicatedStorage,
 		Players = players,
 		CollectionService = collectionService,
+		Heartbeat = heartbeat,
+		clock = function(): number
+			return mockNow
+		end,
+		advanceClock = function(dt: number)
+			mockNow += dt
+		end,
 		InstanceNew = function(className: string)
 			return createInstance(className)
 		end,
@@ -1508,6 +1521,500 @@ test("RoGrid.tag: runtime IsA class guard warns and skips mismatched classes (vi
 		string.find(env.warnings[1], "expected Instance of class 'Model'", 1, true) ~= nil,
 		"expected clear class mismatch warning, got: " .. tostring(env.warnings[1])
 	)
+
+	RoGrid._internal.resetEnv()
+end)
+
+--------------------------------------------------------------------------------
+-- 9. Replicated State Tests (RoGrid.state & RoGrid.playerState)
+--------------------------------------------------------------------------------
+
+test("RoGrid.state: global hydration, explicit {set, remove} patches, atomic arrays, watch & Disconnect", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local matchValidator = Validators.record({
+		phase = Validators.union({
+			Validators.literal("lobby"),
+			Validators.literal("playing"),
+		}),
+		timeLeft = Validators.number,
+		banner = Validators.optional(Validators.string),
+		scores = Validators.array(Validators.number),
+	})
+
+	local schema = {
+		revision = "rev-state-1",
+		server = {},
+		client = {},
+		state = {
+			Match = {
+				state = {
+					kind = "state" :: "state",
+					validateValue = matchValidator,
+				},
+			},
+		},
+		playerState = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local Match = {
+		state = RoGrid.state(function()
+			return {
+				phase = "lobby",
+				timeLeft = 30,
+				banner = "Warmup",
+				scores = { 1, 2 },
+			}
+		end),
+	}
+
+	RoGrid._internal.registerServerModule("Match", Match, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local MatchClient = {
+		state = RoGrid._internal.createGlobalStateProxy("Match", "state"),
+	}
+
+	-- Immediate hydrated snapshot on client (deeply frozen)
+	local snap = MatchClient.state.get()
+	assertEqual(snap.phase, "lobby")
+	assertEqual(snap.timeLeft, 30)
+	assertEqual(snap.banner, "Warmup")
+	assertEqual(#snap.scores, 2)
+	assertTrue(table.isfrozen(snap), "client snapshot must be frozen")
+	assertTrue(table.isfrozen(snap.scores), "nested client arrays must be frozen")
+
+	-- watch() fires immediately ONCE with (value, nil)
+	local watchEvents: { { val: any, prev: any } } = {}
+	local conn = MatchClient.state.watch(function(val: any, prev: any)
+		table.insert(watchEvents, { val = val, prev = prev })
+	end)
+	assertEqual(#watchEvents, 1, "watch must fire immediately once")
+	assertEqual(watchEvents[1].val.timeLeft, 30)
+	assertEqual(watchEvents[1].prev, nil)
+
+	-- Server update commits immediately on server, flushes via Heartbeat with explicit remove + array replace
+	Match.state.update(function(s: any)
+		s.timeLeft = 29
+		s.banner = nil
+		table.insert(s.scores, 3)
+	end)
+	assertEqual(Match.state.get().timeLeft, 29, "server .get() must see update immediately")
+	assertEqual(Match.state.get().banner, nil)
+	assertEqual(#Match.state.get().scores, 3)
+
+	env.Heartbeat:Fire()
+	task.wait()
+
+	assertEqual(#watchEvents, 2, "client watch must fire after flush")
+	assertEqual(watchEvents[2].prev.timeLeft, 30)
+	assertEqual(watchEvents[2].prev.banner, "Warmup")
+	assertEqual(watchEvents[2].val.timeLeft, 29)
+	assertEqual(watchEvents[2].val.banner, nil, "explicit remove patch must clear optional field to nil")
+	assertEqual(#watchEvents[2].val.scores, 3, "array update must replicate atomically")
+	assertEqual(watchEvents[2].val.scores[3], 3)
+
+	-- Disconnect stops further notifications (and repeated Disconnect is safe)
+	conn:Disconnect()
+	conn:Disconnect()
+	Match.state.update(function(s: any)
+		s.timeLeft = 28
+	end)
+	env.Heartbeat:Fire()
+	task.wait()
+	assertEqual(#watchEvents, 2, "disconnected watcher must not fire")
+	assertEqual(MatchClient.state.get().timeLeft, 28, "client state still updates")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.playerState: strict per-player isolation & late-joiner hydration", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	local bob = env.addPlayer("Bob")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local profileValidator = Validators.record({
+		coins = Validators.number,
+		inventory = Validators.array(Validators.string),
+	})
+
+	local schema = {
+		revision = "rev-pstate-1",
+		server = {},
+		client = {},
+		state = {},
+		playerState = {
+			Profile = {
+				data = {
+					kind = "playerState" :: "playerState",
+					validateValue = profileValidator,
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Profile = {
+		data = RoGrid.playerState(function(_player: any)
+			return {
+				coins = 0,
+				inventory = {},
+			}
+		end),
+	}
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.markServerReady()
+
+	-- Hydrate Alice
+	RoGrid._internal.initClient(schema)
+	local ProfileClient = {
+		data = RoGrid._internal.createPlayerStateProxy("Profile", "data"),
+	}
+	assertEqual(ProfileClient.data.get().coins, 0)
+
+	-- Track what Bob receives on __RoGridState
+	local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+	local bobMessages: { any } = {}
+	stateRemote:GetClientSignalFor(bob):Connect(function(msgType: any, payload: any)
+		table.insert(bobMessages, { msgType = msgType, payload = payload })
+	end)
+
+	-- Mutate Alice's private state; Bob must NEVER receive Alice's delta
+	Profile.data.update(alice, function(d: any)
+		d.coins = 50
+		table.insert(d.inventory, "Sword")
+	end)
+	RoGrid._internal.flushStates()
+	task.wait()
+
+	assertEqual(ProfileClient.data.get().coins, 50)
+	assertEqual(ProfileClient.data.get().inventory[1], "Sword")
+	assertEqual(#bobMessages, 0, "Bob must never receive Alice's private state delta")
+
+	-- Mutate Bob's state BEFORE Bob joins (lazy init!) then Bob sends hello
+	Profile.data.set(bob, { coins = 999, inventory = { "Shield" } })
+	env.setLocalPlayer(bob)
+	stateRemote:FireServer("hello")
+	task.wait()
+	assertEqual(#bobMessages, 1, "Bob should receive his initial snapshot")
+	assertEqual(bobMessages[1].msgType, "snapshot")
+	assertEqual(bobMessages[1].payload.player["Profile::data"].coins, 999)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Replicated state ordering: flushes BEFORE reliable client events and request replies", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-order-1",
+		server = {
+			Shop = {
+				buy = {
+					kind = "request" :: "request",
+					validateArgs = Validators.tuple({ Validators.number }),
+					validateReturn = Validators.boolean,
+				},
+			},
+		},
+		client = {
+			Notifications = {
+				show = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+			},
+		},
+		state = {
+			Match = {
+				state = {
+					kind = "state" :: "state",
+					validateValue = Validators.record({ phase = Validators.string }),
+				},
+			},
+		},
+		playerState = {
+			Profile = {
+				data = {
+					kind = "playerState" :: "playerState",
+					validateValue = Validators.record({ coins = Validators.number }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local Match = {
+		state = RoGrid.state(function()
+			return { phase = "lobby" }
+		end),
+	}
+	local Profile = {
+		data = RoGrid.playerState(function(_p: any)
+			return { coins = 100 }
+		end),
+	}
+	local Shop = {
+		buy = RoGrid.request(function(player: any, cost: number)
+			Profile.data.update(player, function(d: any)
+				d.coins -= cost
+			end)
+			return true
+		end),
+	}
+
+	RoGrid._internal.registerServerModule("Match", Match, schema)
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.registerServerModule("Shop", Shop, schema)
+	RoGrid._internal.markServerReady()
+
+	RoGrid._internal.initClient(schema)
+
+	local MatchNet = { state = RoGrid._internal.createGlobalStateProxy("Match", "state") }
+	local ProfileNet = { data = RoGrid._internal.createPlayerStateProxy("Profile", "data") }
+
+	local observedPhaseInEvent: string? = nil
+	local NotificationsClient = {
+		show = RoGrid.event(function(_msg: string)
+			observedPhaseInEvent = MatchNet.state.get().phase
+		end),
+	}
+	RoGrid._internal.registerClientModule("Notifications", NotificationsClient, schema)
+
+	-- 1. Reliable event ordering (WITHOUT firing Heartbeat!)
+	local NotificationsNet = {
+		show = RoGrid._internal.createClientEventProxy("Notifications", "show", "event"),
+	}
+	Match.state.update(function(s: any)
+		s.phase = "playing"
+	end)
+	NotificationsNet.show.fireAll("Go!")
+	task.wait()
+	assertEqual(
+		observedPhaseInEvent,
+		"playing",
+		"state update MUST arrive on client before subsequent reliable event handler runs"
+	)
+
+	-- 2. Request reply ordering (WITHOUT firing Heartbeat!)
+	local ShopNet = {
+		buy = RoGrid._internal.createServerRequestProxy("Shop", "buy", 2),
+	}
+	local ok, bought = pcall(ShopNet.buy.invoke, 35)
+	assertTrue(ok and bought == true)
+	assertEqual(
+		ProfileNet.data.get().coins,
+		65,
+		"playerState update MUST arrive on client before RoGrid.request reply resolves"
+	)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("State guards: non-yielding, no-return, rollback on error, re-entrancy, frozen draft, colon-call", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	RoGrid._internal.setEnv(env)
+
+	local st = RoGrid.state(function()
+		return { count = 1 }
+	end)
+	local ps = RoGrid.playerState(function(_p: any)
+		return { coins = 10 }
+	end)
+
+	-- Yield inside update fails and leaves state untouched
+	local okYield, errYield = pcall(function()
+		st.update(function(s: any)
+			s.count = 999
+			task.wait(0.01)
+		end)
+	end)
+	assertFalse(okYield, "yielding inside update must error")
+	assertTrue(string.find(tostring(errYield), "must not yield", 1, true) ~= nil)
+	assertEqual(st.get().count, 1)
+
+	-- Returning non-nil value from update fails and leaves state untouched
+	local okRet, errRet = pcall(function()
+		st.update(function(s: any)
+			s.count = 50
+			return s :: any
+		end)
+	end)
+	assertFalse(okRet, "returning a value from update must error")
+	assertTrue(string.find(tostring(errRet), "must not return a value", 1, true) ~= nil)
+	assertEqual(st.get().count, 1)
+
+	-- Error inside update rolls back cleanly
+	local okThrow = pcall(function()
+		st.update(function(s: any)
+			s.count = 777
+			error("boom")
+		end)
+	end)
+	assertFalse(okThrow)
+	assertEqual(st.get().count, 1)
+
+	-- Re-entrant update is rejected
+	local okReent, errReent = pcall(function()
+		st.update(function(_s: any)
+			st.update(function(s2: any)
+				s2.count = 2
+			end)
+		end)
+	end)
+	assertFalse(okReent)
+	assertTrue(string.find(tostring(errReent), "re-entrant", 1, true) ~= nil)
+
+	-- Held draft is deeply frozen after commit
+	local capturedDraft: any = nil
+	st.update(function(s: any)
+		s.count = 2
+		capturedDraft = s
+	end)
+	local okMutateHeld = pcall(function()
+		capturedDraft.count = 999
+	end)
+	assertFalse(okMutateHeld, "mutating a draft after commit must error")
+
+	-- Colon syntax on playerState gives clear error message
+	local okColon, errColon = pcall(function()
+		(ps :: any):update(alice, function(d: any)
+			d.coins += 1
+		end)
+	end)
+	assertFalse(okColon, "colon call on playerState must error")
+	assertTrue(
+		string.find(tostring(errColon), "with a dot (.), not a colon (:)", 1, true) ~= nil,
+		"expected colon guidance error, got: " .. tostring(errColon)
+	)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Deferred PlayerRemoving cleanup preserves .get(player) for saves and ignores late writes", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-leave-1",
+		server = {},
+		client = {},
+		state = {},
+		playerState = {
+			Profile = {
+				data = {
+					kind = "playerState" :: "playerState",
+					validateValue = Validators.record({ coins = Validators.number }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Profile = {
+		data = RoGrid.playerState(function(_p: any)
+			return { coins = 0 }
+		end),
+	}
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.markServerReady()
+
+	Profile.data.set(alice, { coins = 420 })
+
+	-- User DataStore save listener connected AFTER initServer
+	local savedCoins: number? = nil
+	env.Players.PlayerRemoving:Connect(function(player: any)
+		savedCoins = Profile.data.get(player).coins
+	end)
+
+	env.removePlayer(alice)
+	assertEqual(savedCoins, 420, "PlayerRemoving save handler must still be able to read Profile.data.get(player)")
+
+	-- Wait for deferred cleanup
+	task.wait()
+
+	-- Late async write after leave must warn and no-op (never resurrect!)
+	local warnsBefore = #env.warnings
+	Profile.data.set(alice, { coins = 9999 })
+	Profile.data.update(alice, function(d: any)
+		d.coins += 1
+	end)
+	assertTrue(#env.warnings >= warnsBefore + 2, "writes after leave must warn")
+
+	local okReadAfterLeave = pcall(Profile.data.get, alice)
+	assertFalse(okReadAfterLeave, "cleaned-up player entry must not be resurrected")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Anti-DoS: state snapshot 'hello' handshake is rate-limited per player", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-rl-1",
+		server = {},
+		client = {},
+		state = {
+			Match = {
+				state = {
+					kind = "state" :: "state",
+					validateValue = Validators.record({ phase = Validators.string }),
+				},
+			},
+		},
+		playerState = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Match = {
+		state = RoGrid.state(function()
+			return { phase = "lobby" }
+		end),
+	}
+	RoGrid._internal.registerServerModule("Match", Match, schema)
+	RoGrid._internal.markServerReady()
+
+	local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+	local snapshots = 0
+	stateRemote.OnClientEvent:Connect(function(msgType: any)
+		if msgType == "snapshot" then
+			snapshots += 1
+		end
+	end)
+
+	-- 4 rapid "hello" calls within the 10s window: first 3 succeed, 4th is rate-limited
+	local warnsBefore = #env.warnings
+	stateRemote:FireServer("hello")
+	stateRemote:FireServer("hello")
+	stateRemote:FireServer("hello")
+	stateRemote:FireServer("hello")
+	task.wait()
+
+	assertEqual(snapshots, 3, "expected 3 allowed snapshots in rate-limit window")
+	assertTrue(#env.warnings > warnsBefore, "rate-limited hello must emit a warning")
+
+	-- After window passes, hello works again
+	env.advanceClock(11)
+	stateRemote:FireServer("hello")
+	task.wait()
+	assertEqual(snapshots, 4, "hello should succeed again after rate-limit window resets")
 
 	RoGrid._internal.resetEnv()
 end)
