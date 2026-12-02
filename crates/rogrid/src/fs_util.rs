@@ -43,19 +43,17 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
 }
 
 /// Returns `true` if `meta` represents a symlink or (on Windows) an NTFS reparse point / junction.
+#[cfg(windows)]
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Returns `true` if `meta` represents a symlink.
+#[cfg(not(windows))]
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 /// Verifies that `target` resolves strictly inside `project_root` and that neither `target`
@@ -65,34 +63,30 @@ pub fn ensure_no_symlink_or_escape(
     target: &Path,
 ) -> Result<PathBuf, Diagnostic> {
     let canon_root = canonicalize_clean(project_root);
+    let norm_root = normalize_lexical(project_root);
     let abs_target = if target.is_absolute() {
         target.to_path_buf()
     } else {
         canon_root.join(target)
     };
-    let norm_target = normalize_lexical(&abs_target);
+    let raw_norm_target = normalize_lexical(&abs_target);
 
-    if !path_starts_with_clean(&norm_target, &canon_root) {
+    // Rebase un-canonicalized absolute paths rooted at `project_root` onto `canon_root`
+    // (handles Windows 8.3 short paths like `RUNNER~1` vs `runneradmin` and macOS `/var` -> `/private/var`).
+    let (norm_target, rel) = if let Some(rel) = strip_prefix_clean(&raw_norm_target, &canon_root) {
+        (raw_norm_target, rel)
+    } else if let Some(rel) = strip_prefix_clean(&raw_norm_target, &norm_root) {
+        (normalize_lexical(&canon_root.join(&rel)), rel)
+    } else {
         return Err(Diagnostic::error(
             "RG003",
             format!(
                 "refusing to access path `{}` outside project root `{}`",
-                to_posix(&norm_target),
+                to_posix(&raw_norm_target),
                 to_posix(&canon_root)
             ),
         ));
-    }
-
-    let rel = strip_prefix_clean(&norm_target, &canon_root).ok_or_else(|| {
-        Diagnostic::error(
-            "RG003",
-            format!(
-                "refusing to access path `{}` outside project root `{}`",
-                to_posix(&norm_target),
-                to_posix(&canon_root)
-            ),
-        )
-    })?;
+    };
 
     // Check every segment inside `project_root` via symlink_metadata
     let mut cursor = canon_root.clone();
