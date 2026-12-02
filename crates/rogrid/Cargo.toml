@@ -1,0 +1,30 @@
+[package]
+name = "rogrid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://github.com/RoGrid-HQ/rogrid"
+readme = "../../README.md"
+description = "Next.js for Luau Roblox games — typed RPC, zero boilerplate, automatic runtime validation"
+keywords = ["roblox", "luau", "rojo", "rpc", "gamedev"]
+categories = ["command-line-utilities", "development-tools", "game-development"]
+
+[[bin]]
+name = "rogrid"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+full_moon.workspace = true
+notify-debouncer-mini.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile = "3.19"

@@ -1,9 +1,170 @@
 # RoGrid
 
-RoGrid is currently being rebuilt from scratch.
+**The Next.js for Luau Roblox games.**
 
-The previous codebase (CLI `v0.5.0` / runtime `v0.3.0`, plus subsequent commits) is preserved at the [`legacy-v0`](https://github.com/RoGrid-HQ/rogrid/tree/legacy-v0) tag and under [GitHub Releases](https://github.com/RoGrid-HQ/rogrid/releases).
+Write strictly typed Roblox games in VS Code (or any editor) with zero `default.project.json` surgery, zero RemoteEvent boilerplate, and automatic runtime payload validation generated directly from your Luau types.
+
+---
+
+## Why RoGrid?
+
+- **Zero forced folders or filenames:** Organize modules freely under `src/server/`, `src/client/`, and `src/shared/`.
+- **Strict runtime validation from Luau types:** Automatically validates incoming payloads (`number` rejecting `NaN`/`inf`, strict record tables rejecting extra keys, `Instance:IsA(...)`, `Enum.*`, `buffer`, `Content`, unions, optionals, arrays, and maps) and enforces per-player in-flight request caps (default 16), request timeouts, sanitized errors, and client/server schema revision checks.
+- **Line-preserving compilation:** Only rewrites `@alias` strings inside `require("...")` so Roblox Studio stack traces match your `src/` files 1:1.
+- **First-class Luau-LSP DX:** Manages a single root `.luaurc`, `read`-only `@net/*` network stubs, and a `.rogrid/sourcemap.json` mapped directly to `src/`.
+- **Ecosystem-native:** Works with **Rojo**, **Argon**, and **Native Roblox Studio Script Sync**, plus **Pesde**, **Wally**, or zero package managers — and includes `rogrid eject` as a clean exit ramp.
+
+---
+
+## Installation
+
+### Rokit (Recommended)
+
+```sh
+rokit add RoGrid-HQ/rogrid
+```
+
+### Aftman
+
+```sh
+aftman add RoGrid-HQ/rogrid
+```
+
+### Cargo
+
+```sh
+cargo install --git https://github.com/RoGrid-HQ/rogrid rogrid
+```
+
+---
+
+## Quickstart
+
+```sh
+rogrid init my-game
+cd my-game
+rogrid dev
+```
+
+### CLI Commands
+
+| Command | Description |
+| :--- | :--- |
+| `rogrid init [dir]` | Scaffold a new project (`rogrid.toml`, `.gitignore`, `.vscode/settings.json`, starter modules) and emit initial stubs/sourcemap. Supports `--name`, `--sync rojo\|argon\|studio`, `--pm none\|pesde\|wally`, and `--yes`. |
+| `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`). |
+| `rogrid check [path]` | Type-check endpoints, verify cross-boundary imports and filename casing, print the public endpoint audit table, and update `.rogrid/`. |
+| `rogrid build [path]` | Compile and build a `.rbxl` place file via your configured sync backend (`-o <path>` to override output). |
+| `rogrid eject [path]` | Materialize a standalone Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency. |
+
+---
+
+## Example
+
+### Server Module (`src/server/Lobby.luau`)
+
+```luau
+--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Lobby = {}
+
+Lobby.setReady = RoGrid.event(function(player: Player, ready: boolean)
+	-- `ready` is validated at runtime before this runs
+end)
+
+Lobby.aim = RoGrid.unreliable(function(player: Player, dir: Vector3) end)
+
+Lobby.getLoadout = RoGrid.request(function(player: Player, slot: number): Types.Loadout
+	return loadouts[player][slot]
+end, { timeout = 5 })
+
+-- Plain functions stay private to the server and are never exposed on `@net/server/Lobby`
+function Lobby.resetAll() end
+
+return Lobby
+```
+
+### Client Module (`src/client/ui/Notifications.luau`)
+
+```luau
+--!strict
+local RoGrid = require("@rogrid")
+
+local Notifications = {}
+
+Notifications.show = RoGrid.event(function(message: string)
+	print(`[Notification] {message}`)
+end)
+
+return Notifications
+```
+
+### Calling Across the Network
+
+```luau
+-- Client (src/client/main.luau)
+local Lobby = require("@net/server/Lobby")
+Lobby.setReady.fire(true)
+local ok, loadout = pcall(Lobby.getLoadout.invoke, 1)
+
+-- Server (src/server/main.luau)
+local Notifications = require("@net/client/ui/Notifications")
+Notifications.show.fire(player, "Welcome!")
+Notifications.show.fireAll("Round starting")
+Notifications.show.fireExcept(player, "Someone joined")
+```
+
+Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[RG012]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
+
+See the complete runnable reference project in [examples/basic](examples/basic/README.md).
+
+---
+
+## Sync Backends & Package Managers
+
+Configure both in `rogrid.toml`:
+
+```toml
+sync = "rojo"           # "rojo" | "argon" | "studio"
+package_manager = "none" # "none" | "pesde" | "wally"
+
+[project]
+name = "my-game"
+```
+
+- **Sync backends:**
+  - **Rojo** (`sync = "rojo"`): Runs `rojo serve` / `rojo build` against `.rogrid/default.project.json` (Rojo 7.7.1+ recommended when using Roblox `Content` types).
+  - **Argon** (`sync = "argon"`): Runs `argon serve` / `argon build` in one-way sync mode against `.rogrid/default.project.json`.
+  - **Roblox Studio Script Sync** (`sync = "studio"`): Zero-plugin mode — syncs `.rogrid/out/{ReplicatedStorage,ServerScriptService,StarterPlayer/StarterPlayerScripts}` directly with Studio's built-in Script Sync.
+- **Package managers:**
+  - **Pesde** (`package_manager = "pesde"`): Automatically wires `roblox_packages` (`@packages/*`) and `roblox_server_packages` (`@serverpackages/*`).
+  - **Wally** (`package_manager = "wally"`): Automatically wires `Packages` (`@packages/*`), `ServerPackages` (`@serverpackages/*`), and invokes `wally-package-types` when installed.
+  - **None** (`package_manager = "none"`): Zero-setup default.
+
+---
+
+## Editor Support
+
+RoGrid works in **any editor** that supports `luau-lsp` — including VS Code, Cursor, Windsurf, Zed, Neovim, and Helix — because it emits standard root `.luaurc` aliases and a Rojo-compatible `.rogrid/sourcemap.json`.
+
+- **VS Code & forks (Cursor, Windsurf, etc.):** `rogrid init` writes `.vscode/settings.json` automatically to point `luau-lsp` at `.rogrid/sourcemap.json` and hide `.rogrid/out/` from search and LSP indexing.
+- **Neovim, Zed, Helix & other LSP clients:** Point your `luau-lsp` configuration at `.rogrid/sourcemap.json` (and disable Rojo sourcemap autogeneration):
+
+```json
+{
+  "luau-lsp.sourcemap.sourcemapFile": ".rogrid/sourcemap.json",
+  "luau-lsp.sourcemap.autogenerate": false,
+  "luau-lsp.ignoreGlobs": [".rogrid/out/**"]
+}
+```
+
+---
 
 ## License
 
 [MIT](LICENSE)
+
+---
+
+<sub>Looking for the previous RoGrid generation? The earlier codebase (`v0.5.0` CLI / `v0.3.0` runtime) is archived under the [`legacy-v0`](https://github.com/RoGrid-HQ/rogrid/tree/legacy-v0) tag.</sub>

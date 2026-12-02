@@ -1,0 +1,10 @@
+sync = "rojo"
+package_manager = "none"
+
+[project]
+name = "rogrid-basic"
+out = "basic.rbxl"
+
+[network]
+default_timeout = 10.0
+max_in_flight = 16

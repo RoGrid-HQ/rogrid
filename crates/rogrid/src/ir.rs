@@ -1,0 +1,266 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Realm {
+    Server,
+    Client,
+    Shared,
+}
+
+impl Realm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Realm::Server => "server",
+            Realm::Client => "client",
+            Realm::Shared => "shared",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndpointKind {
+    Event,
+    Unreliable,
+    Request,
+}
+
+impl EndpointKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndpointKind::Event => "event",
+            EndpointKind::Unreliable => "unreliable",
+            EndpointKind::Request => "request",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PropertyAccess {
+    ReadWrite,
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordField {
+    pub name: String,
+    pub ty: TypeIR,
+    pub access: PropertyAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value")]
+pub enum TypeIR {
+    Boolean,
+    Number,
+    String,
+    Buffer,
+    Nil,
+    LiteralBool(bool),
+    LiteralString(String),
+    LiteralNumber(String),
+    RobloxDataType(String),
+    RobloxInstance(String),
+    RobloxEnum(String),
+    RobloxEnumItem {
+        enum_name: String,
+        item_name: String,
+    },
+    Optional(Box<TypeIR>),
+    Array(Box<TypeIR>),
+    Map {
+        key: Box<TypeIR>,
+        value: Box<TypeIR>,
+    },
+    Record(Vec<RecordField>),
+    Union(Vec<TypeIR>),
+}
+
+impl TypeIR {
+    /// Renders a human-readable Luau type expression (for stubs and endpoint audit summaries).
+    pub fn to_luau_type(&self) -> String {
+        match self {
+            TypeIR::Boolean => "boolean".to_string(),
+            TypeIR::Number => "number".to_string(),
+            TypeIR::String => "string".to_string(),
+            TypeIR::Buffer => "buffer".to_string(),
+            TypeIR::Nil => "nil".to_string(),
+            TypeIR::LiteralBool(b) => b.to_string(),
+            TypeIR::LiteralString(s) => format!("{s:?}"),
+            TypeIR::LiteralNumber(n) => n.clone(),
+            TypeIR::RobloxDataType(dt) => dt.clone(),
+            TypeIR::RobloxInstance(cls) => cls.clone(),
+            TypeIR::RobloxEnum(e) => format!("Enum.{e}"),
+            TypeIR::RobloxEnumItem {
+                enum_name,
+                item_name,
+            } => format!("Enum.{enum_name}.{item_name}"),
+            TypeIR::Optional(inner) => match inner.as_ref() {
+                TypeIR::Union(_) => format!("({})?", inner.to_luau_type()),
+                _ => format!("{}?", inner.to_luau_type()),
+            },
+            TypeIR::Array(elem) => format!("{{ {} }}", elem.to_luau_type()),
+            TypeIR::Map { key, value } => {
+                format!("{{ [{}]: {} }}", key.to_luau_type(), value.to_luau_type())
+            }
+            TypeIR::Record(fields) => {
+                if fields.is_empty() {
+                    return "{}".to_string();
+                }
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|f| {
+                        let prefix = match f.access {
+                            PropertyAccess::ReadWrite => "",
+                            PropertyAccess::Read => "read ",
+                            PropertyAccess::Write => "write ",
+                        };
+                        format!("{prefix}{}: {}", f.name, f.ty.to_luau_type())
+                    })
+                    .collect();
+                format!("{{ {} }}", parts.join(", "))
+            }
+            TypeIR::Union(variants) => variants
+                .iter()
+                .map(TypeIR::to_luau_type)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamDef {
+    pub name: String,
+    pub ty: TypeIR,
+    /// Original Luau type spelling (e.g. `Types.Loadout`) preserved for ergonomic `@net/*` stubs.
+    pub display_type: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EndpointOptions {
+    pub timeout: Option<f64>,
+    pub max_in_flight: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndpointDef {
+    pub name: String,
+    pub kind: EndpointKind,
+    /// Wire payload parameters (excludes leading `player: Player` on server endpoints).
+    pub params: Vec<ParamDef>,
+    pub return_type: Option<TypeIR>,
+    pub return_display_type: Option<String>,
+    pub options: EndpointOptions,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleIR {
+    pub realm: Realm,
+    /// POSIX-style module path without extension (e.g. `"Lobby"`, `"ui/Notifications"`, `"main"`).
+    pub module_path: String,
+    /// Path to the real source file on disk.
+    pub source_file: PathBuf,
+    /// Whether this module came from `.../init.luau`.
+    pub is_init: bool,
+    /// Whether the source module ends with a top-level `return` statement.
+    pub has_top_level_return: bool,
+    /// Exact line-preserving compiled Luau source (only `require("...")` string literals rewritten).
+    pub rewritten_source: String,
+    /// Public RoGrid endpoints discovered in this module.
+    pub endpoints: Vec<EndpointDef>,
+    /// Shared module imports referenced in endpoint type annotations: local var name -> `@shared/...`.
+    pub type_imports: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectIR {
+    pub project_name: String,
+    pub project_root: PathBuf,
+    pub default_timeout: f64,
+    pub max_in_flight: u32,
+    pub modules: Vec<ModuleIR>,
+    /// Deterministic schema revision hash shared by server and client.
+    pub revision: String,
+}
+
+impl ProjectIR {
+    pub fn compute_revision(modules: &[ModuleIR]) -> String {
+        #[derive(Serialize)]
+        struct CanonicalEndpoint<'a> {
+            realm: Realm,
+            module_path: &'a str,
+            name: &'a str,
+            kind: EndpointKind,
+            params: &'a [ParamDef],
+            return_type: &'a Option<TypeIR>,
+        }
+
+        let mut items: Vec<CanonicalEndpoint<'_>> = Vec::new();
+        for m in modules {
+            for ep in &m.endpoints {
+                items.push(CanonicalEndpoint {
+                    realm: m.realm,
+                    module_path: &m.module_path,
+                    name: &ep.name,
+                    kind: ep.kind,
+                    params: &ep.params,
+                    return_type: &ep.return_type,
+                });
+            }
+        }
+        items.sort_by(|a, b| {
+            a.realm
+                .cmp(&b.realm)
+                .then_with(|| a.module_path.cmp(b.module_path))
+                .then_with(|| a.name.cmp(b.name))
+        });
+
+        let canonical_json =
+            serde_json::to_string(&items).expect("canonical schema serialization cannot fail");
+        // Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in canonical_json.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    pub fn server_endpoint_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::Server && !m.endpoints.is_empty())
+            .collect()
+    }
+
+    pub fn client_endpoint_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::Client && !m.endpoints.is_empty())
+            .collect()
+    }
+
+    pub fn has_server_main(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.realm == Realm::Server && m.module_path == "main")
+    }
+
+    pub fn has_client_main(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.realm == Realm::Client && m.module_path == "main")
+    }
+
+    pub fn total_endpoints(&self) -> usize {
+        self.modules.iter().map(|m| m.endpoints.len()).sum()
+    }
+}

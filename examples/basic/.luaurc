@@ -1,0 +1,10 @@
+{
+  "aliases": {
+    "client": "src/client",
+    "net": ".rogrid/stubs/net",
+    "rogrid": ".rogrid/stubs/rogrid",
+    "server": "src/server",
+    "shared": "src/shared"
+  },
+  "languageMode": "strict"
+}

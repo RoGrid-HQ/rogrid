@@ -1,0 +1,872 @@
+pub mod rewriter;
+pub mod types;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use full_moon::LuaVersion;
+use full_moon::ast::{
+    Ast, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, Index, LastStmt,
+    Parameter, Prefix, Stmt, Suffix, TableConstructor, Var, VarExpression,
+};
+use full_moon::node::Node;
+use full_moon::tokenizer::TokenType;
+use full_moon::visitors::Visitor;
+
+use crate::config::RoGridConfig;
+use crate::diagnostics::{Diagnostic, SourceSpan};
+use crate::fs_util;
+use crate::ir::{
+    EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, Realm, TypeIR,
+};
+use crate::parser::types::{
+    ModuleTypeTable, TypeIndex, extract_ident, node_span, register_type_decl, resolve_type_info,
+    token_span,
+};
+
+struct ParsedFile {
+    realm: Realm,
+    module_path: String,
+    source_file: PathBuf,
+    is_init: bool,
+    source: String,
+    ast: Ast,
+    rogrid_alias: Option<String>,
+    returned_ident: Option<String>,
+    returns_inline_table: bool,
+    has_top_level_return: bool,
+}
+
+/// Parses, type-checks, boundary-checks, and line-preservingly rewrites an entire RoGrid project.
+pub fn parse_project(
+    project_root: &Path,
+    config: &RoGridConfig,
+) -> Result<ProjectIR, Vec<Diagnostic>> {
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut parsed_files: Vec<ParsedFile> = Vec::new();
+    let mut type_index = TypeIndex::default();
+
+    let realms = [
+        (Realm::Shared, project_root.join(&config.paths.shared)),
+        (Realm::Server, project_root.join(&config.paths.server)),
+        (Realm::Client, project_root.join(&config.paths.client)),
+    ];
+
+    // Pass 1: Read & parse every Luau source file and build the project-wide TypeIndex.
+    for (realm, root_dir) in &realms {
+        for file in fs_util::collect_luau_files(root_dir) {
+            let Some((module_path, is_init)) = fs_util::module_path_from_file(root_dir, &file)
+            else {
+                continue;
+            };
+
+            let source = match fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    diagnostics.push(
+                        Diagnostic::error("RG002", format!("failed to read source file: {e}"))
+                            .with_file(file),
+                    );
+                    continue;
+                }
+            };
+
+            let parse_result = full_moon::parse_fallible(&source, LuaVersion::luau());
+            if !parse_result.errors().is_empty() {
+                for err in parse_result.errors() {
+                    let mut d = Diagnostic::error("RG002", format!("Luau syntax error: {err}"))
+                        .with_file(file.clone());
+                    let range = err.range();
+                    d = d.with_span(SourceSpan::new(range.0.line(), range.0.character(), 1));
+                    diagnostics.push(d);
+                }
+                continue;
+            }
+
+            let ast = parse_result.into_ast();
+            let top_requires = rewriter::extract_top_level_requires(&ast);
+
+            let mut rogrid_alias = None;
+            let mut imports = BTreeMap::new();
+            for (local_name, req_path) in top_requires {
+                if req_path == "@rogrid" {
+                    rogrid_alias = Some(local_name.clone());
+                } else if let Some((target_realm, target_mod)) =
+                    rewriter::resolve_alias_to_key(&req_path)
+                {
+                    imports.insert(local_name, (target_realm, target_mod, req_path));
+                }
+            }
+
+            let mut mod_types = ModuleTypeTable {
+                file: file.clone(),
+                types: BTreeMap::new(),
+                imports,
+            };
+
+            for stmt in ast.nodes().stmts() {
+                match stmt {
+                    Stmt::TypeDeclaration(decl) => register_type_decl(&mut mod_types, decl, false),
+                    Stmt::ExportedTypeDeclaration(exp) => {
+                        register_type_decl(&mut mod_types, exp.type_declaration(), true)
+                    }
+                    _ => {}
+                }
+            }
+
+            let (has_top_level_return, returned_ident, returns_inline_table) =
+                inspect_top_level_return(&ast);
+
+            type_index
+                .modules
+                .insert((*realm, module_path.clone()), mod_types);
+
+            parsed_files.push(ParsedFile {
+                realm: *realm,
+                module_path,
+                source_file: file,
+                is_init,
+                source,
+                ast,
+                rogrid_alias,
+                returned_ident,
+                returns_inline_table,
+                has_top_level_return,
+            });
+        }
+    }
+
+    // Pass 2: Rewrite `@alias` requires and strictly extract & validate all `RoGrid.*` endpoints.
+    let mut modules: Vec<ModuleIR> = Vec::with_capacity(parsed_files.len());
+    let mut all_net_imports: Vec<(PathBuf, rewriter::NetImportRef)> = Vec::new();
+    for pf in parsed_files {
+        let rw = rewriter::rewrite_module(
+            &pf.source,
+            &pf.ast,
+            pf.realm,
+            &pf.module_path,
+            pf.is_init,
+            &pf.source_file,
+            project_root,
+            config,
+        );
+        diagnostics.extend(rw.diagnostics);
+        for net_ref in rw.net_imports {
+            all_net_imports.push((pf.source_file.clone(), net_ref));
+        }
+
+        let mut endpoints: Vec<EndpointDef> = Vec::new();
+        let mut type_imports: BTreeMap<String, String> = BTreeMap::new();
+
+        if let Some(rogrid_alias) = &pf.rogrid_alias {
+            let (eps, used_imports, ep_diags) =
+                extract_module_endpoints(&pf, rogrid_alias, &type_index);
+            endpoints = eps;
+            type_imports = used_imports;
+            diagnostics.extend(ep_diags);
+        }
+
+        modules.push(ModuleIR {
+            realm: pf.realm,
+            module_path: pf.module_path,
+            source_file: pf.source_file,
+            is_init: pf.is_init,
+            has_top_level_return: pf.has_top_level_return,
+            rewritten_source: rw.rewritten_source,
+            endpoints,
+            type_imports,
+        });
+    }
+
+    // Pass 3: Verify every `@net/server/<M>` and `@net/client/<M>` import targets a module
+    // that actually declares at least one RoGrid endpoint (otherwise no proxy module is emitted).
+    let modules_with_endpoints: HashSet<(Realm, &str)> = modules
+        .iter()
+        .filter(|m| !m.endpoints.is_empty())
+        .map(|m| (m.realm, m.module_path.as_str()))
+        .collect();
+
+    for (source_file, net_ref) in &all_net_imports {
+        if !modules_with_endpoints.contains(&(net_ref.target_realm, net_ref.target_module.as_str()))
+        {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG014",
+                    format!(
+                        "network import `{}` targets {} module `{}` which declares no RoGrid endpoints",
+                        net_ref.raw_req,
+                        net_ref.target_realm.as_str(),
+                        net_ref.target_module
+                    ),
+                )
+                .with_file(source_file.clone())
+                .with_span(net_ref.span)
+                .with_help(
+                    "declare at least one `RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request` endpoint in that module, or remove the `@net/*` import",
+                ),
+            );
+        }
+    }
+
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        return Err(diagnostics);
+    }
+
+    let revision = ProjectIR::compute_revision(&modules);
+    Ok(ProjectIR {
+        project_name: config.project.name.clone(),
+        project_root: project_root.to_path_buf(),
+        default_timeout: config.network.default_timeout,
+        max_in_flight: config.network.max_in_flight,
+        modules,
+        revision,
+    })
+}
+
+fn inspect_top_level_return(ast: &Ast) -> (bool, Option<String>, bool) {
+    let Some(LastStmt::Return(ret)) = ast.nodes().last_stmt() else {
+        return (false, None, false);
+    };
+    let Some(first_expr) = ret.returns().iter().next() else {
+        return (true, None, false);
+    };
+    match first_expr {
+        Expression::Var(Var::Name(tok)) => (true, Some(extract_ident(tok)), false),
+        Expression::TableConstructor(_) => (true, None, true),
+        _ => (true, None, false),
+    }
+}
+
+/// Finds every `RoGrid.*` call anywhere in the AST so dynamic or misplaced calls
+/// are ALWAYS caught with `RG016` instead of silently ignored.
+struct RoGridCallCollector<'a> {
+    alias: &'a str,
+    calls: Vec<(usize, SourceSpan, String)>,
+}
+
+impl<'a> Visitor for RoGridCallCollector<'a> {
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        if let Some((method_name, span)) = match_rogrid_call_head(call, self.alias) {
+            let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
+            self.calls.push((start_byte, span, method_name));
+        }
+    }
+}
+
+fn match_rogrid_call_head(call: &FunctionCall, alias: &str) -> Option<(String, SourceSpan)> {
+    let Prefix::Name(prefix_tok) = call.prefix() else {
+        return None;
+    };
+    if extract_ident(prefix_tok) != alias {
+        return None;
+    }
+    let mut suffixes = call.suffixes();
+    let Some(Suffix::Index(Index::Dot { name, .. })) = suffixes.next() else {
+        return None;
+    };
+    let Some(Suffix::Call(Call::AnonymousCall(_))) = suffixes.next() else {
+        return None;
+    };
+    let span = node_span(call).unwrap_or_else(|| token_span(prefix_tok));
+    Some((extract_ident(name), span))
+}
+
+fn extract_rogrid_call_args<'a>(
+    call: &'a FunctionCall,
+    alias: &str,
+) -> Option<(String, &'a FunctionArgs)> {
+    let Prefix::Name(prefix_tok) = call.prefix() else {
+        return None;
+    };
+    if extract_ident(prefix_tok) != alias {
+        return None;
+    }
+    let mut suffixes = call.suffixes();
+    let Some(Suffix::Index(Index::Dot { name, .. })) = suffixes.next() else {
+        return None;
+    };
+    let Some(Suffix::Call(Call::AnonymousCall(args))) = suffixes.next() else {
+        return None;
+    };
+    // Reject chained calls like `RoGrid.event(...):something()`
+    if suffixes.next().is_some() {
+        return None;
+    }
+    Some((extract_ident(name), args))
+}
+
+fn extract_module_endpoints(
+    pf: &ParsedFile,
+    rogrid_alias: &str,
+    type_index: &TypeIndex,
+) -> (Vec<EndpointDef>, BTreeMap<String, String>, Vec<Diagnostic>) {
+    let mut endpoints = Vec::new();
+    let mut used_imports = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut recognized_call_bytes: HashSet<usize> = HashSet::new();
+
+    // Candidate static endpoint declarations: (endpoint_name, call_node)
+    let mut candidates: Vec<(String, &FunctionCall)> = Vec::new();
+
+    // Form 1: `<ReturnedTable>.<endpointName> = RoGrid.<kind>(...)`
+    for stmt in pf.ast.nodes().stmts() {
+        match stmt {
+            Stmt::Assignment(assign) => {
+                let vars: Vec<_> = assign.variables().iter().collect();
+                let exprs: Vec<_> = assign.expressions().iter().collect();
+                if vars.len() == 1
+                    && exprs.len() == 1
+                    && let (Var::Expression(var_expr), Expression::FunctionCall(call)) =
+                        (vars[0], exprs[0])
+                    && extract_rogrid_call_args(call, rogrid_alias).is_some()
+                    && let Some((table_name, field_name)) = extract_simple_table_field(var_expr)
+                {
+                    if pf.returned_ident.as_deref() == Some(table_name.as_str()) {
+                        if let Some((start, _)) = call.range() {
+                            recognized_call_bytes.insert(start.bytes());
+                        }
+                        candidates.push((field_name, call));
+                    } else {
+                        if let Some((start, _)) = call.range() {
+                            recognized_call_bytes.insert(start.bytes());
+                        }
+                        let mut d = Diagnostic::error(
+                                        "RG022",
+                                        format!(
+                                            "endpoint `{table_name}.{field_name}` is assigned to `{table_name}`, which is not the returned module table"
+                                        ),
+                                    )
+                                    .with_file(pf.source_file.clone())
+                                    .with_help(format!("return `{table_name}` at the bottom of the module"));
+                        if let Some(span) = node_span(call) {
+                            d = d.with_span(span);
+                        }
+                        diagnostics.push(d);
+                    }
+                }
+            }
+            // Form 2: `local <ReturnedTable> = { foo = RoGrid.event(...) }`
+            Stmt::LocalAssignment(assign) => {
+                let names: Vec<_> = assign.names().iter().collect();
+                let exprs: Vec<_> = assign.expressions().iter().collect();
+                if names.len() == 1 && exprs.len() == 1 {
+                    let local_name = extract_ident(names[0]);
+                    if pf.returned_ident.as_deref() == Some(local_name.as_str())
+                        && let Expression::TableConstructor(tbl) = exprs[0]
+                    {
+                        collect_table_constructor_endpoints(
+                            tbl,
+                            rogrid_alias,
+                            &mut recognized_call_bytes,
+                            &mut candidates,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Form 3: `return { foo = RoGrid.event(...) }`
+    if pf.returns_inline_table
+        && let Some(LastStmt::Return(ret)) = pf.ast.nodes().last_stmt()
+        && let Some(Expression::TableConstructor(tbl)) = ret.returns().iter().next()
+    {
+        collect_table_constructor_endpoints(
+            tbl,
+            rogrid_alias,
+            &mut recognized_call_bytes,
+            &mut candidates,
+        );
+    }
+
+    // Walk the ENTIRE AST to catch ANY unrecognized/dynamic/nested `RoGrid.*(...)` call!
+    let mut collector = RoGridCallCollector {
+        alias: rogrid_alias,
+        calls: Vec::new(),
+    };
+    collector.visit_ast(&pf.ast);
+    for (start_byte, span, method_name) in collector.calls {
+        if recognized_call_bytes.contains(&start_byte) {
+            continue;
+        }
+        let msg = match method_name.as_str() {
+            "event" | "unreliable" | "request" => {
+                format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed")
+            }
+            other => format!("unknown `RoGrid.{other}(...)` call"),
+        };
+        diagnostics.push(
+            Diagnostic::error("RG016", msg)
+                .with_file(pf.source_file.clone())
+                .with_span(span)
+                .with_help(
+                    "declare endpoints statically at top level as `<Module>.<name> = RoGrid.event(function(...) ... end)`",
+                ),
+        );
+    }
+
+    // Validate each recognized static candidate
+    let current_key = (pf.realm, pf.module_path.clone());
+    for (ep_name, call) in candidates {
+        let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+
+        let Some((method_name, func_args)) = extract_rogrid_call_args(call, rogrid_alias) else {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG016",
+                    format!("malformed `RoGrid.*` call for `{ep_name}`"),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        };
+
+        let kind = match method_name.as_str() {
+            "event" => EndpointKind::Event,
+            "unreliable" => EndpointKind::Unreliable,
+            "request" => EndpointKind::Request,
+            other => {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG016",
+                        format!("unknown `RoGrid.{other}` endpoint constructor"),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(call_span)
+                    .with_help("use `RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request`"),
+                );
+                continue;
+            }
+        };
+
+        // Realm restrictions
+        if pf.realm == Realm::Shared {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG015",
+                    format!("cannot declare `RoGrid.{method_name}` inside `src/shared/`"),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span)
+                .with_help("move endpoint modules into `src/server/` or `src/client/`"),
+            );
+            continue;
+        }
+
+        if pf.realm == Realm::Client && kind == EndpointKind::Request {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG014",
+                    "`RoGrid.request` is disallowed on the client".to_string(),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span)
+                .with_note(
+                    "invoking a client from the server (`InvokeClient`) is a Roblox anti-pattern that can hang server threads indefinitely",
+                )
+                .with_help("use `RoGrid.event` on the client and respond with a server event if needed"),
+            );
+            continue;
+        }
+
+        if !seen_names.insert(ep_name.clone()) {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG017",
+                    format!(
+                        "duplicate endpoint `{ep_name}` in module `{}`",
+                        pf.module_path
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        }
+
+        // Extract arguments: `(function(...) ... end [, { timeout = ... }])`
+        let FunctionArgs::Parentheses { arguments, .. } = func_args else {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG016",
+                    format!("`RoGrid.{method_name}` must be called with parentheses"),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        };
+
+        let arg_list: Vec<&Expression> = arguments.iter().collect();
+        if arg_list.is_empty() || arg_list.len() > 2 {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG016",
+                    format!(
+                        "`RoGrid.{method_name}` expects a handler function (and optional options table for `request`), found {} arguments",
+                        arg_list.len()
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        }
+
+        let func_body: &FunctionBody = match arg_list[0] {
+            Expression::Function(f) => f.body(),
+            _ => {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG016",
+                        format!(
+                            "`RoGrid.{method_name}` first argument must be an inline `function(...) ... end` literal"
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(call_span)
+                    .with_help("inline the handler function so RoGrid can statically extract and validate its parameter types"),
+                );
+                continue;
+            }
+        };
+
+        let mut options = EndpointOptions::default();
+        if let Some(opt_expr) = arg_list.get(1) {
+            if kind != EndpointKind::Request {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG018",
+                        format!("options table is only supported on `RoGrid.request`, not `RoGrid.{method_name}`"),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(node_span(*opt_expr).unwrap_or(call_span)),
+                );
+                continue;
+            }
+            match parse_options_table(opt_expr, &pf.source_file, call_span) {
+                Ok(parsed_opts) => options = parsed_opts,
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    continue;
+                }
+            }
+        }
+
+        // Disallow generic handler functions `<T>(...)`
+        if func_body.generics().is_some() {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG020",
+                    format!("generic handler function is not supported on endpoint `{ep_name}`"),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        }
+
+        // Inspect parameters & type annotations
+        let raw_params: Vec<&Parameter> = func_body.parameters().iter().collect();
+        let raw_types: Vec<Option<&full_moon::ast::luau::TypeSpecifier>> =
+            func_body.type_specifiers().collect();
+
+        let mut all_params: Vec<(String, TypeIR, String, SourceSpan)> = Vec::new();
+        let mut param_failed = false;
+
+        for (i, param) in raw_params.iter().enumerate() {
+            match param {
+                Parameter::Ellipsis(tok) => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "RG020",
+                            format!(
+                                "variadic `...` parameter is not allowed in endpoint `{ep_name}`"
+                            ),
+                        )
+                        .with_file(pf.source_file.clone())
+                        .with_span(token_span(tok)),
+                    );
+                    param_failed = true;
+                }
+                Parameter::Name(name_tok) => {
+                    let param_name = extract_ident(name_tok);
+                    let p_span = token_span(name_tok);
+                    let Some(type_spec) = raw_types.get(i).and_then(|t| *t) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG020",
+                                format!(
+                                    "missing type annotation on parameter `{param_name}` of endpoint `{ep_name}`"
+                                ),
+                            )
+                            .with_file(pf.source_file.clone())
+                            .with_span(p_span)
+                            .with_help(format!("annotate it explicitly, e.g. `{param_name}: boolean`")),
+                        );
+                        param_failed = true;
+                        continue;
+                    };
+
+                    let type_info = type_spec.type_info();
+                    match resolve_type_info(type_index, &current_key, type_info, &pf.source_file) {
+                        Ok(res) => {
+                            let display_type = if res.used_local_alias {
+                                res.ty.to_luau_type()
+                            } else {
+                                for (k, v) in res.used_shared_imports {
+                                    used_imports.insert(k, v);
+                                }
+                                clean_type_display(&type_info.to_string())
+                            };
+                            all_params.push((param_name, res.ty, display_type, p_span));
+                        }
+                        Err(diag) => {
+                            diagnostics.push(diag);
+                            param_failed = true;
+                        }
+                    }
+                }
+                _ => {
+                    param_failed = true;
+                }
+            }
+        }
+
+        if param_failed {
+            continue;
+        }
+
+        // Server endpoints MUST take `player: Player` as their first parameter.
+        let wire_params: Vec<ParamDef> = if pf.realm == Realm::Server {
+            let Some((first_name, first_ty, _, first_span)) = all_params.first() else {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG019",
+                        format!(
+                            "server endpoint `{ep_name}` must declare `player: Player` as its first parameter"
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(call_span)
+                    .with_help("add `player: Player` as the first parameter of the handler"),
+                );
+                continue;
+            };
+            if *first_ty != TypeIR::RobloxInstance("Player".to_string()) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG019",
+                        format!(
+                            "first parameter `{first_name}` of server endpoint `{ep_name}` must have type `Player` (found `{}`)",
+                            first_ty.to_luau_type()
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(*first_span)
+                    .with_help("change the first parameter to `player: Player`"),
+                );
+                continue;
+            }
+            all_params
+                .into_iter()
+                .skip(1)
+                .map(|(name, ty, display_type, _)| ParamDef {
+                    name,
+                    ty,
+                    display_type,
+                })
+                .collect()
+        } else {
+            all_params
+                .into_iter()
+                .map(|(name, ty, display_type, _)| ParamDef {
+                    name,
+                    ty,
+                    display_type,
+                })
+                .collect()
+        };
+
+        // Return type annotation (required on `RoGrid.request`, ignored/optional on `event`/`unreliable`)
+        let (return_type, return_display_type) = if kind == EndpointKind::Request {
+            let Some(ret_spec) = func_body.return_type() else {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG020",
+                        format!(
+                            "`RoGrid.request` endpoint `{ep_name}` must declare an explicit return type annotation"
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(call_span)
+                    .with_help("add a return type annotation, e.g. `function(player: Player, ...): MyResult`"),
+                );
+                continue;
+            };
+            let ret_info = ret_spec.type_info();
+            match resolve_type_info(type_index, &current_key, ret_info, &pf.source_file) {
+                Ok(res) => {
+                    let display = if res.used_local_alias {
+                        res.ty.to_luau_type()
+                    } else {
+                        for (k, v) in res.used_shared_imports {
+                            used_imports.insert(k, v);
+                        }
+                        clean_type_display(&ret_info.to_string())
+                    };
+                    (Some(res.ty), Some(display))
+                }
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    continue;
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        endpoints.push(EndpointDef {
+            name: ep_name,
+            kind,
+            params: wire_params,
+            return_type,
+            return_display_type,
+            options,
+            line: call_span.line,
+        });
+    }
+
+    (endpoints, used_imports, diagnostics)
+}
+
+fn extract_simple_table_field(var_expr: &VarExpression) -> Option<(String, String)> {
+    let Prefix::Name(prefix_tok) = var_expr.prefix() else {
+        return None;
+    };
+    let mut suffixes = var_expr.suffixes();
+    let Some(Suffix::Index(Index::Dot { name, .. })) = suffixes.next() else {
+        return None;
+    };
+    if suffixes.next().is_some() {
+        return None;
+    }
+    Some((extract_ident(prefix_tok), extract_ident(name)))
+}
+
+fn collect_table_constructor_endpoints<'a>(
+    tbl: &'a TableConstructor,
+    rogrid_alias: &str,
+    recognized: &mut HashSet<usize>,
+    candidates: &mut Vec<(String, &'a FunctionCall)>,
+) {
+    for field in tbl.fields().iter() {
+        if let Field::NameKey { key, value, .. } = field
+            && let Expression::FunctionCall(call) = value.as_ref()
+            && extract_rogrid_call_args(call, rogrid_alias).is_some()
+        {
+            if let Some((start, _)) = call.range() {
+                recognized.insert(start.bytes());
+            }
+            candidates.push((extract_ident(key), call));
+        }
+    }
+}
+
+fn parse_options_table(
+    expr: &Expression,
+    source_file: &Path,
+    fallback_span: SourceSpan,
+) -> Result<EndpointOptions, Diagnostic> {
+    let span = node_span(expr).unwrap_or(fallback_span);
+    let Expression::TableConstructor(tbl) = expr else {
+        return Err(Diagnostic::error(
+            "RG018",
+            "`RoGrid.request` options must be a static table literal (e.g. `{ timeout = 5 }`)",
+        )
+        .with_file(source_file.to_path_buf())
+        .with_span(span));
+    };
+
+    let mut opts = EndpointOptions::default();
+    for field in tbl.fields().iter() {
+        let Field::NameKey { key, value, .. } = field else {
+            return Err(Diagnostic::error(
+                "RG018",
+                "options table only supports named keys (`timeout`, `maxInFlight`)",
+            )
+            .with_file(source_file.to_path_buf())
+            .with_span(span));
+        };
+        let key_name = extract_ident(key);
+        let key_span = token_span(key);
+        match key_name.as_str() {
+            "timeout" => {
+                let val = extract_number_literal(value).ok_or_else(|| {
+                    Diagnostic::error(
+                        "RG018",
+                        "`timeout` option must be a positive numeric literal",
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(key_span)
+                })?;
+                if !val.is_finite() || val <= 0.0 {
+                    return Err(
+                        Diagnostic::error("RG018", "`timeout` must be greater than 0")
+                            .with_file(source_file.to_path_buf())
+                            .with_span(key_span),
+                    );
+                }
+                opts.timeout = Some(val);
+            }
+            "maxInFlight" => {
+                let val = extract_number_literal(value).ok_or_else(|| {
+                    Diagnostic::error(
+                        "RG018",
+                        "`maxInFlight` option must be a positive integer literal",
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(key_span)
+                })?;
+                if !val.is_finite() || val < 1.0 || val.fract() != 0.0 {
+                    return Err(Diagnostic::error(
+                        "RG018",
+                        "`maxInFlight` must be a positive integer >= 1",
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(key_span));
+                }
+                opts.max_in_flight = Some(val as u32);
+            }
+            other => {
+                return Err(Diagnostic::error(
+                    "RG018",
+                    format!("unknown option `{other}` in `RoGrid.request` options table"),
+                )
+                .with_file(source_file.to_path_buf())
+                .with_span(key_span)
+                .with_help("supported options: `timeout`, `maxInFlight`"));
+            }
+        }
+    }
+
+    Ok(opts)
+}
+
+fn extract_number_literal(expr: &Expression) -> Option<f64> {
+    match expr {
+        Expression::Number(tok) => match tok.token_type() {
+            TokenType::Number { text } => text.replace('_', "").parse::<f64>().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn clean_type_display(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}

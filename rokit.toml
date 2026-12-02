@@ -1,0 +1,6 @@
+# Toolchain dependencies for developing and testing RoGrid.
+# Install with: `rokit install`
+
+[tools]
+rojo = "rojo-rbx/rojo@7.7.0"
+lune = "lune-org/lune@0.10.5"

@@ -1,0 +1,774 @@
+use std::path::Path;
+
+use full_moon::ast::{Ast, Expression, FunctionArgs, FunctionCall, Prefix, Suffix};
+use full_moon::tokenizer::{TokenReference, TokenType};
+use full_moon::visitors::Visitor;
+
+use crate::config::RoGridConfig;
+use crate::diagnostics::Diagnostic;
+use crate::fs_util::{self, PathResolution};
+use crate::ir::Realm;
+use crate::parser::types::token_span;
+
+#[derive(Debug, Clone)]
+struct ByteEdit {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequireOccurrence {
+    pub raw_literal: String,
+    pub quote_char: char,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub token: TokenReference,
+}
+
+struct RequireFinder {
+    found: Vec<RequireOccurrence>,
+}
+
+impl Visitor for RequireFinder {
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        let is_require = match call.prefix() {
+            Prefix::Name(tok) => tok.token().to_string().trim() == "require",
+            _ => false,
+        };
+        if !is_require {
+            return;
+        }
+
+        // Only inspect the first call suffix (`require("...")` or `require "..."`).
+        let Some(Suffix::Call(first_call)) = call.suffixes().next() else {
+            return;
+        };
+
+        let str_tok = match first_call {
+            full_moon::ast::Call::AnonymousCall(args) => extract_single_string_arg(args),
+            full_moon::ast::Call::MethodCall(_) => None,
+            _ => None,
+        };
+
+        if let Some(tok) = str_tok
+            && let TokenType::StringLiteral {
+                literal,
+                quote_type,
+                ..
+            } = tok.token_type()
+        {
+            let quote_char = match quote_type {
+                full_moon::tokenizer::StringLiteralQuoteType::Single => '\'',
+                _ => '"',
+            };
+            self.found.push(RequireOccurrence {
+                raw_literal: literal.to_string(),
+                quote_char,
+                start_byte: tok.token().start_position().bytes(),
+                end_byte: tok.token().end_position().bytes(),
+                token: tok.clone(),
+            });
+        }
+    }
+}
+
+fn extract_single_string_arg(args: &FunctionArgs) -> Option<&TokenReference> {
+    match args {
+        FunctionArgs::String(tok) => Some(tok),
+        FunctionArgs::Parentheses { arguments, .. } => {
+            if arguments.len() != 1 {
+                return None;
+            }
+            match arguments.iter().next()? {
+                Expression::String(tok) => Some(tok),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Computes a Roblox require-by-string relative path from one client module to another
+/// inside `Client/`, avoiding the `StarterPlayerScripts` vs `PlayerScripts` double-module bug.
+fn compute_client_relative_path(
+    from_module: &str,
+    from_is_init: bool,
+    target_module: &str,
+) -> String {
+    // Determine the Instance directory of `script.Parent` for `from_module`:
+    // - Regular file `main.luau` -> parent is `Client` (dir = [])
+    // - Regular file `ui/Notifications.luau` -> parent is `Client/ui` (dir = ["ui"])
+    // - Init file `ui/init.luau` -> `script` IS `Client/ui`, so `script.Parent` is `Client` (dir = [])
+    let from_parts: Vec<&str> = from_module.split('/').filter(|s| !s.is_empty()).collect();
+    let base_dir: &[&str] = if from_is_init {
+        if from_parts.len() <= 1 {
+            &[]
+        } else {
+            &from_parts[..from_parts.len() - 1]
+        }
+    } else if from_parts.len() <= 1 {
+        &[]
+    } else {
+        &from_parts[..from_parts.len() - 1]
+    };
+
+    let target_parts: Vec<&str> = target_module.split('/').filter(|s| !s.is_empty()).collect();
+
+    // Special case: if `from_is_init` and target is a child inside `from_module` (e.g. `ui/init.luau` -> `ui/Helper`),
+    // in Roblox `@self/Helper` resolves children of the init ModuleScript itself.
+    if from_is_init
+        && target_parts.len() > from_parts.len()
+        && target_parts[..from_parts.len()] == from_parts[..]
+    {
+        let rest = target_parts[from_parts.len()..].join("/");
+        return format!("@self/{rest}");
+    }
+
+    let mut common = 0;
+    while common < base_dir.len()
+        && common < target_parts.len()
+        && base_dir[common] == target_parts[common]
+    {
+        common += 1;
+    }
+
+    let ups = base_dir.len() - common;
+    let mut segs: Vec<String> = Vec::new();
+    if ups == 0 {
+        segs.push(".".to_string());
+    } else {
+        for _ in 0..ups {
+            segs.push("..".to_string());
+        }
+    }
+    for part in &target_parts[common..] {
+        segs.push((*part).to_string());
+    }
+    segs.join("/")
+}
+
+#[derive(Debug, Clone)]
+pub struct NetImportRef {
+    pub target_realm: Realm,
+    pub target_module: String,
+    pub raw_req: String,
+    pub span: crate::diagnostics::SourceSpan,
+}
+
+#[derive(Debug, Clone)]
+pub struct RewriteOutput {
+    pub rewritten_source: String,
+    pub diagnostics: Vec<Diagnostic>,
+    pub net_imports: Vec<NetImportRef>,
+}
+
+/// Rewrites all `@alias` string literals inside `require("...")` while preserving
+/// exact line numbers, comments, and formatting 1:1 with `src/`.
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_module(
+    source: &str,
+    ast: &Ast,
+    realm: Realm,
+    module_path: &str,
+    is_init: bool,
+    source_file: &Path,
+    project_root: &Path,
+    config: &RoGridConfig,
+) -> RewriteOutput {
+    let mut finder = RequireFinder { found: Vec::new() };
+    finder.visit_ast(ast);
+
+    let mut edits: Vec<ByteEdit> = Vec::new();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut net_imports: Vec<NetImportRef> = Vec::new();
+
+    let pm = crate::adapters::create_package_manager(config.effective_package_manager());
+    let server_root = project_root.join(&config.paths.server);
+    let client_root = project_root.join(&config.paths.client);
+    let shared_root = project_root.join(&config.paths.shared);
+    let packages_root = pm
+        .packages_dir(project_root, config)
+        .unwrap_or_else(|| project_root.join(config.resolved_packages_rel()));
+    let server_packages_root = pm
+        .server_packages_dir(project_root, config)
+        .unwrap_or_else(|| project_root.join(config.resolved_server_packages_rel()));
+
+    for occ in finder.found {
+        let req = occ.raw_literal.as_str();
+        let span = token_span(&occ.token);
+
+        if let Some(rest) = req.strip_prefix('@') {
+            let (alias, subpath) = match rest.split_once('/') {
+                Some((a, p)) => (a, Some(p)),
+                None => (rest, None),
+            };
+
+            // Already a native Roblox require path (`@game/...` or `@self/...`) — leave untouched.
+            if alias == "game" || alias == "self" {
+                continue;
+            }
+
+            match alias {
+                "rogrid" => {
+                    if subpath.is_some() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                format!(
+                                    "invalid `@rogrid` subpath `{req}`; use `require(\"@rogrid\")`"
+                                ),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                    } else {
+                        edits.push(ByteEdit {
+                            start: occ.start_byte,
+                            end: occ.end_byte,
+                            replacement: format!(
+                                "{q}@game/ReplicatedStorage/RoGrid{q}",
+                                q = occ.quote_char
+                            ),
+                        });
+                    }
+                }
+
+                "shared" => {
+                    let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                "missing module path after `@shared/`".to_string(),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    };
+                    if check_module_exists(
+                        &shared_root,
+                        sub,
+                        req,
+                        source_file,
+                        span,
+                        &mut diagnostics,
+                    ) {
+                        edits.push(ByteEdit {
+                            start: occ.start_byte,
+                            end: occ.end_byte,
+                            replacement: format!(
+                                "{q}@game/ReplicatedStorage/Shared/{sub}{q}",
+                                q = occ.quote_char
+                            ),
+                        });
+                    }
+                }
+
+                "server" => {
+                    let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                "missing module path after `@server/`".to_string(),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    };
+                    match realm {
+                        Realm::Server => {
+                            if check_module_exists(
+                                &server_root,
+                                sub,
+                                req,
+                                source_file,
+                                span,
+                                &mut diagnostics,
+                            ) {
+                                edits.push(ByteEdit {
+                                    start: occ.start_byte,
+                                    end: occ.end_byte,
+                                    replacement: format!(
+                                        "{q}@game/ServerScriptService/Server/{sub}{q}",
+                                        q = occ.quote_char
+                                    ),
+                                });
+                            }
+                        }
+                        Realm::Client => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "RG012",
+                                    format!("client module cannot import server module `{req}`"),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(format!("use \"@net/server/{sub}\" instead")),
+                            );
+                        }
+                        Realm::Shared => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "RG012",
+                                    format!(
+                                        "shared module cannot import server-only module `{req}`"
+                                    ),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(
+                                    "move shared types/utilities into `src/shared/` and import via `@shared/...`",
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                "client" => {
+                    let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                "missing module path after `@client/`".to_string(),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    };
+                    match realm {
+                        Realm::Client => {
+                            if check_module_exists(
+                                &client_root,
+                                sub,
+                                req,
+                                source_file,
+                                span,
+                                &mut diagnostics,
+                            ) {
+                                let rel = compute_client_relative_path(module_path, is_init, sub);
+                                edits.push(ByteEdit {
+                                    start: occ.start_byte,
+                                    end: occ.end_byte,
+                                    replacement: format!("{q}{rel}{q}", q = occ.quote_char),
+                                });
+                            }
+                        }
+                        Realm::Server => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "RG012",
+                                    format!("server module cannot import client module `{req}`"),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(format!("use \"@net/client/{sub}\" instead")),
+                            );
+                        }
+                        Realm::Shared => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "RG012",
+                                    format!(
+                                        "shared module cannot import client-only module `{req}`"
+                                    ),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(
+                                    "move shared types/utilities into `src/shared/` and import via `@shared/...`",
+                                ),
+                            );
+                        }
+                    }
+                }
+
+                "net" => {
+                    let Some(sub) = subpath else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                "expected `@net/server/<Module>` or `@net/client/<Module>`"
+                                    .to_string(),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    };
+
+                    if let Some(target) = sub.strip_prefix("server/") {
+                        match realm {
+                            Realm::Client => {
+                                if check_module_exists(
+                                    &server_root,
+                                    target,
+                                    req,
+                                    source_file,
+                                    span,
+                                    &mut diagnostics,
+                                ) {
+                                    net_imports.push(NetImportRef {
+                                        target_realm: Realm::Server,
+                                        target_module: target.to_string(),
+                                        raw_req: req.to_string(),
+                                        span,
+                                    });
+                                    edits.push(ByteEdit {
+                                        start: occ.start_byte,
+                                        end: occ.end_byte,
+                                        replacement: format!(
+                                            "{q}@game/ReplicatedStorage/Net/Server/{target}{q}",
+                                            q = occ.quote_char
+                                        ),
+                                    });
+                                }
+                            }
+                            Realm::Server => {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        "RG012",
+                                        format!(
+                                            "server module should not import client network view `{req}`"
+                                        ),
+                                    )
+                                    .with_file(source_file.to_path_buf())
+                                    .with_span(span)
+                                    .with_help(format!("use \"@server/{target}\" directly")),
+                                );
+                            }
+                            Realm::Shared => {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        "RG012",
+                                        format!("shared module cannot import network view `{req}`"),
+                                    )
+                                    .with_file(source_file.to_path_buf())
+                                    .with_span(span),
+                                );
+                            }
+                        }
+                    } else if let Some(target) = sub.strip_prefix("client/") {
+                        match realm {
+                            Realm::Server => {
+                                if check_module_exists(
+                                    &client_root,
+                                    target,
+                                    req,
+                                    source_file,
+                                    span,
+                                    &mut diagnostics,
+                                ) {
+                                    net_imports.push(NetImportRef {
+                                        target_realm: Realm::Client,
+                                        target_module: target.to_string(),
+                                        raw_req: req.to_string(),
+                                        span,
+                                    });
+                                    edits.push(ByteEdit {
+                                        start: occ.start_byte,
+                                        end: occ.end_byte,
+                                        replacement: format!(
+                                            "{q}@game/ReplicatedStorage/Net/Client/{target}{q}",
+                                            q = occ.quote_char
+                                        ),
+                                    });
+                                }
+                            }
+                            Realm::Client => {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        "RG012",
+                                        format!(
+                                            "client module should not import server network view `{req}`"
+                                        ),
+                                    )
+                                    .with_file(source_file.to_path_buf())
+                                    .with_span(span)
+                                    .with_help(format!("use \"@client/{target}\" directly")),
+                                );
+                            }
+                            Realm::Shared => {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        "RG012",
+                                        format!("shared module cannot import network view `{req}`"),
+                                    )
+                                    .with_file(source_file.to_path_buf())
+                                    .with_span(span),
+                                );
+                            }
+                        }
+                    } else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                format!(
+                                    "invalid `@net` path `{req}`; expected `@net/server/...` or `@net/client/...`"
+                                ),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                    }
+                }
+
+                "packages" => {
+                    let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                "missing package path after `@packages/`".to_string(),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    };
+                    if check_module_exists(
+                        &packages_root,
+                        sub,
+                        req,
+                        source_file,
+                        span,
+                        &mut diagnostics,
+                    ) {
+                        edits.push(ByteEdit {
+                            start: occ.start_byte,
+                            end: occ.end_byte,
+                            replacement: format!(
+                                "{q}@game/ReplicatedStorage/Packages/{sub}{q}",
+                                q = occ.quote_char
+                            ),
+                        });
+                    }
+                }
+
+                "serverpackages" => {
+                    let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG010",
+                                "missing package path after `@serverpackages/`".to_string(),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    };
+                    if realm != Realm::Server {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG012",
+                                format!(
+                                    "{} module cannot import server-only package `{req}`",
+                                    realm.as_str()
+                                ),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    }
+                    if check_module_exists(
+                        &server_packages_root,
+                        sub,
+                        req,
+                        source_file,
+                        span,
+                        &mut diagnostics,
+                    ) {
+                        edits.push(ByteEdit {
+                            start: occ.start_byte,
+                            end: occ.end_byte,
+                            replacement: format!(
+                                "{q}@game/ServerStorage/ServerPackages/{sub}{q}",
+                                q = occ.quote_char
+                            ),
+                        });
+                    }
+                }
+
+                unknown => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "RG010",
+                            format!("unknown RoGrid require alias `@{unknown}` in `{req}`"),
+                        )
+                        .with_file(source_file.to_path_buf())
+                        .with_span(span)
+                        .with_help(
+                            "supported aliases: `@rogrid`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`",
+                        ),
+                    );
+                }
+            }
+        } else if req.starts_with("./") || req.starts_with("../") {
+            // Verify relative requires stay within the realm and match exact casing on disk.
+            let realm_root = match realm {
+                Realm::Server => &server_root,
+                Realm::Client => &client_root,
+                Realm::Shared => &shared_root,
+            };
+            let current_dir = source_file.parent().unwrap_or(realm_root);
+            let target_rel = fs_util::normalize_lexical(&current_dir.join(req));
+            let realm_norm = fs_util::normalize_lexical(realm_root);
+
+            if let Ok(inside_realm) = target_rel.strip_prefix(&realm_norm) {
+                let posix = fs_util::to_posix(inside_realm);
+                check_module_exists(realm_root, &posix, req, source_file, span, &mut diagnostics);
+            } else {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG012",
+                        format!(
+                            "relative require `{req}` escapes `{}` boundary",
+                            realm.as_str()
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(span)
+                    .with_help("use `@shared/*` or `@net/*` for cross-realm imports"),
+                );
+            }
+        }
+    }
+
+    // Apply edits from right to left so earlier byte offsets stay valid.
+    edits.sort_by_key(|a| std::cmp::Reverse(a.start));
+    let mut rewritten = source.to_string();
+    for edit in edits {
+        if edit.start <= edit.end && edit.end <= rewritten.len() {
+            rewritten.replace_range(edit.start..edit.end, &edit.replacement);
+        }
+    }
+
+    debug_assert_eq!(
+        source.lines().count(),
+        rewritten.lines().count(),
+        "line-preserving rewriter must never change line count"
+    );
+
+    RewriteOutput {
+        rewritten_source: rewritten,
+        diagnostics,
+        net_imports,
+    }
+}
+
+fn check_module_exists(
+    base_dir: &Path,
+    subpath: &str,
+    full_req: &str,
+    source_file: &Path,
+    span: crate::diagnostics::SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    match fs_util::resolve_luau_module(base_dir, subpath) {
+        PathResolution::Exact(_) => true,
+        PathResolution::CaseMismatch {
+            requested, actual, ..
+        } => {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG013",
+                    format!(
+                        "case-sensitivity mismatch in `require(\"{full_req}\")`: requested `{requested}`, but on disk it is `{actual}`"
+                    ),
+                )
+                .with_file(source_file.to_path_buf())
+                .with_span(span)
+                .with_help(format!(
+                    "update the require path to match exact casing `{actual}`"
+                )),
+            );
+            false
+        }
+        PathResolution::NotFound => {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG011",
+                    format!(
+                        "module `{full_req}` not found (expected under `{}`)",
+                        fs_util::to_posix(base_dir)
+                    ),
+                )
+                .with_file(source_file.to_path_buf())
+                .with_span(span),
+            );
+            false
+        }
+    }
+}
+
+/// Extracts `(local_var_name, raw_require_string)` for top-level `local X = require("...")`.
+pub fn extract_top_level_requires(ast: &Ast) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for stmt in ast.nodes().stmts() {
+        if let full_moon::ast::Stmt::LocalAssignment(assign) = stmt {
+            let names: Vec<_> = assign.names().iter().collect();
+            let exprs: Vec<_> = assign.expressions().iter().collect();
+            for (name_tok, expr) in names.into_iter().zip(exprs) {
+                if let Expression::FunctionCall(call) = expr {
+                    let is_require = match call.prefix() {
+                        Prefix::Name(tok) => tok.token().to_string().trim() == "require",
+                        _ => false,
+                    };
+                    if !is_require {
+                        continue;
+                    }
+                    if let Some(Suffix::Call(full_moon::ast::Call::AnonymousCall(args))) =
+                        call.suffixes().next()
+                        && let Some(str_tok) = extract_single_string_arg(args)
+                        && let TokenType::StringLiteral { literal, .. } = str_tok.token_type()
+                    {
+                        out.push((
+                            name_tok.token().to_string().trim().to_string(),
+                            literal.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_alias_to_key(raw: &str) -> Option<(Realm, String)> {
+    if let Some(rest) = raw.strip_prefix("@shared/") {
+        Some((Realm::Shared, rest.to_string()))
+    } else if let Some(rest) = raw.strip_prefix("@server/") {
+        Some((Realm::Server, rest.to_string()))
+    } else {
+        raw.strip_prefix("@client/")
+            .map(|rest| (Realm::Client, rest.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_relative_paths() {
+        assert_eq!(
+            compute_client_relative_path("main", false, "ui/Notifications"),
+            "./ui/Notifications"
+        );
+        assert_eq!(
+            compute_client_relative_path("ui/Notifications", false, "main"),
+            "../main"
+        );
+        assert_eq!(
+            compute_client_relative_path("ui/Notifications", false, "ui/Toast"),
+            "./Toast"
+        );
+        assert_eq!(
+            compute_client_relative_path("ui", true, "ui/Notifications"),
+            "@self/Notifications"
+        );
+        assert_eq!(compute_client_relative_path("ui", true, "main"), "./main");
+    }
+}
