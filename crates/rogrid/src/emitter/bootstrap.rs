@@ -5,13 +5,13 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::emitter::validators::luau_string_literal;
+use crate::emitter::validators::{collect_unique_tag_classes, luau_string_literal};
 use crate::ir::ProjectIR;
 
 /// Emits server and client auto-boot scripts so networking is initialized, all endpoint
 /// and `RoGrid.tag(...)` modules are loaded, and finally `main.luau` executes.
 pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
-    // 1. Server auto-boot script
+    // 1. Server auto-boot script (keeps server tag metadata server-only in ServerScriptService)
     let server_dir = out_dir.join("ServerScriptService");
     fs::create_dir_all(&server_dir)?;
     let mut sbuf = String::new();
@@ -27,7 +27,24 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         "local Schema = require(\"@game/ReplicatedStorage/RoGrid/Schema\")\n"
     )
     .unwrap();
-    writeln!(sbuf, "RoGrid._internal.initServer(Schema)").unwrap();
+
+    let server_tags = collect_unique_tag_classes(&ir.server_tag_modules());
+    if server_tags.is_empty() {
+        writeln!(sbuf, "RoGrid._internal.initServer(Schema)").unwrap();
+    } else {
+        writeln!(sbuf, "local SERVER_TAGS = table.freeze({{").unwrap();
+        for (tag, cls) in server_tags {
+            writeln!(
+                sbuf,
+                "\t[{}] = {},",
+                luau_string_literal(&tag),
+                luau_string_literal(&cls)
+            )
+            .unwrap();
+        }
+        writeln!(sbuf, "}})\n").unwrap();
+        writeln!(sbuf, "RoGrid._internal.initServer(Schema, SERVER_TAGS)").unwrap();
+    }
     let mut required_server: HashSet<&str> = HashSet::new();
     for m in ir.server_net_modules() {
         required_server.insert(m.module_path.as_str());

@@ -1,9 +1,10 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::Diagnostic;
+use crate::fs_util;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -195,13 +196,7 @@ impl RoGridConfig {
                 .with_file(config_path.clone())
         })?;
 
-        if cfg.project.name.trim().is_empty() {
-            return Err(Diagnostic::error(
-                "RG001",
-                "`project.name` in `rogrid.toml` cannot be empty",
-            )
-            .with_file(config_path));
-        }
+        validate_project_name(&cfg.project.name, &config_path)?;
         if !cfg.network.default_timeout.is_finite() || cfg.network.default_timeout <= 0.0 {
             return Err(Diagnostic::error(
                 "RG001",
@@ -215,6 +210,50 @@ impl RoGridConfig {
                     .with_file(config_path),
             );
         }
+
+        // Validate all configured paths stay strictly inside `project_root` (no absolute paths or `..`)
+        validate_relative_project_path(project_root, &cfg.paths.src, "paths.src", &config_path)?;
+        validate_relative_project_path(
+            project_root,
+            &cfg.paths.server,
+            "paths.server",
+            &config_path,
+        )?;
+        validate_relative_project_path(
+            project_root,
+            &cfg.paths.client,
+            "paths.client",
+            &config_path,
+        )?;
+        validate_relative_project_path(
+            project_root,
+            &cfg.paths.shared,
+            "paths.shared",
+            &config_path,
+        )?;
+        if let Some(pkg) = &cfg.paths.packages {
+            validate_relative_project_path(project_root, pkg, "paths.packages", &config_path)?;
+        }
+        if let Some(spkg) = &cfg.paths.server_packages {
+            validate_relative_project_path(
+                project_root,
+                spkg,
+                "paths.server_packages",
+                &config_path,
+            )?;
+        }
+        if let Some(out) = &cfg.project.out {
+            validate_relative_project_path(project_root, out, "project.out", &config_path)?;
+        }
+        if let Some(place) = &cfg.project.place {
+            validate_relative_project_path(project_root, place, "project.place", &config_path)?;
+        }
+        if let Some(tree) = &cfg.tree {
+            validate_tree_paths(project_root, tree, "tree", &config_path)?;
+        }
+
+        // Enforce strictly disjoint server / client / shared realms
+        validate_disjoint_realms(project_root, &cfg.paths, &config_path)?;
 
         Ok(cfg)
     }
@@ -265,4 +304,183 @@ impl RoGridConfig {
             .filter(|s| !s.trim().is_empty())
             .map(|rel| project_root.join(rel))
     }
+}
+
+fn validate_project_name(name: &str, config_path: &Path) -> Result<(), Diagnostic> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(Diagnostic::error(
+            "RG001",
+            "`project.name` in `rogrid.toml` must be between 1 and 128 characters",
+        )
+        .with_file(config_path.to_path_buf()));
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Err(Diagnostic::error(
+            "RG001",
+            format!(
+                "invalid `project.name` `{trimmed}`: must not contain path separators, `..`, or control characters"
+            ),
+        )
+        .with_file(config_path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn validate_relative_project_path(
+    project_root: &Path,
+    raw: &str,
+    field: &str,
+    config_path: &Path,
+) -> Result<(), Diagnostic> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(Diagnostic::error(
+            "RG001",
+            format!("`{field}` in `rogrid.toml` must be a valid non-empty relative path"),
+        )
+        .with_file(config_path.to_path_buf()));
+    }
+
+    // Reject absolute paths (POSIX or Windows drive/UNC prefixes) and `..` traversal
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(Diagnostic::error(
+            "RG001",
+            format!("`{field}` (`{trimmed}`) must be a relative path inside the project root"),
+        )
+        .with_file(config_path.to_path_buf()));
+    }
+
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err(Diagnostic::error(
+            "RG001",
+            format!("`{field}` (`{trimmed}`) must be a relative path inside the project root"),
+        )
+        .with_file(config_path.to_path_buf()));
+    }
+
+    for comp in rel_path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Diagnostic::error(
+                    "RG001",
+                    format!(
+                        "`{field}` (`{trimmed}`) must not traverse outside the project root (`..` or root prefixes are disallowed)"
+                    ),
+                )
+                .with_file(config_path.to_path_buf()));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+
+    // Verify canonical/symlink containment inside `project_root`
+    fs_util::ensure_no_symlink_or_escape(project_root, &project_root.join(rel_path)).map_err(
+        |mut d| {
+            d.file = Some(Box::new(config_path.to_path_buf()));
+            d
+        },
+    )?;
+
+    Ok(())
+}
+
+fn validate_tree_paths(
+    project_root: &Path,
+    val: &toml::Value,
+    key_path: &str,
+    config_path: &Path,
+) -> Result<(), Diagnostic> {
+    match val {
+        toml::Value::Table(map) => {
+            for (k, v) in map {
+                let child_key = format!("{key_path}.{k}");
+                if k == "$path"
+                    && let Some(path_str) = v.as_str()
+                {
+                    validate_relative_project_path(
+                        project_root,
+                        path_str,
+                        &child_key,
+                        config_path,
+                    )?;
+                } else {
+                    validate_tree_paths(project_root, v, &child_key, config_path)?;
+                }
+            }
+        }
+        toml::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let child_key = format!("{key_path}[{idx}]");
+                validate_tree_paths(project_root, item, &child_key, config_path)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_disjoint_realms(
+    project_root: &Path,
+    paths: &PathsConfig,
+    config_path: &Path,
+) -> Result<(), Diagnostic> {
+    let resolve_realm = |rel: &str| -> String {
+        let joined = project_root.join(rel);
+        let resolved = if joined.exists() {
+            fs_util::canonicalize_clean(&joined)
+        } else {
+            fs_util::normalize_lexical(&fs_util::canonicalize_clean(project_root).join(rel))
+        };
+        let p = fs_util::to_posix(&resolved);
+        let trimmed = p.trim_end_matches('/');
+        #[cfg(windows)]
+        {
+            trimmed.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            trimmed.to_string()
+        }
+    };
+
+    let realms = [
+        ("paths.server", resolve_realm(&paths.server)),
+        ("paths.client", resolve_realm(&paths.client)),
+        ("paths.shared", resolve_realm(&paths.shared)),
+    ];
+
+    for i in 0..realms.len() {
+        for j in (i + 1)..realms.len() {
+            let (name_a, path_a) = &realms[i];
+            let (name_b, path_b) = &realms[j];
+            let overlaps = path_a == path_b
+                || path_a.starts_with(&format!("{path_b}/"))
+                || path_b.starts_with(&format!("{path_a}/"));
+            if overlaps {
+                return Err(Diagnostic::error(
+                    "RG001",
+                    format!(
+                        "realm directories `{name_a}` and `{name_b}` overlap; server, client, and shared paths must be strictly disjoint"
+                    ),
+                )
+                .with_file(config_path.to_path_buf())
+                .with_help("configure separate sibling folders such as `src/server`, `src/client`, and `src/shared`"));
+            }
+        }
+    }
+
+    Ok(())
 }

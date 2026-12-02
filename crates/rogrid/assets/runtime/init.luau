@@ -34,6 +34,8 @@ local DEFAULT_MAX_IN_FLIGHT = 16
 local DEFAULT_REQUEST_TIMEOUT = 10
 local HELLO_RATE_WINDOW = 10
 local HELLO_RATE_MAX = 3
+local WARN_RATE_WINDOW = 10
+local WARN_RATE_MAX = 5
 local HYDRATION_RETRY_INTERVAL = 3
 local HYDRATION_WARN_TIMEOUT = 5
 
@@ -45,7 +47,7 @@ type RequestRemoteState = {
 }
 
 local injectedEnv: RuntimeEnv? = nil
-local inFlight: { [any]: number } = {}
+local inFlight: { [any]: { [any]: number } } = {}
 local playerRemovingConnection: any = nil
 local heartbeatConnection: any = nil
 local stateServerConnection: any = nil
@@ -62,6 +64,7 @@ local playerStates: { [string]: any } = {}
 local playerLifecycle: { [any]: "active" | "leaving" | "left" } = {}
 local hydratedPlayers: { [any]: boolean } = {}
 local helloRateState: { [any]: { count: number, windowStart: number } } = {}
+local warnRateState: { [any]: { count: number, windowStart: number } } = {}
 
 -- Client replicated state store
 local clientHydrated = false
@@ -119,6 +122,7 @@ local function clearRuntimeState()
 	table.clear(playerLifecycle)
 	table.clear(hydratedPlayers)
 	table.clear(helloRateState)
+	table.clear(warnRateState)
 
 	clientHydrated = false
 	table.clear(clientHydrationWaiters)
@@ -201,12 +205,50 @@ local function logWarn(...: any)
 	(warn :: any)(...)
 end
 
-local function decrementInFlight(player: any)
-	local current = inFlight[player]
-	if current == nil or current <= 1 then
-		inFlight[player] = nil
+local function logWarnForPlayer(player: any, message: string)
+	local now = getClock()
+	local rl = warnRateState[player]
+	if rl == nil or (now - rl.windowStart) >= WARN_RATE_WINDOW then
+		warnRateState[player] = { count = 1, windowStart = now }
 	else
-		inFlight[player] = current - 1
+		if rl.count >= WARN_RATE_MAX then
+			return
+		end
+		rl.count += 1
+	end
+	logWarn(message)
+end
+
+local function getInFlightCount(player: any, remote: any): number
+	local perPlayer = inFlight[player]
+	if perPlayer == nil then
+		return 0
+	end
+	return perPlayer[remote] or 0
+end
+
+local function incrementInFlight(player: any, remote: any)
+	local perPlayer = inFlight[player]
+	if perPlayer == nil then
+		perPlayer = {}
+		inFlight[player] = perPlayer
+	end
+	perPlayer[remote] = (perPlayer[remote] or 0) + 1
+end
+
+local function decrementInFlight(player: any, remote: any)
+	local perPlayer = inFlight[player]
+	if perPlayer == nil then
+		return
+	end
+	local current = perPlayer[remote]
+	if current == nil or current <= 1 then
+		perPlayer[remote] = nil
+	else
+		perPlayer[remote] = current - 1
+	end
+	if next(perPlayer) == nil then
+		inFlight[player] = nil
 	end
 end
 
@@ -245,8 +287,27 @@ local ENDPOINT_METATABLE = table.freeze({
 	end,
 })
 
+local PUBLIC_VALIDATORS = table.freeze({
+	boolean = Validators.boolean,
+	number = Validators.number,
+	string = Validators.string,
+	buffer = Validators.buffer,
+	nilType = Validators.nilType,
+	literal = Validators.literal,
+	datatype = Validators.datatype,
+	instance = Validators.instance,
+	enum = Validators.enum,
+	enumItem = Validators.enumItem,
+	optional = Validators.optional,
+	array = Validators.array,
+	map = Validators.map,
+	record = Validators.record,
+	union = Validators.union,
+	tuple = Validators.tuple,
+})
+
 local RoGrid = {}
-RoGrid.Validators = Validators
+RoGrid.Validators = PUBLIC_VALIDATORS
 
 function RoGrid.event<T>(handler: T): EventMarker<T>
 	assert(type(handler) == "function", "RoGrid.event expects a handler function")
@@ -857,21 +918,21 @@ local internal = {}
 function internal.setEnv(env: RuntimeEnv)
 	clearRuntimeState()
 	injectedEnv = env
-	Validators.setTypeof(env.typeof)
+	Validators._setTypeof(env.typeof)
 end
 
 function internal.resetEnv()
 	clearRuntimeState()
 	injectedEnv = nil
-	Validators.setTypeof(nil)
+	Validators._setTypeof(nil)
 end
 
-function internal.initServer(schema: RuntimeSchema)
+function internal.initServer(schema: RuntimeSchema, serverTags: { [string]: string }?)
 	assert(type(schema) == "table", "RoGrid.initServer expects a schema table")
 	assert(type(schema.revision) == "string", "RoGrid schema must include a string revision")
 
 	clearRuntimeState()
-	activeTagClasses = schema.serverTags
+	activeTagClasses = serverTags or schema.serverTags
 
 	local replicatedStorage = getReplicatedStorage()
 	local existing = replicatedStorage:FindFirstChild(ROOT_FOLDER_NAME)
@@ -913,6 +974,8 @@ function internal.initServer(schema: RuntimeSchema)
 					else "RemoteEvent"
 				local remote = createInstance(className)
 				remote.Name = makeRemoteName(modulePath, endpointName)
+				-- Sink client->server sends on client-bound remotes so exploiters cannot queue payloads
+				remote.OnServerEvent:Connect(function() end)
 				remote.Parent = clientFolder
 			end
 		end
@@ -925,12 +988,12 @@ function internal.initServer(schema: RuntimeSchema)
 
 	root.Parent = replicatedStorage
 
-	-- Handle pull-handshake snapshot requests with per-player rate limiting (anti-DoS)
+	-- Handle pull-handshake snapshot requests with per-player rate limiting
 	stateServerConnection = stateRemote.OnServerEvent:Connect(function(player: any, msgType: any)
 		if msgType ~= "hello" then
 			return
 		end
-		if playerLifecycle[player] == "leaving" or playerLifecycle[player] == "left" then
+		if not isPlayerCurrentlyInGame(player) then
 			return
 		end
 
@@ -940,7 +1003,8 @@ function internal.initServer(schema: RuntimeSchema)
 			helloRateState[player] = { count = 1, windowStart = now }
 		else
 			if rl.count >= HELLO_RATE_MAX then
-				logWarn(
+				logWarnForPlayer(
+					player,
 					string.format(
 						"[RoGrid] Rate-limited repeated state snapshot handshake from %s",
 						tostring(player)
@@ -988,16 +1052,17 @@ function internal.initServer(schema: RuntimeSchema)
 		inFlight[player] = nil
 		hydratedPlayers[player] = nil
 		helloRateState[player] = nil
+		warnRateState[player] = nil
 		-- Mark leaving immediately so late async writes warn & no-op, while keeping `.get(player)`
 		-- readable during user `PlayerRemoving` / `BindToClose` save handlers before deferred cleanup.
 		playerLifecycle[player] = "leaving"
 		local t = getTask()
 		local deferFn = t.defer or t.spawn
 		deferFn(function()
-			playerLifecycle[player] = "left"
 			for _, ps in pairs(playerStates) do
 				ps._dropPlayer(player)
 			end
+			playerLifecycle[player] = nil
 		end)
 	end)
 end
@@ -1105,15 +1170,16 @@ function internal.registerServerModule(
 		if epSchema.kind == "event" or epSchema.kind == "unreliable" then
 			remote.OnServerEvent:Connect(function(player: any, ...: any)
 				if validateArgs ~= nil then
-					local argsOk, argsErr = validateArgs(...)
-					if not argsOk then
-						logWarn(
+					local callOk, argsOk, argsErr = pcall(validateArgs, ...)
+					if not callOk or not argsOk then
+						logWarnForPlayer(
+							player,
 							string.format(
 								"[RoGrid] Dropped invalid %s '%s' from %s: %s",
 								epSchema.kind,
 								remoteName,
 								tostring(player),
-								tostring(argsErr)
+								if callOk then tostring(argsErr) else "validator error"
 							)
 						)
 						return
@@ -1143,7 +1209,8 @@ function internal.registerServerModule(
 			remote.OnServerEvent:Connect(function(player: any, ...: any)
 				local argCount = select("#", ...)
 				if argCount < 1 then
-					logWarn(
+					logWarnForPlayer(
+						player,
 						string.format(
 							"[RoGrid] Dropped request '%s' from %s: missing requestId",
 							remoteName,
@@ -1162,7 +1229,8 @@ function internal.registerServerModule(
 					or requestId < 1
 					or requestId % 1 ~= 0
 				then
-					logWarn(
+					logWarnForPlayer(
+						player,
 						string.format(
 							"[RoGrid] Dropped request '%s' from %s: invalid requestId",
 							remoteName,
@@ -1172,24 +1240,22 @@ function internal.registerServerModule(
 					return
 				end
 
-				local currentInFlight = inFlight[player] or 0
-				if currentInFlight >= maxInFlight then
+				-- Check per-endpoint in-flight cap and validate args BEFORE reserving a slot
+				if getInFlightCount(player, remote) >= maxInFlight then
 					remote:FireClient(player, requestId, false, "Too many concurrent requests")
 					return
 				end
 
-				inFlight[player] = currentInFlight + 1
-
 				if validateArgs ~= nil then
-					local argsOk, argsErr = validateArgs(select(2, ...))
-					if not argsOk then
-						decrementInFlight(player)
-						logWarn(
+					local callOk, argsOk, argsErr = pcall(validateArgs, select(2, ...))
+					if not callOk or not argsOk then
+						logWarnForPlayer(
+							player,
 							string.format(
 								"[RoGrid] Rejected invalid request args for '%s' from %s: %s",
 								remoteName,
 								tostring(player),
-								tostring(argsErr)
+								if callOk then tostring(argsErr) else "validator error"
 							)
 						)
 						remote:FireClient(player, requestId, false, "Invalid request arguments")
@@ -1197,11 +1263,13 @@ function internal.registerServerModule(
 					end
 				end
 
+				incrementInFlight(player, remote)
+
 				local packedArgs = table.pack(select(2, ...))
 				t.spawn(function()
 					local ok, result =
 						pcall(handler, player, table.unpack(packedArgs, 1, packedArgs.n))
-					decrementInFlight(player)
+					decrementInFlight(player, remote)
 
 					if not ok then
 						logWarn(

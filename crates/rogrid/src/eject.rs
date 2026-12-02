@@ -6,6 +6,7 @@ use walkdir::WalkDir;
 use crate::check_project;
 use crate::diagnostics::Diagnostic;
 use crate::emitter::project::build_rojo_project_json_value;
+use crate::fs_util;
 
 #[derive(Debug, Clone, Default)]
 pub struct EjectOptions {
@@ -30,6 +31,10 @@ pub fn eject_project(
 
     let ejected_dir = project_root.join("ejected");
     let project_json = project_root.join("default.project.json");
+
+    // Refuse symlinks/junctions on eject targets before inspecting or overwriting
+    fs_util::ensure_no_symlink_or_escape(project_root, &ejected_dir).map_err(|d| vec![d])?;
+    fs_util::ensure_no_symlink_or_escape(project_root, &project_json).map_err(|d| vec![d])?;
 
     if !options.force {
         if ejected_dir.exists() {
@@ -58,21 +63,10 @@ pub fn eject_project(
         }
     }
 
-    if ejected_dir.exists() {
-        fs::remove_dir_all(&ejected_dir).map_err(|e| {
-            vec![Diagnostic::error(
-                "RG030",
-                format!("failed to clean {}: {e}", ejected_dir.display()),
-            )]
-        })?;
-    }
+    fs_util::safe_remove_dir_all(project_root, &ejected_dir).map_err(|d| vec![d])?;
 
-    let files_copied = copy_dir_recursive(&check.emitted.out_dir, &ejected_dir).map_err(|e| {
-        vec![Diagnostic::error(
-            "RG030",
-            format!("failed to copy compiled output to `ejected/`: {e}"),
-        )]
-    })?;
+    let files_copied = copy_dir_recursive_safe(project_root, &check.emitted.out_dir, &ejected_dir)
+        .map_err(|d| vec![d])?;
 
     let standalone_json = build_rojo_project_json_value(
         &check.ir.project_name,
@@ -87,12 +81,8 @@ pub fn eject_project(
             format!("failed to serialize standalone `default.project.json`: {e}"),
         )]
     })?;
-    fs::write(&project_json, format!("{pretty}\n")).map_err(|e| {
-        vec![Diagnostic::error(
-            "RG030",
-            format!("failed to write {}: {e}", project_json.display()),
-        )]
-    })?;
+    fs_util::safe_write_file(project_root, &project_json, format!("{pretty}\n"))
+        .map_err(|d| vec![d])?;
 
     Ok(EjectResult {
         project_name: check.ir.project_name,
@@ -102,19 +92,46 @@ pub fn eject_project(
     })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+fn copy_dir_recursive_safe(
+    project_root: &Path,
+    src: &Path,
+    dst: &Path,
+) -> Result<usize, Diagnostic> {
     let mut copied = 0usize;
-    fs::create_dir_all(dst)?;
-    for entry in WalkDir::new(src).into_iter().filter_map(Result::ok) {
+    fs_util::safe_create_dir_all(project_root, dst)?;
+    for entry in WalkDir::new(src)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+            Diagnostic::error(
+                "RG003",
+                format!("failed to inspect `{}`: {e}", entry.path().display()),
+            )
+        })?;
+        if fs_util::is_symlink_or_reparse(&meta) {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!(
+                    "refusing to copy symlink/junction `{}`",
+                    entry.path().display()
+                ),
+            ));
+        }
+
         let rel = entry.path().strip_prefix(src).unwrap();
         let target = dst.join(rel);
         if entry.file_type().is_dir() {
-            fs::create_dir_all(&target)?;
+            fs_util::safe_create_dir_all(project_root, &target)?;
         } else if entry.file_type().is_file() {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(entry.path(), &target)?;
+            let bytes = fs::read(entry.path()).map_err(|e| {
+                Diagnostic::error(
+                    "RG030",
+                    format!("failed to read `{}`: {e}", entry.path().display()),
+                )
+            })?;
+            fs_util::safe_write_file(project_root, &target, bytes)?;
             copied += 1;
         }
     }

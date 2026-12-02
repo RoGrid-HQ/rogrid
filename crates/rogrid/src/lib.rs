@@ -39,12 +39,7 @@ pub struct BuildResult {
 pub fn check_project(project_root: &Path) -> Result<CheckResult, Vec<Diagnostic>> {
     let config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
     let ir = parser::parse_project(project_root, &config)?;
-    let emitted = emitter::emit_project(&ir, &config).map_err(|e| {
-        vec![Diagnostic::error(
-            "RG030",
-            format!("failed to emit `.rogrid/` artifacts: {e}"),
-        )]
-    })?;
+    let emitted = emitter::emit_project(&ir, &config).map_err(|d| vec![d])?;
     let pm = create_package_manager(config.effective_package_manager());
     let package_report = pm.post_emit_typegen(project_root, &emitted.sourcemap_json, &config);
 

@@ -5,8 +5,8 @@ local fs = require("@lune/fs")
 local process = require("@lune/process")
 local roblox = require("@lune/roblox")
 
+local RoGrid = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid")
 local Schema = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid/Schema")
-local Validators = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid/Validators")
 
 local passed = 0
 local failed = 0
@@ -41,7 +41,7 @@ test("Generated Schema.luau loads and contains all examples/basic endpoints", fu
 	expect(Schema.client["ui/Notifications"]["toast"] ~= nil, "expected ui/Notifications.toast")
 	expect(Schema.state ~= nil and Schema.state["Match"] ~= nil and Schema.state["Match"]["state"] ~= nil, "expected Match.state schema")
 	expect(Schema.playerState ~= nil and Schema.playerState["Profile"] ~= nil and Schema.playerState["Profile"]["data"] ~= nil, "expected Profile.data schema")
-	expect(Schema.serverTags ~= nil and Schema.serverTags["Coin"] == "BasePart", "expected Coin -> BasePart tag guard")
+	expect((Schema :: any).serverTags == nil, "serverTags must not be exposed in ReplicatedStorage Schema")
 end)
 
 test("Generated Schema.luau validators enforce strict runtime rules", function()
@@ -94,18 +94,20 @@ test("Generated Schema.luau validators enforce strict runtime rules", function()
 	expect(okRarity == false, "expected invalid union literal to fail")
 
 	-- Lobby.uploadBadge(icon: Content, payload: buffer, hotkey: Enum.KeyCode)
-	Validators.setTypeof(function(v: any): string
-		if type(v) == "table" and v.__mockType then
-			return v.__mockType
-		end
-		return typeof(v)
-	end)
+	RoGrid._internal.setEnv({
+		typeof = function(v: any): string
+			if type(v) == "table" and v.__mockType then
+				return v.__mockType
+			end
+			return typeof(v)
+		end,
+	})
 	local mockContent = { __mockType = "Content" }
 	local mockKeyCode = { __mockType = "EnumItem", EnumType = "KeyCode", Name = "E" }
 	local buf = buffer.create(8)
 	local okBadge = Schema.server["Lobby"]["uploadBadge"].validateArgs(mockContent, buf, mockKeyCode)
 	local okBadBadge = Schema.server["Lobby"]["uploadBadge"].validateArgs("not-content", buf, mockKeyCode)
-	Validators.setTypeof(nil)
+	RoGrid._internal.resetEnv()
 	expect(okBadge == true, "expected Content + buffer + Enum.KeyCode to pass")
 	expect(okBadBadge == false, "expected string instead of Content to fail")
 

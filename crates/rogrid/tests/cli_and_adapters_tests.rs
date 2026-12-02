@@ -185,13 +185,17 @@ local _ = Hello
         "run_dev --once should return false on compile error"
     );
 
-    // Verify Studio Error Overlay scripts exist with formatted RG012 diagnostic
+    // Verify Studio Error Overlay scripts exist with formatted RG012 diagnostic;
+    // client overlay is redacted to relative paths without server snippets.
     let server_overlay = fs::read_to_string(root.join(SERVER_ERROR_OVERLAY_REL)).unwrap();
     let client_overlay = fs::read_to_string(root.join(CLIENT_ERROR_OVERLAY_REL)).unwrap();
     assert!(server_overlay.contains("error("));
     assert!(server_overlay.contains("RG012"));
     assert!(server_overlay.contains("@net/server/Hello"));
-    assert_eq!(server_overlay, client_overlay);
+    assert!(client_overlay.contains("error("));
+    assert!(client_overlay.contains("RG012"));
+    assert!(client_overlay.contains("@net/server/Hello"));
+    assert!(client_overlay.contains("src/client/main.luau"));
 
     // Verify RoGridBoot is paused so stale code does NOT execute
     let paused_boot =

@@ -1,26 +1,29 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
 use serde_json::{Map, Value, json};
 
 use crate::config::RoGridConfig;
+use crate::diagnostics::Diagnostic;
 use crate::fs_util;
 use crate::ir::{ModuleIR, ProjectIR, Realm};
 
 /// Generates:
 /// 1. Single root `.luaurc` (NEVER nested `.luaurc`).
-/// 2. `.rogrid/project.json` (Rojo 7.7+ compatible, with optional `rogrid.toml` `[tree]` merge).
+/// 2. `.rogrid/default.project.json` (Rojo 7.7+ compatible, with optional `rogrid.toml` `[tree]` merge).
 /// 3. `.rogrid/sourcemap.json` mapped directly to `src/` (NOT `.rogrid/out/`).
-pub fn emit_project_files(ir: &ProjectIR, config: &RoGridConfig, rogrid_dir: &Path) -> Result<()> {
+pub fn emit_project_files(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    rogrid_dir: &Path,
+) -> Result<(), Diagnostic> {
     emit_root_luaurc(&ir.project_root, config)?;
     emit_rojo_project_json(ir, config, rogrid_dir)?;
     emit_sourcemap_json(ir, rogrid_dir)?;
     Ok(())
 }
 
-fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<()> {
+fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<(), Diagnostic> {
     let pm = crate::adapters::create_package_manager(config.effective_package_manager());
     let mut aliases = Map::new();
     aliases.insert("server".to_string(), json!(config.paths.server));
@@ -48,9 +51,13 @@ fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<()> {
         "languageMode": "strict",
         "aliases": aliases
     });
-    let pretty = serde_json::to_string_pretty(&doc)?;
-    fs::write(project_root.join(".luaurc"), format!("{pretty}\n"))?;
-    Ok(())
+    let pretty = serde_json::to_string_pretty(&doc)
+        .map_err(|e| Diagnostic::error("RG030", format!("failed to serialize `.luaurc`: {e}")))?;
+    fs_util::safe_write_file(
+        project_root,
+        &project_root.join(".luaurc"),
+        format!("{pretty}\n"),
+    )
 }
 
 pub fn build_rojo_project_json_value(
@@ -137,15 +144,24 @@ pub fn build_rojo_project_json_value(
     })
 }
 
-fn emit_rojo_project_json(ir: &ProjectIR, config: &RoGridConfig, rogrid_dir: &Path) -> Result<()> {
+fn emit_rojo_project_json(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    rogrid_dir: &Path,
+) -> Result<(), Diagnostic> {
     let project =
         build_rojo_project_json_value(&ir.project_name, &ir.project_root, config, "out", "../");
-    let pretty = serde_json::to_string_pretty(&project)?;
-    fs::write(
-        rogrid_dir.join("default.project.json"),
+    let pretty = serde_json::to_string_pretty(&project).map_err(|e| {
+        Diagnostic::error(
+            "RG030",
+            format!("failed to serialize `.rogrid/default.project.json`: {e}"),
+        )
+    })?;
+    fs_util::safe_write_file(
+        &ir.project_root,
+        &rogrid_dir.join("default.project.json"),
         format!("{pretty}\n"),
-    )?;
-    Ok(())
+    )
 }
 
 fn merge_json_objects(base: &mut Map<String, Value>, extra: Map<String, Value>) {
@@ -231,7 +247,7 @@ fn build_net_stub_tree(modules: &[&ModuleIR], prefix: &str) -> Vec<Value> {
     root.to_sourcemap_children()
 }
 
-fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<()> {
+fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<(), Diagnostic> {
     let shared_mods: Vec<&ModuleIR> = ir
         .modules
         .iter()
@@ -326,9 +342,17 @@ fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<()> {
         "children": root_children
     });
 
-    let pretty = serde_json::to_string_pretty(&sourcemap)?;
-    fs::write(rogrid_dir.join("sourcemap.json"), format!("{pretty}\n"))?;
-    Ok(())
+    let pretty = serde_json::to_string_pretty(&sourcemap).map_err(|e| {
+        Diagnostic::error(
+            "RG030",
+            format!("failed to serialize `.rogrid/sourcemap.json`: {e}"),
+        )
+    })?;
+    fs_util::safe_write_file(
+        &ir.project_root,
+        &rogrid_dir.join("sourcemap.json"),
+        format!("{pretty}\n"),
+    )
 }
 
 fn merge_world_node_into_children(

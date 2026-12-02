@@ -11,6 +11,11 @@ use serde_json::{Map, Value, json};
 use crate::config::RoGridConfig;
 use crate::diagnostics::Diagnostic;
 
+/// Safety limits when parsing Studio `.rbxl` / `.rbxlx` place files.
+pub const MAX_PLACE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_WORLD_DEPTH: usize = 64;
+pub const MAX_UNIQUE_TAGS: usize = 4_096;
+
 /// A simplified Roblox Instance node extracted from a `.rbxl` / `.rbxlx` place file
 /// for merging into `.rogrid/sourcemap.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,7 +85,7 @@ pub fn load_world_data(
     for extra in &config.project.extra_tags {
         let trimmed = extra.trim();
         if !trimmed.is_empty() {
-            tag_set.insert(trimmed.to_string());
+            insert_bounded_tag(&mut tag_set, trimmed, None)?;
         }
     }
 
@@ -103,8 +108,8 @@ pub fn load_world_data(
     let dom = parse_place_file(&place_path)?;
     let root = dom.root();
 
-    // Collect tags from EVERY instance in the entire place DOM.
-    collect_tags_recursive(&dom, root, &mut tag_set);
+    // Collect tags from EVERY instance in the entire place DOM (bounded by depth and tag cap).
+    collect_tags_recursive(&dom, root, &mut tag_set, 0, &place_path)?;
 
     // Extract top-level services for sourcemap merging.
     // Standard `.rbxl`/`.rbxlx` files place services directly under `dom.root()`;
@@ -116,17 +121,41 @@ pub fn load_world_data(
                     if let Some(nested) = dom.get_by_ref(nested_ref)
                         && SYNCED_SERVICES.contains(&nested.class.as_str())
                     {
-                        data.services.push(build_world_node(&dom, nested));
+                        data.services
+                            .push(build_world_node(&dom, nested, 1, &place_path)?);
                     }
                 }
             } else if SYNCED_SERVICES.contains(&child.class.as_str()) {
-                data.services.push(build_world_node(&dom, child));
+                data.services
+                    .push(build_world_node(&dom, child, 1, &place_path)?);
             }
         }
     }
 
     data.tags = tag_set.into_iter().collect();
     Ok(data)
+}
+
+fn insert_bounded_tag(
+    out: &mut BTreeSet<String>,
+    tag: &str,
+    place_path: Option<&Path>,
+) -> Result<(), Diagnostic> {
+    if out.contains(tag) {
+        return Ok(());
+    }
+    if out.len() >= MAX_UNIQUE_TAGS {
+        let mut d = Diagnostic::error(
+            "RG031",
+            format!("world place exceeds maximum supported unique tag count ({MAX_UNIQUE_TAGS})"),
+        );
+        if let Some(p) = place_path {
+            d = d.with_file(p.to_path_buf());
+        }
+        return Err(d);
+    }
+    out.insert(tag.to_string());
+    Ok(())
 }
 
 fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
@@ -143,13 +172,36 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
         )
         .with_file(path.to_path_buf())
     })?;
+
+    let meta = file.metadata().map_err(|e| {
+        Diagnostic::error(
+            "RG031",
+            format!("failed to stat place file `{}`: {e}", path.display()),
+        )
+        .with_file(path.to_path_buf())
+    })?;
+    if meta.len() > MAX_PLACE_FILE_BYTES {
+        return Err(Diagnostic::error(
+            "RG031",
+            format!(
+                "place file `{}` ({} bytes) exceeds maximum supported size ({MAX_PLACE_FILE_BYTES} bytes)",
+                path.display(),
+                meta.len()
+            ),
+        )
+        .with_file(path.to_path_buf()));
+    }
+
     let reader = BufReader::new(file);
 
     match ext.as_str() {
         "rbxl" | "rbxm" => rbx_binary::from_reader(reader).map_err(|e| {
             Diagnostic::error(
                 "RG031",
-                format!("failed to parse binary Roblox place `{}`: {e}", path.display()),
+                format!(
+                    "failed to parse binary Roblox place `{}`: {e}",
+                    path.display()
+                ),
             )
             .with_file(path.to_path_buf())
         }),
@@ -171,7 +223,24 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
     }
 }
 
-fn collect_tags_recursive(dom: &WeakDom, inst: &Instance, out: &mut BTreeSet<String>) {
+fn collect_tags_recursive(
+    dom: &WeakDom,
+    inst: &Instance,
+    out: &mut BTreeSet<String>,
+    depth: usize,
+    place_path: &Path,
+) -> Result<(), Diagnostic> {
+    if depth > MAX_WORLD_DEPTH {
+        return Err(Diagnostic::error(
+            "RG031",
+            format!(
+                "place file `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
+                place_path.display()
+            ),
+        )
+        .with_file(place_path.to_path_buf()));
+    }
+
     for (prop_name, value) in inst.properties.iter() {
         if prop_name.as_str() == "Tags" {
             match value {
@@ -179,7 +248,7 @@ fn collect_tags_recursive(dom: &WeakDom, inst: &Instance, out: &mut BTreeSet<Str
                     for tag in tags.iter() {
                         let trimmed = tag.trim();
                         if !trimmed.is_empty() {
-                            out.insert(trimmed.to_string());
+                            insert_bounded_tag(out, trimmed, Some(place_path))?;
                         }
                     }
                 }
@@ -189,7 +258,7 @@ fn collect_tags_recursive(dom: &WeakDom, inst: &Instance, out: &mut BTreeSet<Str
                         if let Ok(s) = std::str::from_utf8(raw) {
                             let trimmed = s.trim();
                             if !trimmed.is_empty() {
-                                out.insert(trimmed.to_string());
+                                insert_bounded_tag(out, trimmed, Some(place_path))?;
                             }
                         }
                     }
@@ -201,21 +270,38 @@ fn collect_tags_recursive(dom: &WeakDom, inst: &Instance, out: &mut BTreeSet<Str
 
     for &child_ref in inst.children() {
         if let Some(child) = dom.get_by_ref(child_ref) {
-            collect_tags_recursive(dom, child, out);
+            collect_tags_recursive(dom, child, out, depth + 1, place_path)?;
         }
     }
+    Ok(())
 }
 
-fn build_world_node(dom: &WeakDom, inst: &Instance) -> WorldNode {
+fn build_world_node(
+    dom: &WeakDom,
+    inst: &Instance,
+    depth: usize,
+    place_path: &Path,
+) -> Result<WorldNode, Diagnostic> {
+    if depth > MAX_WORLD_DEPTH {
+        return Err(Diagnostic::error(
+            "RG031",
+            format!(
+                "place file `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
+                place_path.display()
+            ),
+        )
+        .with_file(place_path.to_path_buf()));
+    }
+
     let mut children = Vec::with_capacity(inst.children().len());
     for &child_ref in inst.children() {
         if let Some(child) = dom.get_by_ref(child_ref) {
-            children.push(build_world_node(dom, child));
+            children.push(build_world_node(dom, child, depth + 1, place_path)?);
         }
     }
-    WorldNode {
+    Ok(WorldNode {
         name: inst.name.clone(),
         class_name: inst.class.to_string(),
         children,
-    }
+    })
 }
