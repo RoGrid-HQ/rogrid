@@ -1,0 +1,221 @@
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::{Instance, WeakDom};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::config::RoGridConfig;
+use crate::diagnostics::Diagnostic;
+
+/// A simplified Roblox Instance node extracted from a `.rbxl` / `.rbxlx` place file
+/// for merging into `.rogrid/sourcemap.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldNode {
+    pub name: String,
+    pub class_name: String,
+    pub children: Vec<WorldNode>,
+}
+
+impl WorldNode {
+    pub fn to_sourcemap_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("name".to_string(), json!(self.name));
+        obj.insert("className".to_string(), json!(self.class_name));
+        if !self.children.is_empty() {
+            obj.insert(
+                "children".to_string(),
+                Value::Array(
+                    self.children
+                        .iter()
+                        .map(WorldNode::to_sourcemap_json)
+                        .collect(),
+                ),
+            );
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Extracted DataModel hierarchy and CollectionService tags from `project.place` + `project.extra_tags`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorldData {
+    /// Top-level DataModel services from the place file (Workspace, StarterGui, etc.).
+    pub services: Vec<WorldNode>,
+    /// All unique sorted CollectionService tag names (place tags + `project.extra_tags`).
+    pub tags: Vec<String>,
+    /// Non-fatal warnings (e.g. configured `project.place` file does not exist yet).
+    pub warnings: Vec<String>,
+}
+
+/// Top-level services worth surfacing in `.rogrid/sourcemap.json` for `luau-lsp`.
+const SYNCED_SERVICES: &[&str] = &[
+    "Workspace",
+    "ReplicatedStorage",
+    "ReplicatedFirst",
+    "ServerStorage",
+    "ServerScriptService",
+    "StarterGui",
+    "StarterPack",
+    "StarterPlayer",
+    "Lighting",
+    "SoundService",
+    "Teams",
+    "TextChatService",
+    "MaterialService",
+    "Chat",
+];
+
+/// Reads `project.place` (`.rbxl` or `.rbxlx`) if configured, collects all `CollectionService`
+/// tags across every instance in the place + `project.extra_tags`, and extracts the DataModel
+/// instance tree for merging into `.rogrid/sourcemap.json`.
+pub fn load_world_data(
+    project_root: &Path,
+    config: &RoGridConfig,
+) -> Result<WorldData, Diagnostic> {
+    let mut tag_set: BTreeSet<String> = BTreeSet::new();
+    for extra in &config.project.extra_tags {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            tag_set.insert(trimmed.to_string());
+        }
+    }
+
+    let mut data = WorldData::default();
+
+    let Some(place_path) = config.place_path(project_root) else {
+        data.tags = tag_set.into_iter().collect();
+        return Ok(data);
+    };
+
+    if !place_path.exists() {
+        data.warnings.push(format!(
+            "configured `project.place` file `{}` does not exist yet — skipping world sourcemap sync",
+            place_path.display()
+        ));
+        data.tags = tag_set.into_iter().collect();
+        return Ok(data);
+    }
+
+    let dom = parse_place_file(&place_path)?;
+    let root = dom.root();
+
+    // Collect tags from EVERY instance in the entire place DOM.
+    collect_tags_recursive(&dom, root, &mut tag_set);
+
+    // Extract top-level services for sourcemap merging.
+    // Standard `.rbxl`/`.rbxlx` files place services directly under `dom.root()`;
+    // also unwrap a nested `DataModel` child if present.
+    for &child_ref in root.children() {
+        if let Some(child) = dom.get_by_ref(child_ref) {
+            if child.class.as_str() == "DataModel" {
+                for &nested_ref in child.children() {
+                    if let Some(nested) = dom.get_by_ref(nested_ref)
+                        && SYNCED_SERVICES.contains(&nested.class.as_str())
+                    {
+                        data.services.push(build_world_node(&dom, nested));
+                    }
+                }
+            } else if SYNCED_SERVICES.contains(&child.class.as_str()) {
+                data.services.push(build_world_node(&dom, child));
+            }
+        }
+    }
+
+    data.tags = tag_set.into_iter().collect();
+    Ok(data)
+}
+
+fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let file = File::open(path).map_err(|e| {
+        Diagnostic::error(
+            "RG031",
+            format!("failed to open place file `{}`: {e}", path.display()),
+        )
+        .with_file(path.to_path_buf())
+    })?;
+    let reader = BufReader::new(file);
+
+    match ext.as_str() {
+        "rbxl" | "rbxm" => rbx_binary::from_reader(reader).map_err(|e| {
+            Diagnostic::error(
+                "RG031",
+                format!("failed to parse binary Roblox place `{}`: {e}", path.display()),
+            )
+            .with_file(path.to_path_buf())
+        }),
+        "rbxlx" | "rbxmx" => rbx_xml::from_reader_default(reader).map_err(|e| {
+            Diagnostic::error(
+                "RG031",
+                format!("failed to parse XML Roblox place `{}`: {e}", path.display()),
+            )
+            .with_file(path.to_path_buf())
+        }),
+        other => Err(Diagnostic::error(
+            "RG031",
+            format!(
+                "unsupported `project.place` extension `.{other}` for `{}` (expected `.rbxl` or `.rbxlx`)",
+                path.display()
+            ),
+        )
+        .with_file(path.to_path_buf())),
+    }
+}
+
+fn collect_tags_recursive(dom: &WeakDom, inst: &Instance, out: &mut BTreeSet<String>) {
+    for (prop_name, value) in inst.properties.iter() {
+        if prop_name.as_str() == "Tags" {
+            match value {
+                Variant::Tags(tags) => {
+                    for tag in tags.iter() {
+                        let trimmed = tag.trim();
+                        if !trimmed.is_empty() {
+                            out.insert(trimmed.to_string());
+                        }
+                    }
+                }
+                Variant::BinaryString(bytes) => {
+                    let slice: &[u8] = bytes.as_ref();
+                    for raw in slice.split(|b| *b == 0) {
+                        if let Ok(s) = std::str::from_utf8(raw) {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                out.insert(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for &child_ref in inst.children() {
+        if let Some(child) = dom.get_by_ref(child_ref) {
+            collect_tags_recursive(dom, child, out);
+        }
+    }
+}
+
+fn build_world_node(dom: &WeakDom, inst: &Instance) -> WorldNode {
+    let mut children = Vec::with_capacity(inst.children().len());
+    for &child_ref in inst.children() {
+        if let Some(child) = dom.get_by_ref(child_ref) {
+            children.push(build_world_node(dom, child));
+        }
+    }
+    WorldNode {
+        name: inst.name.clone(),
+        class_name: inst.class.to_string(),
+        children,
+    }
+}

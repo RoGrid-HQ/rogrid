@@ -154,21 +154,46 @@ pub fn run_build_cycle(project_root: &Path) -> BuildCycleOutcome {
 }
 
 /// Determines whether a filesystem event at `changed_path` should trigger a rebuild.
-/// Strictly ignores `.rogrid/`, `.git/`, `target/`, `.vscode/`, `ejected/`, `.luaurc`, and `*.rbxl*`.
+/// Watches `src/`, `rogrid.toml`, package directories, and the configured `project.place`
+/// `.rbxl`/`.rbxlx` file (if any), while ignoring `.rogrid/`, `.git/`, `target/`, `.vscode/`,
+/// `ejected/`, `.luaurc`, and RoGrid's own output `.rbxl`.
 pub fn should_trigger_rebuild(project_root: &Path, changed_path: &Path) -> bool {
-    let rel = match changed_path.strip_prefix(project_root) {
-        Ok(r) => r,
+    let config = RoGridConfig::load_from_dir(project_root).ok();
+    should_trigger_rebuild_with_config(project_root, changed_path, config.as_ref())
+}
+
+pub fn should_trigger_rebuild_with_config(
+    project_root: &Path,
+    changed_path: &Path,
+    config: Option<&RoGridConfig>,
+) -> bool {
+    let rel_buf = match changed_path.strip_prefix(project_root) {
+        Ok(r) => r.to_path_buf(),
         Err(_) => {
-            // Try clean canonicalized prefix matching on Windows
             let clean_root = crate::fs_util::canonicalize_clean(project_root);
             let clean_changed = crate::fs_util::canonicalize_clean(changed_path);
             match clean_changed.strip_prefix(&clean_root) {
-                Ok(r) => return should_trigger_rel(r),
+                Ok(r) => r.to_path_buf(),
                 Err(_) => return false,
             }
         }
     };
-    should_trigger_rel(rel)
+
+    // Check configured `project.place` first (allowing `.rbxl`/`.rbxlx` ONLY when it matches
+    // `project.place` and is NOT RoGrid's own `project.out` build output!).
+    if let Some(cfg) = config
+        && let Some(place_path) = cfg.place_path(project_root)
+    {
+        let out_path = cfg.output_rbxl_path(project_root);
+        let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
+        let norm_place = crate::fs_util::normalize_lexical(&place_path);
+        let norm_out = crate::fs_util::normalize_lexical(&out_path);
+        if norm_changed == norm_place && norm_changed != norm_out {
+            return true;
+        }
+    }
+
+    should_trigger_rel(&rel_buf)
 }
 
 fn should_trigger_rel(rel: &Path) -> bool {

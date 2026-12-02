@@ -179,6 +179,7 @@ end
 type MockEnv = {
 	ReplicatedStorage: any,
 	Players: any,
+	CollectionService: any,
 	InstanceNew: (className: string) -> any,
 	task: any,
 	warn: (...any) -> (),
@@ -383,9 +384,63 @@ local function createMockEnv(): MockEnv
 		return table.clone(playersList)
 	end
 
+	-- Mock CollectionService
+	local taggedByTag: { [string]: { any } } = {}
+	local addedSignals: { [string]: Signal } = {}
+	local removedSignals: { [string]: Signal } = {}
+	local collectionService: { [string]: any } = {}
+
+	function collectionService:GetInstanceAddedSignal(tag: string): Signal
+		local sig = addedSignals[tag]
+		if sig == nil then
+			sig = createSignal()
+			addedSignals[tag] = sig
+		end
+		return sig
+	end
+
+	function collectionService:GetInstanceRemovedSignal(tag: string): Signal
+		local sig = removedSignals[tag]
+		if sig == nil then
+			sig = createSignal()
+			removedSignals[tag] = sig
+		end
+		return sig
+	end
+
+	function collectionService:GetTagged(tag: string): { any }
+		local list = taggedByTag[tag]
+		return if list ~= nil then table.clone(list) else {}
+	end
+
+	function collectionService:AddTag(inst: any, tag: string)
+		local list = taggedByTag[tag]
+		if list == nil then
+			list = {}
+			taggedByTag[tag] = list
+		end
+		if table.find(list, inst) == nil then
+			table.insert(list, inst)
+			self:GetInstanceAddedSignal(tag):Fire(inst)
+		end
+	end
+
+	function collectionService:RemoveTag(inst: any, tag: string)
+		local list = taggedByTag[tag]
+		if list == nil then
+			return
+		end
+		local idx = table.find(list, inst)
+		if idx ~= nil then
+			table.remove(list, idx)
+			self:GetInstanceRemovedSignal(tag):Fire(inst)
+		end
+	end
+
 	local env: MockEnv = {
 		ReplicatedStorage = replicatedStorage,
 		Players = players,
+		CollectionService = collectionService,
 		InstanceNew = function(className: string)
 			return createInstance(className)
 		end,
@@ -1339,6 +1394,122 @@ test("Endpoint markers are directly callable via __call on the same realm", func
 	local reqRet = (getLoadout :: any)("Alice", 2)
 	assertEqual(reqRet.owner, "Alice")
 	assertEqual(reqRet.slot, 20)
+end)
+
+--------------------------------------------------------------------------------
+-- 8. World Tag Lifecycle Tests (RoGrid.tag)
+--------------------------------------------------------------------------------
+
+test("RoGrid.tag: mounts existing & dynamic instances, runs cleanup on untag, prevents double-mount", function()
+	local env = createMockEnv()
+	RoGrid._internal.setEnv(env)
+
+	local existingDoor = env.makeInstance("Model", "FrontDoor")
+	local dynamicDoor = env.makeInstance("Model", "BackDoor")
+	env.CollectionService:AddTag(existingDoor, "Door")
+
+	local mountedNames: { string } = {}
+	local cleanedNames: { string } = {}
+
+	RoGrid.tag("Door", function(door: any)
+		table.insert(mountedNames, door.Name)
+		return function()
+			table.insert(cleanedNames, door.Name)
+		end
+	end, "Model")
+
+	task.wait()
+	assertEqual(#mountedNames, 1, "existing tagged instance must mount immediately")
+	assertEqual(mountedNames[1], "FrontDoor")
+
+	-- Firing added signal again for an already-mounted instance must NOT double-mount
+	env.CollectionService:GetInstanceAddedSignal("Door"):Fire(existingDoor)
+	task.wait()
+	assertEqual(#mountedNames, 1, "already-mounted instance must not double-mount")
+
+	-- Dynamically tagging a new instance mounts it
+	env.CollectionService:AddTag(dynamicDoor, "Door")
+	task.wait()
+	assertEqual(#mountedNames, 2, "newly tagged instance must mount")
+	assertEqual(mountedNames[2], "BackDoor")
+
+	-- Removing tag triggers returned cleanup function
+	env.CollectionService:RemoveTag(existingDoor, "Door")
+	assertEqual(#cleanedNames, 1, "untagged instance must run cleanup")
+	assertEqual(cleanedNames[1], "FrontDoor")
+
+	-- Removing again is a no-op
+	env.CollectionService:GetInstanceRemovedSignal("Door"):Fire(existingDoor)
+	assertEqual(#cleanedNames, 1, "double untag must not double-run cleanup")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.tag: early untag during async yielding mount still runs cleanup", function()
+	local env = createMockEnv()
+	RoGrid._internal.setEnv(env)
+
+	local coin = env.makeInstance("Part", "GoldCoin")
+	local cleanupRan = false
+	local mountFinished = false
+
+	RoGrid.tag("Coin", function(_instance: any)
+		task.wait(0.05)
+		mountFinished = true
+		return function()
+			cleanupRan = true
+		end
+	end, "BasePart")
+
+	env.CollectionService:AddTag(coin, "Coin")
+	task.wait(0.01)
+	-- Remove tag BEFORE async handler completes
+	env.CollectionService:RemoveTag(coin, "Coin")
+	assertFalse(cleanupRan, "cleanup cannot run before handler returns it")
+
+	task.wait(0.08)
+	assertTrue(mountFinished, "async handler should finish")
+	assertTrue(cleanupRan, "cleanup returned after early untag must run immediately")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.tag: runtime IsA class guard warns and skips mismatched classes (via schema & explicit)", function()
+	local env = createMockEnv()
+	RoGrid._internal.setEnv(env)
+
+	-- Initialize server schema carrying tag -> expectedClass mapping
+	local schema = {
+		revision = "rev-tags-1",
+		server = {},
+		client = {},
+		serverTags = {
+			Door = "Model",
+		},
+	}
+	RoGrid._internal.initServer(schema)
+
+	local badFolder = env.makeInstance("Folder", "NotADoor")
+	local goodModel = env.makeInstance("Model", "RealDoor")
+	env.CollectionService:AddTag(badFolder, "Door")
+	env.CollectionService:AddTag(goodModel, "Door")
+
+	local mounted: { string } = {}
+	RoGrid.tag("Door", function(door: any)
+		table.insert(mounted, door.Name)
+		return nil
+	end)
+
+	task.wait()
+	assertEqual(#mounted, 1, "only matching Model class must be mounted")
+	assertEqual(mounted[1], "RealDoor")
+	assertTrue(#env.warnings >= 1, "mismatched Folder must emit a warning")
+	assertTrue(
+		string.find(env.warnings[1], "expected Instance of class 'Model'", 1, true) ~= nil,
+		"expected clear class mismatch warning, got: " .. tostring(env.warnings[1])
+	)
+
+	RoGrid._internal.resetEnv()
 end)
 
 --------------------------------------------------------------------------------

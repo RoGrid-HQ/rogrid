@@ -168,6 +168,9 @@ fn main() -> ExitCode {
                     for warn in &res.package_report.warnings {
                         eprintln!("  {warn}");
                     }
+                    for warn in &res.ir.world.warnings {
+                        eprintln!("  warning: {warn}");
+                    }
                     print!("\n{}", format_endpoint_summary(&res.ir));
                     ExitCode::SUCCESS
                 }

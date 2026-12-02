@@ -18,12 +18,14 @@ use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, SourceSpan};
 use crate::fs_util;
 use crate::ir::{
-    EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, Realm, TypeIR,
+    EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, Realm,
+    TagBindingDef, TypeIR,
 };
 use crate::parser::types::{
     ModuleTypeTable, TypeIndex, extract_ident, node_span, register_type_decl, resolve_type_info,
-    token_span,
+    token_span, unquote_string_token,
 };
+use crate::world;
 
 struct ParsedFile {
     realm: Realm,
@@ -157,12 +159,14 @@ pub fn parse_project(
         }
 
         let mut endpoints: Vec<EndpointDef> = Vec::new();
+        let mut tags: Vec<TagBindingDef> = Vec::new();
         let mut type_imports: BTreeMap<String, String> = BTreeMap::new();
 
         if let Some(rogrid_alias) = &pf.rogrid_alias {
-            let (eps, used_imports, ep_diags) =
-                extract_module_endpoints(&pf, rogrid_alias, &type_index);
+            let (eps, found_tags, used_imports, ep_diags) =
+                extract_module_declarations(&pf, rogrid_alias, &type_index);
             endpoints = eps;
+            tags = found_tags;
             type_imports = used_imports;
             diagnostics.extend(ep_diags);
         }
@@ -175,6 +179,7 @@ pub fn parse_project(
             has_top_level_return: pf.has_top_level_return,
             rewritten_source: rw.rewritten_source,
             endpoints,
+            tags,
             type_imports,
         });
     }
@@ -209,6 +214,14 @@ pub fn parse_project(
         }
     }
 
+    let world_data = match world::load_world_data(project_root, config) {
+        Ok(w) => w,
+        Err(diag) => {
+            diagnostics.push(diag);
+            world::WorldData::default()
+        }
+    };
+
     if diagnostics.iter().any(Diagnostic::is_error) {
         return Err(diagnostics);
     }
@@ -221,6 +234,7 @@ pub fn parse_project(
         max_in_flight: config.network.max_in_flight,
         modules,
         revision,
+        world: world_data,
     })
 }
 
@@ -296,12 +310,20 @@ fn extract_rogrid_call_args<'a>(
     Some((extract_ident(name), args))
 }
 
-fn extract_module_endpoints(
+type ModuleDeclarations = (
+    Vec<EndpointDef>,
+    Vec<TagBindingDef>,
+    BTreeMap<String, String>,
+    Vec<Diagnostic>,
+);
+
+fn extract_module_declarations(
     pf: &ParsedFile,
     rogrid_alias: &str,
     type_index: &TypeIndex,
-) -> (Vec<EndpointDef>, BTreeMap<String, String>, Vec<Diagnostic>) {
+) -> ModuleDeclarations {
     let mut endpoints = Vec::new();
+    let mut tags = Vec::new();
     let mut used_imports = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -309,6 +331,8 @@ fn extract_module_endpoints(
 
     // Candidate static endpoint declarations: (endpoint_name, call_node)
     let mut candidates: Vec<(String, &FunctionCall)> = Vec::new();
+    // Candidate top-level `RoGrid.tag(...)` calls
+    let mut tag_candidates: Vec<&FunctionCall> = Vec::new();
 
     // Form 1: `<ReturnedTable>.<endpointName> = RoGrid.<kind>(...)`
     for stmt in pf.ast.nodes().stmts() {
@@ -365,6 +389,17 @@ fn extract_module_endpoints(
                     }
                 }
             }
+            // Form 4: Top-level `RoGrid.tag("TagName", function(inst: Model) ... end)`
+            Stmt::FunctionCall(call) => {
+                if let Some((method_name, _)) = extract_rogrid_call_args(call, rogrid_alias)
+                    && method_name == "tag"
+                {
+                    if let Some((start, _)) = call.range() {
+                        recognized_call_bytes.insert(start.bytes());
+                    }
+                    tag_candidates.push(call);
+                }
+            }
             _ => {}
         }
     }
@@ -393,7 +428,7 @@ fn extract_module_endpoints(
             continue;
         }
         let msg = match method_name.as_str() {
-            "event" | "unreliable" | "request" => {
+            "event" | "unreliable" | "request" | "tag" => {
                 format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed")
             }
             other => format!("unknown `RoGrid.{other}(...)` call"),
@@ -403,13 +438,145 @@ fn extract_module_endpoints(
                 .with_file(pf.source_file.clone())
                 .with_span(span)
                 .with_help(
-                    "declare endpoints statically at top level as `<Module>.<name> = RoGrid.event(function(...) ... end)`",
+                    "declare endpoints as `<Module>.<name> = RoGrid.event(...)` or tags at top level as `RoGrid.tag(\"Tag\", function(inst: Model) ... end)`",
                 ),
         );
     }
 
-    // Validate each recognized static candidate
+    // Validate top-level `RoGrid.tag(...)` declarations
     let current_key = (pf.realm, pf.module_path.clone());
+    for call in tag_candidates {
+        let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+        if pf.realm == Realm::Shared {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG015",
+                    "cannot declare `RoGrid.tag` inside `src/shared/`".to_string(),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span)
+                .with_help("move tag behavior modules into `src/server/` or `src/client/`"),
+            );
+            continue;
+        }
+
+        let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
+            extract_rogrid_call_args(call, rogrid_alias)
+        else {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG016",
+                    "`RoGrid.tag` must be called with parentheses: `RoGrid.tag(\"TagName\", function(inst: Model) ... end)`",
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        };
+
+        let arg_list: Vec<&Expression> = arguments.iter().collect();
+        if arg_list.len() != 2 {
+            diagnostics.push(
+                Diagnostic::error(
+                    "RG016",
+                    format!(
+                        "`RoGrid.tag` expects 2 arguments (tag name string literal and inline handler function), found {}",
+                        arg_list.len()
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        }
+
+        let tag_name = match arg_list[0] {
+            Expression::String(tok) => unquote_string_token(tok).unwrap_or_default(),
+            _ => {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG016",
+                        "`RoGrid.tag` first argument must be a static string literal (e.g. `\"Door\"`)",
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(node_span(arg_list[0]).unwrap_or(call_span)),
+                );
+                continue;
+            }
+        };
+
+        if tag_name.trim().is_empty() {
+            diagnostics.push(
+                Diagnostic::error("RG016", "`RoGrid.tag` tag name cannot be empty")
+                    .with_file(pf.source_file.clone())
+                    .with_span(node_span(arg_list[0]).unwrap_or(call_span)),
+            );
+            continue;
+        }
+
+        let func_body: &FunctionBody = match arg_list[1] {
+            Expression::Function(f) => f.body(),
+            _ => {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "RG016",
+                        "`RoGrid.tag` second argument must be an inline `function(instance: ...) ... end` literal",
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(node_span(arg_list[1]).unwrap_or(call_span)),
+                );
+                continue;
+            }
+        };
+
+        // Optional: inspect first parameter's type annotation to extract expected Roblox Instance class
+        let raw_params: Vec<&Parameter> = func_body.parameters().iter().collect();
+        let raw_types: Vec<Option<&full_moon::ast::luau::TypeSpecifier>> =
+            func_body.type_specifiers().collect();
+
+        let mut expected_class: Option<String> = None;
+        if let Some(Parameter::Name(name_tok)) = raw_params.first()
+            && let Some(Some(type_spec)) = raw_types.first()
+        {
+            match resolve_type_info(
+                type_index,
+                &current_key,
+                type_spec.type_info(),
+                &pf.source_file,
+            ) {
+                Ok(res) => match res.ty {
+                    TypeIR::RobloxInstance(cls) => expected_class = Some(cls),
+                    other => {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "RG020",
+                                format!(
+                                    "`RoGrid.tag(\"{tag_name}\", ...)` handler parameter must be a Roblox `Instance` class, found `{}`",
+                                    other.to_luau_type()
+                                ),
+                            )
+                            .with_file(pf.source_file.clone())
+                            .with_span(token_span(name_tok))
+                            .with_help("annotate with a Roblox Instance class such as `Model`, `BasePart`, or `Instance`"),
+                        );
+                        continue;
+                    }
+                },
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    continue;
+                }
+            }
+        }
+
+        tags.push(TagBindingDef {
+            tag: tag_name,
+            expected_class,
+            line: call_span.line,
+        });
+    }
+
+    // Validate each recognized static endpoint candidate
     for (ep_name, call) in candidates {
         let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
 
@@ -741,7 +908,7 @@ fn extract_module_endpoints(
         });
     }
 
-    (endpoints, used_imports, diagnostics)
+    (endpoints, tags, used_imports, diagnostics)
 }
 
 fn extract_simple_table_field(var_expr: &VarExpression) -> Option<(String, String)> {

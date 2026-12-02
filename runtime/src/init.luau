@@ -37,6 +37,8 @@ local injectedEnv: RuntimeEnv? = nil
 local inFlight: { [any]: number } = {}
 local playerRemovingConnection: any = nil
 local requestRemoteStates: { [any]: RequestRemoteState } = {}
+local tagConnections: { any } = {}
+local activeTagClasses: { [string]: string }? = nil
 local nextRequestId = 0
 
 local function clearRuntimeState()
@@ -55,6 +57,13 @@ local function clearRuntimeState()
 		end
 	end
 	table.clear(requestRemoteStates)
+	for _, conn in ipairs(tagConnections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(tagConnections)
+	activeTagClasses = nil
 	nextRequestId = 0
 end
 
@@ -70,6 +79,22 @@ local function getPlayers(): any
 		return injectedEnv.Players
 	end
 	return (game :: any):GetService("Players")
+end
+
+local function getCollectionService(): any
+	if injectedEnv ~= nil and injectedEnv.CollectionService ~= nil then
+		return injectedEnv.CollectionService
+	end
+	return (game :: any):GetService("CollectionService")
+end
+
+local function checkInstanceClass(instance: any, className: string): boolean
+	if instance == nil then
+		return false
+	end
+	local validator = Validators.instance(className)
+	local ok = validator(instance)
+	return ok
 end
 
 local function createInstance(className: string): any
@@ -172,6 +197,125 @@ function RoGrid.request<T>(handler: T, options: RequestOptions?): RequestMarker<
 	}, ENDPOINT_METATABLE)) :: any) :: RequestMarker<T>
 end
 
+type TagMountEntry = {
+	state: "mounting" | "mounted" | "removed",
+	cleanup: (() -> ())?,
+}
+
+function RoGrid.tag(
+	tagName: string,
+	handler: (instance: any) -> (() -> ())?,
+	expectedClassName: string?
+)
+	assert(type(tagName) == "string" and #tagName > 0, "RoGrid.tag expects a non-empty string tag name")
+	assert(type(handler) == "function", "RoGrid.tag expects a handler function")
+
+	local resolvedClassName: string? = expectedClassName
+	if resolvedClassName == nil and activeTagClasses ~= nil then
+		resolvedClassName = activeTagClasses[tagName]
+	end
+
+	local collectionService = getCollectionService()
+	local mounted: { [any]: TagMountEntry } = {}
+
+	local function mountInstance(instance: any)
+		if mounted[instance] ~= nil then
+			return
+		end
+
+		if resolvedClassName ~= nil and not checkInstanceClass(instance, resolvedClassName) then
+			local actualClass = if type(instance) == "table" or typeof(instance) == "Instance"
+				then tostring((instance :: any).ClassName or typeof(instance))
+				else typeof(instance)
+			logWarn(
+				string.format(
+					"[RoGrid] Tag '%s' expected Instance of class '%s', got '%s' — skipping",
+					tagName,
+					resolvedClassName,
+					actualClass
+				)
+			)
+			return
+		end
+
+		local entry: TagMountEntry = {
+			state = "mounting",
+			cleanup = nil,
+		}
+		mounted[instance] = entry
+
+		getTask().spawn(function()
+			local ok, result = pcall(handler, instance)
+			if not ok then
+				logWarn(
+					string.format("[RoGrid] Error in tag handler '%s': %s", tagName, tostring(result))
+				)
+				if mounted[instance] == entry then
+					mounted[instance] = nil
+				end
+				return
+			end
+
+			if entry.state == "removed" then
+				if type(result) == "function" then
+					local cleanOk, cleanErr = pcall(result)
+					if not cleanOk then
+						logWarn(
+							string.format(
+								"[RoGrid] Error in tag cleanup '%s': %s",
+								tagName,
+								tostring(cleanErr)
+							)
+						)
+					end
+				end
+				return
+			end
+
+			entry.state = "mounted"
+			if type(result) == "function" then
+				entry.cleanup = result
+			end
+		end)
+	end
+
+	local function unmountInstance(instance: any)
+		local entry = mounted[instance]
+		if entry == nil then
+			return
+		end
+		mounted[instance] = nil
+
+		if entry.state == "mounting" then
+			entry.state = "removed"
+			return
+		end
+
+		entry.state = "removed"
+		if entry.cleanup ~= nil then
+			local cleanOk, cleanErr = pcall(entry.cleanup)
+			if not cleanOk then
+				logWarn(
+					string.format(
+						"[RoGrid] Error in tag cleanup '%s': %s",
+						tagName,
+						tostring(cleanErr)
+					)
+				)
+			end
+		end
+	end
+
+	local addedConn = collectionService:GetInstanceAddedSignal(tagName):Connect(mountInstance)
+	local removedConn = collectionService:GetInstanceRemovedSignal(tagName):Connect(unmountInstance)
+	table.insert(tagConnections, addedConn)
+	table.insert(tagConnections, removedConn)
+
+	for _, instance in ipairs(collectionService:GetTagged(tagName)) do
+		mountInstance(instance)
+	end
+end
+
 local internal = {}
 
 function internal.setEnv(env: RuntimeEnv)
@@ -191,6 +335,7 @@ function internal.initServer(schema: RuntimeSchema)
 	assert(type(schema.revision) == "string", "RoGrid schema must include a string revision")
 
 	clearRuntimeState()
+	activeTagClasses = schema.serverTags
 
 	local replicatedStorage = getReplicatedStorage()
 	local existing = replicatedStorage:FindFirstChild(ROOT_FOLDER_NAME)
@@ -478,6 +623,7 @@ function internal.initClient(schema: RuntimeSchema)
 			2
 		)
 	end
+	activeTagClasses = schema.clientTags
 end
 
 function internal.registerClientModule(
