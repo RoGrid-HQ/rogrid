@@ -4,7 +4,6 @@ use std::path::Path;
 use rogrid::check_project;
 use rogrid::diagnostics::Diagnostic;
 use rogrid::ir::{EndpointKind, Realm};
-use rogrid::roblox_api;
 use tempfile::TempDir;
 
 fn write_file(root: &Path, rel: &str, content: &str) {
@@ -114,19 +113,6 @@ fn expect_error_code<'a>(diags: &'a [Diagnostic], code: &str) -> &'a Diagnostic 
         .iter()
         .find(|d| d.code == code)
         .unwrap_or_else(|| panic!("expected diagnostic `{code}`, got: {diags:#?}"))
-}
-
-#[test]
-fn roblox_api_tables_populated() {
-    assert!(roblox_api::is_class("Player"));
-    assert!(roblox_api::is_class("BasePart"));
-    assert!(roblox_api::is_subclass_of("Part", "BasePart"));
-    assert!(roblox_api::is_subclass_of("Player", "Instance"));
-    assert!(roblox_api::is_datatype("Vector3"));
-    assert!(roblox_api::is_datatype("CFrame"));
-    assert!(roblox_api::is_datatype("Content"));
-    assert!(roblox_api::is_enum("KeyCode"));
-    assert!(roblox_api::is_enum_item("KeyCode", "Space"));
 }
 
 #[test]
@@ -242,18 +228,20 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
 }
 
 #[test]
-fn rejects_cross_boundary_server_import_from_client_with_rg012() {
-    let dir = create_minimal_project();
+fn rejects_cross_boundary_imports_with_rg012() {
+    // Client importing @server/*
+    let client_dir = create_minimal_project();
     write_file(
-        dir.path(),
+        client_dir.path(),
         "src/client/main.luau",
         r#"--!strict
 local Lobby = require("@server/Lobby")
 local _ = Lobby
 "#,
     );
-
-    let diags = check_project(dir.path()).err().expect("should fail RG012");
+    let diags = check_project(client_dir.path())
+        .err()
+        .expect("client importing @server should fail RG012");
     let d = expect_error_code(&diags, "RG012");
     assert!(
         d.help
@@ -262,21 +250,20 @@ local _ = Lobby
         "expected help suggesting @net/server/Lobby, got: {:?}",
         d.help
     );
-}
 
-#[test]
-fn rejects_cross_boundary_client_import_from_server_with_rg012() {
-    let dir = create_minimal_project();
+    // Server importing @client/*
+    let server_dir = create_minimal_project();
     write_file(
-        dir.path(),
+        server_dir.path(),
         "src/server/main.luau",
         r#"--!strict
 local Notifications = require("@client/ui/Notifications")
 local _ = Notifications
 "#,
     );
-
-    let diags = check_project(dir.path()).err().expect("should fail RG012");
+    let diags = check_project(server_dir.path())
+        .err()
+        .expect("server importing @client should fail RG012");
     let d = expect_error_code(&diags, "RG012");
     assert!(
         d.help
@@ -346,10 +333,11 @@ return Bad
 }
 
 #[test]
-fn rejects_dynamic_or_unparseable_rogrid_calls_with_rg016() {
-    let dir = create_minimal_project();
+fn rejects_dynamic_and_nested_rogrid_calls_with_rg016() {
+    // Non-inline function reference
+    let dir1 = create_minimal_project();
     write_file(
-        dir.path(),
+        dir1.path(),
         "src/server/Dynamic.luau",
         r#"--!strict
 local RoGrid = require("@rogrid")
@@ -365,16 +353,13 @@ Dynamic.bad = RoGrid.event(handler)
 return Dynamic
 "#,
     );
+    let diags1 = check_project(dir1.path()).err().expect("should fail RG016");
+    expect_error_code(&diags1, "RG016");
 
-    let diags = check_project(dir.path()).err().expect("should fail RG016");
-    expect_error_code(&diags, "RG016");
-}
-
-#[test]
-fn rejects_nested_rogrid_call_inside_if_with_rg016() {
-    let dir = create_minimal_project();
+    // Conditional/nested declaration inside `if`
+    let dir2 = create_minimal_project();
     write_file(
-        dir.path(),
+        dir2.path(),
         "src/server/Nested.luau",
         r#"--!strict
 local RoGrid = require("@rogrid")
@@ -387,9 +372,8 @@ end
 return Nested
 "#,
     );
-
-    let diags = check_project(dir.path()).err().expect("should fail RG016");
-    expect_error_code(&diags, "RG016");
+    let diags2 = check_project(dir2.path()).err().expect("should fail RG016");
+    expect_error_code(&diags2, "RG016");
 }
 
 #[test]

@@ -1,6 +1,7 @@
 --!strict
 
 local process = require("@lune/process")
+local roblox = require("@lune/roblox")
 local task = require("@lune/task")
 
 local RoGrid = require("../src")
@@ -2017,6 +2018,295 @@ test("Anti-DoS: state snapshot 'hello' handshake is rate-limited per player", fu
 	assertEqual(snapshots, 4, "hello should succeed again after rate-limit window resets")
 
 	RoGrid._internal.resetEnv()
+end)
+
+--------------------------------------------------------------------------------
+-- 10. Runtime Hardening Regression Tests
+--------------------------------------------------------------------------------
+
+test("Validators.datatype: rejects NaN and infinity in Vector3 and CFrame", function()
+	local isVec3 = Validators.datatype("Vector3")
+	assertTrue(isVec3(roblox.Vector3.new(1, -2.5, 3)))
+	assertFalse(isVec3(roblox.Vector3.new(0 / 0, 0, 0)), "Vector3 NaN X must fail")
+	assertFalse(isVec3(roblox.Vector3.new(0, math.huge, 0)), "Vector3 +inf Y must fail")
+	assertFalse(isVec3(roblox.Vector3.new(0, 0, -math.huge)), "Vector3 -inf Z must fail")
+
+	local isCF = Validators.datatype("CFrame")
+	assertTrue(isCF(roblox.CFrame.new(1, 2, 3)))
+	assertFalse(isCF(roblox.CFrame.new(0 / 0, 0, 0)), "CFrame NaN position must fail")
+	assertFalse(isCF(roblox.CFrame.new(math.huge, 0, 0)), "CFrame +inf position must fail")
+	assertFalse(
+		isCF(roblox.CFrame.new(0, 0, 0, 1, 0, 0, 0, 0 / 0, 0, 0, 0, 1)),
+		"CFrame NaN rotation component must fail"
+	)
+end)
+
+test("initServer: attaches OnServerEvent sink listeners to client-bound remotes", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-sink-1",
+		server = {},
+		client = {
+			["HUD/Alerts"] = {
+				banner = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+				pulse = {
+					kind = "unreliable" :: "unreliable",
+					validateArgs = Validators.tuple({ Validators.number }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local clientFolder = env.ReplicatedStorage
+		:FindFirstChild("__RoGridNet")
+		:FindFirstChild("Client")
+	local bannerRemote = clientFolder:FindFirstChild("HUD/Alerts::banner")
+	local pulseRemote = clientFolder:FindFirstChild("HUD/Alerts::pulse")
+
+	assertTrue(#bannerRemote.OnServerEvent._listeners >= 1, "reliable client remote must have OnServerEvent sink")
+	assertTrue(#pulseRemote.OnServerEvent._listeners >= 1, "unreliable client remote must have OnServerEvent sink")
+
+	-- Firing from a client must drain cleanly without error or warnings
+	bannerRemote:FireServer("forged")
+	pulseRemote:FireServer(123)
+	task.wait()
+	assertEqual(#env.warnings, 0)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Warnings: escapes newlines, truncates long values, and rate-limits per player", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	local bob = env.addPlayer("Bob")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	-- Direct validator error escaping & truncation
+	local hugeForged = "bad\nforged\r" .. string.rep("X", 10000)
+	local okVal, errVal = Validators.literal("expected")(hugeForged)
+	assertFalse(okVal)
+	assertTrue(type(errVal) == "string")
+	local errStr = errVal :: string
+	assertFalse(string.find(errStr, "\n", 1, true) ~= nil, "raw newline must be escaped")
+	assertFalse(string.find(errStr, "\r", 1, true) ~= nil, "raw CR must be escaped")
+	assertTrue(string.find(errStr, "\\n", 1, true) ~= nil, "escaped \\n must appear in preview")
+	assertTrue(string.find(errStr, "...", 1, true) ~= nil, "long value must be truncated with ...")
+	assertTrue(#errStr < 160, "truncated validator error must stay bounded, got len " .. tostring(#errStr))
+
+	-- Server-side per-player warning throttle (max 5 within window)
+	local schema = {
+		revision = "rev-warn-rl-1",
+		server = {
+			Chat = {
+				send = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.literal("ok") }),
+				},
+			},
+		},
+		client = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	RoGrid._internal.registerServerModule("Chat", {
+		send = RoGrid.event(function(_player: any, _msg: string) end),
+	}, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local proxy = RoGrid._internal.createServerEventProxy("Chat", "send", "event")
+	for _ = 1, 20 do
+		proxy.fire(hugeForged)
+	end
+	task.wait()
+
+	assertEqual(#env.warnings, 5, "20 invalid packets from one player must emit at most 5 warnings in window")
+	for _, w in ipairs(env.warnings) do
+		assertFalse(string.find(w, "\n", 1, true) ~= nil, "server warning must not contain raw newlines")
+		assertTrue(#w < 256, "server warning must remain bounded")
+	end
+
+	-- Another player has an independent budget
+	env.setLocalPlayer(bob)
+	proxy.fire("wrong")
+	task.wait()
+	assertEqual(#env.warnings, 6, "Bob must not be throttled by Alice's warnings")
+
+	-- After window expires, Alice's warnings resume
+	env.advanceClock(11)
+	env.setLocalPlayer(alice)
+	proxy.fire("wrong")
+	task.wait()
+	assertEqual(#env.warnings, 7, "Alice's warning budget must reset after window")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("PlayerRemoving: rejects post-leave state handshake and clears player tracking", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-departed-1",
+		server = {},
+		client = {},
+		state = {
+			Match = {
+				state = {
+					kind = "state" :: "state",
+					validateValue = Validators.record({ phase = Validators.string }),
+				},
+			},
+		},
+		playerState = {
+			Profile = {
+				data = {
+					kind = "playerState" :: "playerState",
+					validateValue = Validators.record({ coins = Validators.number }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Match = {
+		state = RoGrid.state(function()
+			return { phase = "lobby" }
+		end),
+	}
+	local Profile = {
+		data = RoGrid.playerState(function(_p: any)
+			return { coins = 10 }
+		end),
+	}
+	RoGrid._internal.registerServerModule("Match", Match, schema)
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.markServerReady()
+
+	local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+	local snapshots = 0
+	stateRemote.OnClientEvent:Connect(function(msgType: any)
+		if msgType == "snapshot" then
+			snapshots += 1
+		end
+	end)
+
+	-- Initial handshake while active succeeds
+	stateRemote:FireServer("hello")
+	task.wait()
+	assertEqual(snapshots, 1)
+
+	-- Player leaves and deferred cleanup completes
+	env.removePlayer(alice)
+	task.wait()
+
+	-- Post-leave handshake must be ignored and must not resurrect player state
+	stateRemote:FireServer("hello")
+	task.wait()
+	assertEqual(snapshots, 1, "departed player must not receive snapshot on post-leave hello")
+	assertFalse(pcall(Profile.data.get, alice), "departed player must not have resurrected state")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.request: isolates in-flight cap per endpoint and never leaks slots on invalid args", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-iso-1",
+		server = {
+			Work = {
+				slowA = {
+					kind = "request" :: "request",
+					maxInFlight = 1,
+					validateArgs = Validators.tuple({ Validators.number }),
+					validateReturn = Validators.number,
+				},
+				fastB = {
+					kind = "request" :: "request",
+					maxInFlight = 1,
+					validateArgs = Validators.tuple({ Validators.number }),
+					validateReturn = Validators.number,
+				},
+			},
+		},
+		client = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local heldA: { thread } = {}
+	RoGrid._internal.registerServerModule("Work", {
+		slowA = RoGrid.request(function(_player: any, n: number)
+			table.insert(heldA, coroutine.running())
+			coroutine.yield()
+			return n * 2
+		end),
+		fastB = RoGrid.request(function(_player: any, n: number)
+			return n + 1
+		end),
+	}, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local proxyA = RoGrid._internal.createServerRequestProxy("Work", "slowA", 2)
+	local proxyB = RoGrid._internal.createServerRequestProxy("Work", "fastB", 2)
+
+	-- Repeated invalid args must never consume or leak the single in-flight slot
+	for _ = 1, 5 do
+		local okBad = pcall(proxyB.invoke, "not-a-number")
+		assertFalse(okBad)
+	end
+	local okValidB, resValidB = pcall(proxyB.invoke, 41)
+	assertTrue(okValidB, "valid call must succeed after invalid args")
+	assertEqual(resValidB, 42)
+
+	-- Saturate slowA (maxInFlight = 1)
+	local okA1 = false
+	local resA1: any = nil
+	task.spawn(function()
+		okA1, resA1 = pcall(proxyA.invoke, 5)
+	end)
+	task.wait()
+	assertEqual(#heldA, 1)
+
+	-- Second concurrent call on slowA is rejected
+	local okA2, errA2 = pcall(proxyA.invoke, 6)
+	assertFalse(okA2)
+	assertTrue(string.find(tostring(errA2), "Too many concurrent requests", 1, true) ~= nil)
+
+	-- Meanwhile fastB for the SAME player is completely unaffected
+	local okIsoB, resIsoB = pcall(proxyB.invoke, 9)
+	assertTrue(okIsoB, "saturating endpoint A must not block endpoint B: " .. tostring(resIsoB))
+	assertEqual(resIsoB, 10)
+
+	-- Release slowA and confirm it finishes cleanly
+	task.spawn(heldA[1])
+	task.wait()
+	assertTrue(okA1)
+	assertEqual(resA1, 10)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.Validators: hides internal typeof test hook from public surface", function()
+	assertTrue(table.isfrozen(RoGrid.Validators), "public RoGrid.Validators must be frozen")
+	assertEqual((RoGrid.Validators :: any).setTypeof, nil, "setTypeof must not be publicly exposed")
+	assertEqual((RoGrid.Validators :: any)._setTypeof, nil, "_setTypeof must not be publicly exposed")
 end)
 
 --------------------------------------------------------------------------------
