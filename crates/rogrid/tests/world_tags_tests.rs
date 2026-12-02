@@ -226,10 +226,11 @@ end)
         }
     }
 
-    // 5. Verify `Schema.luau` emits serverTags and clientTags class guards
+    // 5. Verify serverTags stay server-only in RoGridBoot.server.luau, while clientTags live in Schema.luau
     let schema =
         fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")).unwrap();
-    assert!(schema.contains("[\"Door\"] = \"Model\""));
+    assert!(server_boot.contains("[\"Door\"] = \"Model\""));
+    assert!(!schema.contains("serverTags"));
     assert!(schema.contains("[\"Coin\"] = \"BasePart\""));
 
     // 6. Verify `dev::should_trigger_rebuild` watches `map.rbxl` but ignores `world-game.rbxl`

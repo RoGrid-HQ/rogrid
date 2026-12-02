@@ -190,6 +190,15 @@ fn resolve_inner(
 
                     // 2. Roblox DataType (Vector3, CFrame, Color3, Content, UDim2, etc.)
                     if roblox_api::is_datatype(&name) {
+                        if is_unreplicable_datatype(&name) {
+                            return Err(make_err(
+                                "RG020",
+                                format!(
+                                    "Roblox datatype `{name}` cannot be replicated across Roblox remotes"
+                                ),
+                                Some("replace it with a serializable Luau or Roblox datatype"),
+                            ));
+                        }
                         return Ok(TypeIR::RobloxDataType(name));
                     }
 
@@ -569,4 +578,28 @@ fn resolve_inner(
             None,
         )),
     }
+}
+
+/// Returns `true` for Roblox `DataType`s that cannot cross `RemoteEvent` / `RemoteFunction`
+/// boundaries and must therefore be rejected at compile time.
+pub fn is_unreplicable_datatype(name: &str) -> bool {
+    matches!(
+        name,
+        "RBXScriptSignal"
+            | "RBXScriptConnection"
+            | "Function"
+            | "SharedTable"
+            | "Secret"
+            | "OverlapParams"
+            | "RaycastParams"
+            | "PathWaypoint"
+            | "Random"
+            | "TweenInfo"
+            | "CatalogSearchParams"
+            | "DockWidgetPluginGuiInfo"
+            | "PluginDrag"
+            | "SecurityCapabilities"
+            | "RotationCurveKey"
+            | "FloatCurveKey"
+    )
 }

@@ -1,7 +1,12 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use walkdir::WalkDir;
+
+use crate::diagnostics::Diagnostic;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Result of checking a target path against the real filesystem casing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,13 +42,369 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
     resolved
 }
 
+/// Returns `true` if `meta` represents a symlink or (on Windows) an NTFS reparse point / junction.
+#[cfg(windows)]
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Returns `true` if `meta` represents a symlink.
+#[cfg(not(windows))]
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Verifies that `target` resolves strictly inside `project_root` and that neither `target`
+/// nor any intermediate path segment inside `project_root` is a symlink or Windows junction.
+pub fn ensure_no_symlink_or_escape(
+    project_root: &Path,
+    target: &Path,
+) -> Result<PathBuf, Diagnostic> {
+    let canon_root = canonicalize_clean(project_root);
+    let norm_root = normalize_lexical(project_root);
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        canon_root.join(target)
+    };
+    let raw_norm_target = normalize_lexical(&abs_target);
+
+    // Rebase un-canonicalized absolute paths rooted at `project_root` onto `canon_root`
+    // (handles Windows 8.3 short paths like `RUNNER~1` vs `runneradmin` and macOS `/var` -> `/private/var`).
+    let (norm_target, rel) = if let Some(rel) = strip_prefix_clean(&raw_norm_target, &canon_root) {
+        (raw_norm_target, rel)
+    } else if let Some(rel) = strip_prefix_clean(&raw_norm_target, &norm_root) {
+        (normalize_lexical(&canon_root.join(&rel)), rel)
+    } else {
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to access path `{}` outside project root `{}`",
+                to_posix(&raw_norm_target),
+                to_posix(&canon_root)
+            ),
+        ));
+    };
+
+    // Check every segment inside `project_root` via symlink_metadata
+    let mut cursor = canon_root.clone();
+    let mut deepest_existing = canon_root.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cursor.push(seg);
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) {
+                            return Err(Diagnostic::error(
+                                "RG003",
+                                format!(
+                                    "refusing to traverse or modify symlink/junction `{}`",
+                                    to_posix(&cursor)
+                                ),
+                            )
+                            .with_help(
+                                "remove the symlink or junction inside the project directory before running RoGrid",
+                            ));
+                        }
+                        deepest_existing = cursor.clone();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err(Diagnostic::error(
+                            "RG003",
+                            format!("failed to inspect `{}`: {e}", to_posix(&cursor)),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(Diagnostic::error(
+                    "RG003",
+                    format!(
+                        "refusing invalid path component in `{}`",
+                        to_posix(&norm_target)
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Verify canonical deepest existing ancestor stays inside canonical project root
+    let canon_existing = canonicalize_clean(&deepest_existing);
+    if !path_starts_with_clean(&canon_existing, &canon_root) {
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "canonical path `{}` escapes project root `{}`",
+                to_posix(&canon_existing),
+                to_posix(&canon_root)
+            ),
+        ));
+    }
+
+    Ok(norm_target)
+}
+
+/// Safely creates a directory tree inside `project_root`, refusing symlinks and junctions.
+pub fn safe_create_dir_all(project_root: &Path, dir: &Path) -> Result<PathBuf, Diagnostic> {
+    let safe_dir = ensure_no_symlink_or_escape(project_root, dir)?;
+    fs::create_dir_all(&safe_dir).map_err(|e| {
+        Diagnostic::error(
+            "RG003",
+            format!("failed to create directory `{}`: {e}", to_posix(&safe_dir)),
+        )
+    })?;
+    ensure_no_symlink_or_escape(project_root, &safe_dir)
+}
+
+/// Safely deletes a directory inside `project_root` after verifying neither the directory
+/// nor any descendant inside it is a symlink or Windows junction.
+pub fn safe_remove_dir_all(project_root: &Path, dir: &Path) -> Result<(), Diagnostic> {
+    let canon_root = canonicalize_clean(project_root);
+    let safe_dir = ensure_no_symlink_or_escape(project_root, dir)?;
+    if paths_equal_clean(&safe_dir, &canon_root) {
+        return Err(Diagnostic::error(
+            "RG003",
+            "refusing to delete project root directory",
+        ));
+    }
+
+    match fs::symlink_metadata(&safe_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!("failed to inspect `{}`: {e}", to_posix(&safe_dir)),
+            ));
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(Diagnostic::error(
+                    "RG003",
+                    format!(
+                        "refusing to remove symlink/junction `{}`",
+                        to_posix(&safe_dir)
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Refuse if any descendant is a symlink/junction so recursive removal can never cross links.
+    for entry in WalkDir::new(&safe_dir).follow_links(false) {
+        let entry = entry.map_err(|e| {
+            Diagnostic::error(
+                "RG003",
+                format!("failed to walk `{}`: {e}", to_posix(&safe_dir)),
+            )
+        })?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+            Diagnostic::error(
+                "RG003",
+                format!("failed to inspect `{}`: {e}", to_posix(entry.path())),
+            )
+        })?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!(
+                    "refusing to remove directory containing symlink/junction `{}`",
+                    to_posix(entry.path())
+                ),
+            ));
+        }
+    }
+
+    fs::remove_dir_all(&safe_dir).map_err(|e| {
+        Diagnostic::error(
+            "RG003",
+            format!("failed to remove directory `{}`: {e}", to_posix(&safe_dir)),
+        )
+    })
+}
+
+/// Safely removes a single file inside `project_root`, refusing symlinks and junctions.
+pub fn safe_remove_file(project_root: &Path, path: &Path) -> Result<(), Diagnostic> {
+    let safe_path = ensure_no_symlink_or_escape(project_root, path)?;
+    match fs::symlink_metadata(&safe_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Diagnostic::error(
+            "RG003",
+            format!("failed to inspect `{}`: {e}", to_posix(&safe_path)),
+        )),
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(Diagnostic::error(
+                    "RG003",
+                    format!(
+                        "refusing to remove symlink/junction `{}`",
+                        to_posix(&safe_path)
+                    ),
+                ));
+            }
+            fs::remove_file(&safe_path).map_err(|e| {
+                Diagnostic::error(
+                    "RG003",
+                    format!("failed to remove `{}`: {e}", to_posix(&safe_path)),
+                )
+            })
+        }
+    }
+}
+
+/// Safely writes a file inside `project_root` using a same-directory temp file + rename
+/// after verifying no ancestor or target path is a symlink/junction.
+pub fn safe_write_file(
+    project_root: &Path,
+    path: &Path,
+    content: impl AsRef<[u8]>,
+) -> Result<(), Diagnostic> {
+    let safe_path = ensure_no_symlink_or_escape(project_root, path)?;
+    let parent = safe_path.parent().ok_or_else(|| {
+        Diagnostic::error(
+            "RG003",
+            format!("invalid target path `{}`", to_posix(&safe_path)),
+        )
+    })?;
+    safe_create_dir_all(project_root, parent)?;
+
+    // Re-check target itself before staging
+    if let Ok(meta) = fs::symlink_metadata(&safe_path)
+        && is_symlink_or_reparse(&meta)
+    {
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to overwrite symlink/junction `{}`",
+                to_posix(&safe_path)
+            ),
+        ));
+    }
+
+    let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".rogrid-tmp-{}-{id}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    fs::write(&tmp_path, content.as_ref()).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        Diagnostic::error(
+            "RG003",
+            format!(
+                "failed to write temporary file `{}`: {e}",
+                to_posix(&tmp_path)
+            ),
+        )
+    })?;
+
+    // Final non-symlink check immediately before replacing destination
+    if let Ok(meta) = fs::symlink_metadata(&safe_path)
+        && is_symlink_or_reparse(&meta)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to overwrite symlink/junction `{}`",
+                to_posix(&safe_path)
+            ),
+        ));
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, &safe_path) {
+        // On Windows, replacing an existing file can fail if destination is read-only;
+        // verify it is still a regular non-symlink file before retrying.
+        if let Ok(meta) = fs::symlink_metadata(&safe_path)
+            && !is_symlink_or_reparse(&meta)
+            && meta.is_file()
+            && fs::remove_file(&safe_path).is_ok()
+            && fs::rename(&tmp_path, &safe_path).is_ok()
+        {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            "RG003",
+            format!("failed to replace `{}`: {rename_err}", to_posix(&safe_path)),
+        ));
+    }
+
+    Ok(())
+}
+
+fn path_starts_with_clean(path: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p = to_posix(path).to_ascii_lowercase();
+        let b = to_posix(base).to_ascii_lowercase();
+        let b_trimmed = b.trim_end_matches('/');
+        p == b_trimmed || p.starts_with(&format!("{b_trimmed}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+}
+
+fn paths_equal_clean(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        to_posix(a)
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(to_posix(b).trim_end_matches('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn strip_prefix_clean(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let p = to_posix(path);
+        let b = to_posix(base);
+        let b_trimmed = b.trim_end_matches('/');
+        if p.eq_ignore_ascii_case(b_trimmed) {
+            return Some(PathBuf::new());
+        }
+        let p_lower = p.to_ascii_lowercase();
+        let b_prefix = format!("{}/", b_trimmed.to_ascii_lowercase());
+        if p_lower.starts_with(&b_prefix) {
+            return Some(PathBuf::from(&p[b_prefix.len()..]));
+        }
+    }
+    None
+}
+
 /// Collects all `.luau` files under `root`, sorted deterministically by POSIX path.
+/// Does not follow symlinks or junctions.
 pub fn collect_luau_files(root: &Path) -> Vec<PathBuf> {
     if !root.exists() {
         return Vec::new();
     }
+    if let Ok(meta) = fs::symlink_metadata(root)
+        && is_symlink_or_reparse(&meta)
+    {
+        return Vec::new();
+    }
     let mut files = Vec::new();
-    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if let Ok(meta) = fs::symlink_metadata(entry.path())
+            && is_symlink_or_reparse(&meta)
+        {
+            continue;
+        }
         if entry.file_type().is_file()
             && entry
                 .path()

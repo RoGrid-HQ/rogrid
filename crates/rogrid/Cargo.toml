@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage = "https://github.com/RoGrid-HQ/rogrid"
 readme = "../../README.md"
 description = "Next.js for Luau Roblox games — typed RPC, zero boilerplate, automatic runtime validation"
 keywords = ["roblox", "luau", "rojo", "rpc", "gamedev"]
@@ -26,7 +25,6 @@ rbx_dom_weak.workspace = true
 rbx_xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 toml.workspace = true
 walkdir.workspace = true
 

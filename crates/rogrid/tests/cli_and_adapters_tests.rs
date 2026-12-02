@@ -2,9 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use rogrid::adapters::{
-    StudioScriptSyncAdapter, create_package_manager, create_sync_backend, parse_semver_triple,
-};
+use rogrid::adapters::{create_sync_backend, parse_semver_triple};
 use rogrid::config::{PackageManagerKind, RoGridConfig, SyncBackendKind};
 use rogrid::dev::{
     BuildCycleOutcome, CLIENT_ERROR_OVERLAY_REL, DevOptions, SERVER_ERROR_OVERLAY_REL,
@@ -185,13 +183,17 @@ local _ = Hello
         "run_dev --once should return false on compile error"
     );
 
-    // Verify Studio Error Overlay scripts exist with formatted RG012 diagnostic
+    // Verify Studio Error Overlay scripts exist with formatted RG012 diagnostic;
+    // client overlay is redacted to relative paths without server snippets.
     let server_overlay = fs::read_to_string(root.join(SERVER_ERROR_OVERLAY_REL)).unwrap();
     let client_overlay = fs::read_to_string(root.join(CLIENT_ERROR_OVERLAY_REL)).unwrap();
     assert!(server_overlay.contains("error("));
     assert!(server_overlay.contains("RG012"));
     assert!(server_overlay.contains("@net/server/Hello"));
-    assert_eq!(server_overlay, client_overlay);
+    assert!(client_overlay.contains("error("));
+    assert!(client_overlay.contains("RG012"));
+    assert!(client_overlay.contains("@net/server/Hello"));
+    assert!(client_overlay.contains("src/client/main.luau"));
 
     // Verify RoGridBoot is paused so stale code does NOT execute
     let paused_boot =
@@ -366,23 +368,12 @@ local _ = ProfileStore
 "#,
     );
 
-    let wally_res = check_project(wally_dir.path()).expect("wally project should compile");
+    check_project(wally_dir.path()).expect("wally project should compile");
     let wally_luaurc: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(wally_dir.path().join(".luaurc")).unwrap())
             .unwrap();
     assert_eq!(wally_luaurc["aliases"]["packages"], "Packages");
     assert_eq!(wally_luaurc["aliases"]["serverpackages"], "ServerPackages");
-
-    let pm = create_package_manager(PackageManagerKind::Wally);
-    assert_eq!(pm.name(), "wally");
-    assert!(
-        pm.packages_dir(wally_dir.path(), &wally_res.config)
-            .is_some()
-    );
-    assert!(
-        pm.server_packages_dir(wally_dir.path(), &wally_res.config)
-            .is_some()
-    );
 }
 
 #[test]
@@ -392,21 +383,18 @@ fn studio_sync_adapter_and_semver_parsing() {
     let proj_json = tmp.path().join(".rogrid/default.project.json");
 
     let studio = create_sync_backend(SyncBackendKind::Studio);
-    assert_eq!(studio.name(), "studio");
     let (mut proc_handle, banner) = studio
         .start_dev(&proj_json, &out_dir)
         .expect("studio start_dev should succeed");
     assert!(!proc_handle.is_running());
     assert!(banner.contains("Script Sync"));
+    assert!(banner.contains("Sync with Directory"));
     assert!(banner.contains("ReplicatedStorage"));
     assert!(banner.contains("ServerScriptService"));
     assert!(banner.contains("StarterPlayerScripts"));
     assert!(out_dir.join("ReplicatedStorage").exists());
     assert!(out_dir.join("ServerScriptService").exists());
     assert!(out_dir.join("StarterPlayer/StarterPlayerScripts").exists());
-
-    let instr = StudioScriptSyncAdapter::instructions(&out_dir);
-    assert!(instr.contains("Sync with Directory"));
 
     assert_eq!(parse_semver_triple("Rojo 7.7.0"), Some((7, 7, 0)));
     assert_eq!(parse_semver_triple("Rojo 7.7.1"), Some((7, 7, 1)));

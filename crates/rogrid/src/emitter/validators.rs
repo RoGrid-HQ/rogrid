@@ -7,6 +7,7 @@ use anyhow::Result;
 use crate::ir::{EndpointDef, EndpointKind, ProjectIR, StateKind, TypeIR};
 
 /// Renders a Luau string literal safely escaped for generated `.luau` files.
+/// Escapes all ASCII control characters (`0x00..=0x1F`, `0x7F`) unambiguously using `\xHH`.
 pub fn luau_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -17,7 +18,9 @@ pub fn luau_string_literal(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
+            c if (c as u32) <= 0x1F || (c as u32) == 0x7F => {
+                write!(out, "\\x{:02X}", c as u32).unwrap();
+            }
             c => out.push(c),
         }
     }
@@ -211,20 +214,7 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     }
     writeln!(buf, "\t}},").unwrap();
 
-    // Emit tag -> expectedClassName guards for server & client `RoGrid.tag(...)` handlers
-    let server_tags = collect_unique_tag_classes(&ir.server_tag_modules());
-    writeln!(buf, "\tserverTags = {{").unwrap();
-    for (tag, cls) in server_tags {
-        writeln!(
-            buf,
-            "\t\t[{}] = {},",
-            luau_string_literal(&tag),
-            luau_string_literal(&cls)
-        )
-        .unwrap();
-    }
-    writeln!(buf, "\t}},").unwrap();
-
+    // Emit client tag -> expectedClassName guards (serverTags stay server-only in RoGridBoot.server.luau)
     let client_tags = collect_unique_tag_classes(&ir.client_tag_modules());
     writeln!(buf, "\tclientTags = {{").unwrap();
     for (tag, cls) in client_tags {
@@ -250,7 +240,7 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
 /// Collects `(tag, expected_class)` pairs for runtime `IsA` checks.
 /// If multiple handlers on the same realm bind the same tag with different classes,
 /// falls back to `"Instance"` so neither handler is falsely blocked.
-fn collect_unique_tag_classes(
+pub fn collect_unique_tag_classes(
     modules: &[&crate::ir::ModuleIR],
 ) -> std::collections::BTreeMap<String, String> {
     let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();

@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -37,6 +37,31 @@ pub struct Diagnostic {
     pub span: Option<SourceSpan>,
     pub help: Option<Box<str>>,
     pub note: Option<Box<str>>,
+}
+
+/// Strips ANSI CSI escape sequences and ASCII control characters (preserving `\n` and `\t`)
+/// to prevent terminal escape injection or log forging.
+pub fn sanitize_diagnostic_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1B' {
+            // Skip ANSI CSI sequence: ESC '[' ... final byte in 0x40..=0x7E
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 impl Diagnostic {
@@ -94,19 +119,22 @@ impl Diagnostic {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        writeln!(out, "{sev}[{}]: {}", self.code, self.message).unwrap();
+        let safe_msg = sanitize_diagnostic_text(&self.message);
+        writeln!(out, "{sev}[{}]: {safe_msg}", self.code).unwrap();
 
         if let Some(file) = &self.file {
-            let display_path = file.display().to_string().replace('\\', "/");
+            let display_path =
+                sanitize_diagnostic_text(&file.display().to_string().replace('\\', "/"));
             if let Some(span) = self.span {
                 writeln!(out, "  --> {}:{}:{}", display_path, span.line, span.column).unwrap();
                 if let Ok(content) = fs::read_to_string(file.as_ref())
                     && let Some(line_text) = content.lines().nth(span.line.saturating_sub(1))
                 {
+                    let safe_line = sanitize_diagnostic_text(line_text);
                     let line_num = span.line.to_string();
                     let pad = " ".repeat(line_num.len());
                     writeln!(out, " {pad} |").unwrap();
-                    writeln!(out, " {line_num} | {line_text}").unwrap();
+                    writeln!(out, " {line_num} | {safe_line}").unwrap();
                     let col_pad = " ".repeat(span.column.saturating_sub(1));
                     let carets = "^".repeat(span.length.max(1));
                     writeln!(out, " {pad} | {col_pad}{carets}").unwrap();
@@ -117,10 +145,45 @@ impl Diagnostic {
         }
 
         if let Some(note) = &self.note {
-            writeln!(out, "  = note: {note}").unwrap();
+            writeln!(out, "  = note: {}", sanitize_diagnostic_text(note)).unwrap();
         }
         if let Some(help) = &self.help {
-            writeln!(out, "  = help: {help}").unwrap();
+            writeln!(out, "  = help: {}", sanitize_diagnostic_text(help)).unwrap();
+        }
+
+        out
+    }
+
+    /// Renders a redacted diagnostic safe for client-side dev overlays: uses project-relative paths
+    /// (never absolute local machine paths) and omits server source code snippets.
+    pub fn render_client_safe(&self, project_root: &Path) -> String {
+        let mut out = String::new();
+        let sev = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        let safe_msg = sanitize_diagnostic_text(&self.message);
+        writeln!(out, "{sev}[{}]: {safe_msg}", self.code).unwrap();
+
+        if let Some(file) = &self.file {
+            let rel_display = file
+                .strip_prefix(project_root)
+                .map(|p| p.display().to_string().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    file.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "<source>".to_string())
+                });
+            let safe_path = sanitize_diagnostic_text(&rel_display);
+            if let Some(span) = self.span {
+                writeln!(out, "  --> {}:{}:{}", safe_path, span.line, span.column).unwrap();
+            } else {
+                writeln!(out, "  --> {}", safe_path).unwrap();
+            }
+        }
+
+        if let Some(help) = &self.help {
+            writeln!(out, "  = help: {}", sanitize_diagnostic_text(help)).unwrap();
         }
 
         out
@@ -134,6 +197,17 @@ pub fn render_diagnostics(diags: &[Diagnostic]) -> String {
             out.push('\n');
         }
         out.push_str(&d.render());
+    }
+    out
+}
+
+pub fn render_diagnostics_client_safe(diags: &[Diagnostic], project_root: &Path) -> String {
+    let mut out = String::new();
+    for (idx, d) in diags.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&d.render_client_safe(project_root));
     }
     out
 }
