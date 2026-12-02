@@ -18,6 +18,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
+dialoguer.workspace = true
 full_moon.workspace = true
 notify-debouncer-mini.workspace = true
 rbx_binary.workspace = true

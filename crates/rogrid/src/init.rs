@@ -1,7 +1,8 @@
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use dialoguer::{Input, Select, theme::ColorfulTheme};
 use serde_json::{Map, Value, json};
 
 use crate::config::{PackageManagerKind, SyncBackendKind};
@@ -94,6 +95,72 @@ fn resolve_init_choices(
         return Ok((name, sync, pm));
     }
 
+    let interactive_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+
+    if interactive_tty {
+        let theme = ColorfulTheme::default();
+
+        let name = match &options.name {
+            Some(n) => sanitize_project_name(n),
+            None => {
+                let raw: String = Input::with_theme(&theme)
+                    .with_prompt("Project name")
+                    .default(default_name)
+                    .interact_text()
+                    .map_err(|e| Diagnostic::error("RG001", format!("setup cancelled: {e}")))?;
+                sanitize_project_name(&raw)
+            }
+        };
+
+        let sync = match options.sync {
+            Some(s) => s,
+            None => {
+                let items = [
+                    "Rojo (Recommended — live sync + .rbxl builds)",
+                    "Studio Script Sync (Zero plugins — built into Roblox Studio)",
+                    "Argon (One-way sync + .rbxl builds)",
+                ];
+                let selection = Select::with_theme(&theme)
+                    .with_prompt("Sync backend")
+                    .items(&items)
+                    .default(0)
+                    .interact()
+                    .map_err(|e| Diagnostic::error("RG001", format!("setup cancelled: {e}")))?;
+                match selection {
+                    0 => SyncBackendKind::Rojo,
+                    1 => SyncBackendKind::Studio,
+                    2 => SyncBackendKind::Argon,
+                    _ => unreachable!(),
+                }
+            }
+        };
+
+        let pm = match options.pm {
+            Some(p) => p,
+            None => {
+                let items = [
+                    "None (Zero setup — add libraries later)",
+                    "Pesde (Modern Luau package manager)",
+                    "Wally (Classic Roblox package manager)",
+                ];
+                let selection = Select::with_theme(&theme)
+                    .with_prompt("Package manager")
+                    .items(&items)
+                    .default(0)
+                    .interact()
+                    .map_err(|e| Diagnostic::error("RG001", format!("setup cancelled: {e}")))?;
+                match selection {
+                    0 => PackageManagerKind::None,
+                    1 => PackageManagerKind::Pesde,
+                    2 => PackageManagerKind::Wally,
+                    _ => unreachable!(),
+                }
+            }
+        };
+
+        return Ok((name, sync, pm));
+    }
+
     let name = match &options.name {
         Some(n) => sanitize_project_name(n),
         None => sanitize_project_name(&prompt_line("Project name", &default_name)?),
@@ -102,16 +169,16 @@ fn resolve_init_choices(
     let sync = match options.sync {
         Some(s) => s,
         None => {
-            let answer = prompt_line("Sync backend (rojo / argon / studio)", "rojo")?;
+            let answer = prompt_line("Sync backend (rojo / studio / argon)", "rojo")?;
             match answer.to_ascii_lowercase().as_str() {
                 "rojo" => SyncBackendKind::Rojo,
-                "argon" => SyncBackendKind::Argon,
                 "studio" => SyncBackendKind::Studio,
+                "argon" => SyncBackendKind::Argon,
                 other => {
                     return Err(Diagnostic::error(
                         "RG001",
                         format!(
-                            "unknown sync backend `{other}`; expected `rojo`, `argon`, or `studio`"
+                            "unknown sync backend `{other}`; expected `rojo`, `studio`, or `argon`"
                         ),
                     ));
                 }
