@@ -24,7 +24,6 @@ local SETTING_ACTIVE = "RoGrid_CompanionActive"
 
 local TOOLBAR_ICON = "rbxasset://textures/StudioSharedUI/grid@2x.png"
 local PLUGIN_VERSION = "0.6.0"
-local HOST = "127.0.0.1"
 
 local SYNCED_SERVICE_NAMES = {
 	"Workspace",
@@ -54,132 +53,114 @@ type LogEntryPayload = {
 	level: string,
 }
 
+-- Theme tokens. The canvas is Studio's own MainBackground so the panel sits flush in the
+-- dock with no seam; every surface/border is derived from it so it harmonises with any theme.
 type Palette = {
+	isLight: boolean,
 	bg: Color3,
-	scrollbar: Color3,
-	surface: Color3,
-	surfaceRaised: Color3,
-	surfaceHover: Color3,
-	surfacePress: Color3,
+	field: Color3,
+	fieldHover: Color3,
 	border: Color3,
 	borderStrong: Color3,
-	divider: Color3,
-	textPrimary: Color3,
+	ghostHover: Color3,
+	ghostPress: Color3,
+	scrollbar: Color3,
+	text: Color3,
 	textSecondary: Color3,
 	textMuted: Color3,
-	textOnAccent: Color3,
+	onAccent: Color3,
 	accent: Color3,
 	accentHover: Color3,
 	accentPress: Color3,
-	accentSoft: Color3,
-	accentText: Color3,
 	danger: Color3,
-	dangerSoft: Color3,
+	dangerHover: Color3,
+	dangerPress: Color3,
 	dangerText: Color3,
-	warn: Color3,
-	warnSoft: Color3,
-	warnText: Color3,
 	success: Color3,
-	successSoft: Color3,
 	successText: Color3,
-	idleDot: Color3,
-	idleSoft: Color3,
-	idleText: Color3,
+	warn: Color3,
+	idle: Color3,
 	toggleOff: Color3,
-	toggleOn: Color3,
 	thumb: Color3,
-	logoTop: Color3,
-	logoBottom: Color3,
 }
 
--- Dark: matches Studio's dock panel chrome (#1E1F23 canvas, #26282E surfaces).
-local DARK_PALETTE: Palette = {
-	bg = Color3.fromRGB(30, 31, 35),
-	scrollbar = Color3.fromRGB(72, 76, 88),
-	surface = Color3.fromRGB(38, 40, 46),
-	surfaceRaised = Color3.fromRGB(45, 47, 54),
-	surfaceHover = Color3.fromRGB(46, 49, 57),
-	surfacePress = Color3.fromRGB(53, 56, 65),
-	border = Color3.fromRGB(54, 57, 66),
-	borderStrong = Color3.fromRGB(74, 78, 91),
-	divider = Color3.fromRGB(47, 50, 58),
-	textPrimary = Color3.fromRGB(236, 238, 243),
-	textSecondary = Color3.fromRGB(170, 175, 189),
-	textMuted = Color3.fromRGB(121, 127, 142),
-	textOnAccent = Color3.fromRGB(255, 255, 255),
-	accent = Color3.fromRGB(99, 102, 241),
-	accentHover = Color3.fromRGB(116, 120, 248),
-	accentPress = Color3.fromRGB(82, 84, 220),
-	accentSoft = Color3.fromRGB(42, 44, 76),
-	accentText = Color3.fromRGB(165, 168, 255),
-	danger = Color3.fromRGB(239, 68, 68),
-	dangerSoft = Color3.fromRGB(58, 33, 37),
-	dangerText = Color3.fromRGB(248, 113, 113),
-	warn = Color3.fromRGB(245, 176, 65),
-	warnSoft = Color3.fromRGB(54, 45, 28),
-	warnText = Color3.fromRGB(250, 204, 121),
-	success = Color3.fromRGB(52, 211, 153),
-	successSoft = Color3.fromRGB(22, 48, 41),
-	successText = Color3.fromRGB(110, 231, 183),
-	idleDot = Color3.fromRGB(128, 134, 150),
-	idleSoft = Color3.fromRGB(42, 44, 51),
-	idleText = Color3.fromRGB(170, 175, 189),
-	toggleOff = Color3.fromRGB(60, 64, 75),
-	toggleOn = Color3.fromRGB(99, 102, 241),
-	thumb = Color3.fromRGB(250, 250, 252),
-	logoTop = Color3.fromRGB(139, 146, 252),
-	logoBottom = Color3.fromRGB(79, 70, 229),
-}
-
-local LIGHT_PALETTE: Palette = {
-	bg = Color3.fromRGB(247, 248, 250),
-	scrollbar = Color3.fromRGB(200, 204, 214),
-	surface = Color3.fromRGB(255, 255, 255),
-	surfaceRaised = Color3.fromRGB(241, 243, 246),
-	surfaceHover = Color3.fromRGB(243, 244, 247),
-	surfacePress = Color3.fromRGB(233, 235, 240),
-	border = Color3.fromRGB(222, 225, 232),
-	borderStrong = Color3.fromRGB(198, 202, 212),
-	divider = Color3.fromRGB(233, 235, 240),
-	textPrimary = Color3.fromRGB(20, 22, 28),
-	textSecondary = Color3.fromRGB(82, 88, 102),
-	textMuted = Color3.fromRGB(128, 134, 148),
-	textOnAccent = Color3.fromRGB(255, 255, 255),
-	accent = Color3.fromRGB(79, 70, 229),
-	accentHover = Color3.fromRGB(91, 84, 240),
-	accentPress = Color3.fromRGB(62, 54, 190),
-	accentSoft = Color3.fromRGB(236, 237, 254),
-	accentText = Color3.fromRGB(67, 56, 202),
-	danger = Color3.fromRGB(220, 38, 38),
-	dangerSoft = Color3.fromRGB(254, 238, 238),
-	dangerText = Color3.fromRGB(196, 30, 30),
-	warn = Color3.fromRGB(217, 138, 24),
-	warnSoft = Color3.fromRGB(254, 245, 224),
-	warnText = Color3.fromRGB(160, 96, 12),
-	success = Color3.fromRGB(16, 163, 108),
-	successSoft = Color3.fromRGB(224, 247, 237),
-	successText = Color3.fromRGB(14, 124, 82),
-	idleDot = Color3.fromRGB(148, 154, 168),
-	idleSoft = Color3.fromRGB(238, 240, 244),
-	idleText = Color3.fromRGB(88, 95, 110),
-	toggleOff = Color3.fromRGB(203, 208, 218),
-	toggleOn = Color3.fromRGB(79, 70, 229),
-	thumb = Color3.fromRGB(255, 255, 255),
-	logoTop = Color3.fromRGB(129, 140, 248),
-	logoBottom = Color3.fromRGB(79, 70, 229),
-}
-
-local function getPalette(): Palette
-	local ok, isLight = pcall(function()
-		local studio = (settings() :: any).Studio
-		local theme = studio.Theme
-		return theme.Name == "Light"
+local function studioColor(guideName: string): Color3?
+	local ok, color = pcall(function()
+		local theme = (settings() :: any).Studio.Theme
+		return theme:GetColor((Enum.StudioStyleGuideColor :: any)[guideName])
 	end)
-	if ok and isLight then
-		return LIGHT_PALETTE
+	if ok and typeof(color) == "Color3" then
+		return color
 	end
-	return DARK_PALETTE
+	return nil
 end
+
+local function buildPalette(): Palette
+	local bg = studioColor("MainBackground") or Color3.fromRGB(25, 26, 31)
+	local luminance = 0.299 * bg.R + 0.587 * bg.G + 0.114 * bg.B
+	if luminance > 0.5 then
+		local ink = Color3.new(0, 0, 0)
+		return {
+			isLight = true,
+			bg = bg,
+			field = bg:Lerp(ink, 0.045),
+			fieldHover = bg:Lerp(ink, 0.07),
+			border = bg:Lerp(ink, 0.14),
+			borderStrong = bg:Lerp(ink, 0.24),
+			ghostHover = bg:Lerp(ink, 0.04),
+			ghostPress = bg:Lerp(ink, 0.08),
+			scrollbar = bg:Lerp(ink, 0.25),
+			text = Color3.fromRGB(24, 26, 32),
+			textSecondary = Color3.fromRGB(78, 84, 98),
+			textMuted = Color3.fromRGB(118, 124, 138),
+			onAccent = Color3.fromRGB(255, 255, 255),
+			accent = Color3.fromRGB(79, 82, 221),
+			accentHover = Color3.fromRGB(92, 96, 232),
+			accentPress = Color3.fromRGB(66, 68, 196),
+			danger = Color3.fromRGB(205, 52, 52),
+			dangerHover = Color3.fromRGB(220, 64, 64),
+			dangerPress = Color3.fromRGB(184, 44, 44),
+			dangerText = Color3.fromRGB(196, 40, 40),
+			success = Color3.fromRGB(22, 163, 106),
+			successText = Color3.fromRGB(14, 128, 82),
+			warn = Color3.fromRGB(214, 140, 30),
+			idle = Color3.fromRGB(150, 156, 170),
+			toggleOff = bg:Lerp(ink, 0.2),
+			thumb = Color3.fromRGB(255, 255, 255),
+		}
+	end
+	local white = Color3.new(1, 1, 1)
+	return {
+		isLight = false,
+		bg = bg,
+		field = bg:Lerp(white, 0.075),
+		fieldHover = bg:Lerp(white, 0.1),
+		border = bg:Lerp(white, 0.13),
+		borderStrong = bg:Lerp(white, 0.22),
+		ghostHover = bg:Lerp(white, 0.05),
+		ghostPress = bg:Lerp(white, 0.09),
+		scrollbar = bg:Lerp(white, 0.2),
+		text = Color3.fromRGB(232, 234, 240),
+		textSecondary = Color3.fromRGB(172, 177, 190),
+		textMuted = Color3.fromRGB(124, 129, 143),
+		onAccent = Color3.fromRGB(255, 255, 255),
+		accent = Color3.fromRGB(94, 99, 230),
+		accentHover = Color3.fromRGB(108, 113, 240),
+		accentPress = Color3.fromRGB(80, 84, 210),
+		danger = Color3.fromRGB(200, 62, 62),
+		dangerHover = Color3.fromRGB(216, 74, 74),
+		dangerPress = Color3.fromRGB(180, 52, 52),
+		dangerText = Color3.fromRGB(240, 112, 112),
+		success = Color3.fromRGB(52, 199, 140),
+		successText = Color3.fromRGB(98, 220, 170),
+		warn = Color3.fromRGB(240, 176, 70),
+		idle = Color3.fromRGB(118, 124, 138),
+		toggleOff = bg:Lerp(white, 0.2),
+		thumb = Color3.fromRGB(250, 250, 252),
+	}
+end
+
+local palette = buildPalette()
 
 local function parsePort(raw: any): number
 	local n = tonumber(raw)
@@ -360,15 +341,15 @@ local worldConnections: { RBXScriptConnection } = {}
 local nameWatchers: { [Instance]: RBXScriptConnection } = {}
 local nameWatcherCount = 0
 local worldSyncGeneration = 0
-local lastSyncSummary = ""
 local lastErrorText = ""
 
--- Live telemetry shown in the status card
+-- Live telemetry shown in the status bar
 local lastNodeCount: number? = nil
 local lastTagCount: number? = nil
-local lastSyncAt: number? = nil
 local syncInFlight = false
-local pluginAlive = true
+
+-- Which screen is showing: the main (home / connected) view or the settings sub-view.
+local settingsOpen = false
 
 local logStreamer = createLogStreamer(function()
 	return currentPort
@@ -398,7 +379,18 @@ local FONT_REGULAR = Font.new(SANS_FAMILY, Enum.FontWeight.Regular)
 local FONT_MEDIUM = Font.new(SANS_FAMILY, Enum.FontWeight.Medium)
 local FONT_BOLD = Font.new(SANS_FAMILY, Enum.FontWeight.Bold)
 local FONT_MONO = Font.new(MONO_FAMILY, Enum.FontWeight.Regular)
-local FONT_MONO_MEDIUM = Font.new(MONO_FAMILY, Enum.FontWeight.Medium)
+
+-- Type scale & spacing (px)
+local TEXT_TITLE = 22
+local TEXT_BODY = 14
+local TEXT_CAPTION = 13
+
+local OUTER_PAD = 20
+local MAX_CONTENT_WIDTH = 420
+local HEADER_HEIGHT = 30
+local FIELD_HEIGHT = 38
+local BUTTON_HEIGHT = 34
+local RADIUS = 6
 
 ------------------------------------------------------------------------------------------
 -- Toolbar & DockWidget
@@ -418,9 +410,9 @@ local widgetInfo = DockWidgetPluginGuiInfo.new(
 	false,
 	false,
 	312,
-	284,
+	240,
 	236,
-	200
+	180
 )
 local widget = plugin:CreateDockWidgetPluginGui("RoGridCompanionWidget", widgetInfo)
 widget.Title = "RoGrid"
@@ -450,9 +442,9 @@ local function addCorner(parent: Instance, radius: number): UICorner
 	return create("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
 end
 
-local function addStroke(parent: Instance, thickness: number?): UIStroke
+local function addStroke(parent: Instance): UIStroke
 	return create("UIStroke", {
-		Thickness = thickness or 1,
+		Thickness = 1,
 		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
 		Parent = parent,
 	})
@@ -485,7 +477,7 @@ local function makeLabel(props: { [string]: any }): TextLabel
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		FontFace = FONT_REGULAR,
-		TextSize = 12,
+		TextSize = TEXT_BODY,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Center,
 	})
@@ -500,6 +492,33 @@ local function makeLabel(props: { [string]: any }): TextLabel
 	return label
 end
 
+local function makeColumn(name: string, parent: Instance, layoutOrder: number, gap: number): Frame
+	local frame = create("Frame", {
+		Name = name,
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Size = UDim2.fromScale(1, 0),
+		BackgroundTransparency = 1,
+		LayoutOrder = layoutOrder,
+		Parent = parent,
+	})
+	addList(frame, Enum.FillDirection.Vertical, gap)
+	return frame
+end
+
+-- A horizontal row whose children hug the right edge (calm secondary + primary pair).
+local function makeActionRow(name: string, parent: Instance, layoutOrder: number): Frame
+	local row = create("Frame", {
+		Name = name,
+		Size = UDim2.new(1, 0, 0, BUTTON_HEIGHT),
+		BackgroundTransparency = 1,
+		LayoutOrder = layoutOrder,
+		Parent = parent,
+	})
+	local list = addList(row, Enum.FillDirection.Horizontal, 8)
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	return row
+end
+
 -- Smoothly animate (or snap) a set of properties.
 local function setProps(inst: Instance, props: { [string]: any }, animate: boolean, info: TweenInfo?)
 	if animate then
@@ -511,160 +530,69 @@ local function setProps(inst: Instance, props: { [string]: any }, animate: boole
 	end
 end
 
--- A 6px status dot with a soft, expanding glow halo behind it.
-type GlowDot = { holder: Frame, dot: Frame, halo: Frame, tween: Tween?, key: string }
+-- Buttons ---------------------------------------------------------------------------------
 
-local function makeGlowDot(parent: Instance, holderSize: number, layoutOrder: number): GlowDot
-	local holder = create("Frame", {
-		Name = "Indicator",
-		Size = UDim2.fromOffset(holderSize, holderSize),
-		BackgroundTransparency = 1,
-		LayoutOrder = layoutOrder,
-		Parent = parent,
-	})
-	local halo = create("Frame", {
-		Name = "Glow",
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(6, 6),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		Parent = holder,
-	})
-	addCorner(halo, 99)
-	local dot = create("Frame", {
-		Name = "Dot",
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(6, 6),
-		BorderSizePixel = 0,
-		Parent = holder,
-	})
-	addCorner(dot, 99)
-	return { holder = holder, dot = dot, halo = halo, tween = nil, key = "" }
-end
-
-local function setGlow(glow: GlowDot, color: Color3, pulsePeriod: number?, animate: boolean)
-	setProps(glow.dot, { BackgroundColor3 = color }, animate)
-	glow.halo.BackgroundColor3 = color
-	local key = if pulsePeriod then `pulse:{pulsePeriod}` else "still"
-	if key == glow.key then
-		return
-	end
-	glow.key = key
-	if glow.tween then
-		glow.tween:Cancel()
-		glow.tween = nil
-	end
-	if pulsePeriod then
-		local maxSize = glow.holder.Size.X.Offset + 4
-		glow.halo.Size = UDim2.fromOffset(6, 6)
-		glow.halo.BackgroundTransparency = 0.45
-		local tween = TweenService:Create(
-			glow.halo,
-			TweenInfo.new(pulsePeriod, Enum.EasingStyle.Sine, Enum.EasingDirection.Out, -1),
-			{ Size = UDim2.fromOffset(maxSize, maxSize), BackgroundTransparency = 1 }
-		)
-		glow.tween = tween
-		tween:Play()
-	else
-		glow.halo.Size = UDim2.fromOffset(10, 10)
-		glow.halo.BackgroundTransparency = 0.82
-	end
-end
-
-local function stopGlow(glow: GlowDot)
-	if glow.tween then
-		glow.tween:Cancel()
-		glow.tween = nil
-	end
-	glow.key = ""
-end
-
--- Buttons: TextButton fill (with optional gradient) + child label so the gradient never tints text.
 type ButtonKind = "primary" | "secondary" | "danger" | "busy"
 type Button = {
 	root: TextButton,
-	label: TextLabel,
 	stroke: UIStroke,
-	gradient: UIGradient,
 	scale: UIScale,
 	kind: ButtonKind,
 	hovered: boolean,
 	pressed: boolean,
 }
 
-local function makeButton(parent: Instance, name: string, text: string): Button
+local function makeButton(parent: Instance, name: string, text: string, width: number, layoutOrder: number): Button
 	local root = create("TextButton", {
 		Name = name,
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromScale(1, 1),
+		Size = UDim2.fromOffset(width, BUTTON_HEIGHT),
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
-		Text = "",
-		Parent = parent,
-	})
-	addCorner(root, 8)
-	local stroke = addStroke(root)
-	local gradient = create("UIGradient", {
-		Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromRGB(214, 214, 228)),
-		Rotation = 90,
-		Parent = root,
-	})
-	local scale = create("UIScale", { Parent = root })
-	local label = makeLabel({
-		Name = "Label",
-		Size = UDim2.fromScale(1, 1),
-		FontFace = FONT_BOLD,
-		TextSize = 13,
-		TextXAlignment = Enum.TextXAlignment.Center,
+		FontFace = FONT_MEDIUM,
+		TextSize = TEXT_BODY,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		Text = text,
-		Parent = root,
+		LayoutOrder = layoutOrder,
+		Parent = parent,
 	})
+	addCorner(root, RADIUS)
 	return {
 		root = root,
-		label = label,
-		stroke = stroke,
-		gradient = gradient,
-		scale = scale,
-		kind = "primary",
+		stroke = addStroke(root),
+		scale = create("UIScale", { Parent = root }),
+		kind = "secondary",
 		hovered = false,
 		pressed = false,
 	}
 end
 
 local function styleButton(b: Button, animate: boolean)
-	local p = getPalette()
-	local bg, bgTransparency, textColor, textTransparency = p.accent, 0, p.textOnAccent, 0
-	local strokeColor, strokeTransparency = p.accentHover, 0.5
-	local useGradient = false
+	local p = palette
+	local bg, bgTransparency = p.bg, 0
+	local textColor, textTransparency = p.onAccent, 0
+	local strokeColor, strokeTransparency = p.border, 1
 
 	if b.kind == "primary" then
 		bg = if b.pressed then p.accentPress elseif b.hovered then p.accentHover else p.accent
-		useGradient = true
 	elseif b.kind == "busy" then
-		bg, bgTransparency, textTransparency = p.accent, 0.4, 0.2
-		useGradient = true
-	elseif b.kind == "secondary" then
-		bg = if b.pressed then p.surfacePress elseif b.hovered then p.surfaceHover else p.surface
-		textColor = p.textPrimary
+		bg, bgTransparency, textTransparency = p.accent, 0.35, 0.15
+	elseif b.kind == "danger" then
+		bg = if b.pressed then p.dangerPress elseif b.hovered then p.dangerHover else p.danger
+	else -- secondary: quiet outline, fills in softly on hover
+		bg = if b.pressed then p.ghostPress elseif b.hovered then p.ghostHover else p.bg
+		textColor = if b.hovered then p.text else p.textSecondary
 		strokeColor = if b.hovered then p.borderStrong else p.border
 		strokeTransparency = 0
-	else -- danger: calm until hovered, then a soft red tint
-		bg = if b.hovered or b.pressed then p.dangerSoft else p.surface
-		textColor = p.dangerText
-		strokeColor = if b.hovered then p.danger else p.border
-		strokeTransparency = if b.hovered then 0.45 else 0
 	end
 
-	b.gradient.Enabled = useGradient
-	b.label.FontFace = if b.kind == "primary" or b.kind == "busy" then FONT_BOLD else FONT_MEDIUM
-	setProps(b.root, { BackgroundColor3 = bg, BackgroundTransparency = bgTransparency }, animate, TWEEN_FAST)
-	setProps(b.label, { TextColor3 = textColor, TextTransparency = textTransparency }, animate, TWEEN_FAST)
+	setProps(b.root, {
+		BackgroundColor3 = bg,
+		BackgroundTransparency = bgTransparency,
+		TextColor3 = textColor,
+		TextTransparency = textTransparency,
+	}, animate, TWEEN_FAST)
 	setProps(b.stroke, { Color = strokeColor, Transparency = strokeTransparency }, animate, TWEEN_FAST)
-	setProps(b.scale, { Scale = if b.pressed then 0.97 else 1 }, animate, TWEEN_FAST)
+	setProps(b.scale, { Scale = if b.pressed then 0.98 else 1 }, animate, TWEEN_FAST)
 end
 
 local function bindButton(b: Button, onClick: () -> ())
@@ -689,7 +617,7 @@ local function bindButton(b: Button, onClick: () -> ())
 end
 
 ------------------------------------------------------------------------------------------
--- Layout
+-- Layout: flush Studio background, 20px gutters, content block vertically centred.
 ------------------------------------------------------------------------------------------
 
 local rootFrame: ScrollingFrame = create("ScrollingFrame", {
@@ -697,201 +625,121 @@ local rootFrame: ScrollingFrame = create("ScrollingFrame", {
 	Size = UDim2.fromScale(1, 1),
 	BorderSizePixel = 0,
 	CanvasSize = UDim2.new(),
-	AutomaticCanvasSize = Enum.AutomaticSize.Y,
 	ScrollingDirection = Enum.ScrollingDirection.Y,
 	ScrollBarThickness = 4,
 	VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar,
 	ElasticBehavior = Enum.ElasticBehavior.Never,
 	Parent = widget,
 })
-addPadding(rootFrame, 12, 12, 12, 12)
-addList(rootFrame, Enum.FillDirection.Vertical, 10)
 
--- 1. Header: logo mark + wordmark + version pill | status pill ---------------------------
+local content = create("Frame", {
+	Name = "Content",
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 0, OUTER_PAD),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	Size = UDim2.new(1, -OUTER_PAD * 2, 0, 0),
+	BackgroundTransparency = 1,
+	Parent = rootFrame,
+})
+create("UISizeConstraint", { MaxSize = Vector2.new(MAX_CONTENT_WIDTH, math.huge), Parent = content })
+addList(content, Enum.FillDirection.Vertical, 12)
+
+-- Row 1 · Brand header: wordmark, version, optional project, status dot ------------------
 
 local headerRow = create("Frame", {
 	Name = "Header",
-	Size = UDim2.new(1, 0, 0, 28),
+	Size = UDim2.new(1, 0, 0, HEADER_HEIGHT),
 	BackgroundTransparency = 1,
 	LayoutOrder = 1,
-	Parent = rootFrame,
+	Parent = content,
 })
-
-local brandGroup = create("Frame", {
-	Name = "Brand",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromScale(0, 1),
-	BackgroundTransparency = 1,
-	Parent = headerRow,
-})
-addList(brandGroup, Enum.FillDirection.Horizontal, 8)
-
--- Logo mark: 26px rounded tile, indigo gradient, 3x3 micro-grid lit from the top-left corner.
-local logoTile = create("Frame", {
-	Name = "Logo",
-	Size = UDim2.fromOffset(26, 26),
-	BackgroundColor3 = Color3.new(1, 1, 1),
-	BorderSizePixel = 0,
-	LayoutOrder = 1,
-	Parent = brandGroup,
-})
-addCorner(logoTile, 7)
-local logoGradient: UIGradient = create("UIGradient", { Rotation = 55, Parent = logoTile })
-local logoStroke = addStroke(logoTile)
-
-local LOGO_CELL = 4
-local LOGO_GAP = 2
-local LOGO_ORIGIN = (26 - (LOGO_CELL * 3 + LOGO_GAP * 2)) / 2
-local LOGO_PATTERN = {
-	{ 0, 0, 0.5 },
-	{ 0, 0.5, 0.78 },
-	{ 0.5, 0.78, 0.78 },
-}
-for row = 1, 3 do
-	for col = 1, 3 do
-		local cell = create("Frame", {
-			Name = `Cell{row}{col}`,
-			Size = UDim2.fromOffset(LOGO_CELL, LOGO_CELL),
-			Position = UDim2.fromOffset(
-				LOGO_ORIGIN + (col - 1) * (LOGO_CELL + LOGO_GAP),
-				LOGO_ORIGIN + (row - 1) * (LOGO_CELL + LOGO_GAP)
-			),
-			BackgroundColor3 = Color3.new(1, 1, 1),
-			BackgroundTransparency = LOGO_PATTERN[row][col],
-			BorderSizePixel = 0,
-			Parent = logoTile,
-		})
-		addCorner(cell, 1)
-	end
-end
+addList(headerRow, Enum.FillDirection.Horizontal, 8)
 
 local brandTitle = makeLabel({
 	Name = "Title",
 	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 20),
+	Size = UDim2.fromOffset(0, HEADER_HEIGHT),
 	FontFace = FONT_BOLD,
-	TextSize = 16,
+	TextSize = TEXT_TITLE,
 	Text = "RoGrid",
-	LayoutOrder = 2,
-	Parent = brandGroup,
-})
-
-local versionPill = create("Frame", {
-	Name = "Version",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 16),
-	BorderSizePixel = 0,
-	LayoutOrder = 3,
-	Parent = brandGroup,
-})
-addCorner(versionPill, 8)
-local versionStroke = addStroke(versionPill)
-addPadding(versionPill, 0, 6, 0, 6)
-local versionLabel = makeLabel({
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromScale(0, 1),
-	FontFace = FONT_MONO,
-	TextSize = 10,
-	Text = `v{PLUGIN_VERSION}`,
-	Parent = versionPill,
-})
-
-local statusPill = create("Frame", {
-	Name = "StatusPill",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 22),
-	AnchorPoint = Vector2.new(1, 0.5),
-	Position = UDim2.fromScale(1, 0.5),
-	BorderSizePixel = 0,
+	LayoutOrder = 1,
 	Parent = headerRow,
 })
-addCorner(statusPill, 11)
-local statusStroke = addStroke(statusPill)
-addPadding(statusPill, 0, 10, 0, 7)
-addList(statusPill, Enum.FillDirection.Horizontal, 5)
-local statusGlow = makeGlowDot(statusPill, 12, 1)
-local statusText = makeLabel({
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 22),
-	FontFace = FONT_MEDIUM,
-	TextSize = 11,
-	Text = "Offline",
-	LayoutOrder = 2,
-	Parent = statusPill,
-})
 
--- 2. Connection block: address field + actions ------------------------------------------
+-- Secondary header text sits ~2px low so it reads on the wordmark's baseline.
+local function makeHeaderCaption(name: string, layoutOrder: number): TextLabel
+	local label = makeLabel({
+		Name = name,
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, HEADER_HEIGHT),
+		TextSize = TEXT_CAPTION,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		LayoutOrder = layoutOrder,
+		Parent = headerRow,
+	})
+	addPadding(label, 4, 0, 0, 0)
+	return label
+end
 
-local connectionBlock = create("Frame", {
-	Name = "Connection",
-	AutomaticSize = Enum.AutomaticSize.Y,
-	Size = UDim2.fromScale(1, 0),
+local versionLabel = makeHeaderCaption("Version", 2)
+versionLabel.Text = PLUGIN_VERSION
+
+local projectLabel = makeHeaderCaption("Project", 3)
+projectLabel.Visible = false
+local projectConstraint: UISizeConstraint = create("UISizeConstraint", { Parent = projectLabel })
+
+local statusDotHolder = create("Frame", {
+	Name = "Status",
+	Size = UDim2.fromOffset(8, HEADER_HEIGHT),
 	BackgroundTransparency = 1,
-	LayoutOrder = 2,
-	Parent = rootFrame,
+	LayoutOrder = 4,
+	Parent = headerRow,
 })
-addList(connectionBlock, Enum.FillDirection.Vertical, 8)
+local statusDot = create("Frame", {
+	Name = "Dot",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.5, 2),
+	Size = UDim2.fromOffset(7, 7),
+	BorderSizePixel = 0,
+	Parent = statusDotHolder,
+})
+addCorner(statusDot, 99)
 
-local addressSlot = create("Frame", {
-	Name = "AddressSlot",
-	Size = UDim2.new(1, 0, 0, 34),
-	BackgroundTransparency = 1,
-	LayoutOrder = 1,
-	Parent = connectionBlock,
-})
+-- Row 2 · Home view: address field, action pair, error caption -------------------------
 
--- Soft focus glow ring that fades in around the field while the port is being edited.
-local focusRing = create("Frame", {
-	Name = "FocusRing",
-	Size = UDim2.new(1, 4, 1, 4),
-	Position = UDim2.fromOffset(-2, -2),
-	BackgroundTransparency = 1,
-	Parent = addressSlot,
-})
-addCorner(focusRing, 10)
-local focusRingStroke = addStroke(focusRing, 3)
-focusRingStroke.Transparency = 1
+local homeView = makeColumn("Home", content, 2, 10)
 
 local addressField: TextButton = create("TextButton", {
 	Name = "AddressBar",
-	Size = UDim2.fromScale(1, 1),
+	Size = UDim2.new(1, 0, 0, FIELD_HEIGHT),
 	AutoButtonColor = false,
 	BorderSizePixel = 0,
 	Text = "",
-	Parent = addressSlot,
+	LayoutOrder = 1,
+	Parent = homeView,
 })
-addCorner(addressField, 8)
+addCorner(addressField, RADIUS)
 local addressStroke = addStroke(addressField)
+addPadding(addressField, 0, 14, 0, 14)
 
 local hostLabel = makeLabel({
 	Name = "Host",
-	Size = UDim2.new(1, -88, 1, 0),
-	Position = UDim2.fromOffset(12, 0),
+	Size = UDim2.new(1, -80, 1, 0),
 	FontFace = FONT_MONO,
-	TextSize = 12,
 	TextTruncate = Enum.TextTruncate.AtEnd,
-	Text = HOST,
-	Parent = addressField,
-})
-
-local addressDivider = create("Frame", {
-	Name = "Divider",
-	Size = UDim2.fromOffset(1, 16),
-	AnchorPoint = Vector2.new(0, 0.5),
-	Position = UDim2.new(1, -72, 0.5, 0),
-	BorderSizePixel = 0,
+	Text = "localhost",
 	Parent = addressField,
 })
 
 local portInput: TextBox = create("TextBox", {
 	Name = "PortInput",
-	Size = UDim2.new(0, 60, 1, 0),
+	Size = UDim2.new(0, 72, 1, 0),
 	AnchorPoint = Vector2.new(1, 0),
-	Position = UDim2.new(1, -10, 0, 0),
+	Position = UDim2.fromScale(1, 0),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
-	FontFace = FONT_MONO_MEDIUM,
-	TextSize = 13,
+	FontFace = FONT_MONO,
+	TextSize = TEXT_BODY,
 	TextXAlignment = Enum.TextXAlignment.Right,
 	ClearTextOnFocus = false,
 	PlaceholderText = tostring(DEFAULT_PORT),
@@ -899,246 +747,150 @@ local portInput: TextBox = create("TextBox", {
 	Parent = addressField,
 })
 
-local actionRow = create("Frame", {
-	Name = "Actions",
-	Size = UDim2.new(1, 0, 0, 34),
-	BackgroundTransparency = 1,
-	LayoutOrder = 2,
-	Parent = connectionBlock,
-})
+local homeActions = makeActionRow("Actions", homeView, 2)
+local settingsButton = makeButton(homeActions, "SettingsButton", "Settings", 92, 1)
+local connectButton = makeButton(homeActions, "ConnectButton", "Connect", 104, 2)
+connectButton.kind = "primary"
 
-local syncButton = makeButton(actionRow, "SyncButton", "Sync")
-syncButton.kind = "secondary"
-syncButton.root.Visible = false
-syncButton.root.Position = UDim2.new(0.25, -2, 0.5, 0)
-syncButton.root.Size = UDim2.new(0.5, -4, 1, 0)
-
-local primaryButton = makeButton(actionRow, "ConnectButton", "Connect")
-
--- 3. Status / telemetry card ------------------------------------------------------------
-
-local card = create("Frame", {
-	Name = "StatusCard",
+local errorLabel = makeLabel({
+	Name = "Error",
 	AutomaticSize = Enum.AutomaticSize.Y,
 	Size = UDim2.fromScale(1, 0),
-	BorderSizePixel = 0,
-	LayoutOrder = 3,
-	Parent = rootFrame,
-})
-addCorner(card, 10)
-local cardStroke = addStroke(card)
-addPadding(card, 10, 12, 10, 12)
-
--- Idle view: calm guidance / friendly error
-local idleView = create("Frame", {
-	Name = "Idle",
-	AutomaticSize = Enum.AutomaticSize.Y,
-	Size = UDim2.fromScale(1, 0),
-	BackgroundTransparency = 1,
-	Parent = card,
-})
-
-local idleIcon = create("Frame", {
-	Name = "Icon",
-	Size = UDim2.fromOffset(28, 28),
-	BorderSizePixel = 0,
-	Parent = idleView,
-})
-addCorner(idleIcon, 7)
-local idleIconStroke = addStroke(idleIcon)
-local idleGlyph = makeLabel({
-	Size = UDim2.fromScale(1, 1),
-	FontFace = FONT_MONO_MEDIUM,
-	TextSize = 11,
-	TextXAlignment = Enum.TextXAlignment.Center,
-	Text = ">_",
-	Parent = idleIcon,
-})
-
-local idleTextColumn = create("Frame", {
-	Name = "Text",
-	AutomaticSize = Enum.AutomaticSize.Y,
-	Size = UDim2.new(1, -38, 0, 0),
-	Position = UDim2.fromOffset(38, 0),
-	BackgroundTransparency = 1,
-	Parent = idleView,
-})
-addList(idleTextColumn, Enum.FillDirection.Vertical, 2)
-
-local idleTitle = makeLabel({
-	Size = UDim2.new(1, 0, 0, 16),
-	FontFace = FONT_MEDIUM,
-	TextSize = 13,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	Text = "Waiting for rogrid dev",
-	LayoutOrder = 1,
-	Parent = idleTextColumn,
-})
-
-local idleSubtitle = makeLabel({
-	AutomaticSize = Enum.AutomaticSize.Y,
-	Size = UDim2.fromScale(1, 0),
-	TextSize = 11,
+	TextSize = TEXT_CAPTION,
 	TextWrapped = true,
-	RichText = true,
-	TextYAlignment = Enum.TextYAlignment.Top,
-	LineHeight = 1.1,
-	LayoutOrder = 2,
-	Parent = idleTextColumn,
-})
-
--- Live view: project + logs indicator, then mini-stats
-local liveView = create("Frame", {
-	Name = "Live",
-	AutomaticSize = Enum.AutomaticSize.Y,
-	Size = UDim2.fromScale(1, 0),
-	BackgroundTransparency = 1,
+	TextXAlignment = Enum.TextXAlignment.Right,
 	Visible = false,
-	Parent = card,
+	LayoutOrder = 3,
+	Parent = homeView,
 })
-addList(liveView, Enum.FillDirection.Vertical, 8)
 
-local liveTop = create("Frame", {
-	Name = "Project",
-	Size = UDim2.new(1, 0, 0, 32),
-	BackgroundTransparency = 1,
+-- Row 2 · Connected view: one recessed status bar + action pair -------------------------
+
+local liveView = makeColumn("Live", content, 3, 10)
+liveView.Visible = false
+
+local statusBar = create("Frame", {
+	Name = "StatusBar",
+	Size = UDim2.new(1, 0, 0, FIELD_HEIGHT),
+	BorderSizePixel = 0,
 	LayoutOrder = 1,
 	Parent = liveView,
 })
+addCorner(statusBar, RADIUS)
+addPadding(statusBar, 0, 14, 0, 14)
 
-local projectLabel = makeLabel({
-	Name = "Name",
-	Size = UDim2.new(1, -86, 0, 18),
-	FontFace = FONT_BOLD,
-	TextSize = 14,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	Parent = liveTop,
-})
-
-local endpointLabel = makeLabel({
-	Name = "Endpoint",
-	Size = UDim2.new(1, -86, 0, 14),
-	Position = UDim2.fromOffset(0, 18),
-	FontFace = FONT_MONO,
-	TextSize = 10,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	Parent = liveTop,
-})
-
-local logsBadge = create("Frame", {
-	Name = "LogsBadge",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 20),
-	AnchorPoint = Vector2.new(1, 0.5),
-	Position = UDim2.fromScale(1, 0.5),
-	BorderSizePixel = 0,
-	Parent = liveTop,
-})
-addCorner(logsBadge, 10)
-addPadding(logsBadge, 0, 8, 0, 6)
-addList(logsBadge, Enum.FillDirection.Horizontal, 4)
-local logsGlow = makeGlowDot(logsBadge, 10, 1)
-local logsText = makeLabel({
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 20),
-	FontFace = FONT_MEDIUM,
-	TextSize = 10,
-	Text = "Logs: Live",
-	LayoutOrder = 2,
-	Parent = logsBadge,
-})
-
-local liveDivider = create("Frame", {
-	Name = "Divider",
-	Size = UDim2.new(1, 0, 0, 1),
-	BorderSizePixel = 0,
-	LayoutOrder = 2,
-	Parent = liveView,
-})
-
-local statsRow = create("Frame", {
+local statsLabel = makeLabel({
 	Name = "Stats",
-	Size = UDim2.new(1, 0, 0, 30),
-	BackgroundTransparency = 1,
-	LayoutOrder = 3,
-	Parent = liveView,
+	Size = UDim2.new(1, -64, 1, 0),
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Parent = statusBar,
 })
 
-type Stat = { caption: TextLabel, value: TextLabel }
-local function makeStat(index: number, caption: string): Stat
-	local cell = create("Frame", {
-		Name = caption,
-		Size = UDim2.new(1 / 3, -4, 1, 0),
-		Position = UDim2.new((index - 1) / 3, 0, 0, 0),
-		BackgroundTransparency = 1,
-		Parent = statsRow,
-	})
-	local captionLabel = makeLabel({
-		Size = UDim2.new(1, 0, 0, 12),
-		FontFace = FONT_MEDIUM,
-		TextSize = 10,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Text = caption,
-		Parent = cell,
-	})
-	local valueLabel = makeLabel({
-		Size = UDim2.new(1, 0, 0, 17),
-		Position = UDim2.fromOffset(0, 13),
-		FontFace = FONT_MONO_MEDIUM,
-		TextSize = 13,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Text = "—",
-		Parent = cell,
-	})
-	return { caption = captionLabel, value = valueLabel }
-end
+local liveBadge = create("Frame", {
+	Name = "Live",
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromScale(0, 1),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.fromScale(1, 0),
+	BackgroundTransparency = 1,
+	Parent = statusBar,
+})
+addList(liveBadge, Enum.FillDirection.Horizontal, 6)
+local liveDot = create("Frame", {
+	Name = "Dot",
+	Size = UDim2.fromOffset(6, 6),
+	BorderSizePixel = 0,
+	LayoutOrder = 1,
+	Parent = liveBadge,
+})
+addCorner(liveDot, 99)
+local liveText = makeLabel({
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromScale(0, 1),
+	FontFace = FONT_MEDIUM,
+	TextSize = TEXT_CAPTION,
+	Text = "Live",
+	LayoutOrder = 2,
+	Parent = liveBadge,
+})
 
-local statInstances = makeStat(1, "Instances")
-local statTags = makeStat(2, "Tags")
-local statSynced = makeStat(3, "Synced")
-local stats = { statInstances, statTags, statSynced }
+local liveActions = makeActionRow("Actions", liveView, 2)
+local syncButton = makeButton(liveActions, "SyncButton", "Sync", 84, 1)
+local disconnectButton = makeButton(liveActions, "DisconnectButton", "Disconnect", 110, 2)
+disconnectButton.kind = "danger"
 
--- 4. Auto-connect toggle ----------------------------------------------------------------
+-- Settings sub-view: back link, auto-connect switch, quick hint --------------------------
+
+local settingsView = makeColumn("Settings", content, 4, 12)
+settingsView.Visible = false
+
+local backButton: TextButton = create("TextButton", {
+	Name = "Back",
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, HEADER_HEIGHT),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	FontFace = FONT_MEDIUM,
+	TextSize = TEXT_BODY,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "←  Back",
+	LayoutOrder = 1,
+	Parent = settingsView,
+})
 
 local autoRow: TextButton = create("TextButton", {
 	Name = "AutoConnectRow",
-	Size = UDim2.new(1, 0, 0, 20),
-	BackgroundTransparency = 1,
+	Size = UDim2.new(1, 0, 0, 44),
 	AutoButtonColor = false,
+	BorderSizePixel = 0,
 	Text = "",
-	LayoutOrder = 4,
-	Parent = rootFrame,
+	LayoutOrder = 2,
+	Parent = settingsView,
 })
+addCorner(autoRow, RADIUS)
+addPadding(autoRow, 0, 14, 0, 14)
 
 local autoLabel = makeLabel({
-	Size = UDim2.new(1, -42, 1, 0),
-	TextSize = 12,
+	Size = UDim2.new(1, -48, 1, 0),
 	TextTruncate = Enum.TextTruncate.AtEnd,
-	Text = "Auto-connect on start",
+	Text = "Auto-connect on Studio start",
 	Parent = autoRow,
 })
 
 local toggleTrack = create("Frame", {
 	Name = "Toggle",
-	Size = UDim2.fromOffset(30, 16),
+	Size = UDim2.fromOffset(36, 20),
 	AnchorPoint = Vector2.new(1, 0.5),
 	Position = UDim2.fromScale(1, 0.5),
 	BorderSizePixel = 0,
 	Parent = autoRow,
 })
-addCorner(toggleTrack, 8)
+addCorner(toggleTrack, 10)
 
 local THUMB_OFF = UDim2.new(0, 2, 0.5, 0)
-local THUMB_ON = UDim2.new(0, 16, 0.5, 0)
+local THUMB_ON = UDim2.new(0, 18, 0.5, 0)
 local toggleThumb = create("Frame", {
 	Name = "Thumb",
-	Size = UDim2.fromOffset(12, 12),
+	Size = UDim2.fromOffset(16, 16),
 	AnchorPoint = Vector2.new(0, 0.5),
 	Position = if autoConnect then THUMB_ON else THUMB_OFF,
 	BorderSizePixel = 0,
 	Parent = toggleTrack,
 })
-addCorner(toggleThumb, 6)
+addCorner(toggleThumb, 8)
+
+local settingsHint = makeLabel({
+	Name = "Hint",
+	AutomaticSize = Enum.AutomaticSize.Y,
+	Size = UDim2.fromScale(1, 0),
+	TextSize = TEXT_CAPTION,
+	TextWrapped = true,
+	RichText = true,
+	Text = `Run <font face="RobotoMono">rogrid dev</font> in your project folder, then press Connect.`,
+	LayoutOrder = 3,
+	Parent = settingsView,
+})
 
 ------------------------------------------------------------------------------------------
 -- State -> visuals
@@ -1147,7 +899,10 @@ addCorner(toggleThumb, 6)
 local portFocused = false
 local addressHovered = false
 local autoHovered = false
+local backHovered = false
 local themeApplied = false
+local dotPulse: Tween? = nil
+local dotPulseColor: Color3? = nil
 
 local function formatCount(n: number?): string
 	if n == nil then
@@ -1161,165 +916,152 @@ local function formatCount(n: number?): string
 	return formatted
 end
 
-local function formatSyncedAgo(): string
-	if syncInFlight then
-		return "…"
-	end
-	if lastSyncAt == nil then
-		return "—"
-	end
-	local elapsed = math.max(0, os.clock() - lastSyncAt)
-	if elapsed < 3 then
-		return "now"
-	elseif elapsed < 60 then
-		return `{math.floor(elapsed)}s ago`
-	elseif elapsed < 3600 then
-		return `{math.floor(elapsed / 60)}m ago`
-	end
-	return `{math.floor(elapsed / 3600)}h ago`
+local function plural(n: number, word: string): string
+	return `{formatCount(n)} {word}{if n == 1 then "" else "s"}`
 end
 
-local function refreshStats()
-	statInstances.value.Text = formatCount(lastNodeCount)
-	statTags.value.Text = formatCount(lastTagCount)
-	statSynced.value.Text = formatSyncedAgo()
+-- Keep the content block centred vertically; fall back to top-aligned + scroll when cramped.
+local function layoutCanvas()
+	local viewHeight = rootFrame.AbsoluteSize.Y
+	local contentHeight = content.AbsoluteSize.Y
+	local canvasHeight = math.max(viewHeight, contentHeight + OUTER_PAD * 2)
+	rootFrame.CanvasSize = UDim2.fromOffset(0, canvasHeight)
+	content.Position = UDim2.new(0.5, 0, 0, math.floor((canvasHeight - contentHeight) / 2))
+end
+
+-- Let the project name take whatever header width is left, truncating with an ellipsis.
+local function layoutHeader()
+	local used = brandTitle.AbsoluteSize.X + versionLabel.AbsoluteSize.X + statusDotHolder.AbsoluteSize.X + 8 * 3
+	projectConstraint.MaxSize = Vector2.new(math.max(0, headerRow.AbsoluteSize.X - used), HEADER_HEIGHT)
+end
+
+local function setStatusDot(color: Color3, pulse: boolean, animate: boolean)
+	setProps(statusDot, { BackgroundColor3 = color }, animate)
+	if pulse then
+		if dotPulse and dotPulseColor == color then
+			return
+		end
+		if dotPulse then
+			dotPulse:Cancel()
+		end
+		statusDot.BackgroundTransparency = 0
+		dotPulseColor = color
+		local tween = TweenService:Create(
+			statusDot,
+			TweenInfo.new(0.7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+			{ BackgroundTransparency = 0.65 }
+		)
+		dotPulse = tween
+		tween:Play()
+	else
+		if dotPulse then
+			dotPulse:Cancel()
+			dotPulse = nil
+			dotPulseColor = nil
+		end
+		statusDot.BackgroundTransparency = 0
+	end
 end
 
 local function applyAddressStyle(animate: boolean)
-	local p = getPalette()
+	local p = palette
 	local editable = connectionState == "disconnected"
-	local strokeColor = if portFocused then p.accent elseif addressHovered and editable then p.borderStrong else p.border
-	setProps(addressStroke, { Color = strokeColor }, animate, TWEEN_FAST)
-	setProps(focusRingStroke, { Color = p.accent, Transparency = if portFocused then 0.72 else 1 }, animate, TWEEN_FAST)
+	local hover = addressHovered and editable and not portFocused
+	setProps(addressField, { BackgroundColor3 = if hover then p.fieldHover else p.field }, animate, TWEEN_FAST)
+	setProps(addressStroke, {
+		Color = p.accent,
+		Transparency = if portFocused then 0.15 else 1,
+	}, animate, TWEEN_FAST)
 end
 
 local function applyToggleStyle(animate: boolean)
-	local p = getPalette()
-	local track = if autoConnect then p.toggleOn elseif autoHovered then p.borderStrong else p.toggleOff
+	local p = palette
+	local track = if autoConnect then p.accent elseif autoHovered then p.borderStrong else p.toggleOff
+	setProps(autoRow, { BackgroundColor3 = if autoHovered then p.fieldHover else p.field }, animate, TWEEN_FAST)
 	setProps(toggleTrack, { BackgroundColor3 = track }, animate, TWEEN_SMOOTH)
 	setProps(toggleThumb, { Position = if autoConnect then THUMB_ON else THUMB_OFF }, animate, TWEEN_SMOOTH)
-	setProps(autoLabel, { TextColor3 = if autoHovered then p.textPrimary else p.textSecondary }, animate, TWEEN_FAST)
+end
+
+local function applyBackStyle(animate: boolean)
+	setProps(backButton, {
+		TextColor3 = if backHovered then palette.text else palette.textSecondary,
+	}, animate, TWEEN_FAST)
 end
 
 local function applyThemeAndState(animate: boolean)
-	local p = getPalette()
+	local p = palette
 	local anim = animate and themeApplied
 	themeApplied = true
+	local connected = connectionState == "connected"
 
 	-- Chrome
 	rootFrame.BackgroundColor3 = p.bg
 	rootFrame.ScrollBarImageColor3 = p.scrollbar
-	logoGradient.Color = ColorSequence.new(p.logoTop, p.logoBottom)
-	logoStroke.Color = Color3.new(1, 1, 1)
-	logoStroke.Transparency = if p == LIGHT_PALETTE then 1 else 0.85
-	brandTitle.TextColor3 = p.textPrimary
-	versionPill.BackgroundColor3 = p.surfaceRaised
-	versionStroke.Color = p.border
+	brandTitle.TextColor3 = p.text
 	versionLabel.TextColor3 = p.textMuted
-	versionLabel.Text = if connectedVersion and connectedVersion ~= ""
-		then `v{connectedVersion}`
-		else `v{PLUGIN_VERSION}`
+	versionLabel.Text = if connectedVersion and connectedVersion ~= "" then connectedVersion else PLUGIN_VERSION
+	projectLabel.TextColor3 = p.textMuted
 
-	-- Address field
+	-- Which screen
+	headerRow.Visible = not settingsOpen
+	homeView.Visible = not settingsOpen and not connected
+	liveView.Visible = not settingsOpen and connected
+	settingsView.Visible = settingsOpen
+
+	-- Status dot (+ project name while connected)
+	if connected then
+		setStatusDot(p.success, false, anim)
+		projectLabel.Text = `· {connectedProject or "RoGrid"}`
+		projectLabel.Visible = true
+	else
+		projectLabel.Visible = false
+		if connectionState == "connecting" then
+			setStatusDot(p.warn, true, anim)
+		elseif lastErrorText ~= "" then
+			setStatusDot(p.danger, false, anim)
+		else
+			setStatusDot(p.idle, false, anim)
+		end
+	end
+
+	-- Home: address field + actions + error caption
 	local editable = connectionState == "disconnected"
-	addressField.BackgroundColor3 = p.surface
-	hostLabel.TextColor3 = p.textMuted
-	addressDivider.BackgroundColor3 = p.divider
+	hostLabel.TextColor3 = p.textSecondary
 	portInput.TextEditable = editable
 	portInput.PlaceholderColor3 = p.textMuted
-	portInput.TextColor3 = if editable then p.textPrimary else p.textSecondary
+	portInput.TextColor3 = if editable then p.text else p.textSecondary
 	applyAddressStyle(anim)
 
-	-- Card + toggle chrome
-	card.BackgroundColor3 = p.surface
-	cardStroke.Color = p.border
-	liveDivider.BackgroundColor3 = p.divider
-	for _, stat in stats do
-		stat.caption.TextColor3 = p.textMuted
-		stat.value.TextColor3 = p.textPrimary
+	connectButton.kind = if connectionState == "connecting" then "busy" else "primary"
+	connectButton.root.Text = if connectionState == "connecting" then "Connecting…" else "Connect"
+	errorLabel.Text = lastErrorText
+	errorLabel.TextColor3 = p.dangerText
+	errorLabel.Visible = lastErrorText ~= "" and not connected
+
+	-- Connected: status bar
+	statusBar.BackgroundColor3 = p.field
+	statsLabel.TextColor3 = p.text
+	if lastNodeCount ~= nil and lastTagCount ~= nil then
+		statsLabel.Text = `{plural(lastNodeCount, "instance")} · {plural(lastTagCount, "tag")}`
+	else
+		statsLabel.Text = "Syncing…"
 	end
+	liveDot.BackgroundColor3 = p.success
+	liveText.TextColor3 = p.successText
+	syncButton.root.Text = if syncInFlight then "Syncing…" else "Sync"
+
+	for _, b in { settingsButton, connectButton, syncButton, disconnectButton } do
+		styleButton(b, anim)
+	end
+
+	-- Settings
 	toggleThumb.BackgroundColor3 = p.thumb
+	autoLabel.TextColor3 = p.text
+	settingsHint.TextColor3 = p.textMuted
 	applyToggleStyle(anim)
+	applyBackStyle(anim)
 
-	-- Status-dependent pieces
-	local pillDot, pillSoft, pillText, pillLabel, pulse
-	if connectionState == "connected" then
-		pillDot, pillSoft, pillText, pillLabel, pulse = p.success, p.successSoft, p.successText, "Connected", 1.8
-	elseif connectionState == "connecting" then
-		pillDot, pillSoft, pillText, pillLabel, pulse = p.warn, p.warnSoft, p.warnText, "Connecting", 0.9
-	elseif lastErrorText ~= "" then
-		pillDot, pillSoft, pillText, pillLabel, pulse = p.danger, p.dangerSoft, p.dangerText, "Offline", nil
-	else
-		pillDot, pillSoft, pillText, pillLabel, pulse = p.idleDot, p.idleSoft, p.idleText, "Offline", nil
-	end
-	statusText.Text = pillLabel
-	setProps(statusPill, { BackgroundColor3 = pillSoft }, anim)
-	setProps(statusText, { TextColor3 = pillText }, anim)
-	statusStroke.Color = pillDot
-	statusStroke.Transparency = if p == LIGHT_PALETTE then 0.7 else 0.78
-	setGlow(statusGlow, pillDot, pulse, anim)
-
-	-- Actions
-	if connectionState == "connected" then
-		primaryButton.kind = "danger"
-		primaryButton.label.Text = "Disconnect"
-		syncButton.root.Visible = true
-		setProps(primaryButton.root, {
-			Position = UDim2.new(0.75, 2, 0.5, 0),
-			Size = UDim2.new(0.5, -4, 1, 0),
-		}, anim)
-	else
-		primaryButton.kind = if connectionState == "connecting" then "busy" else "primary"
-		primaryButton.label.Text = if connectionState == "connecting" then "Connecting…" else "Connect"
-		syncButton.root.Visible = false
-		setProps(primaryButton.root, {
-			Position = UDim2.fromScale(0.5, 0.5),
-			Size = UDim2.fromScale(1, 1),
-		}, anim)
-	end
-	syncButton.label.Text = if syncInFlight then "Syncing…" else "Sync"
-	styleButton(primaryButton, anim)
-	styleButton(syncButton, anim)
-
-	-- Card content
-	if connectionState == "connected" then
-		idleView.Visible = false
-		liveView.Visible = true
-		projectLabel.Text = connectedProject or "RoGrid"
-		projectLabel.TextColor3 = p.textPrimary
-		endpointLabel.Text = `{HOST}:{currentPort}`
-		endpointLabel.TextColor3 = p.textMuted
-		logsBadge.BackgroundColor3 = p.successSoft
-		logsText.TextColor3 = p.successText
-		setGlow(logsGlow, p.success, 1.4, anim)
-		refreshStats()
-	else
-		stopGlow(logsGlow)
-		liveView.Visible = false
-		idleView.Visible = true
-		local iconBg, iconFg, title, titleColor, body
-		if connectionState == "connecting" then
-			iconBg, iconFg, title, titleColor = p.accentSoft, p.accentText, "Connecting…", p.textPrimary
-			body = `Looking for rogrid dev on <font face="RobotoMono">{HOST}:{currentPort}</font>`
-			idleGlyph.Text = "···"
-		elseif lastErrorText ~= "" then
-			iconBg, iconFg, title, titleColor = p.dangerSoft, p.dangerText, "Can't reach rogrid dev", p.dangerText
-			body = lastErrorText
-			idleGlyph.Text = "!"
-		else
-			iconBg, iconFg, title, titleColor = p.idleSoft, p.textSecondary, "Waiting for rogrid dev", p.textPrimary
-			body = `Run <font face="RobotoMono">rogrid dev</font> in your project terminal, then connect.`
-			idleGlyph.Text = ">_"
-		end
-		setProps(idleIcon, { BackgroundColor3 = iconBg }, anim)
-		idleIconStroke.Color = p.border
-		idleIconStroke.Transparency = if connectionState == "disconnected" and lastErrorText == "" then 0 else 1
-		idleGlyph.TextColor3 = iconFg
-		idleTitle.Text = title
-		idleTitle.TextColor3 = titleColor
-		idleSubtitle.Text = body
-		idleSubtitle.TextColor3 = p.textMuted
-	end
+	layoutHeader()
 end
 
 ------------------------------------------------------------------------------------------
@@ -1429,10 +1171,8 @@ local function pushWorldSnapshot()
 	local ok = postJson(`{baseUrl(currentPort)}/v1/world`, snapshot)
 	syncInFlight = false
 	if ok and connectionState == "connected" then
-		lastSyncSummary = `{nodeCount} instances · {#snapshot.tags} tags`
 		lastNodeCount = nodeCount
 		lastTagCount = #snapshot.tags
-		lastSyncAt = os.clock()
 	end
 	applyThemeAndState(true)
 end
@@ -1532,10 +1272,8 @@ local function attachWorldWatchers()
 end
 
 local function resetTelemetry()
-	lastSyncSummary = ""
 	lastNodeCount = nil
 	lastTagCount = nil
-	lastSyncAt = nil
 	syncInFlight = false
 end
 
@@ -1568,9 +1306,7 @@ local function connect(silent: boolean)
 		connectedVersion = nil
 		plugin:SetSetting(SETTING_ACTIVE, false)
 		resetTelemetry()
-		lastErrorText = if silent
-			then ""
-			else `Nothing answered on <font face="RobotoMono">{HOST}:{currentPort}</font>. Is the dev server running?`
+		lastErrorText = if silent then "" else `Couldn't reach rogrid dev on port {currentPort}.`
 		applyThemeAndState(true)
 		return
 	end
@@ -1586,23 +1322,31 @@ local function connect(silent: boolean)
 	task.spawn(pushWorldSnapshot)
 end
 
+local function setSettingsOpen(open: boolean)
+	settingsOpen = open
+	if open then
+		portInput:ReleaseFocus()
+	end
+	applyThemeAndState(true)
+end
+
 ------------------------------------------------------------------------------------------
 -- Events
 ------------------------------------------------------------------------------------------
 
--- Studio Theme Listener
+-- Studio theme listener: re-derive every token from the new MainBackground.
 pcall(function()
 	local studio = (settings() :: any).Studio
 	studio.ThemeChanged:Connect(function()
+		palette = buildPalette()
 		applyThemeAndState(false)
 	end)
 end)
 
--- Responsive header: drop the version pill when docked into a narrow pane.
-local function applyResponsiveLayout()
-	versionPill.Visible = rootFrame.AbsoluteSize.X >= 268
-end
-rootFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(applyResponsiveLayout)
+rootFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutCanvas)
+content:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutCanvas)
+headerRow:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutHeader)
+versionLabel:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutHeader)
 
 toggleButton.Click:Connect(function()
 	widget.Enabled = not widget.Enabled
@@ -1648,11 +1392,19 @@ portInput.FocusLost:Connect(function(enterPressed: boolean)
 	end
 end)
 
-bindButton(primaryButton, function()
+bindButton(connectButton, function()
+	if connectionState == "disconnected" then
+		connect(false)
+	end
+end)
+
+bindButton(settingsButton, function()
+	setSettingsOpen(true)
+end)
+
+bindButton(disconnectButton, function()
 	if connectionState == "connected" then
 		disconnect("")
-	elseif connectionState == "disconnected" then
-		connect(false)
 	end
 end)
 
@@ -1660,6 +1412,20 @@ bindButton(syncButton, function()
 	if connectionState == "connected" and not syncInFlight then
 		task.spawn(pushWorldSnapshot)
 	end
+end)
+
+backButton.MouseEnter:Connect(function()
+	backHovered = true
+	applyBackStyle(true)
+end)
+
+backButton.MouseLeave:Connect(function()
+	backHovered = false
+	applyBackStyle(true)
+end)
+
+backButton.MouseButton1Click:Connect(function()
+	setSettingsOpen(false)
 end)
 
 autoRow.MouseEnter:Connect(function()
@@ -1678,25 +1444,13 @@ autoRow.MouseButton1Click:Connect(function()
 	applyToggleStyle(true)
 end)
 
--- Keep "Synced  12s ago" ticking while connected.
-task.spawn(function()
-	while pluginAlive do
-		task.wait(1)
-		if pluginAlive and connectionState == "connected" then
-			statSynced.value.Text = formatSyncedAgo()
-		end
-	end
-end)
-
 plugin.Unloading:Connect(function()
-	pluginAlive = false
-	stopGlow(statusGlow)
-	stopGlow(logsGlow)
+	setStatusDot(palette.idle, false, false)
 	disconnect("")
 end)
 
 applyThemeAndState(false)
-applyResponsiveLayout()
+layoutCanvas()
 if autoConnect then
 	task.defer(function()
 		connect(true)
