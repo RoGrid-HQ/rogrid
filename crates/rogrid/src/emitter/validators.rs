@@ -157,6 +157,33 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     }
     writeln!(buf, "\t}},").unwrap();
 
+    // Emit tag -> expectedClassName guards for server & client `RoGrid.tag(...)` handlers
+    let server_tags = collect_unique_tag_classes(&ir.server_tag_modules());
+    writeln!(buf, "\tserverTags = {{").unwrap();
+    for (tag, cls) in server_tags {
+        writeln!(
+            buf,
+            "\t\t[{}] = {},",
+            luau_string_literal(&tag),
+            luau_string_literal(&cls)
+        )
+        .unwrap();
+    }
+    writeln!(buf, "\t}},").unwrap();
+
+    let client_tags = collect_unique_tag_classes(&ir.client_tag_modules());
+    writeln!(buf, "\tclientTags = {{").unwrap();
+    for (tag, cls) in client_tags {
+        writeln!(
+            buf,
+            "\t\t[{}] = {},",
+            luau_string_literal(&tag),
+            luau_string_literal(&cls)
+        )
+        .unwrap();
+    }
+    writeln!(buf, "\t}},").unwrap();
+
     writeln!(buf, "}})").unwrap();
 
     if let Some(parent) = schema_path.parent() {
@@ -164,4 +191,30 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     }
     fs::write(schema_path, buf)?;
     Ok(())
+}
+
+/// Collects `(tag, expected_class)` pairs for runtime `IsA` checks.
+/// If multiple handlers on the same realm bind the same tag with different classes,
+/// falls back to `"Instance"` so neither handler is falsely blocked.
+fn collect_unique_tag_classes(
+    modules: &[&crate::ir::ModuleIR],
+) -> std::collections::BTreeMap<String, String> {
+    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for m in modules {
+        for tb in &m.tags {
+            let Some(cls) = &tb.expected_class else {
+                continue;
+            };
+            match map.get(&tb.tag) {
+                None => {
+                    map.insert(tb.tag.clone(), cls.clone());
+                }
+                Some(existing) if existing != cls => {
+                    map.insert(tb.tag.clone(), "Instance".to_string());
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    map
 }

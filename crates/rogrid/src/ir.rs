@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::world::WorldData;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Realm {
@@ -161,6 +163,14 @@ pub struct EndpointDef {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagBindingDef {
+    pub tag: String,
+    /// Optional expected Roblox Instance class name from the handler's parameter type annotation (e.g. `Model`, `BasePart`).
+    pub expected_class: Option<String>,
+    pub line: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleIR {
     pub realm: Realm,
@@ -176,6 +186,8 @@ pub struct ModuleIR {
     pub rewritten_source: String,
     /// Public RoGrid endpoints discovered in this module.
     pub endpoints: Vec<EndpointDef>,
+    /// `RoGrid.tag(...)` world behavior bindings discovered in this module.
+    pub tags: Vec<TagBindingDef>,
     /// Shared module imports referenced in endpoint type annotations: local var name -> `@shared/...`.
     pub type_imports: BTreeMap<String, String>,
 }
@@ -189,6 +201,8 @@ pub struct ProjectIR {
     pub modules: Vec<ModuleIR>,
     /// Deterministic schema revision hash shared by server and client.
     pub revision: String,
+    /// World DataModel tree and CollectionService tags extracted from `project.place` + `project.extra_tags`.
+    pub world: WorldData,
 }
 
 impl ProjectIR {
@@ -258,6 +272,24 @@ impl ProjectIR {
         self.modules
             .iter()
             .any(|m| m.realm == Realm::Client && m.module_path == "main")
+    }
+
+    pub fn server_tag_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::Server && !m.tags.is_empty())
+            .collect()
+    }
+
+    pub fn client_tag_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::Client && !m.tags.is_empty())
+            .collect()
+    }
+
+    pub fn total_tags(&self) -> usize {
+        self.modules.iter().map(|m| m.tags.len()).sum()
     }
 
     pub fn total_endpoints(&self) -> usize {

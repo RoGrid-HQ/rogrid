@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -7,8 +8,8 @@ use anyhow::Result;
 use crate::emitter::validators::luau_string_literal;
 use crate::ir::ProjectIR;
 
-/// Emits server and client auto-boot scripts so networking is initialized and all endpoint
-/// modules are registered before `src/server/main.luau` / `src/client/main.luau` execute.
+/// Emits server and client auto-boot scripts so networking is initialized, all endpoint
+/// and `RoGrid.tag(...)` modules are loaded, and finally `main.luau` executes.
 pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     // 1. Server auto-boot script
     let server_dir = out_dir.join("ServerScriptService");
@@ -27,7 +28,9 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     )
     .unwrap();
     writeln!(sbuf, "RoGrid._internal.initServer(Schema)").unwrap();
+    let mut required_server: HashSet<&str> = HashSet::new();
     for m in ir.server_endpoint_modules() {
+        required_server.insert(m.module_path.as_str());
         writeln!(
             sbuf,
             "RoGrid._internal.registerServerModule({}, require({}), Schema)",
@@ -40,6 +43,28 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         .unwrap();
     }
     writeln!(sbuf, "RoGrid._internal.markServerReady()").unwrap();
+
+    // Auto-require server modules that register `RoGrid.tag(...)` (excluding `main`, loaded last)
+    let server_tag_mods: Vec<_> = ir
+        .server_tag_modules()
+        .into_iter()
+        .filter(|m| m.module_path != "main" && required_server.insert(m.module_path.as_str()))
+        .collect();
+    if !server_tag_mods.is_empty() {
+        writeln!(sbuf).unwrap();
+        for m in server_tag_mods {
+            writeln!(
+                sbuf,
+                "require({})",
+                luau_string_literal(&format!(
+                    "@game/ServerScriptService/Server/{}",
+                    m.module_path
+                ))
+            )
+            .unwrap();
+        }
+    }
+
     if ir.has_server_main() {
         writeln!(sbuf, "\nrequire(\"@game/ServerScriptService/Server/main\")").unwrap();
     }
@@ -62,7 +87,9 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     )
     .unwrap();
     writeln!(cbuf, "RoGrid._internal.initClient(Schema)").unwrap();
+    let mut required_client: HashSet<&str> = HashSet::new();
     for m in ir.client_endpoint_modules() {
+        required_client.insert(m.module_path.as_str());
         writeln!(
             cbuf,
             "RoGrid._internal.registerClientModule({}, require({}), Schema)",
@@ -71,6 +98,25 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         )
         .unwrap();
     }
+
+    // Auto-require client modules that register `RoGrid.tag(...)` (excluding `main`, loaded last)
+    let client_tag_mods: Vec<_> = ir
+        .client_tag_modules()
+        .into_iter()
+        .filter(|m| m.module_path != "main" && required_client.insert(m.module_path.as_str()))
+        .collect();
+    if !client_tag_mods.is_empty() {
+        writeln!(cbuf).unwrap();
+        for m in client_tag_mods {
+            writeln!(
+                cbuf,
+                "require({})",
+                luau_string_literal(&format!("./Client/{}", m.module_path))
+            )
+            .unwrap();
+        }
+    }
+
     if ir.has_client_main() {
         writeln!(cbuf, "\nrequire(\"./Client/main\")").unwrap();
     }
