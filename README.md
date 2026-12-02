@@ -18,28 +18,22 @@ Write strictly typed Roblox games in VS Code (or any editor) with zero `default.
 
 ## Installation
 
-### Rokit (Recommended for Roblox projects)
+### Rokit (Recommended)
 
 ```sh
 rokit add RoGrid-HQ/rogrid
 ```
 
-### Shell Installer (macOS / Linux)
+### Aftman
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/RoGrid-HQ/rogrid/main/scripts/install.sh | sh
-```
-
-### PowerShell Installer (Windows)
-
-```powershell
-irm https://raw.githubusercontent.com/RoGrid-HQ/rogrid/main/scripts/install.ps1 | iex
+aftman add RoGrid-HQ/rogrid
 ```
 
 ### Cargo
 
 ```sh
-cargo install rogrid
+cargo install --git https://github.com/RoGrid-HQ/rogrid rogrid
 ```
 
 ---
