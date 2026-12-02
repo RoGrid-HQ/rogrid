@@ -39,6 +39,8 @@ test("Generated Schema.luau loads and contains all examples/basic endpoints", fu
 	expect(Schema.server["Lobby"]["uploadBadge"] ~= nil, "expected Lobby.uploadBadge")
 	expect(Schema.client["ui/Notifications"]["show"] ~= nil, "expected ui/Notifications.show")
 	expect(Schema.client["ui/Notifications"]["toast"] ~= nil, "expected ui/Notifications.toast")
+	expect(Schema.state ~= nil and Schema.state["Match"] ~= nil and Schema.state["Match"]["state"] ~= nil, "expected Match.state schema")
+	expect(Schema.playerState ~= nil and Schema.playerState["Profile"] ~= nil and Schema.playerState["Profile"]["data"] ~= nil, "expected Profile.data schema")
 	expect(Schema.serverTags ~= nil and Schema.serverTags["Coin"] == "BasePart", "expected Coin -> BasePart tag guard")
 end)
 
@@ -123,6 +125,7 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 	expect(rogridMod ~= nil and rogridMod.ClassName == "ModuleScript", "missing ReplicatedStorage.RoGrid ModuleScript")
 	expect(rogridMod:FindFirstChild("Validators") ~= nil, "missing RoGrid.Validators")
 	expect(rogridMod:FindFirstChild("Types") ~= nil, "missing RoGrid.Types")
+	expect(rogridMod:FindFirstChild("State") ~= nil, "missing RoGrid.State")
 	expect(rogridMod:FindFirstChild("Schema") ~= nil, "missing RoGrid.Schema")
 
 	local sharedFolder = repStorage:FindFirstChild("Shared")
@@ -132,6 +135,10 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 	expect(netFolder ~= nil, "missing ReplicatedStorage.Net")
 	local netServerLobby = netFolder:FindFirstChild("Server") and netFolder.Server:FindFirstChild("Lobby")
 	expect(netServerLobby ~= nil and netServerLobby.ClassName == "ModuleScript", "missing Net.Server.Lobby")
+	local netServerMatch = netFolder:FindFirstChild("Server") and netFolder.Server:FindFirstChild("Match")
+	expect(netServerMatch ~= nil and netServerMatch.ClassName == "ModuleScript", "missing Net.Server.Match")
+	local netServerProfile = netFolder:FindFirstChild("Server") and netFolder.Server:FindFirstChild("Profile")
+	expect(netServerProfile ~= nil and netServerProfile.ClassName == "ModuleScript", "missing Net.Server.Profile")
 	local netClientNotif = netFolder:FindFirstChild("Client")
 		and netFolder.Client:FindFirstChild("ui")
 		and netFolder.Client.ui:FindFirstChild("Notifications")

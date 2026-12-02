@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 const RUNTIME_INIT: &str = include_str!("../../assets/runtime/init.luau");
 const RUNTIME_VALIDATORS: &str = include_str!("../../assets/runtime/Validators.luau");
 const RUNTIME_TYPES: &str = include_str!("../../assets/runtime/Types.luau");
+const RUNTIME_STATE: &str = include_str!("../../assets/runtime/State.luau");
 
 /// Emits the bundled Luau runtime directly into `.rogrid/out/ReplicatedStorage/RoGrid/`.
 pub fn emit_runtime(out_dir: &Path) -> Result<()> {
@@ -16,6 +17,7 @@ pub fn emit_runtime(out_dir: &Path) -> Result<()> {
     fs::write(rogrid_dir.join("init.luau"), RUNTIME_INIT)?;
     fs::write(rogrid_dir.join("Validators.luau"), RUNTIME_VALIDATORS)?;
     fs::write(rogrid_dir.join("Types.luau"), RUNTIME_TYPES)?;
+    fs::write(rogrid_dir.join("State.luau"), RUNTIME_STATE)?;
     Ok(())
 }
 
@@ -51,6 +53,11 @@ mod tests {
             norm(RUNTIME_TYPES),
             norm(&fs::read_to_string(workspace_runtime.join("Types.luau")).unwrap()),
             "crates/rogrid/assets/runtime/Types.luau is out of sync with runtime/src/Types.luau"
+        );
+        assert_eq!(
+            norm(RUNTIME_STATE),
+            norm(&fs::read_to_string(workspace_runtime.join("State.luau")).unwrap()),
+            "crates/rogrid/assets/runtime/State.luau is out of sync with runtime/src/State.luau"
         );
     }
 }

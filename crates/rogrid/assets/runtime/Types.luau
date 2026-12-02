@@ -47,11 +47,43 @@ export type ClientEndpointSchema = {
 	validateArgs: TupleValidator?,
 }
 
+export type StateSchema = {
+	kind: "state" | "playerState",
+	validateValue: Validator,
+}
+
+export type StateHandle<T = any> = {
+	__rogrid_state: boolean,
+	kind: "state",
+	get: () -> T,
+	set: (nextState: T) -> (),
+	update: (mutator: (draft: T) -> ()) -> (),
+}
+
+export type PlayerStateHandle<T = any> = {
+	__rogrid_state: boolean,
+	kind: "playerState",
+	get: (player: any) -> T,
+	set: (player: any, nextState: T) -> (),
+	update: (player: any, mutator: (draft: T) -> ()) -> (),
+}
+
+export type StateConnection = {
+	Disconnect: (self: any) -> (),
+}
+
+export type ClientStateProxy<T = any> = {
+	get: () -> T,
+	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
+}
+
 export type RuntimeSchema = {
 	revision: string,
 	maxInFlightDefault: number?,
 	server: { [string]: { [string]: ServerEndpointSchema } },
 	client: { [string]: { [string]: ClientEndpointSchema } },
+	state: { [string]: { [string]: StateSchema } }?,
+	playerState: { [string]: { [string]: StateSchema } }?,
 	serverTags: { [string]: string }?,
 	clientTags: { [string]: string }?,
 }
@@ -83,6 +115,8 @@ export type RuntimeEnv = {
 	ReplicatedStorage: any?,
 	Players: any?,
 	CollectionService: any?,
+	Heartbeat: any?,
+	clock: (() -> number)?,
 	InstanceNew: ((className: string) -> any)?,
 	task: TaskLike?,
 	warn: ((...any) -> ())?,

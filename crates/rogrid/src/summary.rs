@@ -45,6 +45,7 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
 
     if rows.is_empty() {
         writeln!(out, "  (no public RoGrid endpoints declared)").unwrap();
+        append_replicated_state_summary(ir, &mut out);
         append_world_tags_summary(ir, &mut out);
         return out;
     }
@@ -90,8 +91,72 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
         .unwrap();
     }
 
+    append_replicated_state_summary(ir, &mut out);
     append_world_tags_summary(ir, &mut out);
     out
+}
+
+fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
+    let mut state_rows: Vec<(String, String, String, String)> = Vec::new();
+    for m in ir.server_state_modules() {
+        for st in &m.states {
+            let scope = match st.kind {
+                crate::ir::StateKind::Global => "global (all players)",
+                crate::ir::StateKind::Player => "private (per-player)",
+            };
+            state_rows.push((
+                scope.to_string(),
+                st.kind.as_str().to_string(),
+                format!("{}.{}", m.module_path, st.name),
+                st.display_type.clone(),
+            ));
+        }
+    }
+
+    if state_rows.is_empty() {
+        return;
+    }
+
+    writeln!(out, "\nReplicated State ({})", state_rows.len()).unwrap();
+    let w_scope = state_rows
+        .iter()
+        .map(|r| r.0.len())
+        .max()
+        .unwrap_or(5)
+        .max("SCOPE".len());
+    let w_kind = state_rows
+        .iter()
+        .map(|r| r.1.len())
+        .max()
+        .unwrap_or(4)
+        .max("KIND".len());
+    let w_name = state_rows
+        .iter()
+        .map(|r| r.2.len())
+        .max()
+        .unwrap_or(5)
+        .max("STATE".len());
+
+    writeln!(
+        out,
+        "  {:<w_scope$}  {:<w_kind$}  {:<w_name$}  TYPE",
+        "SCOPE", "KIND", "STATE"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  {:-<w_scope$}  {:-<w_kind$}  {:-<w_name$}  ----",
+        "", "", ""
+    )
+    .unwrap();
+    for (scope, kind, name, ty) in state_rows {
+        writeln!(
+            out,
+            "  {:<w_scope$}  {:<w_kind$}  {:<w_name$}  {}",
+            scope, kind, name, ty
+        )
+        .unwrap();
+    }
 }
 
 fn append_world_tags_summary(ir: &ProjectIR, out: &mut String) {

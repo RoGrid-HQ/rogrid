@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::emitter::validators::luau_string_literal;
-use crate::ir::{EndpointKind, ModuleIR, ProjectIR};
+use crate::ir::{EndpointKind, ModuleIR, ProjectIR, StateKind};
 
 /// Emits both:
 /// 1. Editor type stubs under `.rogrid/stubs/` (`@rogrid`, `read`-only `@net/server/*`, `@net/client/*`).
@@ -23,7 +23,7 @@ pub fn emit_stubs_and_proxies(ir: &ProjectIR, stubs_dir: &Path, out_dir: &Path) 
     fs::create_dir_all(&net_server_stubs)?;
     fs::create_dir_all(&net_client_stubs)?;
 
-    for m in ir.server_endpoint_modules() {
+    for m in ir.server_net_modules() {
         emit_server_net_stub(m, &net_server_stubs)?;
         emit_server_net_proxy(m, ir.default_timeout, &net_server_out)?;
     }
@@ -60,12 +60,38 @@ export type RequestOptions = {{
 	read maxInFlight: number?,
 }}
 
+export type StateHandle<T> = {{
+	--- Returns the latest frozen global state immediately.
+	read get: () -> T,
+	--- Replaces the global state after runtime validation.
+	read set: (nextState: T) -> (),
+	--- Mutates a cloned draft in place; must not yield or return a value.
+	read update: (mutator: (draft: T) -> ()) -> (),
+}}
+
+export type PlayerStateHandle<T> = {{
+	--- Returns the latest frozen private state for `player`.
+	read get: (player: Player) -> T,
+	--- Replaces the private state for `player` after runtime validation.
+	read set: (player: Player, nextState: T) -> (),
+	--- Mutates a cloned draft in place; must not yield or return a value.
+	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+}}
+
+export type StateConnection = {{
+	read Disconnect: (self: StateConnection) -> (),
+}}
+
 export type WorldTag = {world_tag_type}
 
 export type RoGridApi = {{
 	read event: <F>(handler: F) -> F,
 	read unreliable: <F>(handler: F) -> F,
 	read request: <F>(handler: F, options: RequestOptions?) -> F,
+	--- Global replicated state (replicated to all players). Factory must not yield.
+	read state: <T>(factory: () -> T) -> StateHandle<T>,
+	--- Private per-player replicated state (replicated only to that Player). Factory must not yield.
+	read playerState: <T>(factory: (player: Player) -> T) -> PlayerStateHandle<T>,
 	read tag: <T>(tag: WorldTag, handler: (instance: T) -> (() -> ())?) -> (),
 }}
 
@@ -106,6 +132,22 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
         }
     }
 
+    if !m.states.is_empty() {
+        writeln!(buf).unwrap();
+        writeln!(buf, "export type StateConnection = {{").unwrap();
+        writeln!(buf, "\tread Disconnect: (self: StateConnection) -> (),").unwrap();
+        writeln!(buf, "}}").unwrap();
+        for st in &m.states {
+            writeln!(
+                buf,
+                "export type ReadOnly_{} = {}",
+                st.name,
+                st.value_type.to_readonly_luau_type()
+            )
+            .unwrap();
+        }
+    }
+
     writeln!(buf, "\nexport type NetView = {{").unwrap();
     for ep in &m.endpoints {
         let params_str = format_param_list(&ep.params);
@@ -122,6 +164,22 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 writeln!(buf, "\t}},").unwrap();
             }
         }
+    }
+    for st in &m.states {
+        let ro_name = format!("ReadOnly_{}", st.name);
+        writeln!(buf, "\tread {}: {{", st.name).unwrap();
+        writeln!(buf, "\t\tread get: () -> {ro_name},").unwrap();
+        writeln!(
+            buf,
+            "\t\t--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`."
+        )
+        .unwrap();
+        writeln!(
+            buf,
+            "\t\tread watch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
+        )
+        .unwrap();
+        writeln!(buf, "\t}},").unwrap();
     }
     writeln!(buf, "}}\n").unwrap();
     writeln!(buf, "return (nil :: any) :: NetView").unwrap();
@@ -229,6 +287,20 @@ fn emit_server_net_proxy(m: &ModuleIR, default_timeout: f64, base_dir: &Path) ->
                 .unwrap();
             }
         }
+    }
+    for st in &m.states {
+        let ctor = match st.kind {
+            StateKind::Global => "createGlobalStateProxy",
+            StateKind::Player => "createPlayerStateProxy",
+        };
+        writeln!(
+            buf,
+            "\t{} = RoGrid._internal.{ctor}({}, {}),",
+            st.name,
+            luau_string_literal(&m.module_path),
+            luau_string_literal(&st.name),
+        )
+        .unwrap();
     }
     writeln!(buf, "}})").unwrap();
 

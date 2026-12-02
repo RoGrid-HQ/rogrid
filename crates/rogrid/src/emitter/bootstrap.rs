@@ -29,7 +29,7 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     .unwrap();
     writeln!(sbuf, "RoGrid._internal.initServer(Schema)").unwrap();
     let mut required_server: HashSet<&str> = HashSet::new();
-    for m in ir.server_endpoint_modules() {
+    for m in ir.server_net_modules() {
         required_server.insert(m.module_path.as_str());
         writeln!(
             sbuf,

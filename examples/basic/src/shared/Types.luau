@@ -11,6 +11,18 @@ export type Loadout = {
 	read stats: { [string]: number },
 }
 
+export type MatchState = {
+	phase: "lobby" | "playing",
+	timeLeft: number,
+	mapName: string,
+}
+
+export type PlayerData = {
+	loaded: boolean,
+	coins: number,
+	inventory: { string },
+}
+
 local Types = {}
 
 Types.DEFAULT_SLOT = 1
