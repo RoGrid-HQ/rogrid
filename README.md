@@ -24,16 +24,16 @@ Write strictly typed Roblox games in VS Code (or any editor) with zero `default.
 rokit add RoGrid-HQ/rogrid
 ```
 
-### Aftman
-
-```sh
-aftman add RoGrid-HQ/rogrid
-```
-
-### Cargo
+### Cargo (Recommended)
 
 ```sh
 cargo install --git https://github.com/RoGrid-HQ/rogrid rogrid
+```
+
+### Aftman (Legacy)
+
+```sh
+aftman add RoGrid-HQ/rogrid
 ```
 
 ---
