@@ -1,7 +1,7 @@
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -11,12 +11,17 @@ use notify_debouncer_mini::{DebouncedEventBatch, new_debouncer};
 use crate::adapters::{
     PackageSyncReport, SyncProcess, create_package_manager, create_sync_backend,
 };
+use crate::companion::{
+    CompanionServer, CompanionSharedState, DEFAULT_COMPANION_PORT, default_log_emitter,
+};
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, render_diagnostics, render_diagnostics_client_safe};
 use crate::emitter::project::build_rojo_project_json_value;
 use crate::fs_util;
+use crate::plugin;
 use crate::summary::format_endpoint_summary;
-use crate::{CheckResult, check_project};
+use crate::world::WorldData;
+use crate::{CheckResult, check_project_with_live_world};
 
 pub const SERVER_ERROR_OVERLAY_REL: &str =
     ".rogrid/out/ServerScriptService/RoGridDevError.server.luau";
@@ -28,6 +33,8 @@ pub struct DevOptions {
     pub no_sync: bool,
     pub once: bool,
     pub debounce_ms: u64,
+    pub plugin_port: u16,
+    pub no_plugin: bool,
 }
 
 impl Default for DevOptions {
@@ -36,6 +43,8 @@ impl Default for DevOptions {
             no_sync: false,
             once: false,
             debounce_ms: 150,
+            plugin_port: DEFAULT_COMPANION_PORT,
+            no_plugin: false,
         }
     }
 }
@@ -154,8 +163,16 @@ pub fn clear_studio_error_overlay(project_root: &Path) {
 /// Executes one build cycle: compiles & emits on success (clearing any Studio error overlay
 /// and running package typegen), or writes the Studio error overlay on failure.
 pub fn run_build_cycle(project_root: &Path) -> BuildCycleOutcome {
+    run_build_cycle_with_live_world(project_root, None)
+}
+
+/// Executes one build cycle, preserving any live Studio world snapshot from the companion plugin.
+pub fn run_build_cycle_with_live_world(
+    project_root: &Path,
+    live_world: Option<&WorldData>,
+) -> BuildCycleOutcome {
     let start = Instant::now();
-    match check_project(project_root) {
+    match check_project_with_live_world(project_root, live_world) {
         Ok(check) => {
             clear_studio_error_overlay(project_root);
             let pm = create_package_manager(check.config.effective_package_manager());
@@ -319,7 +336,7 @@ fn print_cycle_outcome(
     }
 }
 
-/// Runs the live `rogrid dev` loop (debounced watcher, Studio error overlay, and sync backend).
+/// Runs the live `rogrid dev` loop (debounced watcher, Studio error overlay, companion server, and sync backend).
 /// Returns `Ok(true)` if the initial build succeeded (or clean shutdown after dev loop).
 pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let mut last_revision: Option<String> = None;
@@ -329,12 +346,57 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let initial_ok = matches!(initial, BuildCycleOutcome::Ok { .. });
     print_cycle_outcome(&initial, &mut last_revision, true);
 
+    if !options.no_plugin && plugin::should_show_plugin_install_tip() {
+        println!("{}", plugin::PLUGIN_INSTALL_TIP);
+    }
+
     if options.once {
         return Ok(initial_ok);
     }
 
-    // 2. Start configured SyncBackend (unless --no-sync)
-    let config = RoGridConfig::load_from_dir(project_root).unwrap_or_default();
+    let (initial_config, initial_ir) = match initial {
+        BuildCycleOutcome::Ok { check, .. } => (check.config, Some(check.ir)),
+        BuildCycleOutcome::Err { .. } => (
+            RoGridConfig::load_from_dir(project_root).unwrap_or_default(),
+            None,
+        ),
+    };
+
+    let shared_state = Arc::new(Mutex::new(CompanionSharedState::new(
+        project_root.to_path_buf(),
+        initial_config.clone(),
+        initial_ir,
+    )));
+    let emit_lock = Arc::new(Mutex::new(()));
+
+    // 2. Start localhost Studio Companion server (unless --no-plugin)
+    let mut companion_server: Option<CompanionServer> = if options.no_plugin {
+        None
+    } else {
+        match CompanionServer::start(
+            options.plugin_port,
+            Arc::clone(&shared_state),
+            Arc::clone(&emit_lock),
+            default_log_emitter(),
+        ) {
+            Ok(server) => {
+                println!(
+                    "[rogrid] Studio companion listening on http://127.0.0.1:{}",
+                    server.port()
+                );
+                Some(server)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[rogrid] warning: could not bind Studio companion on 127.0.0.1:{} ({e}) — continuing without live companion",
+                    options.plugin_port
+                );
+                None
+            }
+        }
+    };
+
+    // 3. Start configured SyncBackend (unless --no-sync)
     let project_json = project_root.join(".rogrid").join("default.project.json");
     let out_dir = project_root.join(".rogrid").join("out");
 
@@ -342,7 +404,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         println!("[rogrid] Sync disabled (`--no-sync`). Watching for changes...");
         SyncProcess::none("none")
     } else {
-        let backend = create_sync_backend(config.effective_sync_backend());
+        let backend = create_sync_backend(initial_config.effective_sync_backend());
         match backend.start_dev(&project_json, &out_dir) {
             Ok((proc_handle, banner)) => {
                 println!("\n{banner}\n");
@@ -356,14 +418,14 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         }
     };
 
-    // 3. Install Ctrl+C shutdown handler
+    // 4. Install Ctrl+C shutdown handler
     let running = Arc::new(AtomicBool::new(true));
     let r_clone = Arc::clone(&running);
     let _ = ctrlc::set_handler(move || {
         r_clone.store(false, Ordering::SeqCst);
     });
 
-    // 4. Start debounced filesystem watcher
+    // 5. Start debounced filesystem watcher
     let (tx, rx) = mpsc::channel();
     let mut debouncer = new_debouncer(Duration::from_millis(options.debounce_ms), tx)
         .context("failed to initialize filesystem watcher")?;
@@ -388,7 +450,18 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                     _ => false,
                 };
                 if relevant {
-                    let outcome = run_build_cycle(project_root);
+                    let live_world = shared_state.lock().ok().and_then(|s| s.live_world.clone());
+                    let outcome = {
+                        let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        run_build_cycle_with_live_world(project_root, live_world.as_ref())
+                    };
+                    if let BuildCycleOutcome::Ok { ref check, .. } = outcome
+                        && let Ok(mut state) = shared_state.lock()
+                    {
+                        state.config = check.config.clone();
+                        state.project_name = check.ir.project_name.clone();
+                        state.latest_ir = Some(check.ir.clone());
+                    }
                     print_cycle_outcome(&outcome, &mut last_revision, false);
                 }
             }
@@ -401,6 +474,9 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     }
 
     println!("\n[rogrid] Shutting down...");
+    if let Some(ref mut server) = companion_server {
+        server.shutdown();
+    }
     sync_proc.stop();
     Ok(true)
 }

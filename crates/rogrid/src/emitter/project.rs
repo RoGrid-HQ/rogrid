@@ -247,7 +247,7 @@ fn build_net_stub_tree(modules: &[&ModuleIR], prefix: &str) -> Vec<Value> {
     root.to_sourcemap_children()
 }
 
-fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<(), Diagnostic> {
+pub fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<(), Diagnostic> {
     let shared_mods: Vec<&ModuleIR> = ir
         .modules
         .iter()

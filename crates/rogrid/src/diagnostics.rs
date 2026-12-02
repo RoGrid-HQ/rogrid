@@ -39,21 +39,37 @@ pub struct Diagnostic {
     pub note: Option<Box<str>>,
 }
 
-/// Strips ANSI CSI escape sequences and ASCII control characters (preserving `\n` and `\t`)
+/// Strips ANSI CSI/OSC escape sequences and ASCII control characters (preserving `\n` and `\t`)
 /// to prevent terminal escape injection or log forging.
 pub fn sanitize_diagnostic_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1B' {
-            // Skip ANSI CSI sequence: ESC '[' ... final byte in 0x40..=0x7E
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
+            match chars.peek() {
+                // Skip ANSI CSI sequence: ESC '[' ... final byte in 0x40..=0x7E
+                Some(&'[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
                     }
                 }
+                // Skip ANSI OSC sequence: ESC ']' ... BEL (\x07) or ST (ESC '\')
+                Some(&']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1B' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
             continue;
         }
@@ -62,6 +78,11 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
         }
     }
     out
+}
+
+/// Sanitizes untrusted text (such as live Roblox Studio log output) before printing to the terminal.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    sanitize_diagnostic_text(input)
 }
 
 impl Diagnostic {

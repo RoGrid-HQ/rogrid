@@ -175,6 +175,7 @@ local _ = Hello
             no_sync: true,
             once: true,
             debounce_ms: 50,
+            ..Default::default()
         },
     )
     .expect("run_dev --once should not panic");
@@ -210,6 +211,7 @@ local _ = Hello
             no_sync: true,
             once: true,
             debounce_ms: 50,
+            ..Default::default()
         },
     )
     .unwrap();

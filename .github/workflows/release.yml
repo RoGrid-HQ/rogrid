@@ -121,6 +121,22 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+      - name: Export Studio companion plugin (RoGrid.rbxm)
+        if: matrix.asset_suffix == 'linux-x86_64'
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin }}
+        run: ./target/${BUILD_TARGET}/release/${BIN_NAME} plugin export dist/RoGrid.rbxm
+
+      - name: Upload Studio companion plugin artifact
+        if: matrix.asset_suffix == 'linux-x86_64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rogrid-studio-plugin
+          path: dist/RoGrid.rbxm
+          if-no-files-found: error
+
   publish-github-release:
     name: Publish GitHub Release
     needs: [verify, build]
@@ -138,7 +154,7 @@ jobs:
         shell: bash
         working-directory: dist
         run: |
-          sha256sum rogrid-*.zip > SHA256SUMS.txt
+          sha256sum rogrid-*.zip RoGrid.rbxm > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release

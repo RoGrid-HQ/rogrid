@@ -5,13 +5,14 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::emitter::validators::luau_string_literal;
+use crate::fs_util;
 use crate::ir::{EndpointKind, ModuleIR, ProjectIR, StateKind};
 
 /// Emits both:
 /// 1. Editor type stubs under `.rogrid/stubs/` (`@rogrid`, `read`-only `@net/server/*`, `@net/client/*`).
 /// 2. Runtime proxy modules under `.rogrid/out/ReplicatedStorage/Net/{Server,Client}/`.
 pub fn emit_stubs_and_proxies(ir: &ProjectIR, stubs_dir: &Path, out_dir: &Path) -> Result<()> {
-    emit_rogrid_stub(ir, stubs_dir)?;
+    emit_rogrid_stub(ir, stubs_dir).map_err(|d| anyhow::anyhow!("{}", d.render()))?;
 
     let net_server_out = out_dir.join("ReplicatedStorage").join("Net").join("Server");
     let net_client_out = out_dir.join("ReplicatedStorage").join("Net").join("Client");
@@ -36,9 +37,12 @@ pub fn emit_stubs_and_proxies(ir: &ProjectIR, stubs_dir: &Path, out_dir: &Path) 
     Ok(())
 }
 
-fn emit_rogrid_stub(ir: &ProjectIR, stubs_dir: &Path) -> Result<()> {
+pub fn emit_rogrid_stub(
+    ir: &ProjectIR,
+    stubs_dir: &Path,
+) -> std::result::Result<(), crate::diagnostics::Diagnostic> {
     let dir = stubs_dir.join("rogrid");
-    fs::create_dir_all(&dir)?;
+    fs_util::safe_create_dir_all(&ir.project_root, &dir)?;
 
     let world_tag_type = if ir.world.tags.is_empty() {
         "string".to_string()
@@ -98,7 +102,7 @@ export type RoGridApi = {{
 return (nil :: any) :: RoGridApi
 "#
     );
-    fs::write(dir.join("init.luau"), content)?;
+    fs_util::safe_write_file(&ir.project_root, &dir.join("init.luau"), content)?;
     Ok(())
 }
 
