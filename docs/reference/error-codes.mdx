@@ -1,14 +1,14 @@
 ---
-title: Error Codes (RG001-RG032)
-description: Complete catalog of all 20 active RoGrid compiler and CLI diagnostic codes (RG001-RG032) with causes and fixes.
+title: Error Codes
+description: Complete catalog of all 20 RoGrid compiler and CLI diagnostic codes with causes and fixes.
 slug: reference/error-codes
 ---
 
-RoGrid emits structured `error[RGxxx]` diagnostics with source spans, notes, and suggested fixes. This page lists every active diagnostic code in RoGrid v0.6.
+RoGrid emits structured `error[category/name]` diagnostics with source spans, notes, suggested fixes, and a direct link back to this page.
 
-## Configuration and parsing (`RG001-RG003`)
+## Config, syntax, and filesystem
 
-### RG001
+### `config/invalid`
 
 **Configuration or initialization error.**
 
@@ -22,7 +22,7 @@ Common causes:
 
 **Fix:** Run `rogrid init` if starting a new project, or fix the reported field in [`rogrid.toml`](/docs/reference/config/).
 
-### RG002
+### `source/syntax-error`
 
 **Source file read failure or Luau syntax error.**
 
@@ -32,7 +32,7 @@ Common causes:
 
 **Fix:** Check the file and line/column highlighted in the diagnostic and fix the Luau syntax error.
 
-### RG003
+### `fs/unsafe-path`
 
 **Filesystem containment, symlink, or I/O safety error.**
 
@@ -43,9 +43,9 @@ Common causes:
 
 **Fix:** Remove symlinks or junctions inside the project directory or Plugins target folder, and verify file permissions and locks (for example close programs holding a lock on `.rogrid/` or `RoGrid.rbxm`).
 
-## Imports and module boundaries (`RG010-RG013`)
+## Imports and module boundaries
 
-### RG010
+### `import/unknown-alias`
 
 **Invalid or unknown `require` alias.**
 
@@ -57,7 +57,7 @@ Common causes:
 
 **Fix:** Use one of the supported aliases: `@rogrid`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
 
-### RG011
+### `import/not-found`
 
 **Required module not found.**
 
@@ -67,7 +67,7 @@ Common causes:
 
 **Fix:** Verify the file exists at the expected path under `src/` or your configured package directory.
 
-### RG012
+### `import/cross-realm`
 
 **Cross-realm boundary violation.**
 
@@ -83,7 +83,7 @@ Common causes:
 - From same-realm code, use `@server/<Module>` or `@client/<Module>` directly instead of `@net/*`.
 - Move shared types and utilities into `src/shared/` and import them via `@shared/<Module>`.
 
-### RG013
+### `import/case-mismatch`
 
 **Case-sensitivity mismatch in `require` path.**
 
@@ -92,29 +92,29 @@ Common causes:
 
 **Fix:** Update the `require("...")` string to match the exact filename casing reported by the diagnostic.
 
-## Endpoints, state, types, and tags (`RG014-RG023`)
+### `import/invalid-net-target`
 
-### RG014
-
-**Invalid network target or disallowed client `RoGrid.request`.**
+**Network import targets a module with no exported endpoints or state.**
 
 Common causes:
 - Importing `@net/server/<Module>` or `@net/client/<Module>` where the target module declares no `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`.
-- Declaring `RoGrid.request(...)` inside `src/client/`. Invoking a client from the server is disallowed because it can hang server threads indefinitely.
 
-**Fix:** Declare at least one RoGrid endpoint or state in the target module (or remove the `@net/*` import). For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed.
+**Fix:** Declare at least one RoGrid endpoint or state in the target module, or remove the `@net/*` import.
 
-### RG015
+## `RoGrid.*` declarations
+
+### `api/disallowed-realm`
 
 **RoGrid declaration in a disallowed realm.**
 
 Common causes:
+- Declaring `RoGrid.request(...)` inside `src/client/`. Invoking a client from the server (`InvokeClient`) is disallowed because it can hang server threads indefinitely.
 - Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, or `RoGrid.tag` inside `src/shared/`.
 - Declaring `RoGrid.state` or `RoGrid.playerState` outside `src/server/` (in `src/client/` or `src/shared/`).
 
-**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. Move `RoGrid.state` and `RoGrid.playerState` into `src/server/` and read/watch them from the client through `@net/server/*`.
+**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move `RoGrid.state` and `RoGrid.playerState` into `src/server/` and read/watch them from the client through `@net/server/*`.
 
-### RG016
+### `api/malformed-call`
 
 **Malformed, unknown, dynamic, or non-top-level `RoGrid.*` call.**
 
@@ -128,7 +128,7 @@ Common causes:
 
 **Fix:** Declare endpoints and state statically at module top level on the returned module table with inline function literals, and declare `RoGrid.tag("TagName", function(inst: Model) ... end)` as a top-level statement.
 
-### RG017
+### `api/duplicate-name`
 
 **Duplicate endpoint or state export name in the same module.**
 
@@ -137,7 +137,16 @@ Common causes:
 
 **Fix:** Rename one of the duplicate fields so every exported endpoint and state in the module has a unique name.
 
-### RG018
+### `api/unreturned-table`
+
+**Endpoint or state assigned to a non-returned table.**
+
+Common causes:
+- Assigning `Foo.bar = RoGrid.event(...)` (or `state` / `playerState` / `request` / `unreliable`) when the module returns a different table or does not `return Foo` at the bottom.
+
+**Fix:** Assign RoGrid declarations to the same module table returned at the bottom of the file (`return Foo`).
+
+### `api/invalid-options`
 
 **Invalid `RoGrid.request` options table.**
 
@@ -149,7 +158,7 @@ Common causes:
 
 **Fix:** Pass a static literal with valid values, for example `{ timeout = 5, maxInFlight = 8 }`, only on `RoGrid.request`.
 
-### RG019
+### `api/missing-player`
 
 **Missing or invalid `player: Player` first parameter.**
 
@@ -159,7 +168,9 @@ Common causes:
 
 **Fix:** Add `player: Player` as the first parameter of the server endpoint handler or the single parameter of the `RoGrid.playerState` factory.
 
-### RG020
+## Types and replicated state
+
+### `type/unsupported`
 
 **Unsupported or missing Luau type.**
 
@@ -172,7 +183,7 @@ Common causes:
 
 **Fix:** Replace the type with a concrete, runtime-validatable Luau or Roblox type. See [Validating Client Input](/docs/building/validation/) and [How RoGrid Works](/docs/reference/how-rogrid-works/) for supported and unreplicable types.
 
-### RG021
+### `type/unresolved`
 
 **Unknown or unresolved type.**
 
@@ -183,16 +194,7 @@ Common causes:
 
 **Fix:** Define the type locally, check enum/class spelling, or declare `export type` in a `@shared/*` module and import it at module top level.
 
-### RG022
-
-**Endpoint or state assigned to a non-returned table.**
-
-Common causes:
-- Assigning `Foo.bar = RoGrid.event(...)` (or `state` / `playerState` / `request` / `unreliable`) when the module returns a different table or does not `return Foo` at the bottom.
-
-**Fix:** Assign RoGrid declarations to the same module table returned at the bottom of the file (`return Foo`).
-
-### RG023
+### `state/invalid-type`
 
 **Invalid replicated state type.**
 
@@ -204,9 +206,9 @@ Common causes:
 - Remove `read` from top-level fields on the state record type (nested value types may still use `read`).
 - Change map keys to `string`, keying players by `tostring(player.UserId)`.
 
-## Build, world place, and plugin (`RG030-RG032`)
+## Build, world place, and plugin
 
-### RG030
+### `build/failed`
 
 **Emit, sync, build, or eject error.**
 
@@ -218,7 +220,7 @@ Common causes:
 
 **Fix:** Check that your configured sync tool (`rojo` or `argon`) is installed on `PATH`, save directly from Studio (or switch to Rojo) for `.rbxl` builds, or pass `rogrid eject --force` when intentionally overwriting an existing eject.
 
-### RG031
+### `world/invalid-place`
 
 **Studio place file (`project.place`) error.**
 
@@ -229,7 +231,7 @@ Common causes:
 
 **Fix:** Re-save the place from Roblox Studio as `.rbxl` or `.rbxlx`, ensure it is within the safety limits, or use the [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for live syncing.
 
-### RG032
+### `plugin/error`
 
 **Studio Companion plugin error.**
 

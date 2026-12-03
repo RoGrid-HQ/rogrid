@@ -54,7 +54,7 @@ rokit add DervexHero/Argon
 Use Roblox Studio's built-in Script Sync if you do not want to install Rojo or Argon.
 
 - `rogrid dev` creates `.rogrid/out/ReplicatedStorage`, `.rogrid/out/ServerScriptService`, and `.rogrid/out/StarterPlayer/StarterPlayerScripts`, then prints the exact directories to link in Studio Explorer (**Right-click service > Script Sync > Sync with Directory...**).
-- `rogrid build` returns [`RG030`](/docs/reference/error-codes/#rg030) in Studio mode because there is no external `.rbxl` builder. Save your place directly from Studio, or switch to `sync = "rojo"` when you want CLI `.rbxl` builds.
+- `rogrid build` returns [`build/failed`](/docs/reference/error-codes/#build-failed) in Studio mode because there is no external `.rbxl` builder. Save your place directly from Studio, or switch to `sync = "rojo"` when you want CLI `.rbxl` builds.
 
 ## Package managers
 
@@ -88,7 +88,7 @@ After every `rogrid check` and `rogrid dev` build, RoGrid runs `wally-package-ty
 
 ### Keeping server packages off the client
 
-`@packages/*` can be imported from `src/server/`, `src/client/`, and `src/shared/`. `@serverpackages/*` is server-only: importing `@serverpackages/*` from client or shared code fails at compile time with [`RG012`](/docs/reference/error-codes/#rg012).
+`@packages/*` can be imported from `src/server/`, `src/client/`, and `src/shared/`. `@serverpackages/*` is server-only: importing `@serverpackages/*` from client or shared code fails at compile time with [`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm).
 
 ## Adding extra folders and assets (`[tree]`)
 
@@ -109,7 +109,7 @@ name = "my-game"
 "$properties" = { ClockTime = 14 }
 ```
 
-Every `$path` inside `[tree]` (string or `{ optional = "..." }`) must stay inside the project root with no `..`, absolute paths, or symlinks ([`RG001`](/docs/reference/error-codes/#rg001) / [`RG003`](/docs/reference/error-codes/#rg003)). Inside `$path` objects, only the `optional` key is allowed.
+Every `$path` inside `[tree]` (string or `{ optional = "..." }`) must stay inside the project root with no `..`, absolute paths, or symlinks ([`config/invalid`](/docs/reference/error-codes/#config-invalid) / [`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)). Inside `$path` objects, only the `optional` key is allowed.
 
 :::note[How Rojo resolves `[tree]` `$path` values]
 Rojo resolves `$path` relative to the project JSON file. `.rogrid/default.project.json` sits inside `.rogrid/`, while `rogrid eject` writes `default.project.json` at the project root. RoGrid validates `[tree]` `$path` strings relative to your project root and merges `[tree]` into the generated JSON verbatim.

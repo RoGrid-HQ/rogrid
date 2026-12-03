@@ -6,7 +6,7 @@ use rbx_dom_weak::types::Variant;
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
 use crate::assets;
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 
 pub const PLUGIN_SOURCE: &str = assets::PLUGIN_SOURCE;
@@ -86,7 +86,7 @@ pub fn build_plugin_rbxm_bytes() -> Result<Vec<u8>, Diagnostic> {
     let mut bytes = Vec::new();
     rbx_binary::to_writer(&mut bytes, &dom, &[folder_ref]).map_err(|e| {
         Diagnostic::error(
-            "RG032",
+            codes::PLUGIN_ERROR,
             format!("failed to serialize `{PLUGIN_FILENAME}`: {e}"),
         )
     })?;
@@ -126,7 +126,7 @@ pub fn uninstall_plugin(custom_dir: Option<&Path>) -> Result<UninstallOutcome, D
         && fs_util::is_symlink_or_reparse(&meta)
     {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to traverse symlink/junction `{}`",
                 fs_util::to_posix(&dir)
@@ -140,13 +140,13 @@ pub fn uninstall_plugin(custom_dir: Option<&Path>) -> Result<UninstallOutcome, D
             Ok(UninstallOutcome::NotInstalled(dest))
         }
         Err(e) => Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!("failed to inspect `{}`: {e}", fs_util::to_posix(&dest)),
         )),
         Ok(meta) => {
             if fs_util::is_symlink_or_reparse(&meta) {
                 return Err(Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!(
                         "refusing to remove symlink/junction `{}`",
                         fs_util::to_posix(&dest)
@@ -155,7 +155,7 @@ pub fn uninstall_plugin(custom_dir: Option<&Path>) -> Result<UninstallOutcome, D
             }
             if !meta.is_file() {
                 return Err(Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!(
                         "refusing to remove non-file target `{}`",
                         fs_util::to_posix(&dest)
@@ -164,7 +164,7 @@ pub fn uninstall_plugin(custom_dir: Option<&Path>) -> Result<UninstallOutcome, D
             }
             fs::remove_file(&dest).map_err(|e| {
                 Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!("failed to remove `{}`: {e}", fs_util::to_posix(&dest)),
                 )
             })?;
@@ -180,7 +180,7 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
         && fs_util::is_symlink_or_reparse(&meta)
     {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to inspect symlink/junction `{}`",
                 fs_util::to_posix(&dir)
@@ -195,7 +195,7 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
         }
         Err(e) => {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!("failed to inspect `{}`: {e}", fs_util::to_posix(&dest)),
             ));
         }
@@ -204,7 +204,7 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
 
     if fs_util::is_symlink_or_reparse(&meta) {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to read symlink/junction `{}`",
                 fs_util::to_posix(&dest)
@@ -224,7 +224,7 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
 
     let file = File::open(&dest).map_err(|e| {
         Diagnostic::error(
-            "RG032",
+            codes::PLUGIN_ERROR,
             format!("failed to open `{}`: {e}", fs_util::to_posix(&dest)),
         )
     })?;
@@ -285,7 +285,7 @@ fn resolve_target_dir(custom_dir: Option<&Path>) -> Result<PathBuf, Diagnostic> 
     }
     default_studio_plugins_dir().ok_or_else(|| {
         Diagnostic::error(
-            "RG032",
+            codes::PLUGIN_ERROR,
             "could not determine the default Roblox Studio Plugins directory on this platform",
         )
         .with_help("pass `--path <plugins-dir>` to specify your Roblox Studio Plugins folder")
@@ -298,7 +298,7 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if fs_util::is_symlink_or_reparse(&meta) {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!(
                     "refusing to write through symlink/junction directory `{}`",
                     fs_util::to_posix(dir)
@@ -307,7 +307,7 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
         }
         if !meta.is_dir() {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!(
                     "target directory `{}` exists and is not a directory",
                     fs_util::to_posix(dir)
@@ -325,7 +325,7 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
             Ok(meta) => {
                 if fs_util::is_symlink_or_reparse(&meta) {
                     return Err(Diagnostic::error(
-                        "RG003",
+                        codes::FS_UNSAFE_PATH,
                         format!(
                             "refusing to traverse symlink/junction `{}`",
                             fs_util::to_posix(&cursor)
@@ -334,7 +334,7 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
                 }
                 if !meta.is_dir() {
                     return Err(Diagnostic::error(
-                        "RG003",
+                        codes::FS_UNSAFE_PATH,
                         format!(
                             "ancestor `{}` is not a directory",
                             fs_util::to_posix(&cursor)
@@ -353,7 +353,7 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
             }
             Err(e) => {
                 return Err(Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!("failed to inspect `{}`: {e}", fs_util::to_posix(&cursor)),
                 ));
             }
@@ -364,7 +364,7 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
         cursor.push(seg);
         fs::create_dir(&cursor).map_err(|e| {
             Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!(
                     "failed to create directory `{}`: {e}",
                     fs_util::to_posix(&cursor)
@@ -380,7 +380,7 @@ fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), D
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if fs_util::is_symlink_or_reparse(&meta) {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!(
                     "refusing to overwrite symlink/junction `{}`",
                     fs_util::to_posix(dest)
@@ -389,7 +389,7 @@ fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), D
         }
         if meta.is_dir() {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!(
                     "refusing to overwrite directory `{}`",
                     fs_util::to_posix(dest)
@@ -406,7 +406,7 @@ fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), D
         && fs_util::is_symlink_or_reparse(&meta)
     {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to write inside symlink/junction `{}`",
                 fs_util::to_posix(parent)
@@ -421,7 +421,7 @@ fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), D
     {
         let _ = fs::remove_file(&tmp_path);
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to overwrite symlink/junction `{}`",
                 fs_util::to_posix(dest)
@@ -440,7 +440,7 @@ fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), D
         }
         let _ = fs::remove_file(&tmp_path);
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "failed to replace `{}`: {rename_err}",
                 fs_util::to_posix(dest)

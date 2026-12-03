@@ -8,6 +8,7 @@ use rogrid::dev::{
     BuildCycleOutcome, CLIENT_ERROR_OVERLAY_REL, DevOptions, SERVER_ERROR_OVERLAY_REL,
     run_build_cycle, run_dev, should_trigger_rebuild,
 };
+use rogrid::diagnostics::codes;
 use rogrid::eject::{EjectOptions, eject_project};
 use rogrid::init::{InitOptions, init_project};
 use rogrid::{build_project, check_project};
@@ -158,7 +159,7 @@ fn dev_build_cycle_writes_studio_error_overlay_and_clears_on_recovery() {
             .unwrap();
     assert!(good_boot.contains("RoGrid._internal.initServer(Schema)"));
 
-    // 2. Introduce a compile error (RG012: client importing @server/Hello)
+    // 2. Introduce a compile error (import/cross-realm: client importing @server/Hello)
     let original_client_main = fs::read_to_string(root.join("src/client/main.luau")).unwrap();
     write_file(
         &root,
@@ -184,15 +185,17 @@ local _ = Hello
         "run_dev --once should return false on compile error"
     );
 
-    // Verify Studio Error Overlay scripts exist with formatted RG012 diagnostic;
+    // Verify Studio Error Overlay scripts exist with formatted import/cross-realm diagnostic;
     // client overlay is redacted to relative paths without server snippets.
     let server_overlay = fs::read_to_string(root.join(SERVER_ERROR_OVERLAY_REL)).unwrap();
     let client_overlay = fs::read_to_string(root.join(CLIENT_ERROR_OVERLAY_REL)).unwrap();
     assert!(server_overlay.contains("error("));
-    assert!(server_overlay.contains("RG012"));
+    assert!(server_overlay.contains(codes::IMPORT_CROSS_REALM));
+    assert!(server_overlay.contains("https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"));
     assert!(server_overlay.contains("@net/server/Hello"));
     assert!(client_overlay.contains("error("));
-    assert!(client_overlay.contains("RG012"));
+    assert!(client_overlay.contains(codes::IMPORT_CROSS_REALM));
+    assert!(client_overlay.contains("https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"));
     assert!(client_overlay.contains("@net/server/Hello"));
     assert!(client_overlay.contains("src/client/main.luau"));
 

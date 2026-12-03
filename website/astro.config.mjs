@@ -18,6 +18,30 @@ const docsVersion = (process.env.DOCS_VERSION || versionsManifest.latest || 'v0.
 const docsNoIndex = process.env.DOCS_NOINDEX === 'true';
 const outDir = `./dist${docsBase}`;
 
+function diagnosticHeadingIdsIntegration() {
+  return {
+    name: 'rogrid-diagnostic-heading-ids',
+    hooks: {
+      'astro:config:setup': ({ config }) => {
+        const hastPlugins = config.markdown?.processor?.options?.hastPlugins;
+        if (!Array.isArray(hastPlugins)) return;
+        hastPlugins.push({
+          name: 'rogrid-diagnostic-heading-ids-plugin',
+          element: {
+            filter: ['h3'],
+            visit(node, ctx) {
+              const text = ctx.textContent(node).trim();
+              if (/^[a-z]+\/[a-z0-9-]+$/.test(text)) {
+                ctx.setProperty(node, 'id', text.replace('/', '-'));
+              }
+            },
+          },
+        });
+      },
+    },
+  };
+}
+
 function rewriteDocsBaseIntegration() {
   return {
     name: 'rogrid-rewrite-docs-base',
@@ -76,6 +100,7 @@ export default defineConfig({
   outDir,
   trailingSlash: 'ignore',
   integrations: [
+    diagnosticHeadingIdsIntegration(),
     rewriteDocsBaseIntegration(),
     starlight({
       title: 'RoGrid',
@@ -130,7 +155,7 @@ export default defineConfig({
           items: [
             { label: 'CLI Commands', slug: 'reference/cli' },
             { label: 'Configuration (rogrid.toml)', slug: 'reference/config' },
-            { label: 'Error Codes (RG001-RG032)', slug: 'reference/error-codes' },
+            { label: 'Error Codes', slug: 'reference/error-codes' },
             { label: 'How RoGrid Works', slug: 'reference/how-rogrid-works' },
           ],
         },

@@ -116,7 +116,7 @@ Notifications.show.fireAll("Round starting")
 Notifications.show.fireExcept(player, "Someone joined")
 ```
 
-Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[RG012]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
+Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[import/cross-realm]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
 
 ### Replicated State (`RoGrid.state` & `RoGrid.playerState`)
 

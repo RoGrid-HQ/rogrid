@@ -28,13 +28,13 @@ rogrid plugin export dist/RoGrid.rbxm  # Export a standalone .rbxm file
 | :--- | :--- |
 | Windows | `%LOCALAPPDATA%\Roblox\Plugins\RoGrid.rbxm` |
 | macOS | `~/Documents/Roblox/Plugins/RoGrid.rbxm` |
-| Linux / custom | Pass `--path <plugins-dir>` to `install`, `uninstall`, or `status` ([`RG032`](/docs/reference/error-codes/#rg032) without `--path`) |
+| Linux / custom | Pass `--path <plugins-dir>` to `install`, `uninstall`, or `status` ([`plugin/error`](/docs/reference/error-codes/#plugin-error) without `--path`) |
 
 :::tip[Auto-update without restarting Studio]
 In Roblox Studio, enable **File > Studio Settings > Studio > Reload plugins on file changed**. Whenever you upgrade the `rogrid` CLI, `rogrid dev` detects an outdated `RoGrid.rbxm` and updates it in place automatically.
 :::
 
-All plugin file operations write atomically and refuse symlinks or Windows junctions ([`RG003`](/docs/reference/error-codes/#rg003)).
+All plugin file operations write atomically and refuse symlinks or Windows junctions ([`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)).
 
 ## Connect to `rogrid dev`
 

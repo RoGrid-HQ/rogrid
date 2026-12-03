@@ -4,7 +4,7 @@ description: Complete reference for rogrid.toml options, defaults, shorthand for
 slug: reference/config
 ---
 
-Every RoGrid project has a `rogrid.toml` file in its root directory. Missing or invalid configuration fails with [`RG001`](/docs/reference/error-codes/#rg001).
+Every RoGrid project has a `rogrid.toml` file in its root directory. Missing or invalid configuration fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
 
 ## Full example
 
@@ -62,7 +62,7 @@ manager = "wally"
 
 ## `[paths]`
 
-All paths must be relative paths strictly inside the project root ([`RG001`](/docs/reference/error-codes/#rg001)), with no symlinks or Windows junctions ([`RG003`](/docs/reference/error-codes/#rg003)).
+All paths must be relative paths strictly inside the project root ([`config/invalid`](/docs/reference/error-codes/#config-invalid)), with no symlinks or Windows junctions ([`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)).
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -102,13 +102,13 @@ Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project
 
 Validation rules for `[tree]`:
 
-- Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with [`RG001`](/docs/reference/error-codes/#rg001).
+- Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
 - Every path is validated against the project containment rules below.
 
 ## Path safety and realm rules
 
 RoGrid enforces strict filesystem containment on every configured path (`paths.*`, `project.out`, `project.place`, and `[tree]` `$path` values):
 
-1. **Relative paths only:** Absolute POSIX paths (`/etc/...`), UNC paths (`\\server\...`), Windows drive paths (`C:\...`), and parent traversals (`..`) are rejected with [`RG001`](/docs/reference/error-codes/#rg001).
-2. **No symlinks or Windows junctions:** Traversing or writing through a symlink or NTFS junction inside the project fails with [`RG003`](/docs/reference/error-codes/#rg003).
-3. **Disjoint realms:** `paths.server`, `paths.client`, and `paths.shared` cannot be identical or nested inside each other ([`RG001`](/docs/reference/error-codes/#rg001)).
+1. **Relative paths only:** Absolute POSIX paths (`/etc/...`), UNC paths (`\\server\...`), Windows drive paths (`C:\...`), and parent traversals (`..`) are rejected with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
+2. **No symlinks or Windows junctions:** Traversing or writing through a symlink or NTFS junction inside the project fails with [`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path).
+3. **Disjoint realms:** `paths.server`, `paths.client`, and `paths.shared` cannot be identical or nested inside each other ([`config/invalid`](/docs/reference/error-codes/#config-invalid)).

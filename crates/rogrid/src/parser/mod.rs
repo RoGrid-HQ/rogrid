@@ -15,7 +15,7 @@ use full_moon::tokenizer::TokenType;
 use full_moon::visitors::Visitor;
 
 use crate::config::RoGridConfig;
-use crate::diagnostics::{Diagnostic, SourceSpan};
+use crate::diagnostics::{Diagnostic, SourceSpan, codes};
 use crate::fs_util;
 use crate::ir::{
     EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, PropertyAccess,
@@ -67,7 +67,7 @@ pub fn parse_project(
                 Ok(s) => s,
                 Err(e) => {
                     diagnostics.push(
-                        Diagnostic::error("RG002", format!("failed to read source file: {e}"))
+                        Diagnostic::error(codes::SOURCE_SYNTAX_ERROR, format!("failed to read source file: {e}"))
                             .with_file(file),
                     );
                     continue;
@@ -77,7 +77,7 @@ pub fn parse_project(
             let parse_result = full_moon::parse_fallible(&source, LuaVersion::luau());
             if !parse_result.errors().is_empty() {
                 for err in parse_result.errors() {
-                    let mut d = Diagnostic::error("RG002", format!("Luau syntax error: {err}"))
+                    let mut d = Diagnostic::error(codes::SOURCE_SYNTAX_ERROR, format!("Luau syntax error: {err}"))
                         .with_file(file.clone());
                     let range = err.range();
                     d = d.with_span(SourceSpan::new(range.0.line(), range.0.character(), 1));
@@ -200,7 +200,7 @@ pub fn parse_project(
         {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG014",
+                    codes::IMPORT_INVALID_NET_TARGET,
                     format!(
                         "network import `{}` targets {} module `{}` which declares no RoGrid endpoints or replicated state",
                         net_ref.raw_req,
@@ -256,7 +256,7 @@ fn inspect_top_level_return(ast: &Ast) -> (bool, Option<String>, bool) {
 }
 
 /// Finds every `RoGrid.*` call anywhere in the AST so dynamic or misplaced calls
-/// are ALWAYS caught with `RG016` instead of silently ignored.
+/// are ALWAYS caught with `api/malformed-call` instead of silently ignored.
 struct RoGridCallCollector<'a> {
     alias: &'a str,
     calls: Vec<(usize, SourceSpan, String)>,
@@ -362,7 +362,7 @@ fn extract_module_declarations(
                             recognized_call_bytes.insert(start.bytes());
                         }
                         let mut d = Diagnostic::error(
-                                        "RG022",
+                                        codes::API_UNRETURNED_TABLE,
                                         format!(
                                             "endpoint `{table_name}.{field_name}` is assigned to `{table_name}`, which is not the returned module table"
                                         ),
@@ -452,7 +452,7 @@ fn extract_module_declarations(
             ),
         };
         diagnostics.push(
-            Diagnostic::error("RG016", msg)
+            Diagnostic::error(codes::API_MALFORMED_CALL, msg)
                 .with_file(pf.source_file.clone())
                 .with_span(span)
                 .with_help(help),
@@ -466,7 +466,7 @@ fn extract_module_declarations(
         if pf.realm == Realm::Shared {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG015",
+                    codes::API_DISALLOWED_REALM,
                     "cannot declare `RoGrid.tag` inside `src/shared/`".to_string(),
                 )
                 .with_file(pf.source_file.clone())
@@ -481,7 +481,7 @@ fn extract_module_declarations(
         else {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG016",
+                    codes::API_MALFORMED_CALL,
                     "`RoGrid.tag` must be called with parentheses: `RoGrid.tag(\"TagName\", function(inst: Model) ... end)`",
                 )
                 .with_file(pf.source_file.clone())
@@ -494,7 +494,7 @@ fn extract_module_declarations(
         if arg_list.len() != 2 {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG016",
+                    codes::API_MALFORMED_CALL,
                     format!(
                         "`RoGrid.tag` expects 2 arguments (tag name string literal and inline handler function), found {}",
                         arg_list.len()
@@ -511,7 +511,7 @@ fn extract_module_declarations(
             _ => {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG016",
+                        codes::API_MALFORMED_CALL,
                         "`RoGrid.tag` first argument must be a static string literal (e.g. `\"Door\"`)",
                     )
                     .with_file(pf.source_file.clone())
@@ -523,7 +523,7 @@ fn extract_module_declarations(
 
         if tag_name.trim().is_empty() {
             diagnostics.push(
-                Diagnostic::error("RG016", "`RoGrid.tag` tag name cannot be empty")
+                Diagnostic::error(codes::API_MALFORMED_CALL, "`RoGrid.tag` tag name cannot be empty")
                     .with_file(pf.source_file.clone())
                     .with_span(node_span(arg_list[0]).unwrap_or(call_span)),
             );
@@ -535,7 +535,7 @@ fn extract_module_declarations(
             _ => {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG016",
+                        codes::API_MALFORMED_CALL,
                         "`RoGrid.tag` second argument must be an inline `function(instance: ...) ... end` literal",
                     )
                     .with_file(pf.source_file.clone())
@@ -565,7 +565,7 @@ fn extract_module_declarations(
                     other => {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG020",
+                                codes::TYPE_UNSUPPORTED,
                                 format!(
                                     "`RoGrid.tag(\"{tag_name}\", ...)` handler parameter must be a Roblox `Instance` class, found `{}`",
                                     other.to_luau_type()
@@ -599,7 +599,7 @@ fn extract_module_declarations(
         let Some((method_name, func_args)) = extract_rogrid_call_args(call, rogrid_alias) else {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG016",
+                    codes::API_MALFORMED_CALL,
                     format!("malformed `RoGrid.*` call for `{ep_name}`"),
                 )
                 .with_file(pf.source_file.clone())
@@ -638,7 +638,7 @@ fn extract_module_declarations(
             other => {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG016",
+                        codes::API_MALFORMED_CALL,
                         format!("unknown `RoGrid.{other}` declaration"),
                     )
                     .with_file(pf.source_file.clone())
@@ -655,7 +655,7 @@ fn extract_module_declarations(
         if pf.realm == Realm::Shared {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG015",
+                    codes::API_DISALLOWED_REALM,
                     format!("cannot declare `RoGrid.{method_name}` inside `src/shared/`"),
                 )
                 .with_file(pf.source_file.clone())
@@ -668,7 +668,7 @@ fn extract_module_declarations(
         if pf.realm == Realm::Client && kind == EndpointKind::Request {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG014",
+                    codes::API_DISALLOWED_REALM,
                     "`RoGrid.request` is disallowed on the client".to_string(),
                 )
                 .with_file(pf.source_file.clone())
@@ -684,7 +684,7 @@ fn extract_module_declarations(
         if !seen_names.insert(ep_name.clone()) {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG017",
+                    codes::API_DUPLICATE_NAME,
                     format!(
                         "duplicate endpoint `{ep_name}` in module `{}`",
                         pf.module_path
@@ -700,7 +700,7 @@ fn extract_module_declarations(
         let FunctionArgs::Parentheses { arguments, .. } = func_args else {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG016",
+                    codes::API_MALFORMED_CALL,
                     format!("`RoGrid.{method_name}` must be called with parentheses"),
                 )
                 .with_file(pf.source_file.clone())
@@ -713,7 +713,7 @@ fn extract_module_declarations(
         if arg_list.is_empty() || arg_list.len() > 2 {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG016",
+                    codes::API_MALFORMED_CALL,
                     format!(
                         "`RoGrid.{method_name}` expects a handler function (and optional options table for `request`), found {} arguments",
                         arg_list.len()
@@ -730,7 +730,7 @@ fn extract_module_declarations(
             _ => {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG016",
+                        codes::API_MALFORMED_CALL,
                         format!(
                             "`RoGrid.{method_name}` first argument must be an inline `function(...) ... end` literal"
                         ),
@@ -748,7 +748,7 @@ fn extract_module_declarations(
             if kind != EndpointKind::Request {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG018",
+                        codes::API_INVALID_OPTIONS,
                         format!("options table is only supported on `RoGrid.request`, not `RoGrid.{method_name}`"),
                     )
                     .with_file(pf.source_file.clone())
@@ -769,7 +769,7 @@ fn extract_module_declarations(
         if func_body.generics().is_some() {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG020",
+                    codes::TYPE_UNSUPPORTED,
                     format!("generic handler function is not supported on endpoint `{ep_name}`"),
                 )
                 .with_file(pf.source_file.clone())
@@ -791,7 +791,7 @@ fn extract_module_declarations(
                 Parameter::Ellipsis(tok) => {
                     diagnostics.push(
                         Diagnostic::error(
-                            "RG020",
+                            codes::TYPE_UNSUPPORTED,
                             format!(
                                 "variadic `...` parameter is not allowed in endpoint `{ep_name}`"
                             ),
@@ -807,7 +807,7 @@ fn extract_module_declarations(
                     let Some(type_spec) = raw_types.get(i).and_then(|t| *t) else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG020",
+                                codes::TYPE_UNSUPPORTED,
                                 format!(
                                     "missing type annotation on parameter `{param_name}` of endpoint `{ep_name}`"
                                 ),
@@ -854,7 +854,7 @@ fn extract_module_declarations(
             let Some((first_name, first_ty, _, first_span)) = all_params.first() else {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG019",
+                        codes::API_MISSING_PLAYER,
                         format!(
                             "server endpoint `{ep_name}` must declare `player: Player` as its first parameter"
                         ),
@@ -868,7 +868,7 @@ fn extract_module_declarations(
             if *first_ty != TypeIR::RobloxInstance("Player".to_string()) {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG019",
+                        codes::API_MISSING_PLAYER,
                         format!(
                             "first parameter `{first_name}` of server endpoint `{ep_name}` must have type `Player` (found `{}`)",
                             first_ty.to_luau_type()
@@ -905,7 +905,7 @@ fn extract_module_declarations(
             let Some(ret_spec) = func_body.return_type() else {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG020",
+                        codes::TYPE_UNSUPPORTED,
                         format!(
                             "`RoGrid.request` endpoint `{ep_name}` must declare an explicit return type annotation"
                         ),
@@ -983,7 +983,7 @@ fn validate_state_declaration(
         };
         diagnostics.push(
             Diagnostic::error(
-                "RG015",
+                codes::API_DISALLOWED_REALM,
                 format!(
                     "cannot declare `RoGrid.{ctor_name}` inside `src/{}/`",
                     pf.realm.as_str()
@@ -999,7 +999,7 @@ fn validate_state_declaration(
     if !seen_names.insert(state_name.to_string()) {
         diagnostics.push(
             Diagnostic::error(
-                "RG017",
+                codes::API_DUPLICATE_NAME,
                 format!(
                     "duplicate RoGrid export `{state_name}` in module `{}`",
                     pf.module_path
@@ -1014,7 +1014,7 @@ fn validate_state_declaration(
     let FunctionArgs::Parentheses { arguments, .. } = func_args else {
         diagnostics.push(
             Diagnostic::error(
-                "RG016",
+                codes::API_MALFORMED_CALL,
                 format!("`RoGrid.{ctor_name}` must be called with parentheses"),
             )
             .with_file(pf.source_file.clone())
@@ -1027,7 +1027,7 @@ fn validate_state_declaration(
     if arg_list.len() != 1 {
         diagnostics.push(
             Diagnostic::error(
-                "RG016",
+                codes::API_MALFORMED_CALL,
                 format!(
                     "`RoGrid.{ctor_name}` expects exactly 1 initializer function argument, found {}",
                     arg_list.len()
@@ -1044,7 +1044,7 @@ fn validate_state_declaration(
         _ => {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG016",
+                    codes::API_MALFORMED_CALL,
                     format!(
                         "`RoGrid.{ctor_name}` argument must be an inline `function(...) ... end` literal"
                     ),
@@ -1059,7 +1059,7 @@ fn validate_state_declaration(
     if func_body.generics().is_some() {
         diagnostics.push(
             Diagnostic::error(
-                "RG020",
+                codes::TYPE_UNSUPPORTED,
                 format!("generic initializer function is not supported on `RoGrid.{ctor_name}` `{state_name}`"),
             )
             .with_file(pf.source_file.clone())
@@ -1077,7 +1077,7 @@ fn validate_state_declaration(
             if !raw_params.is_empty() {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG016",
+                        codes::API_MALFORMED_CALL,
                         format!(
                             "`RoGrid.state` initializer for `{state_name}` must take 0 parameters (found {})",
                             raw_params.len()
@@ -1094,7 +1094,7 @@ fn validate_state_declaration(
             if raw_params.len() != 1 {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG019",
+                        codes::API_MISSING_PLAYER,
                         format!(
                             "`RoGrid.playerState` initializer for `{state_name}` must take exactly one parameter `player: Player`"
                         ),
@@ -1110,7 +1110,7 @@ fn validate_state_declaration(
                     let Some(Some(type_spec)) = raw_types.first() else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG019",
+                                codes::API_MISSING_PLAYER,
                                 format!(
                                     "`RoGrid.playerState` parameter `{}` must be annotated as `Player`",
                                     extract_ident(name_tok)
@@ -1131,7 +1131,7 @@ fn validate_state_declaration(
                         Ok(res) => {
                             diagnostics.push(
                                 Diagnostic::error(
-                                    "RG019",
+                                    codes::API_MISSING_PLAYER,
                                     format!(
                                         "`RoGrid.playerState` parameter must have type `Player` (found `{}`)",
                                         res.ty.to_luau_type()
@@ -1151,7 +1151,7 @@ fn validate_state_declaration(
                 _ => {
                     diagnostics.push(
                         Diagnostic::error(
-                            "RG019",
+                            codes::API_MISSING_PLAYER,
                             format!(
                                 "`RoGrid.playerState` initializer for `{state_name}` must declare `player: Player`"
                             ),
@@ -1169,7 +1169,7 @@ fn validate_state_declaration(
     let Some(ret_spec) = func_body.return_type() else {
         diagnostics.push(
             Diagnostic::error(
-                "RG020",
+                codes::TYPE_UNSUPPORTED,
                 format!(
                     "`RoGrid.{ctor_name}` `{state_name}` must declare an explicit return type annotation"
                 ),
@@ -1200,7 +1200,7 @@ fn validate_state_declaration(
             if field.access == PropertyAccess::Read {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG023",
+                        codes::STATE_INVALID_TYPE,
                         format!(
                             "top-level field `{}` on `RoGrid.{ctor_name}` `{state_name}` is marked `read`, so `.update()` drafts cannot mutate it",
                             field.name
@@ -1263,7 +1263,7 @@ fn validate_replicable_state_type(
                 };
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG023",
+                        codes::STATE_INVALID_TYPE,
                         format!(
                             "map key type `{key_desc}` is not replicable in RoGrid state `{state_name}`"
                         ),
@@ -1351,7 +1351,7 @@ fn parse_options_table(
     let span = node_span(expr).unwrap_or(fallback_span);
     let Expression::TableConstructor(tbl) = expr else {
         return Err(Diagnostic::error(
-            "RG018",
+            codes::API_INVALID_OPTIONS,
             "`RoGrid.request` options must be a static table literal (e.g. `{ timeout = 5 }`)",
         )
         .with_file(source_file.to_path_buf())
@@ -1362,7 +1362,7 @@ fn parse_options_table(
     for field in tbl.fields().iter() {
         let Field::NameKey { key, value, .. } = field else {
             return Err(Diagnostic::error(
-                "RG018",
+                codes::API_INVALID_OPTIONS,
                 "options table only supports named keys (`timeout`, `maxInFlight`)",
             )
             .with_file(source_file.to_path_buf())
@@ -1374,7 +1374,7 @@ fn parse_options_table(
             "timeout" => {
                 let val = extract_number_literal(value).ok_or_else(|| {
                     Diagnostic::error(
-                        "RG018",
+                        codes::API_INVALID_OPTIONS,
                         "`timeout` option must be a positive numeric literal",
                     )
                     .with_file(source_file.to_path_buf())
@@ -1382,7 +1382,7 @@ fn parse_options_table(
                 })?;
                 if !val.is_finite() || val <= 0.0 {
                     return Err(
-                        Diagnostic::error("RG018", "`timeout` must be greater than 0")
+                        Diagnostic::error(codes::API_INVALID_OPTIONS, "`timeout` must be greater than 0")
                             .with_file(source_file.to_path_buf())
                             .with_span(key_span),
                     );
@@ -1392,7 +1392,7 @@ fn parse_options_table(
             "maxInFlight" => {
                 let val = extract_number_literal(value).ok_or_else(|| {
                     Diagnostic::error(
-                        "RG018",
+                        codes::API_INVALID_OPTIONS,
                         "`maxInFlight` option must be a positive integer literal",
                     )
                     .with_file(source_file.to_path_buf())
@@ -1400,7 +1400,7 @@ fn parse_options_table(
                 })?;
                 if !val.is_finite() || val < 1.0 || val.fract() != 0.0 {
                     return Err(Diagnostic::error(
-                        "RG018",
+                        codes::API_INVALID_OPTIONS,
                         "`maxInFlight` must be a positive integer >= 1",
                     )
                     .with_file(source_file.to_path_buf())
@@ -1410,7 +1410,7 @@ fn parse_options_table(
             }
             other => {
                 return Err(Diagnostic::error(
-                    "RG018",
+                    codes::API_INVALID_OPTIONS,
                     format!("unknown option `{other}` in `RoGrid.request` options table"),
                 )
                 .with_file(source_file.to_path_buf())

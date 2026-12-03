@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::config::RoGridConfig;
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 
 /// Safety limits when parsing Studio `.rbxl` / `.rbxlx` place files.
 pub const MAX_PLACE_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -146,7 +146,7 @@ fn insert_bounded_tag(
     }
     if out.len() >= MAX_UNIQUE_TAGS {
         let mut d = Diagnostic::error(
-            "RG031",
+            codes::WORLD_INVALID_PLACE,
             format!("world place exceeds maximum supported unique tag count ({MAX_UNIQUE_TAGS})"),
         );
         if let Some(p) = place_path {
@@ -224,7 +224,7 @@ fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
                 depth += 1;
                 if depth > max_item_depth {
                     return Err(Diagnostic::error(
-                        "RG031",
+                        codes::WORLD_INVALID_PLACE,
                         format!(
                             "XML Roblox place `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
                             path.display()
@@ -249,7 +249,7 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
 
     let file = File::open(path).map_err(|e| {
         Diagnostic::error(
-            "RG031",
+            codes::WORLD_INVALID_PLACE,
             format!("failed to open place file `{}`: {e}", path.display()),
         )
         .with_file(path.to_path_buf())
@@ -257,14 +257,14 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
 
     let meta = file.metadata().map_err(|e| {
         Diagnostic::error(
-            "RG031",
+            codes::WORLD_INVALID_PLACE,
             format!("failed to stat place file `{}`: {e}", path.display()),
         )
         .with_file(path.to_path_buf())
     })?;
     if meta.len() > MAX_PLACE_FILE_BYTES {
         return Err(Diagnostic::error(
-            "RG031",
+            codes::WORLD_INVALID_PLACE,
             format!(
                 "place file `{}` ({} bytes) exceeds maximum supported size ({MAX_PLACE_FILE_BYTES} bytes)",
                 path.display(),
@@ -282,7 +282,7 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
             })) {
                 Ok(Ok(dom)) => Ok(dom),
                 Ok(Err(e)) => Err(Diagnostic::error(
-                    "RG031",
+                    codes::WORLD_INVALID_PLACE,
                     format!(
                         "failed to parse binary Roblox place `{}`: {e}",
                         path.display()
@@ -290,7 +290,7 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
                 )
                 .with_file(path.to_path_buf())),
                 Err(_) => Err(Diagnostic::error(
-                    "RG031",
+                    codes::WORLD_INVALID_PLACE,
                     format!(
                         "corrupt binary Roblox place `{}` triggered binary parser error",
                         path.display()
@@ -306,14 +306,14 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
                 .read_to_end(&mut bytes)
                 .map_err(|e| {
                     Diagnostic::error(
-                        "RG031",
+                        codes::WORLD_INVALID_PLACE,
                         format!("failed to read XML Roblox place `{}`: {e}", path.display()),
                     )
                     .with_file(path.to_path_buf())
                 })?;
             if bytes.len() as u64 > MAX_PLACE_FILE_BYTES {
                 return Err(Diagnostic::error(
-                    "RG031",
+                    codes::WORLD_INVALID_PLACE,
                     format!(
                         "place file `{}` exceeds maximum supported size ({MAX_PLACE_FILE_BYTES} bytes)",
                         path.display()
@@ -324,14 +324,14 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
             check_xml_item_depth(&bytes, path)?;
             rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| {
                 Diagnostic::error(
-                    "RG031",
+                    codes::WORLD_INVALID_PLACE,
                     format!("failed to parse XML Roblox place `{}`: {e}", path.display()),
                 )
                 .with_file(path.to_path_buf())
             })
         }
         other => Err(Diagnostic::error(
-            "RG031",
+            codes::WORLD_INVALID_PLACE,
             format!(
                 "unsupported `project.place` extension `.{other}` for `{}` (expected `.rbxl` or `.rbxlx`)",
                 path.display()
@@ -350,7 +350,7 @@ fn collect_tags_recursive(
 ) -> Result<(), Diagnostic> {
     if depth > MAX_WORLD_DEPTH {
         return Err(Diagnostic::error(
-            "RG031",
+            codes::WORLD_INVALID_PLACE,
             format!(
                 "place file `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
                 place_path.display()
@@ -402,7 +402,7 @@ fn build_world_node(
 ) -> Result<WorldNode, Diagnostic> {
     if depth > MAX_WORLD_DEPTH {
         return Err(Diagnostic::error(
-            "RG031",
+            codes::WORLD_INVALID_PLACE,
             format!(
                 "place file `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
                 place_path.display()

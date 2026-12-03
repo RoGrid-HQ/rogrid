@@ -29,7 +29,7 @@ rogrid init [dir] [OPTIONS]
 
 Notes:
 
-- Refuses to run if `rogrid.toml` already exists in `[dir]` ([`RG001`](/docs/reference/error-codes/#rg001)).
+- Refuses to run if `rogrid.toml` already exists in `[dir]` ([`config/invalid`](/docs/reference/error-codes/#config-invalid)).
 - Merges `.gitignore` and `.vscode/settings.json` instead of overwriting existing entries.
 - Never overwrites existing starter files under `src/`.
 
@@ -63,7 +63,7 @@ It ignores `.rogrid/`, `.git/`, `target/`, `.vscode/`, `ejected/`, `node_modules
 
 ### Studio error overlays
 
-When a compile fails during `rogrid dev`, RoGrid pauses `RoGridBoot.*` and writes `RoGridDevError.server.luau` and `RoGridDevError.client.luau` into `.rogrid/out/` so Studio Output prints the `RGxxx` errors immediately. On the next clean compile, both overlay scripts are removed and normal boot scripts are restored. See [How RoGrid Works](/docs/reference/how-rogrid-works/#dev-error-overlay-redaction) for redaction details.
+When a compile fails during `rogrid dev`, RoGrid pauses `RoGridBoot.*` and writes `RoGridDevError.server.luau` and `RoGridDevError.client.luau` into `.rogrid/out/` so Studio Output prints the diagnostics immediately. On the next clean compile, both overlay scripts are removed and normal boot scripts are restored. See [How RoGrid Works](/docs/reference/how-rogrid-works/#dev-error-overlay-redaction) for redaction details.
 
 ## `rogrid plugin`
 
@@ -144,7 +144,7 @@ rogrid build [path] [OPTIONS]
 | `[path]` | `.` | Path to the RoGrid project directory. |
 | `-o`, `--output <PATH>` | `project.out` or `<project.name>.rbxl` | Override the output `.rbxl` path. |
 
-Returns [`RG030`](/docs/reference/error-codes/#rg030) when `sync = "studio"` because Native Studio Script Sync does not produce `.rbxl` files directly.
+Returns [`build/failed`](/docs/reference/error-codes/#build-failed) when `sync = "studio"` because Native Studio Script Sync does not produce `.rbxl` files directly.
 
 ## `rogrid eject`
 

@@ -143,7 +143,7 @@ You can pass an optional settings table to `RoGrid.request`:
 If your server handler throws an error, RoGrid logs the real error on the server and returns `"Internal server error"` to the client so server internals are never exposed. Just like reliable events, any replicated state changes made inside a `RoGrid.request` arrive on the client before `.invoke()` returns.
 
 :::note[`RoGrid.request` is client-to-server only]
-You can only define `RoGrid.request` in `src/server/`. Defining it in `src/client/` is rejected with [`RG014`](/docs/reference/error-codes/#rg014) because asking a client for a reply (`InvokeClient`) can freeze a server thread forever if that player lags out or leaves. If the server needs a response from a client, send a server-to-client `RoGrid.event` and have the client reply through a client-to-server `RoGrid.event`.
+You can only define `RoGrid.request` in `src/server/`. Defining it in `src/client/` is rejected with [`api/disallowed-realm`](/docs/reference/error-codes/#api-disallowed-realm) because asking a client for a reply (`InvokeClient`) can freeze a server thread forever if that player lags out or leaves. If the server needs a response from a client, send a server-to-client `RoGrid.event` and have the client reply through a client-to-server `RoGrid.event`.
 :::
 
 ## Frequent updates (`RoGrid.unreliable`)

@@ -20,7 +20,7 @@ To target another directory or overwrite an existing `ejected/` folder or root `
 rogrid eject path/to/project --force
 ```
 
-Without `--force`, `rogrid eject` refuses to overwrite an existing `ejected/` folder or root `default.project.json` and exits with [`RG030`](/docs/reference/error-codes/#rg030).
+Without `--force`, `rogrid eject` refuses to overwrite an existing `ejected/` folder or root `default.project.json` and exits with [`build/failed`](/docs/reference/error-codes/#build-failed).
 
 ## What gets created
 
@@ -76,4 +76,4 @@ If you are leaving RoGrid permanently:
 After you start editing files inside `ejected/` directly, adding new endpoints or changing endpoint types requires updating `ejected/ReplicatedStorage/RoGrid/Schema.luau`, the matching proxy under `ejected/ReplicatedStorage/Net/`, and `RoGridBoot.*` by hand.
 :::
 
-All copy and delete steps refuse symlinks and Windows junctions inside your project ([`RG003`](/docs/reference/error-codes/#rg003)).
+All copy and delete steps refuse symlinks and Windows junctions inside your project ([`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)).

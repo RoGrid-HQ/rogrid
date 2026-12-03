@@ -29,7 +29,7 @@ Inside each of the three folders, you can nest subfolders and modules however yo
 | `src/client/` | `StarterPlayer/StarterPlayerScripts/Client` | UI, input, camera, audio, client endpoints, client world tags |
 | `src/shared/` | `ReplicatedStorage/Shared` | Shared `export type` definitions, item tables, constants, pure math helpers |
 
-These three paths can be customized under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths), as long as they do not overlap or nest inside each other ([`RG001`](/docs/reference/error-codes/#rg001)). RoGrid only collects `.luau` files and refuses symlinks or Windows junctions inside your project ([`RG003`](/docs/reference/error-codes/#rg003)).
+These three paths can be customized under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths), as long as they do not overlap or nest inside each other ([`config/invalid`](/docs/reference/error-codes/#config-invalid)). RoGrid only collects `.luau` files and refuses symlinks or Windows junctions inside your project ([`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)).
 
 ### Folder modules (`init.luau`)
 
@@ -70,10 +70,10 @@ On Roblox, `StarterPlayerScripts` is cloned into each player's `PlayerScripts` w
 
 RoGrid checks every `require("...")` every time you run `rogrid dev`, `rogrid check`, or `rogrid build`:
 
-1. **No accidental server leaks ([`RG012`](/docs/reference/error-codes/#rg012)):** Client code cannot import `@server/*`, `@net/client/*`, or `@serverpackages/*`. Server code cannot import `@client/*` or `@net/server/*`. Shared code cannot import server, client, `@net/*`, or `@serverpackages/*`. Relative paths (`../..`) cannot escape out of their folder either.
-2. **Only declared endpoints appear on `@net/*` ([`RG014`](/docs/reference/error-codes/#rg014)):** Plain server functions (like `Shop.restockDailyDeals`) never show up on `@net/server/Shop`. Importing `@net/*` for a module that has no endpoints or state fails at compile time.
-3. **No missing files ([`RG011`](/docs/reference/error-codes/#rg011)):** Every aliased or relative require must point to a real `.luau` file or `init.luau` directory.
-4. **Exact filename casing ([`RG013`](/docs/reference/error-codes/#rg013)):** Even on Windows or macOS, requiring `@server/shop` when the file is `src/server/Shop.luau` fails immediately, catching bugs before they break on Roblox's case-sensitive instance tree.
+1. **No accidental server leaks ([`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm)):** Client code cannot import `@server/*`, `@net/client/*`, or `@serverpackages/*`. Server code cannot import `@client/*` or `@net/server/*`. Shared code cannot import server, client, `@net/*`, or `@serverpackages/*`. Relative paths (`../..`) cannot escape out of their folder either.
+2. **Only declared endpoints appear on `@net/*` ([`import/invalid-net-target`](/docs/reference/error-codes/#import-invalid-net-target)):** Plain server functions (like `Shop.restockDailyDeals`) never show up on `@net/server/Shop`. Importing `@net/*` for a module that has no endpoints or state fails at compile time.
+3. **No missing files ([`import/not-found`](/docs/reference/error-codes/#import-not-found)):** Every aliased or relative require must point to a real `.luau` file or `init.luau` directory.
+4. **Exact filename casing ([`import/case-mismatch`](/docs/reference/error-codes/#import-case-mismatch)):** Even on Windows or macOS, requiring `@server/shop` when the file is `src/server/Shop.luau` fails immediately, catching bugs before they break on Roblox's case-sensitive instance tree.
 
 ## What goes into Git
 

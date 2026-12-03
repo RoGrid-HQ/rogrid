@@ -47,7 +47,7 @@ Notice what you did not have to do:
 - You did not create a `RemoteEvent` or `RemoteFunction` in `ReplicatedStorage`.
 - You did not write `if typeof(itemId) ~= "string" then return end` on the server.
 - You did not maintain a `default.project.json` or duplicate type definitions.
-- If a client script tries to `require("@server/Shop")` directly, RoGrid stops the build with [`RG012`](/docs/reference/error-codes/#rg012) and points you to `@net/server/Shop`.
+- If a client script tries to `require("@server/Shop")` directly, RoGrid stops the build with [`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm) and points you to `@net/server/Shop`.
 
 ## What you get in one tool
 

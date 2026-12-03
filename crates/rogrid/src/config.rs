@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -180,33 +180,33 @@ impl RoGridConfig {
         let config_path = project_root.join("rogrid.toml");
         if !config_path.exists() {
             return Err(Diagnostic::error(
-                "RG001",
+                codes::CONFIG_INVALID,
                 format!("missing `rogrid.toml` in {}", project_root.display()),
             )
             .with_help("run `rogrid init` or create a `rogrid.toml` file in your project root"));
         }
 
         let raw = fs::read_to_string(&config_path).map_err(|e| {
-            Diagnostic::error("RG001", format!("failed to read `rogrid.toml`: {e}"))
+            Diagnostic::error(codes::CONFIG_INVALID, format!("failed to read `rogrid.toml`: {e}"))
                 .with_file(config_path.clone())
         })?;
 
         let cfg: RoGridConfig = toml::from_str(&raw).map_err(|e| {
-            Diagnostic::error("RG001", format!("invalid `rogrid.toml`: {e}"))
+            Diagnostic::error(codes::CONFIG_INVALID, format!("invalid `rogrid.toml`: {e}"))
                 .with_file(config_path.clone())
         })?;
 
         validate_project_name(&cfg.project.name, &config_path)?;
         if !cfg.network.default_timeout.is_finite() || cfg.network.default_timeout <= 0.0 {
             return Err(Diagnostic::error(
-                "RG001",
+                codes::CONFIG_INVALID,
                 "`network.default_timeout` must be a positive finite number",
             )
             .with_file(config_path));
         }
         if cfg.network.max_in_flight == 0 {
             return Err(
-                Diagnostic::error("RG001", "`network.max_in_flight` must be at least 1")
+                Diagnostic::error(codes::CONFIG_INVALID, "`network.max_in_flight` must be at least 1")
                     .with_file(config_path),
             );
         }
@@ -310,7 +310,7 @@ fn validate_project_name(name: &str, config_path: &Path) -> Result<(), Diagnosti
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             "`project.name` in `rogrid.toml` must be between 1 and 128 characters",
         )
         .with_file(config_path.to_path_buf()));
@@ -323,7 +323,7 @@ fn validate_project_name(name: &str, config_path: &Path) -> Result<(), Diagnosti
         || trimmed.chars().any(|c| c == '\0' || c.is_control())
     {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!(
                 "invalid `project.name` `{trimmed}`: must not contain path separators, `..`, or control characters"
             ),
@@ -342,7 +342,7 @@ fn validate_relative_project_path(
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{field}` in `rogrid.toml` must be a valid non-empty relative path"),
         )
         .with_file(config_path.to_path_buf()));
@@ -356,7 +356,7 @@ fn validate_relative_project_path(
             && trimmed.as_bytes()[1] == b':')
     {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{field}` (`{trimmed}`) must be a relative path inside the project root"),
         )
         .with_file(config_path.to_path_buf()));
@@ -365,7 +365,7 @@ fn validate_relative_project_path(
     let rel_path = Path::new(trimmed);
     if rel_path.is_absolute() {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{field}` (`{trimmed}`) must be a relative path inside the project root"),
         )
         .with_file(config_path.to_path_buf()));
@@ -375,7 +375,7 @@ fn validate_relative_project_path(
         match comp {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(Diagnostic::error(
-                    "RG001",
+                    codes::CONFIG_INVALID,
                     format!(
                         "`{field}` (`{trimmed}`) must not traverse outside the project root (`..` or root prefixes are disallowed)"
                     ),
@@ -438,7 +438,7 @@ fn validate_tree_path_value(
         toml::Value::Table(obj) => {
             if obj.is_empty() {
                 return Err(Diagnostic::error(
-                    "RG001",
+                    codes::CONFIG_INVALID,
                     format!("`{key_path}` object must specify an `optional` path string"),
                 )
                 .with_file(config_path.to_path_buf()));
@@ -446,7 +446,7 @@ fn validate_tree_path_value(
             for (sub_k, sub_v) in obj {
                 if sub_k != "optional" {
                     return Err(Diagnostic::error(
-                        "RG001",
+                        codes::CONFIG_INVALID,
                         format!(
                             "unsupported key `{sub_k}` inside `{key_path}` (only `optional` is allowed)"
                         ),
@@ -455,7 +455,7 @@ fn validate_tree_path_value(
                 }
                 let Some(path_str) = sub_v.as_str() else {
                     return Err(Diagnostic::error(
-                        "RG001",
+                        codes::CONFIG_INVALID,
                         format!("`{key_path}.optional` must be a relative path string"),
                     )
                     .with_file(config_path.to_path_buf()));
@@ -470,7 +470,7 @@ fn validate_tree_path_value(
             Ok(())
         }
         _ => Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{key_path}` must be a relative path string or `{{ optional = \"...\" }}`"),
         )
         .with_file(config_path.to_path_buf())),
@@ -516,7 +516,7 @@ fn validate_disjoint_realms(
                 || path_b.starts_with(&format!("{path_a}/"));
             if overlaps {
                 return Err(Diagnostic::error(
-                    "RG001",
+                    codes::CONFIG_INVALID,
                     format!(
                         "realm directories `{name_a}` and `{name_b}` overlap; server, client, and shared paths must be strictly disjoint"
                     ),

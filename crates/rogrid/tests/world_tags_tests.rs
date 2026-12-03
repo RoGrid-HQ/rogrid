@@ -5,6 +5,7 @@ use rbx_dom_weak::types::{Tags, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use rogrid::check_project;
 use rogrid::dev::should_trigger_rebuild;
+use rogrid::diagnostics::codes;
 use rogrid::summary::format_endpoint_summary;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -309,7 +310,7 @@ end)
 
 #[test]
 fn rejects_invalid_rogrid_tag_usages() {
-    // 1. Disallowed in src/shared/ (RG015)
+    // 1. Disallowed in src/shared/ (api/disallowed-realm)
     let d1 = TempDir::new().unwrap();
     write_file(d1.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -322,9 +323,9 @@ return {}
 "#,
     );
     let err1 = check_project(d1.path()).err().unwrap();
-    assert!(err1.iter().any(|d| d.code == "RG015"), "{err1:#?}");
+    assert!(err1.iter().any(|d| d.code == codes::API_DISALLOWED_REALM), "{err1:#?}");
 
-    // 2. Non-Instance parameter annotation (RG020)
+    // 2. Non-Instance parameter annotation (type/unsupported)
     let d2 = TempDir::new().unwrap();
     write_file(d2.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -336,9 +337,9 @@ RoGrid.tag("Door", function(notAnInstance: number) end)
 "#,
     );
     let err2 = check_project(d2.path()).err().unwrap();
-    assert!(err2.iter().any(|d| d.code == "RG020"), "{err2:#?}");
+    assert!(err2.iter().any(|d| d.code == codes::TYPE_UNSUPPORTED), "{err2:#?}");
 
-    // 3. Dynamic tag name rejected (RG016)
+    // 3. Dynamic tag name rejected (api/malformed-call)
     let d3 = TempDir::new().unwrap();
     write_file(d3.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -351,5 +352,5 @@ RoGrid.tag(tag, function(m: Model) end)
 "#,
     );
     let err3 = check_project(d3.path()).err().unwrap();
-    assert!(err3.iter().any(|d| d.code == "RG016"), "{err3:#?}");
+    assert!(err3.iter().any(|d| d.code == codes::API_MALFORMED_CALL), "{err3:#?}");
 }

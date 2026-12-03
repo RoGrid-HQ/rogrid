@@ -5,7 +5,7 @@ use full_moon::tokenizer::{TokenReference, TokenType};
 use full_moon::visitors::Visitor;
 
 use crate::config::RoGridConfig;
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util::{self, PathResolution};
 use crate::ir::Realm;
 use crate::parser::types::token_span;
@@ -214,7 +214,7 @@ pub fn rewrite_module(
                     if subpath.is_some() {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 format!(
                                     "invalid `@rogrid` subpath `{req}`; use `require(\"@rogrid\")`"
                                 ),
@@ -238,7 +238,7 @@ pub fn rewrite_module(
                     let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 "missing module path after `@shared/`".to_string(),
                             )
                             .with_file(source_file.to_path_buf())
@@ -269,7 +269,7 @@ pub fn rewrite_module(
                     let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 "missing module path after `@server/`".to_string(),
                             )
                             .with_file(source_file.to_path_buf())
@@ -300,7 +300,7 @@ pub fn rewrite_module(
                         Realm::Client => {
                             diagnostics.push(
                                 Diagnostic::error(
-                                    "RG012",
+                                    codes::IMPORT_CROSS_REALM,
                                     format!("client module cannot import server module `{req}`"),
                                 )
                                 .with_file(source_file.to_path_buf())
@@ -311,7 +311,7 @@ pub fn rewrite_module(
                         Realm::Shared => {
                             diagnostics.push(
                                 Diagnostic::error(
-                                    "RG012",
+                                    codes::IMPORT_CROSS_REALM,
                                     format!(
                                         "shared module cannot import server-only module `{req}`"
                                     ),
@@ -330,7 +330,7 @@ pub fn rewrite_module(
                     let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 "missing module path after `@client/`".to_string(),
                             )
                             .with_file(source_file.to_path_buf())
@@ -359,7 +359,7 @@ pub fn rewrite_module(
                         Realm::Server => {
                             diagnostics.push(
                                 Diagnostic::error(
-                                    "RG012",
+                                    codes::IMPORT_CROSS_REALM,
                                     format!("server module cannot import client module `{req}`"),
                                 )
                                 .with_file(source_file.to_path_buf())
@@ -370,7 +370,7 @@ pub fn rewrite_module(
                         Realm::Shared => {
                             diagnostics.push(
                                 Diagnostic::error(
-                                    "RG012",
+                                    codes::IMPORT_CROSS_REALM,
                                     format!(
                                         "shared module cannot import client-only module `{req}`"
                                     ),
@@ -389,7 +389,7 @@ pub fn rewrite_module(
                     let Some(sub) = subpath else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 "expected `@net/server/<Module>` or `@net/client/<Module>`"
                                     .to_string(),
                             )
@@ -429,7 +429,7 @@ pub fn rewrite_module(
                             Realm::Server => {
                                 diagnostics.push(
                                     Diagnostic::error(
-                                        "RG012",
+                                        codes::IMPORT_CROSS_REALM,
                                         format!(
                                             "server module should not import client network view `{req}`"
                                         ),
@@ -442,7 +442,7 @@ pub fn rewrite_module(
                             Realm::Shared => {
                                 diagnostics.push(
                                     Diagnostic::error(
-                                        "RG012",
+                                        codes::IMPORT_CROSS_REALM,
                                         format!("shared module cannot import network view `{req}`"),
                                     )
                                     .with_file(source_file.to_path_buf())
@@ -480,7 +480,7 @@ pub fn rewrite_module(
                             Realm::Client => {
                                 diagnostics.push(
                                     Diagnostic::error(
-                                        "RG012",
+                                        codes::IMPORT_CROSS_REALM,
                                         format!(
                                             "client module should not import server network view `{req}`"
                                         ),
@@ -493,7 +493,7 @@ pub fn rewrite_module(
                             Realm::Shared => {
                                 diagnostics.push(
                                     Diagnostic::error(
-                                        "RG012",
+                                        codes::IMPORT_CROSS_REALM,
                                         format!("shared module cannot import network view `{req}`"),
                                     )
                                     .with_file(source_file.to_path_buf())
@@ -504,7 +504,7 @@ pub fn rewrite_module(
                     } else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 format!(
                                     "invalid `@net` path `{req}`; expected `@net/server/...` or `@net/client/...`"
                                 ),
@@ -519,7 +519,7 @@ pub fn rewrite_module(
                     let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 "missing package path after `@packages/`".to_string(),
                             )
                             .with_file(source_file.to_path_buf())
@@ -550,7 +550,7 @@ pub fn rewrite_module(
                     let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG010",
+                                codes::IMPORT_UNKNOWN_ALIAS,
                                 "missing package path after `@serverpackages/`".to_string(),
                             )
                             .with_file(source_file.to_path_buf())
@@ -561,7 +561,7 @@ pub fn rewrite_module(
                     if realm != Realm::Server {
                         diagnostics.push(
                             Diagnostic::error(
-                                "RG012",
+                                codes::IMPORT_CROSS_REALM,
                                 format!(
                                     "{} module cannot import server-only package `{req}`",
                                     realm.as_str()
@@ -594,7 +594,7 @@ pub fn rewrite_module(
                 unknown => {
                     diagnostics.push(
                         Diagnostic::error(
-                            "RG010",
+                            codes::IMPORT_UNKNOWN_ALIAS,
                             format!("unknown RoGrid require alias `@{unknown}` in `{req}`"),
                         )
                         .with_file(source_file.to_path_buf())
@@ -622,7 +622,7 @@ pub fn rewrite_module(
             } else {
                 diagnostics.push(
                     Diagnostic::error(
-                        "RG012",
+                        codes::IMPORT_CROSS_REALM,
                         format!(
                             "relative require `{req}` escapes `{}` boundary",
                             realm.as_str()
@@ -673,7 +673,7 @@ fn check_module_exists(
         } => {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG013",
+                    codes::IMPORT_CASE_MISMATCH,
                     format!(
                         "case-sensitivity mismatch in `require(\"{full_req}\")`: requested `{requested}`, but on disk it is `{actual}`"
                     ),
@@ -689,7 +689,7 @@ fn check_module_exists(
         PathResolution::NotFound => {
             diagnostics.push(
                 Diagnostic::error(
-                    "RG011",
+                    codes::IMPORT_NOT_FOUND,
                     format!(
                         "module `{full_req}` not found (expected under `{}`)",
                         fs_util::to_posix(base_dir)

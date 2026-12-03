@@ -109,8 +109,8 @@ Always call state methods with dot syntax (`.`), not colon syntax (`:`).
 - **Never yield inside factories or `.update()`:** Do not call `DataStoreService:GetAsync` or `task.wait` inside a factory or `.update()`. Return a default `{ loaded = false, ... }` in the factory, load asynchronously in `PlayerAdded`, and call `.set(player, loadedData)` when it finishes.
 - **Mutate the draft in place:** Inside `.update(function(s) ... end)`, edit fields on `s` and return nothing. Use `.set(...)` if you want to replace the whole table.
 - **No nested `.set()` or `.update()`:** Do not call `.set()` or `.update()` on the same state while an `.update()` callback is still running.
-- **Top-level fields must be writable ([`RG023`](/docs/reference/error-codes/#rg023)):** Do not mark top-level fields of a state record as `read` (nested value types can still have `read` fields).
-- **Map keys must be `string` ([`RG023`](/docs/reference/error-codes/#rg023)):** Key player maps by `tostring(player.UserId)` instead of `{ [Player]: number }`.
+- **Top-level fields must be writable ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Do not mark top-level fields of a state record as `read` (nested value types can still have `read` fields).
+- **Map keys must be `string` ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Key player maps by `tostring(player.UserId)` instead of `{ [Player]: number }`.
 
 ## Reading and watching on the client
 

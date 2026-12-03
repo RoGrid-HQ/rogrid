@@ -12,20 +12,20 @@ RoGrid does not transpile or reformat your Luau source. For every `.luau` file u
 
 1. Parses the file with `full_moon`.
 2. Extracts top-level `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, and `RoGrid.tag` declarations, plus local `type` / `export type` aliases.
-3. Validates every `require("...")` target for realm isolation (`RG012`), existence (`RG011`), valid `@net/*` target (`RG014`), and exact on-disk filename casing (`RG013`).
+3. Validates every `require("...")` target for realm isolation (`import/cross-realm`), existence (`import/not-found`), valid `@net/*` target (`import/invalid-net-target`), and exact on-disk filename casing (`import/case-mismatch`).
 4. Applies exact byte-range replacements only to `@alias` string literals inside `require("...")` calls, leaving all whitespace, comments, and line breaks untouched.
 
 Because line breaks never shift, line `N` in `.rogrid/out/...` is always line `N` in `src/...`. For `main.luau` and tag-only modules that omit a top-level `return`, RoGrid appends `return nil` at the very end of the compiled file so `RoGridBoot` can `require(...)` them without shifting any earlier line numbers.
 
 ### Accepted static declaration forms
 
-To extract endpoint and state schemas statically, declarations must appear at module top level on the table returned by the module, using inline `function(...) ... end` literals (`RG016`, `RG022`):
+To extract endpoint and state schemas statically, declarations must appear at module top level on the table returned by the module, using inline `function(...) ... end` literals (`api/malformed-call`, `api/unreturned-table`):
 
 1. **Field assignment:** `Lobby.setReady = RoGrid.event(function(player: Player, ready: boolean) ... end)` followed by `return Lobby`.
 2. **Local table constructor:** `local Lobby = { setReady = RoGrid.event(function(...) ... end) }` followed by `return Lobby`.
 3. **Inline return table:** `return { setReady = RoGrid.event(function(...) ... end) }`.
 
-`RoGrid.request` options must be a static table literal (`{ timeout = ..., maxInFlight = ... }`, `RG018`).
+`RoGrid.request` options must be a static table literal (`{ timeout = ..., maxInFlight = ... }`, `api/invalid-options`).
 
 ### Generated `.rogrid/` and `.luaurc` layout
 
@@ -127,7 +127,7 @@ In addition to checking `typeof(v) == typeName`, `Validators.datatype` rejects n
 
 ### The 16 unreplicable Roblox DataTypes
 
-These 16 Roblox DataTypes cannot cross `RemoteEvent` / `RemoteFunction` boundaries and are rejected at compile time with [`RG020`](/docs/reference/error-codes/#rg020):
+These 16 Roblox DataTypes cannot cross `RemoteEvent` / `RemoteFunction` boundaries and are rejected at compile time with [`type/unsupported`](/docs/reference/error-codes/#type-unsupported):
 
 `RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`.
 
@@ -173,7 +173,7 @@ Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__c
 
 When reading a `.rbxl` or `.rbxlx` file, RoGrid extracts top-level instances from up to 14 Roblox services (`Workspace`, `ReplicatedStorage`, `ReplicatedFirst`, `ServerStorage`, `ServerScriptService`, `StarterGui`, `StarterPack`, `StarterPlayer`, `Lighting`, `SoundService`, `Teams`, `TextChatService`, `MaterialService`, `Chat`) while preserving its own script nodes (`RoGrid`, `Shared`, `Net`, `Server`, `Client`).
 
-Exceeding these hard safety limits fails with [`RG031`](/docs/reference/error-codes/#rg031):
+Exceeding these hard safety limits fails with [`world/invalid-place`](/docs/reference/error-codes/#world-invalid-place):
 
 | Place file limit | Value |
 | :--- | :--- |
@@ -208,6 +208,6 @@ Resource limits enforced on the companion server and plugin:
 When a build fails during `rogrid dev`:
 
 1. RoGrid pauses `RoGridBoot.server.luau` and `RoGridBoot.client.luau` so stale gameplay scripts do not execute.
-2. RoGrid writes `.rogrid/out/ServerScriptService/RoGridDevError.server.luau` with full sanitized `RGxxx` diagnostics.
+2. RoGrid writes `.rogrid/out/ServerScriptService/RoGridDevError.server.luau` with full sanitized diagnostics (including `= docs:` links).
 3. RoGrid writes `.rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridDevError.client.luau` using client-safe redaction (`render_client_safe`): project-relative paths only (stripping local machine absolute paths), no server source code snippets, and all ANSI CSI/OSC escape sequences and Unicode bidirectional override characters stripped.
 4. On the next clean compile, both `RoGridDevError` scripts are removed and normal boot scripts are restored.
