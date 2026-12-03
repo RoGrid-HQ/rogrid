@@ -15,10 +15,15 @@ use rogrid::plugin::{
 };
 use rogrid::summary::format_endpoint_summary;
 
+#[cfg(debug_assertions)]
+const CLI_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+#[cfg(not(debug_assertions))]
+const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser)]
 #[command(
     name = "rogrid",
-    version,
+    version = CLI_VERSION,
     about = "RoGrid — Next.js for Luau Roblox games"
 )]
 struct Cli {
@@ -212,7 +217,7 @@ fn main() -> ExitCode {
                         dest.display()
                     );
                     println!(
-                        "Restart Roblox Studio (if open) and click the 'RoGrid' toolbar button."
+                        "Tip: enable File > Studio Settings > Studio > 'Reload plugins on file changed' to hot-reload without restarting Studio."
                     );
                     ExitCode::SUCCESS
                 }

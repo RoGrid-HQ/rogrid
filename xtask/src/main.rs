@@ -1,3 +1,6 @@
+mod ci;
+mod dev;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -19,6 +22,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start the live local dev loop (rebuilds Rust, live-reloads runtime & Studio plugin)
+    Dev {
+        /// Path to any RoGrid game folder (defaults to `examples/basic`)
+        project: Option<PathBuf>,
+        /// Run without spawning Rojo/Argon sync
+        #[arg(long)]
+        no_sync: bool,
+        /// Disable the localhost Roblox Studio companion server
+        #[arg(long)]
+        no_plugin: bool,
+        /// Localhost port for the Roblox Studio companion server
+        #[arg(long, default_value_t = 34873)]
+        plugin_port: u16,
+    },
+    /// Run the full CI verification suite locally (fmt, clippy, Rust tests, Lune runtime & E2E)
+    Ci,
     /// Fetch the official Roblox API dump and regenerate crates/rogrid/src/roblox_api.rs
     UpdateRobloxApi {
         /// Optional local API-Dump.json file path instead of downloading
@@ -294,7 +313,27 @@ fn workspace_root() -> Result<PathBuf> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let root = workspace_root()?;
     match cli.command {
+        Command::Dev {
+            project,
+            no_sync,
+            no_plugin,
+            plugin_port,
+        } => {
+            dev::run_dev(
+                &root,
+                dev::DevArgs {
+                    project,
+                    no_sync,
+                    no_plugin,
+                    plugin_port,
+                },
+            )?;
+        }
+        Command::Ci => {
+            ci::run_ci(&root)?;
+        }
         Command::UpdateRobloxApi { input, url } => {
             let (raw_json, source_label) = if let Some(path) = input {
                 let text = fs::read_to_string(&path)

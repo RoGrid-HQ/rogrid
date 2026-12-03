@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod assets;
 pub mod companion;
 pub mod config;
 pub mod dev;

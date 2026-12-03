@@ -19,6 +19,7 @@ local LOG_FLUSH_INTERVAL_SECONDS = 0.10
 local MAX_LOG_QUEUE = 200
 local MAX_LOG_BATCH = 50
 local SYNC_TICK_SECONDS = 1
+local AUTO_RECONNECT_SECONDS = 2
 
 local SETTING_HOST = "RoGrid_CompanionHost"
 local SETTING_PORT = "RoGrid_CompanionPort"
@@ -247,6 +248,7 @@ local connectFailed = false
 local failedHost = currentHost
 local failedPort = currentPort
 local connectAttempt = 0
+local manualDisconnect = false
 local unloading = false
 
 local activeHost = currentHost
@@ -1452,14 +1454,17 @@ handlePrimaryClick = function()
 	elseif connectionState == "connected" then
 		task.spawn(pushWorldSnapshot)
 	elseif connectionState == "disconnected" then
+		manualDisconnect = false
 		task.spawn(connect, false)
 	end
 end
 
 handleSecondaryClick = function()
 	if connectionState == "connecting" then
+		manualDisconnect = true
 		cancelConnect()
 	elseif connectionState == "connected" then
+		manualDisconnect = true
 		disconnect(false)
 	end
 end
@@ -1473,8 +1478,39 @@ end
 
 toggleAutoConnect = function()
 	autoConnect = not autoConnect
+	if autoConnect then
+		manualDisconnect = false
+	end
 	plugin:SetSetting(SETTING_AUTO_CONNECT, autoConnect)
 	applyState(true)
+end
+
+local function startAutoReconnectLoop()
+	task.spawn(function()
+		while not unloading do
+			task.wait(AUTO_RECONNECT_SECONDS)
+			if
+				unloading
+				or not autoConnect
+				or manualDisconnect
+				or connectionState ~= "disconnected"
+				or hostField.box:IsFocused()
+				or portField.box:IsFocused()
+			then
+				continue
+			end
+			local ok = pingServer(currentHost, currentPort)
+			if
+				ok
+				and not unloading
+				and autoConnect
+				and not manualDisconnect
+				and connectionState == "disconnected"
+			then
+				connect(true)
+			end
+		end
+	end)
 end
 
 --------------------------------------------------------------------------------
@@ -1513,6 +1549,7 @@ local function bindInputField(field: InputField, commit: (string) -> boolean)
 		layoutPage()
 		applyState(true)
 		if enterPressed and canEditAddress() and connectionState == "disconnected" then
+			manualDisconnect = false
 			task.spawn(connect, false)
 		end
 	end)
@@ -1529,10 +1566,13 @@ plugin.Unloading:Connect(function()
 		themeConn = nil
 	end
 	disconnect(false)
+	widget:Destroy()
 end)
 
+toggleButton:SetActive(widget.Enabled)
 applyState(false)
 layoutPage()
 if autoConnect then
 	task.defer(connect, true)
 end
+startAutoReconnectLoop()

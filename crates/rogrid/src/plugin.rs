@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rbx_dom_weak::types::Variant;
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
+use crate::assets;
 use crate::diagnostics::Diagnostic;
 use crate::fs_util;
 
-pub const PLUGIN_SOURCE: &str = include_str!("../assets/plugin/init.server.luau");
+pub const PLUGIN_SOURCE: &str = assets::PLUGIN_SOURCE;
 pub const PLUGIN_FILENAME: &str = "RoGrid.rbxm";
 pub const PLUGIN_INSTALL_TIP: &str = "tip: run 'rogrid plugin install' for live Workspace autocomplete & Studio Output in your terminal";
 
@@ -71,8 +72,9 @@ pub fn should_show_plugin_install_tip() -> bool {
 }
 
 /// Builds the binary `RoGrid.rbxm` model directly in memory using `rbx_dom_weak` + `rbx_binary`.
-/// Structure: `Folder("RoGrid")` -> `Script("init")` with `Source = PLUGIN_SOURCE`.
+/// Structure: `Folder("RoGrid")` -> `Script("init")` with `Source = current plugin source`.
 pub fn build_plugin_rbxm_bytes() -> Result<Vec<u8>, Diagnostic> {
+    let source = assets::plugin_source();
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root_ref = dom.root_ref();
     let folder_ref = dom.insert(root_ref, InstanceBuilder::new("Folder").with_name("RoGrid"));
@@ -80,7 +82,7 @@ pub fn build_plugin_rbxm_bytes() -> Result<Vec<u8>, Diagnostic> {
         folder_ref,
         InstanceBuilder::new("Script")
             .with_name("init")
-            .with_property("Source", normalize_lf(PLUGIN_SOURCE)),
+            .with_property("Source", normalize_lf(source.as_ref())),
     );
 
     let mut bytes = Vec::new();
@@ -91,6 +93,21 @@ pub fn build_plugin_rbxm_bytes() -> Result<Vec<u8>, Diagnostic> {
         )
     })?;
     Ok(bytes)
+}
+
+/// If `RoGrid.rbxm` is already installed in Studio's Plugins folder and differs from the
+/// current CLI's plugin source, reinstalls it automatically and returns the updated path.
+/// Returns `Ok(None)` when already up to date, not installed, or on headless platforms.
+pub fn sync_installed_plugin_if_outdated() -> Result<Option<PathBuf>, Diagnostic> {
+    if default_studio_plugins_dir().is_none() {
+        return Ok(None);
+    }
+    match plugin_status(None)? {
+        PluginStatus::Outdated { .. } => install_plugin(None).map(Some),
+        PluginStatus::UpToDate { .. }
+        | PluginStatus::NotInstalled { .. }
+        | PluginStatus::Invalid { .. } => Ok(None),
+    }
 }
 
 /// Installs `RoGrid.rbxm` into the target Plugins folder (or default Studio Plugins folder).
@@ -214,9 +231,10 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
         }
     };
 
+    let expected_source = assets::plugin_source();
     let installed_source = extract_plugin_script_source(&dom);
     match installed_source {
-        Some(source) if normalize_lf(&source) == normalize_lf(PLUGIN_SOURCE) => {
+        Some(source) if normalize_lf(&source) == normalize_lf(expected_source.as_ref()) => {
             Ok(PluginStatus::UpToDate {
                 path: dest,
                 version: env!("CARGO_PKG_VERSION"),
@@ -450,29 +468,4 @@ fn extract_plugin_script_source(dom: &WeakDom) -> Option<String> {
 
 fn normalize_lf(s: &str) -> String {
     s.replace("\r\n", "\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn embedded_plugin_matches_workspace_plugin_source() {
-        let workspace_plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugin")
-            .join("src")
-            .join("init.server.luau");
-        if !workspace_plugin.exists() {
-            // Running outside the git workspace (e.g. from a packaged crates.io tarball).
-            return;
-        }
-
-        assert_eq!(
-            normalize_lf(PLUGIN_SOURCE),
-            normalize_lf(&fs::read_to_string(&workspace_plugin).unwrap()),
-            "crates/rogrid/assets/plugin/init.server.luau is out of sync with plugin/src/init.server.luau"
-        );
-    }
 }

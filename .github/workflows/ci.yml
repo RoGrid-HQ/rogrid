@@ -65,7 +65,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Run Luau runtime tests
-        run: lune run runtime/tests/runtime.spec.luau
+        run: lune run tests/luau/runtime.spec.luau
 
       - name: Check and build examples/basic
         run: |
@@ -73,4 +73,4 @@ jobs:
           cargo run --locked -p rogrid -- build examples/basic
 
       - name: Run examples/basic E2E verification
-        run: lune run runtime/tests/e2e_example.spec.luau
+        run: lune run tests/luau/e2e_example.spec.luau

@@ -1,0 +1,5 @@
+[alias]
+xtask = "run -q -p xtask --"
+dev = "run -q -p xtask -- dev"
+ci = "run -q -p xtask -- ci"
+rg = "run -q -p rogrid --"
