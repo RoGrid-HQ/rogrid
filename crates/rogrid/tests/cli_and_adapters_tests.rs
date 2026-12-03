@@ -191,11 +191,17 @@ local _ = Hello
     let client_overlay = fs::read_to_string(root.join(CLIENT_ERROR_OVERLAY_REL)).unwrap();
     assert!(server_overlay.contains("error("));
     assert!(server_overlay.contains(codes::IMPORT_CROSS_REALM));
-    assert!(server_overlay.contains("https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"));
+    assert!(
+        server_overlay
+            .contains("https://rogrid.dev/docs/reference/error-codes/#import-cross-realm")
+    );
     assert!(server_overlay.contains("@net/server/Hello"));
     assert!(client_overlay.contains("error("));
     assert!(client_overlay.contains(codes::IMPORT_CROSS_REALM));
-    assert!(client_overlay.contains("https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"));
+    assert!(
+        client_overlay
+            .contains("https://rogrid.dev/docs/reference/error-codes/#import-cross-realm")
+    );
     assert!(client_overlay.contains("@net/server/Hello"));
     assert!(client_overlay.contains("src/client/main.luau"));
 
@@ -310,8 +316,8 @@ local _ = DataStore
     );
 
     let cfg = RoGridConfig::load_from_dir(pesde_dir.path()).unwrap();
-    assert_eq!(cfg.effective_sync_backend(), SyncBackendKind::Studio);
-    assert_eq!(cfg.effective_package_manager(), PackageManagerKind::Pesde);
+    assert_eq!(cfg.sync, SyncBackendKind::Studio);
+    assert_eq!(cfg.package_manager, PackageManagerKind::Pesde);
 
     let res = check_project(pesde_dir.path()).expect("pesde project should compile");
     let luaurc: serde_json::Value =

@@ -1,6 +1,6 @@
 ---
 title: Configuration (rogrid.toml)
-description: Complete reference for rogrid.toml options, defaults, shorthand forms, and path safety rules.
+description: Complete reference for rogrid.toml options, defaults, and path safety rules.
 slug: reference/config
 ---
 
@@ -19,7 +19,6 @@ place = "map.rbxl"
 extra_tags = ["RuntimeSpawned"]
 
 [paths]
-src = "src"
 server = "src/server"
 client = "src/client"
 shared = "src/shared"
@@ -38,18 +37,8 @@ max_in_flight = 16
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `sync` | `"rojo" \| "argon" \| "studio"` or `[sync]` table | `"rojo"` | Sync backend used by `rogrid dev` and `rogrid build`. |
-| `package_manager` | `"none" \| "pesde" \| "wally"` | `"none"` | Package manager adapter. Overrides `[packages].manager` if both are set. |
-
-Table equivalents are also supported:
-
-```toml
-[sync]
-backend = "rojo"
-
-[packages]
-manager = "wally"
-```
+| `sync` | `"rojo" \| "argon" \| "studio"` | `"rojo"` | Sync backend used by `rogrid dev` and `rogrid build`. |
+| `package_manager` | `"none" \| "pesde" \| "wally"` | `"none"` | Package manager adapter. |
 
 ## `[project]`
 
@@ -66,7 +55,6 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `src` | `string` | `"src"` | Root source directory. |
 | `server` | `string` | `"src/server"` | Server realm directory (`@server/*`). Must be strictly disjoint from `client` and `shared`. |
 | `client` | `string` | `"src/client"` | Client realm directory (`@client/*`). Must be strictly disjoint from `server` and `shared`. |
 | `shared` | `string` | `"src/shared"` | Shared realm directory (`@shared/*`). Must be strictly disjoint from `server` and `client`. |

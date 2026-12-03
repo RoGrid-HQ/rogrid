@@ -183,7 +183,7 @@ pub fn rewrite_module(
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut net_imports: Vec<NetImportRef> = Vec::new();
 
-    let pm = crate::adapters::create_package_manager(config.effective_package_manager());
+    let pm = crate::adapters::create_package_manager(config.package_manager);
     let server_root = project_root.join(&config.paths.server);
     let client_root = project_root.join(&config.paths.client);
     let shared_root = project_root.join(&config.paths.shared);

@@ -276,7 +276,9 @@ return Match
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail state/invalid-type");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail state/invalid-type");
     let d = expect_error_code(&diags, codes::STATE_INVALID_TYPE);
     assert!(d.message.contains("timeLeft") && d.message.contains("read"));
     assert!(
@@ -306,7 +308,9 @@ return Scores
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail state/invalid-type");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail state/invalid-type");
     let d = expect_error_code(&diags, codes::STATE_INVALID_TYPE);
     assert!(d.message.contains("Player") && d.message.contains("not replicable"));
     assert!(
@@ -333,7 +337,10 @@ end)
 return Bad
 "#,
     );
-    expect_error_code(&check_project(d1.path()).err().unwrap(), codes::API_DISALLOWED_REALM);
+    expect_error_code(
+        &check_project(d1.path()).err().unwrap(),
+        codes::API_DISALLOWED_REALM,
+    );
 
     // 2. State declared in shared -> api/disallowed-realm
     let d2 = TempDir::new().unwrap();
@@ -350,7 +357,10 @@ end)
 return Bad
 "#,
     );
-    expect_error_code(&check_project(d2.path()).err().unwrap(), codes::API_DISALLOWED_REALM);
+    expect_error_code(
+        &check_project(d2.path()).err().unwrap(),
+        codes::API_DISALLOWED_REALM,
+    );
 
     // 3. RoGrid.state declared inside a function -> api/malformed-call suggesting RoGrid.playerState
     let d3 = TempDir::new().unwrap();
@@ -395,7 +405,10 @@ end)
 return NoRet
 "#,
     );
-    expect_error_code(&check_project(d4.path()).err().unwrap(), codes::TYPE_UNSUPPORTED);
+    expect_error_code(
+        &check_project(d4.path()).err().unwrap(),
+        codes::TYPE_UNSUPPORTED,
+    );
 
     // 5. Missing player: Player on RoGrid.playerState -> api/missing-player
     let d5 = TempDir::new().unwrap();
@@ -412,5 +425,8 @@ end)
 return NoPlayer
 "#,
     );
-    expect_error_code(&check_project(d5.path()).err().unwrap(), codes::API_MISSING_PLAYER);
+    expect_error_code(
+        &check_project(d5.path()).err().unwrap(),
+        codes::API_MISSING_PLAYER,
+    );
 }

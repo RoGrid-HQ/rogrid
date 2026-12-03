@@ -13,7 +13,6 @@ pub mod parser;
 pub mod plugin;
 pub mod roblox_api;
 pub mod summary;
-pub mod traits;
 pub mod world;
 
 use std::path::{Path, PathBuf};
@@ -55,7 +54,7 @@ pub fn check_project_with_live_world(
         companion::merge_live_world(&mut ir.world, live, &config.project.extra_tags);
     }
     let emitted = emitter::emit_project(&ir, &config).map_err(|d| vec![d])?;
-    let pm = create_package_manager(config.effective_package_manager());
+    let pm = create_package_manager(config.package_manager);
     let package_report = pm.post_emit_typegen(project_root, &emitted.sourcemap_json, &config);
 
     Ok(CheckResult {
@@ -74,7 +73,7 @@ pub fn build_project(
     let check = check_project(project_root)?;
     let output_path =
         output_override.unwrap_or_else(|| check.config.output_rbxl_path(project_root));
-    let backend = create_sync_backend(check.config.effective_sync_backend());
+    let backend = create_sync_backend(check.config.sync);
     let notices = backend
         .build(&check.emitted.project_json, &output_path, &check.ir)
         .map_err(|d| vec![d])?;

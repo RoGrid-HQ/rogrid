@@ -323,7 +323,10 @@ return {}
 "#,
     );
     let err1 = check_project(d1.path()).err().unwrap();
-    assert!(err1.iter().any(|d| d.code == codes::API_DISALLOWED_REALM), "{err1:#?}");
+    assert!(
+        err1.iter().any(|d| d.code == codes::API_DISALLOWED_REALM),
+        "{err1:#?}"
+    );
 
     // 2. Non-Instance parameter annotation (type/unsupported)
     let d2 = TempDir::new().unwrap();
@@ -337,7 +340,10 @@ RoGrid.tag("Door", function(notAnInstance: number) end)
 "#,
     );
     let err2 = check_project(d2.path()).err().unwrap();
-    assert!(err2.iter().any(|d| d.code == codes::TYPE_UNSUPPORTED), "{err2:#?}");
+    assert!(
+        err2.iter().any(|d| d.code == codes::TYPE_UNSUPPORTED),
+        "{err2:#?}"
+    );
 
     // 3. Dynamic tag name rejected (api/malformed-call)
     let d3 = TempDir::new().unwrap();
@@ -352,5 +358,8 @@ RoGrid.tag(tag, function(m: Model) end)
 "#,
     );
     let err3 = check_project(d3.path()).err().unwrap();
-    assert!(err3.iter().any(|d| d.code == codes::API_MALFORMED_CALL), "{err3:#?}");
+    assert!(
+        err3.iter().any(|d| d.code == codes::API_MALFORMED_CALL),
+        "{err3:#?}"
+    );
 }

@@ -24,7 +24,7 @@ pub fn emit_project_files(
 }
 
 fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<(), Diagnostic> {
-    let pm = crate::adapters::create_package_manager(config.effective_package_manager());
+    let pm = crate::adapters::create_package_manager(config.package_manager);
     let mut aliases = Map::new();
     aliases.insert("server".to_string(), json!(config.paths.server));
     aliases.insert("client".to_string(), json!(config.paths.client));
@@ -51,8 +51,12 @@ fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<(), Di
         "languageMode": "strict",
         "aliases": aliases
     });
-    let pretty = serde_json::to_string_pretty(&doc)
-        .map_err(|e| Diagnostic::error(codes::BUILD_FAILED, format!("failed to serialize `.luaurc`: {e}")))?;
+    let pretty = serde_json::to_string_pretty(&doc).map_err(|e| {
+        Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!("failed to serialize `.luaurc`: {e}"),
+        )
+    })?;
     fs_util::safe_write_file(
         project_root,
         &project_root.join(".luaurc"),
@@ -67,7 +71,7 @@ pub fn build_rojo_project_json_value(
     out_prefix: &str,
     pkg_parent_prefix: &str,
 ) -> Value {
-    let pm = crate::adapters::create_package_manager(config.effective_package_manager());
+    let pm = crate::adapters::create_package_manager(config.package_manager);
     let mut rep_storage = Map::new();
     rep_storage.insert("$className".to_string(), json!("ReplicatedStorage"));
     rep_storage.insert(

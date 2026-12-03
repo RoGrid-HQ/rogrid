@@ -67,8 +67,11 @@ pub fn parse_project(
                 Ok(s) => s,
                 Err(e) => {
                     diagnostics.push(
-                        Diagnostic::error(codes::SOURCE_SYNTAX_ERROR, format!("failed to read source file: {e}"))
-                            .with_file(file),
+                        Diagnostic::error(
+                            codes::SOURCE_SYNTAX_ERROR,
+                            format!("failed to read source file: {e}"),
+                        )
+                        .with_file(file),
                     );
                     continue;
                 }
@@ -77,8 +80,11 @@ pub fn parse_project(
             let parse_result = full_moon::parse_fallible(&source, LuaVersion::luau());
             if !parse_result.errors().is_empty() {
                 for err in parse_result.errors() {
-                    let mut d = Diagnostic::error(codes::SOURCE_SYNTAX_ERROR, format!("Luau syntax error: {err}"))
-                        .with_file(file.clone());
+                    let mut d = Diagnostic::error(
+                        codes::SOURCE_SYNTAX_ERROR,
+                        format!("Luau syntax error: {err}"),
+                    )
+                    .with_file(file.clone());
                     let range = err.range();
                     d = d.with_span(SourceSpan::new(range.0.line(), range.0.character(), 1));
                     diagnostics.push(d);
@@ -523,9 +529,12 @@ fn extract_module_declarations(
 
         if tag_name.trim().is_empty() {
             diagnostics.push(
-                Diagnostic::error(codes::API_MALFORMED_CALL, "`RoGrid.tag` tag name cannot be empty")
-                    .with_file(pf.source_file.clone())
-                    .with_span(node_span(arg_list[0]).unwrap_or(call_span)),
+                Diagnostic::error(
+                    codes::API_MALFORMED_CALL,
+                    "`RoGrid.tag` tag name cannot be empty",
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(node_span(arg_list[0]).unwrap_or(call_span)),
             );
             continue;
         }
@@ -1381,11 +1390,12 @@ fn parse_options_table(
                     .with_span(key_span)
                 })?;
                 if !val.is_finite() || val <= 0.0 {
-                    return Err(
-                        Diagnostic::error(codes::API_INVALID_OPTIONS, "`timeout` must be greater than 0")
-                            .with_file(source_file.to_path_buf())
-                            .with_span(key_span),
-                    );
+                    return Err(Diagnostic::error(
+                        codes::API_INVALID_OPTIONS,
+                        "`timeout` must be greater than 0",
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(key_span));
                 }
                 opts.timeout = Some(val);
             }

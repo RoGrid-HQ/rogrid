@@ -67,10 +67,12 @@ fn prompt_line(prompt: &str, default: &str) -> Result<String, Diagnostic> {
     let _ = io::stdout().flush();
     let stdin = io::stdin();
     let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| Diagnostic::error(codes::CONFIG_INVALID, format!("failed to read user input: {e}")))?;
+    stdin.lock().read_line(&mut line).map_err(|e| {
+        Diagnostic::error(
+            codes::CONFIG_INVALID,
+            format!("failed to read user input: {e}"),
+        )
+    })?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         Ok(default.to_string())
@@ -107,7 +109,9 @@ fn resolve_init_choices(
                     .with_prompt("Project name")
                     .default(default_name)
                     .interact_text()
-                    .map_err(|e| Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}")))?;
+                    .map_err(|e| {
+                        Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}"))
+                    })?;
                 sanitize_project_name(&raw)
             }
         };
@@ -125,7 +129,9 @@ fn resolve_init_choices(
                     .items(&items)
                     .default(0)
                     .interact()
-                    .map_err(|e| Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}")))?;
+                    .map_err(|e| {
+                        Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}"))
+                    })?;
                 match selection {
                     0 => SyncBackendKind::Rojo,
                     1 => SyncBackendKind::Studio,
@@ -148,7 +154,9 @@ fn resolve_init_choices(
                     .items(&items)
                     .default(0)
                     .interact()
-                    .map_err(|e| Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}")))?;
+                    .map_err(|e| {
+                        Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}"))
+                    })?;
                 match selection {
                     0 => PackageManagerKind::None,
                     1 => PackageManagerKind::Pesde,

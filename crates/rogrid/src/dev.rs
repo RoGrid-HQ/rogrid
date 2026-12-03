@@ -76,7 +76,7 @@ fn luau_long_string(text: &str) -> String {
 }
 
 /// Writes Studio Error Overlay scripts into `.rogrid/out/` and pauses `RoGridBoot.*`
-/// so broken builds immediately surface formatted `RG###` diagnostics in Roblox Studio Output
+/// so broken builds immediately surface formatted diagnostics in Roblox Studio Output
 /// instead of silently running stale code.
 /// Server overlay gets full sanitized diagnostics; client overlay receives redacted relative paths
 /// and error messages without local absolute paths or server source snippets.
@@ -173,7 +173,7 @@ pub fn run_build_cycle_with_live_world(
     match check_project_with_live_world(project_root, live_world) {
         Ok(check) => {
             clear_studio_error_overlay(project_root);
-            let pm = create_package_manager(check.config.effective_package_manager());
+            let pm = create_package_manager(check.config.package_manager);
             let pkg_report =
                 pm.post_emit_typegen(project_root, &check.emitted.sourcemap_json, &check.config);
             let duration_ms = start.elapsed().as_millis();
@@ -417,7 +417,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         println!("[rogrid] Sync disabled (`--no-sync`). Watching for changes...");
         SyncProcess::none("none")
     } else {
-        let backend = create_sync_backend(initial_config.effective_sync_backend());
+        let backend = create_sync_backend(initial_config.sync);
         match backend.start_dev(&project_json, &out_dir) {
             Ok((proc_handle, banner)) => {
                 println!("\n{banner}\n");

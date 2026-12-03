@@ -30,12 +30,6 @@ rokit add RoGrid-HQ/rogrid
 cargo install --git https://github.com/RoGrid-HQ/rogrid rogrid
 ```
 
-### Aftman (Legacy)
-
-```sh
-aftman add RoGrid-HQ/rogrid
-```
-
 ---
 
 ## Quickstart
@@ -258,7 +252,3 @@ RoGrid works in **any editor** that supports `luau-lsp` — including VS Code, C
 ## License
 
 [MIT](LICENSE)
-
----
-
-<sub>Looking for the previous RoGrid generation? The earlier codebase (`v0.5.0` CLI / `v0.3.0` runtime) is archived under the [`legacy-v0`](https://github.com/RoGrid-HQ/rogrid/tree/legacy-v0) tag.</sub>

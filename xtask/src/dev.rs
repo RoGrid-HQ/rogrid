@@ -20,13 +20,7 @@ pub struct DevArgs {
 
 #[derive(Default, Deserialize)]
 struct PartialConfig {
-    #[serde(default)]
-    sync: PartialSyncConfig,
-}
-
-#[derive(Default, Deserialize)]
-struct PartialSyncConfig {
-    backend: Option<String>,
+    sync: Option<String>,
 }
 
 fn exe_suffix() -> &'static str {
@@ -105,7 +99,7 @@ fn uses_rojo_backend(project_root: &Path) -> bool {
     let Ok(cfg) = toml::from_str::<PartialConfig>(&text) else {
         return true;
     };
-    match cfg.sync.backend.as_deref() {
+    match cfg.sync.as_deref() {
         None | Some("rojo") => true,
         Some(_) => false,
     }

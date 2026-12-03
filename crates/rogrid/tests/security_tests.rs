@@ -162,7 +162,11 @@ fn rejects_config_paths_escaping_project_root() {
             Ok(_) => panic!("{label} traversal must fail config load"),
             Err(err) => err,
         };
-        assert_eq!(err.code, codes::CONFIG_INVALID, "unexpected code for {label}: {err:?}");
+        assert_eq!(
+            err.code,
+            codes::CONFIG_INVALID,
+            "unexpected code for {label}: {err:?}"
+        );
         assert!(
             !outer.path().join("nested").join(outside_name).exists()
                 && !outer.path().join(outside_name).exists(),

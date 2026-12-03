@@ -371,7 +371,10 @@ mod tests {
 
     #[test]
     fn render_and_client_safe_include_docs_url() {
-        let diag = Diagnostic::error(codes::IMPORT_CROSS_REALM, "cannot import server from client");
+        let diag = Diagnostic::error(
+            codes::IMPORT_CROSS_REALM,
+            "cannot import server from client",
+        );
         assert_eq!(
             diag.docs_url(),
             "https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"

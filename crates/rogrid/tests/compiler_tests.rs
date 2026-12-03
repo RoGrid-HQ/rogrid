@@ -613,14 +613,3 @@ local _ = Lobby
     assert!(stub.contains("local Types = require(\"@shared/Types\")"));
     assert!(stub.contains("loadout: Types.Loadout"));
 }
-
-#[test]
-fn removes_stale_legacy_project_json_on_emit() {
-    let dir = create_minimal_project();
-    write_file(dir.path(), ".rogrid/project.json", "{ \"stale\": true }");
-    assert!(dir.path().join(".rogrid/project.json").exists());
-
-    check_project(dir.path()).expect("should compile");
-    assert!(!dir.path().join(".rogrid/project.json").exists());
-    assert!(dir.path().join(".rogrid/default.project.json").exists());
-}
