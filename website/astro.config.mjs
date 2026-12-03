@@ -63,6 +63,9 @@ export default defineConfig({
       ],
       head,
       customCss: ['./src/styles/custom.css'],
+      markdown: {
+        processedDirs: ['../docs'],
+      },
       components: {
         SiteTitle: './src/components/SiteTitleWithVersion.astro',
         Banner: './src/components/VersionBanner.astro',
@@ -79,12 +82,14 @@ export default defineConfig({
           items: [
             { label: 'Installation', slug: 'getting-started/installation' },
             { label: 'Quick Start', slug: 'getting-started/quick-start' },
+            { label: 'Project Layout & Aliases', slug: 'getting-started/project-layout' },
           ],
         },
         {
           label: 'Core',
           items: [
             { label: 'Endpoints', slug: 'core/endpoints' },
+            { label: 'Types & Validation', slug: 'core/types-validation' },
             { label: 'Replicated State', slug: 'core/replicated-state' },
             { label: 'World Tags', slug: 'core/world-tags' },
           ],
@@ -94,6 +99,7 @@ export default defineConfig({
           items: [
             { label: 'Studio Plugin', slug: 'tooling/studio-plugin' },
             { label: 'Sync & Package Adapters', slug: 'tooling/adapters' },
+            { label: 'Ejecting', slug: 'tooling/ejecting' },
           ],
         },
         {

@@ -1,6 +1,197 @@
 ---
 title: Endpoints
-description: Define typed client/server events, unreliable events, and requests.
+description: Define typed events, unreliable events, and requests between client and server with automatic runtime validation.
+slug: core/endpoints
 ---
 
-*Coming soon.*
+RoGrid endpoints declare typed remote handlers directly on server or client module tables. The compiler generates runtime validators, remote instances under `ReplicatedStorage.__RoGridNet`, and typed `@net/*` proxies.
+
+## Endpoint primitives
+
+| Primitive | Direction | Underlying remote | Returns value | Options |
+| :--- | :--- | :--- | :--- | :--- |
+| `RoGrid.event` | Client to server, or server to client | `RemoteEvent` | No | None |
+| `RoGrid.unreliable` | Client to server, or server to client | `UnreliableRemoteEvent` | No | None |
+| `RoGrid.request` | Client to server only | `RemoteEvent` (correlated by `requestId`) | Yes (required return type) | `{ timeout?, maxInFlight? }` |
+
+`RoGrid.request` is only allowed in `src/server/`. Declaring `RoGrid.request` in `src/client/` fails at compile time with [`RG014`](/docs/reference/error-codes/#rg014) because invoking a client from the server (`InvokeClient`) can hang server threads indefinitely if a client disconnects or never responds. To ask a client for information, send a client `RoGrid.event` and have the client reply through a server `RoGrid.event`.
+
+Declaring any endpoint inside `src/shared/` fails with [`RG015`](/docs/reference/error-codes/#rg015).
+
+## Declaring endpoints
+
+Endpoints must be declared statically at module top level on the table returned by the module. Three declaration styles are accepted:
+
+```luau title="src/server/Lobby.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Lobby = {}
+
+-- Style 1: field assignment on the returned module table
+Lobby.setReady = RoGrid.event(function(player: Player, ready: boolean)
+	readyPlayers[player] = ready
+end)
+
+Lobby.aim = RoGrid.unreliable(function(player: Player, dir: Vector3)
+	aimDirs[player] = dir
+end)
+
+Lobby.getLoadout = RoGrid.request(function(player: Player, slot: number): Types.Loadout
+	return loadouts[player][slot]
+end, { timeout = 5, maxInFlight = 8 })
+
+-- Plain functions remain server-only and are never exposed on @net/server/Lobby
+function Lobby.resetAll()
+	table.clear(readyPlayers)
+end
+
+return Lobby
+```
+
+You can also place declarations directly inside the returned table constructor:
+
+```luau
+-- Style 2: local table constructor assigned and returned
+local Actions = {
+	jump = RoGrid.event(function(player: Player)
+	end),
+}
+return Actions
+
+-- Style 3: inline return table
+return {
+	jump = RoGrid.event(function(player: Player)
+	end),
+}
+```
+
+### Static declaration rules
+
+Because RoGrid extracts endpoint schemas at compile time:
+
+- The handler must be an inline `function(...) ... end` literal (`RG016`). Passing a variable or calling `RoGrid.event` inside a function, loop, or `if` branch is rejected (`RG016`).
+- Every parameter must have an explicit, supported type annotation (`RG020`). Generic handlers (`<T>(...)`) and variadic `...` parameters are rejected (`RG020`).
+- Every server endpoint must take `player: Player` as its first parameter (`RG019`). That parameter is stripped from the client-facing `@net/server/*` signature and supplied automatically by `OnServerEvent`.
+- Every `RoGrid.request` must declare an explicit return type (`RG020`).
+- Endpoint names (and replicated state names) must be unique within a module (`RG017`), and assigned to the table the module returns (`RG022`).
+
+## Client-to-server endpoints
+
+Server modules under `src/server/` are imported on the client through `@net/server/<ModulePath>`:
+
+```luau title="src/client/main.luau"
+--!strict
+local Lobby = require("@net/server/Lobby")
+
+-- Reliable event
+Lobby.setReady.fire(true)
+
+-- Unreliable event
+Lobby.aim.fire(Vector3.new(0, 0, -1))
+
+-- Request (yields until reply or timeout; errors on failure)
+local ok, loadout = pcall(Lobby.getLoadout.invoke, 1)
+if ok then
+	print("Loaded kit:", loadout.name)
+else
+	warn("getLoadout failed:", loadout)
+end
+```
+
+### Request options and defaults
+
+`RoGrid.request` accepts an optional second argument, which must be a static table literal (`RG018`):
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `timeout` | positive `number` (seconds) | `network.default_timeout` (`10.0`) | Client `.invoke()` timeout before throwing `"RoGrid request timed out"`. |
+| `maxInFlight` | positive integer `>= 1` | `network.max_in_flight` (`16`) | Maximum concurrent in-flight requests per player for this endpoint. |
+
+Passing an options table to `RoGrid.event` or `RoGrid.unreliable`, or using unknown keys or non-positive values, fails with [`RG018`](/docs/reference/error-codes/#rg018).
+
+### Server request lifecycle and sanitized errors
+
+When a client calls `.invoke(...)`:
+
+1. The client sends a monotonically increasing integer `requestId` plus arguments over the endpoint's `RemoteEvent` and yields until the matching reply arrives or `timeout` elapses.
+2. On the server, RoGrid verifies `requestId` is a positive finite integer. Malformed requests are dropped with a rate-limited warning.
+3. Before reserving a concurrency slot, RoGrid checks the player's in-flight count for that endpoint. If `>= maxInFlight`, the server immediately replies with `"Too many concurrent requests"`.
+4. Before reserving a concurrency slot, RoGrid runs the generated argument validator. If validation fails, the server logs a rate-limited warning and replies with `"Invalid request arguments"`.
+5. RoGrid increments the player's in-flight counter and spawns the handler in a new thread (`task.spawn` + `pcall`). On completion, the counter is decremented (and cleared automatically on `Players.PlayerRemoving`).
+6. If the handler throws an error, or if its return value fails the generated return validator, RoGrid logs the real error on the server with `warn` and sends the sanitized message `"Internal server error"` to the client. Server stack traces and internal details are never leaked to clients.
+7. Before sending a successful reply, RoGrid flushes any pending replicated state updates synchronously so state changes made inside the handler arrive before `.invoke()` returns.
+
+Always wrap `.invoke(...)` in `pcall` on the client so timeouts and rejected requests do not crash your client thread.
+
+## Server-to-client endpoints
+
+Client modules under `src/client/` declare `RoGrid.event` or `RoGrid.unreliable` without a leading `player: Player` parameter:
+
+```luau title="src/client/ui/Notifications.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+local Notifications = {}
+
+Notifications.show = RoGrid.event(function(message: string)
+	print(`[Notification] {message}`)
+end)
+
+Notifications.toast = RoGrid.unreliable(function(title: string, priority: "low" | "high")
+	print(`[Toast:{priority}] {title}`)
+end)
+
+return Notifications
+```
+
+Server modules import the generated proxy from `@net/client/<ModulePath>` and get four send methods:
+
+```luau title="src/server/main.luau"
+--!strict
+local Players = game:GetService("Players")
+local Notifications = require("@net/client/ui/Notifications")
+
+Notifications.show.fire(player, "Welcome!")
+Notifications.show.fireAll("Round starting")
+Notifications.show.fireExcept(player, `{player.Name} joined`)
+Notifications.show.fireList(teamPlayers, "Team objective captured")
+```
+
+| Method | Signature | Behavior |
+| :--- | :--- | :--- |
+| `.fire` | `(player: Player, ...args) -> ()` | Sends to one player via `FireClient`. |
+| `.fireAll` | `(...args) -> ()` | Sends to all players via `FireAllClients`. |
+| `.fireExcept` | `(excluded: Player, ...args) -> ()` | Sends to every player in `Players:GetPlayers()` except `excluded`. |
+| `.fireList` | `(players: { Player }, ...args) -> ()` | Sends to each player in `players`. |
+
+For reliable `RoGrid.event` proxies, every `.fire`, `.fireAll`, `.fireExcept`, and `.fireList` call flushes dirty [replicated state](/docs/core/replicated-state/) first so state mutations made before firing an event arrive on clients ahead of the event. `RoGrid.unreliable` uses Roblox's unreliable channel and does not flush reliable state beforehand.
+
+On the server, RoGrid connects a no-op `OnServerEvent` sink to every client-bound remote so exploiters firing client-bound remotes cannot fill Roblox's unhandled remote queue. On the client, incoming payloads are validated before the client handler executes.
+
+## Calling endpoints directly within the same realm
+
+`RoGrid.event`, `RoGrid.unreliable`, and `RoGrid.request` return frozen marker tables with a `__call` metamethod that forwards directly to the wrapped handler function. In the editor stubs, their return type is identical to the handler function `F`.
+
+This lets same-realm modules call an endpoint directly without duplicating the function:
+
+```luau title="src/server/Admin.luau"
+--!strict
+local Lobby = require("@server/Lobby")
+
+-- Calls Lobby.setReady's handler directly on the server (no network hop)
+Lobby.setReady(player, false)
+```
+
+:::caution[Direct calls skip remote transport and validation]
+Calling a same-realm marker directly invokes the underlying Luau function immediately. It does not go over a remote, does not run the generated remote payload validator, and does not enforce `maxInFlight` or `timeout`.
+:::
+
+## Schema revision checks and warning rate limits
+
+At compile time, RoGrid computes a deterministic 64-bit FNV-1a hash (16 lowercase hex characters) over every sorted endpoint (`realm`, `module_path`, `name`, `kind`, `params`, `return_type`) and replicated state (`realm`, `module_path`, `name`, `kind`, `value_type`) in the project.
+
+- The server writes this hash to `ReplicatedStorage.__RoGridNet:GetAttribute("Revision")` and sets `Ready = true` once all server modules are registered.
+- During `RoGridBoot.client.luau`, the client waits for `Ready == true` and compares the server `Revision` attribute against its own `Schema.revision`. If they differ (for example, a stale client or mismatched build), client boot throws immediately with `"RoGrid schema revision mismatch"`.
+- Invalid incoming payloads from a player trigger server warnings capped at 5 warnings per player per 10-second window, preventing exploiters from flooding server logs.

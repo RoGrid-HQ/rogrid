@@ -1,6 +1,120 @@
 ---
 title: Studio Plugin
-description: Live Workspace sourcemap sync and Studio Output streaming.
+description: Install and use the optional RoGrid Studio Companion Plugin for live Workspace sourcemap sync, tag updates, and clickable terminal logs.
+slug: tooling/studio-plugin
 ---
 
-*Coming soon.*
+The RoGrid Studio Companion Plugin (`RoGrid.rbxm`) connects an open Roblox Studio session to `rogrid dev` over localhost. It provides two live workflows without saving `.rbxl` files to disk:
+
+1. **Live DataModel and `CollectionService` tag sync:** Streams Explorer changes and tag edits straight into `.rogrid/sourcemap.json` and the `WorldTag` type union in `.rogrid/stubs/rogrid/init.luau`.
+2. **Clickable Studio Output in your terminal:** Streams `LogService.MessageOut` from Studio into your `rogrid dev` terminal and rewrites compiled runtime script paths back to `src/...luau:line`.
+
+The plugin is completely optional. If you prefer zero plugins, use `project.place` in [`rogrid.toml`](/docs/reference/config/#project) for offline sourcemap and tag sync, and pass `--no-plugin` to `rogrid dev` if you want to disable the companion listener.
+
+## Installing and managing the plugin
+
+RoGrid embeds the plugin source directly in the CLI and builds `RoGrid.rbxm` in memory.
+
+```sh
+rogrid plugin install    # Install RoGrid.rbxm into Studio's Plugins folder
+rogrid plugin status     # Check whether installed plugin matches the CLI version
+rogrid plugin uninstall  # Remove RoGrid.rbxm
+rogrid plugin export dist/RoGrid.rbxm  # Export a standalone .rbxm file
+```
+
+### Default Plugins directories
+
+| Platform | Default path |
+| :--- | :--- |
+| Windows | `%LOCALAPPDATA%\Roblox\Plugins\RoGrid.rbxm` |
+| macOS | `~/Documents/Roblox/Plugins/RoGrid.rbxm` |
+| Linux / custom | Pass `--path <plugins-dir>` to `install`, `uninstall`, or `status` (`RG032` without `--path`) |
+
+:::tip[Hot-reload plugin updates in Studio]
+In Roblox Studio, enable **File > Studio Settings > Studio > Reload plugins on file changed**. Whenever you upgrade the `rogrid` CLI, `rogrid dev` automatically detects if the installed `RoGrid.rbxm` is outdated and reinstalls it in place without needing a Studio restart.
+:::
+
+All plugin file operations write atomically via an exclusive temp file and refuse symlinks or Windows junctions (`RG003`).
+
+## Connecting to `rogrid dev`
+
+Start the dev server:
+
+```sh
+rogrid dev
+```
+
+By default, `rogrid dev` starts the localhost companion HTTP server on `127.0.0.1:34873`. You can change the port or disable the companion server with CLI flags:
+
+```sh
+rogrid dev --plugin-port 34880
+rogrid dev --no-plugin
+```
+
+In Roblox Studio, click the **RoGrid** button on the Plugins toolbar to open the dock widget.
+
+### Auto-connect and reconnect behavior
+
+- **Auto-connect is on by default** when the host field is a loopback address (`localhost` or `127.0.0.1`).
+- On load, the plugin immediately probes `GET /v1/ping` and connects if `rogrid dev` is running.
+- While disconnected, a background loop probes every `2` seconds and reconnects automatically as soon as `rogrid dev` starts (or restarts).
+- Clicking **Disconnect** (or **Cancel** while connecting) pauses auto-reconnect until you click **Connect** again or re-enable **Auto-connect** in the widget settings panel.
+- Editing the host or port field also pauses background auto-reconnect while the input has focus.
+
+## Live Workspace sourcemap and tags
+
+While connected in Edit mode, the plugin watches seven Studio services:
+
+- `Workspace`
+- `StarterGui`
+- `ServerStorage`
+- `Lighting`
+- `SoundService`
+- `ReplicatedFirst`
+- `ReplicatedStorage` (skipping RoGrid-managed folders `RoGrid`, `Shared`, `Net`, and `__RoGridNet`)
+
+It watches `DescendantAdded`, `DescendantRemoving`, instance `Name` changes (up to `4,000` name watchers), and `CollectionService.TagAdded` / `TagRemoved`. Edits are debounced by `0.25` seconds and posted to `POST /v1/world`.
+
+When `rogrid dev` receives a live world snapshot:
+
+1. It replaces any offline `project.place` tree in `.rogrid/sourcemap.json` while keeping RoGrid's own `src/` script nodes untouched.
+2. It merges live `CollectionService` tags with `project.extra_tags` from `rogrid.toml` and regenerates `WorldTag` in `.rogrid/stubs/rogrid/init.luau`.
+3. Subsequent `src/` rebuilds during the same `rogrid dev` session preserve the live snapshot so edits do not drop your Studio hierarchy.
+
+You can also click **Sync now** in the connected widget to push a snapshot immediately.
+
+## Clickable Studio Output logs
+
+When **Stream Output to terminal** is enabled (default: on), the plugin listens to `LogService.MessageOut` and flushes batches to `POST /v1/logs` every `0.10` seconds (up to 50 entries per batch, 200-entry queue cap).
+
+Streaming works in both **Edit mode** and **Play Solo / Run mode**: when Play Solo starts, the plugin checks whether Edit mode was actively connected with log streaming enabled, pings the companion server, and streams Play Solo logs directly to your terminal.
+
+Before printing each line, `rogrid dev` strips ANSI escape sequences and bidirectional control characters, and rewrites compiled Roblox paths back to your `src/` files:
+
+| Roblox Studio runtime path | Rewritten terminal path |
+| :--- | :--- |
+| `ServerScriptService.Server.<Path>:<line>` | `<paths.server>/<path>.luau:<line>` |
+| `Players.<Name>.PlayerScripts.Client.<Path>:<line>` | `<paths.client>/<path>.luau:<line>` |
+| `StarterPlayer.StarterPlayerScripts.Client.<Path>:<line>` | `<paths.client>/<path>.luau:<line>` |
+| `ReplicatedStorage.Shared.<Path>:<line>` | `<paths.shared>/<path>.luau:<line>` |
+
+Modules authored as `init.luau` resolve to `<path>/init.luau:<line>`. Because RoGrid's compilation preserves line numbers 1:1, clicking the path in VS Code, Cursor, or any modern terminal jumps straight to the exact line in your source file.
+
+## Localhost-only security and limits
+
+The companion server is designed strictly for local development and rejects cross-origin browser requests and oversized payloads:
+
+- **Loopback bind only:** Binds to `127.0.0.1:<port>` (never `0.0.0.0`).
+- **Strict `Host` header check:** Only `127.0.0.1[:port]`, `localhost[:port]`, and `[::1]:port` are accepted (`403 Forbidden` otherwise), blocking DNS rebinding.
+- **Cross-origin rejection:** Any request carrying an `Origin` header or a `Sec-Fetch-Site` value other than `none` or `same-origin` is rejected with `403 Forbidden`.
+- **JSON-only POST bodies:** `POST` requests require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise) and reject `Transfer-Encoding: chunked` (`400 Bad Request`).
+- **Resource caps:**
+
+| Limit | Value |
+| :--- | :--- |
+| Max HTTP body size | 4 MiB |
+| Max HTTP header size | 16 KiB |
+| Max concurrent connections | 8 (`503 Service Unavailable` when busy) |
+| Per-socket I/O timeout / request deadline | 5s / 10s |
+| Max world nodes / nesting depth / unique tags | 25,000 / 64 / 4,096 |
+| Max log entries per request / bytes per entry | 500 / 16 KiB |

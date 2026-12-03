@@ -1,0 +1,120 @@
+---
+title: Types & Validation
+description: Supported Luau and Roblox types, runtime validation rules, strict record checks, and unsupported types.
+slug: core/types-validation
+---
+
+RoGrid resolves every parameter, return type, and replicated state type at compile time and emits runtime validators in `.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`. Every remote boundary validates payloads before user handlers run.
+
+## Supported types
+
+### Luau primitives and singletons
+
+| Luau type | Runtime check |
+| :--- | :--- |
+| `boolean` | `type(v) == "boolean"` |
+| `number` | `type(v) == "number"`, finite only (rejects `NaN`, `math.huge`, `-math.huge`) |
+| `string` | `type(v) == "string"` |
+| `buffer` | `type(v) == "buffer"` |
+| `nil` | `v == nil` |
+| `"literal"` (string singleton) | Exact string match (`type(v) == "string" and v == expected`) |
+| `true` / `false` (boolean singleton) | Exact boolean match |
+
+### Roblox DataTypes
+
+Any replicable Roblox DataType from the Roblox API dump is supported (for example `Vector2`, `Vector3`, `Vector3int16`, `CFrame`, `Color3`, `BrickColor`, `UDim`, `UDim2`, `Content`, `Rect`, `Ray`, `Region3`, `Region3int16`, `NumberRange`, `NumberSequence`, `ColorSequence`, `Axes`, `Faces`, `Font`, `DateTime`, `PhysicalProperties`, `Path2DControlPoint`, `ValueCurveKey`).
+
+Runtime validation verifies `typeof(v) == typeName` and also rejects non-finite (`NaN`, `+inf`, `-inf`) numeric components on:
+
+- `Vector2`, `Vector3`, `CFrame` (all 12 components via `GetComponents()`)
+- `UDim`, `UDim2`, `Color3`, `NumberRange`
+- `Ray`, `Rect`, `Region3`
+- `NumberSequence`, `ColorSequence`, `NumberSequenceKeypoint`, `ColorSequenceKeypoint`
+- `PhysicalProperties`, `Path2DControlPoint`, `ValueCurveKey`
+
+:::note[Rojo version for `Content`]
+If any endpoint uses the `Content` DataType and you build with Rojo, RoGrid checks your installed Rojo version and prints a notice if it is older than `7.7.1`.
+:::
+
+### Roblox Instances and Enums
+
+| Luau type | Runtime check |
+| :--- | :--- |
+| Any Roblox `Instance` class (e.g. `Instance`, `Player`, `BasePart`, `Model`, `Part`, `Tool`) | `typeof(v) == "Instance"` and `v:IsA(ClassName) == true`. Subclasses are accepted (for example a `Part` passes `BasePart`). |
+| `Enum.<EnumName>` (e.g. `Enum.KeyCode`, `Enum.Material`) | `typeof(v) == "EnumItem"` and `v.EnumType == Enum[EnumName]`. Checked against the Roblox API dump at compile time (`RG021` if the enum does not exist). |
+
+### Composite types
+
+| Luau type | Syntax example | Runtime check |
+| :--- | :--- | :--- |
+| Optional | `string?` or `string \| nil` | Accepts `nil`, otherwise runs inner validator. |
+| Union | `"common" \| "rare" \| "legendary"` or `number \| string` | Passes if any variant validator succeeds. |
+| Dense array | `{ string }` | Must be a table with contiguous positive integer keys `1..#t` (no holes, no string keys, no `0` or fractional/non-finite keys). Every element is validated. |
+| Map | `{ [string]: number }` | Must be a table where every key passes the key validator and every value passes the value validator. Note: inside [Replicated State](/docs/core/replicated-state/), map keys must be `string` (`RG023`). |
+| Strict record | `{ id: number, read name: string, icon: Content? }` | Must be a table with **no extra keys**. Every declared field is validated (missing keys pass only if the field type is optional). |
+| Empty table | `{}` | Strict empty record (table with zero keys). |
+
+### Type aliases and `@shared/*` exports
+
+You can reference:
+
+- Local `type` or `export type` aliases defined in the same module.
+- `export type` aliases imported from another module via `local Types = require("@shared/Types")` and referenced as `Types.Loadout`.
+
+When an endpoint signature uses an exported type from `@shared/*`, the generated `@net/*` stub imports that `@shared/*` module and preserves the readable type name (`Types.Loadout`). When a signature uses a local non-shared alias, the stub expands it to the underlying Luau type so the opposite realm never imports a private module.
+
+```luau title="src/shared/Types.luau"
+--!strict
+
+export type Rarity = "common" | "rare" | "legendary"
+
+export type Loadout = {
+	read id: number,
+	read name: string,
+	read rarity: Rarity,
+	read icon: Content?,
+	read tags: { string },
+	read stats: { [string]: number },
+}
+
+return {}
+```
+
+## Runtime argument and return checks
+
+For every remote call, `Validators.tuple` enforces arity in addition to per-argument types:
+
+- **Extra arguments are rejected:** If an exploiter fires a remote with extra non-nil arguments beyond the endpoint's declared parameters, validation fails with `"unexpected extra argument at position N"`.
+- **Missing optional trailing arguments are allowed:** Omitting a trailing `T?` parameter passes `nil` to `Validators.optional(...)`, which succeeds.
+- **Strict records block unexpected keys:** Sending `{ ready = true, isAdmin = true }` to a record `{ ready: boolean }` fails with `"unexpected field: isAdmin"`.
+- **Control characters in warnings are escaped:** Diagnostic previews escape ASCII control characters and truncate at 64 characters to prevent log forging in Studio or server consoles.
+
+## Rejected types and why
+
+RoGrid rejects types at compile time (`RG020` or `RG021`) when a sound runtime validator cannot be generated or when Roblox cannot replicate the value across remotes:
+
+| Rejected type / construct | Error | Reason and alternative |
+| :--- | :--- | :--- |
+| Missing parameter or return annotation | `RG020` | RoGrid never infers `any` across network boundaries. Annotate every parameter and every `request` / `state` return type explicitly. |
+| `any`, `unknown`, `never`, `thread`, `userdata` | `RG020` | Cannot be validated safely or cannot cross Roblox remotes. Replace with concrete types or unions. |
+| Generic types or generic functions (`Foo<T>`, `<T>(...)`) | `RG020` | Runtime validators are generated statically per concrete type. Define a concrete non-generic type alias. |
+| Recursive type aliases (`type Node = { next: Node? }`) | `RG020` | Cycle detection prevents infinite validator expansion. Flatten the structure or use an array/map with IDs. |
+| Function / callback types (`(number) -> ()`) | `RG020` | Functions cannot be serialized across `RemoteEvent` / `RemoteFunction`. |
+| Intersection types (`A & B`) | `RG020` | Not supported by the validator emitter. Combine fields into a single record type. |
+| `typeof(...)` | `RG020` | Static compiler does not evaluate runtime expressions. Declare an explicit `export type`. |
+| Multi-value tuple returns (`(boolean, string)`) | `RG020` | Return a typed record table `{ ok: boolean, reason: string }` instead. Single-element `(T)` and empty `()` tuples are supported. |
+| Variadic / generic packs (`...string`, `T...`) | `RG020` | Fixed arity is required for tuple validation. Pass an array `{ string }`. |
+| Mixed record + map tables (`{ id: number, [string]: any }`) | `RG020` | Split into a record table with a nested map field (`{ id: number, extra: { [string]: string } }`). |
+| Multiple index signatures in one table | `RG020` | Only one `[K]: V` indexer is allowed per map table. |
+| Unexported type (`type` instead of `export type`) | `RG021` | Change `type` to `export type` in the imported `@shared/*` module. |
+| Unknown type name or unknown `Enum.<Name>` | `RG021` | Fix the spelling or import the type from `@shared/*`. |
+
+### Unreplicable Roblox DataTypes
+
+The following 16 Roblox DataTypes cannot cross `RemoteEvent` / `RemoteFunction` boundaries and are rejected at compile time with `RG020`:
+
+`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`.
+
+## Using `RoGrid.Validators` directly
+
+The runtime also exposes its built-in validator primitives on `RoGrid.Validators` (if you need to validate untrusted data loaded from DataStores or third-party sources in runtime code): `boolean`, `number`, `string`, `buffer`, `nilType`, `literal`, `datatype`, `instance`, `enum`, `enumItem`, `optional`, `array`, `map`, `record`, `union`, and `tuple`. Each validator returns `(boolean, string?)`.

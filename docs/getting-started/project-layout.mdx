@@ -1,0 +1,121 @@
+---
+title: Project Layout & Aliases
+description: Directory structure, require aliases, cross-realm boundary rules, case sensitivity, and line-preserving compilation.
+slug: getting-started/project-layout
+---
+
+RoGrid splits your Luau source into three strictly disjoint directories: server, client, and shared. Inside each directory, you can organize files and nested folders however you want.
+
+## Source directories
+
+Default paths (configurable under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths)):
+
+| Realm | Default directory | Compiled Roblox target | Purpose |
+| :--- | :--- | :--- | :--- |
+| Server | `src/server` | `ServerScriptService/Server` | Server logic, server endpoints, replicated state, server world tags |
+| Client | `src/client` | `StarterPlayer/StarterPlayerScripts/Client` | Client logic, client endpoints, UI, client world tags |
+| Shared | `src/shared` | `ReplicatedStorage/Shared` | Shared `export type` definitions, constants, pure utilities |
+
+Realm paths must not overlap or nest inside one another (`RG001`). Only `.luau` files are collected; symlinks and Windows junctions inside the project directory are refused (`RG003`).
+
+### `init.luau` modules
+
+Both `Foo.luau` and `Foo/init.luau` resolve to module path `Foo`. Inside `ui/init.luau`, requiring a sibling child under `ui/` works through `@client/ui/Child` or `@self/Child`.
+
+### Entrypoints (`main.luau`) and auto-boot order
+
+RoGrid generates `RoGridBoot.server.luau` and `RoGridBoot.client.luau` to control startup order:
+
+**Server startup (`ServerScriptService/RoGridBoot.server.luau`):**
+1. Calls `RoGrid._internal.initServer(Schema, SERVER_TAGS)` to create `ReplicatedStorage.__RoGridNet` and all remotes.
+2. Registers every server module that declares endpoints or replicated state.
+3. Sets `Ready = true` on `__RoGridNet`.
+4. Auto-requires every server module containing `RoGrid.tag(...)` (except `main.luau`).
+5. Requires `src/server/main.luau` last (if present).
+
+**Client startup (`StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau`):**
+1. Calls `RoGrid._internal.initClient(Schema)`, waits for `Ready == true`, checks the schema revision hash, and hydrates all replicated state from the server.
+2. Registers every client module that declares endpoints.
+3. Auto-requires every client module containing `RoGrid.tag(...)` (except `main.luau`).
+4. Requires `src/client/main.luau` last (if present).
+
+Neither `main.luau` nor tag-only modules need a trailing `return` statement. Because `RoGridBoot` loads them with `require(...)`, RoGrid appends `return nil` at the very end of the compiled output if no top-level `return` is present, keeping all original line numbers unchanged.
+
+## Require aliases
+
+RoGrid writes a single root `.luaurc` (never nested `.luaurc` files) so `luau-lsp` resolves aliases identically to the compiler.
+
+| Alias | Allowed in | Resolves in compiled output |
+| :--- | :--- | :--- |
+| `@rogrid` | Server, Client, Shared (note: declarations are restricted by realm) | `@game/ReplicatedStorage/RoGrid` |
+| `@shared/<Path>` | Server, Client, Shared | `@game/ReplicatedStorage/Shared/<Path>` |
+| `@server/<Path>` | Server only | `@game/ServerScriptService/Server/<Path>` |
+| `@client/<Path>` | Client only | Relative path inside `Client/` (`./...`, `../...`, or `@self/...`) |
+| `@net/server/<Path>` | Client only | `@game/ReplicatedStorage/Net/Server/<Path>` |
+| `@net/client/<Path>` | Server only | `@game/ReplicatedStorage/Net/Client/<Path>` |
+| `@packages/<Path>` | Server, Client, Shared | `@game/ReplicatedStorage/Packages/<Path>` |
+| `@serverpackages/<Path>` | Server only | `@game/ServerStorage/ServerPackages/<Path>` |
+| `@game/...`, `@self/...` | Any realm | Passed through unchanged (native Roblox require paths) |
+
+:::note[Why `@client/*` compiles to relative paths]
+On Roblox, `StarterPlayerScripts` is cloned into `Players.<Name>.PlayerScripts` at runtime. Requiring `@game/StarterPlayer/StarterPlayerScripts/Client/...` from a running client would load a second copy of the module outside `PlayerScripts`. Rewriting `@client/*` to relative `./` / `../` / `@self/` paths ensures every client module resolves inside the local player's `PlayerScripts`.
+:::
+
+### Relative requires
+
+Relative requires (`./Foo`, `../util/Math`) are allowed within the same realm. RoGrid verifies that relative paths do not escape their realm directory (`RG012`) and that their casing matches disk (`RG013`).
+
+## Boundary and casing checks
+
+Every `rogrid check`, `rogrid dev`, and `rogrid build` run enforces four import rules:
+
+1. **Cross-realm isolation (`RG012`):**
+   - Client modules cannot import `@server/*`, `@net/client/*`, or `@serverpackages/*`.
+   - Server modules cannot import `@client/*` or `@net/server/*`.
+   - Shared modules cannot import `@server/*`, `@client/*`, `@net/*`, or `@serverpackages/*`.
+   - Relative paths cannot traverse out of their realm directory.
+2. **Valid `@net/*` targets (`RG014`):**
+   - `@net/server/<Module>` and `@net/client/<Module>` must point to a module that declares at least one `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`. Importing `@net/*` for a module with only plain functions fails at compile time.
+3. **Module existence (`RG011`):**
+   - Every aliased or relative `require("...")` must resolve to an existing `.luau` file or `init.luau` directory on disk.
+4. **Strict case sensitivity (`RG013`):**
+   - Even on case-insensitive filesystems (Windows and default macOS), RoGrid checks every path segment against actual directory entries on disk. `require("@server/lobby")` fails if the file is `src/server/Lobby.luau`, preventing runtime failures on Roblox's case-sensitive Instance tree.
+
+## Line-preserving compilation
+
+RoGrid does not transpile or reformat your Luau code. It parses each file with `full_moon`, locates `@alias` string literals inside `require("...")` calls, and applies exact byte-range replacements on the original source text.
+
+Because line breaks, indentation, and comments are untouched:
+
+- Line `N` in `.rogrid/out/...` is always line `N` in `src/...`.
+- Stack traces in Roblox Studio Output match your source file line numbers directly.
+- With the [Studio Companion Plugin](/docs/tooling/studio-plugin/), runtime paths like `ServerScriptService.Server.Lobby:42` are rewritten to clickable `src/server/Lobby.luau:42` links in your terminal.
+
+## Generated files (`.rogrid/` and `.luaurc`)
+
+Running `rogrid check` or `rogrid dev` generates:
+
+```text
+.luaurc                              # Root Luau alias map (languageMode: "strict")
+.rogrid/
+  default.project.json               # Rojo/Argon project file pointing at out/
+  sourcemap.json                     # Sourcemap pointing at src/ and stubs/ (NOT out/)
+  stubs/
+    rogrid/init.luau                 # Typed RoGridApi + WorldTag union
+    net/server/<Module>.luau         # Client-facing read-only network stubs
+    net/client/<Module>.luau         # Server-facing read-only network stubs
+  out/
+    ReplicatedStorage/
+      RoGrid/                        # Runtime (init, Validators, Types, State) + Schema.luau
+      Shared/                        # Compiled src/shared/
+      Net/Server/                    # Runtime client->server proxies
+      Net/Client/                    # Runtime server->client proxies
+    ServerScriptService/
+      RoGridBoot.server.luau         # Server bootstrapper
+      Server/                        # Compiled src/server/
+    StarterPlayer/StarterPlayerScripts/
+      RoGridBoot.client.luau         # Client bootstrapper
+      Client/                        # Compiled src/client/
+```
+
+Commit `rogrid.toml`, `src/`, and optionally `.luaurc` (or regenerate `.luaurc` on check). Add `.rogrid/` to `.gitignore` (`rogrid init` does this automatically).

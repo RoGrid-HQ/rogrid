@@ -1,0 +1,78 @@
+---
+title: Ejecting
+description: Export a standalone Rojo project with zero RoGrid CLI dependency using rogrid eject.
+slug: tooling/ejecting
+---
+
+`rogrid eject` materializes a self-contained Rojo project directly in your repository so you can build, serve, and maintain your game with plain Rojo and zero dependency on the `rogrid` CLI.
+
+## Running `rogrid eject`
+
+```sh
+rogrid eject
+```
+
+To target a different project directory or overwrite an existing `ejected/` folder or root `default.project.json`:
+
+```sh
+rogrid eject path/to/project --force
+```
+
+Without `--force` (`-f`), `rogrid eject` refuses to overwrite an existing `ejected/` directory or root `default.project.json` and exits with [`RG030`](/docs/reference/error-codes/#rg030).
+
+## What gets generated
+
+`rogrid eject` first runs a full `rogrid check` (failing if there are any compile errors), then writes two outputs at your project root:
+
+1. **`ejected/`**: A full copy of the compiled `.rogrid/out/` tree, containing:
+   - Your compiled Luau modules under `ServerScriptService/Server/`, `StarterPlayer/StarterPlayerScripts/Client/`, and `ReplicatedStorage/Shared/` with native `@game/...` and relative `require` paths.
+   - The bundled RoGrid runtime (`ReplicatedStorage/RoGrid/{init,Validators,Types,State}.luau`) and generated `Schema.luau`.
+   - Generated remote proxies under `ReplicatedStorage/Net/{Server,Client}/`.
+   - `RoGridBoot.server.luau` and `RoGridBoot.client.luau`.
+2. **`default.project.json`**: A standalone Rojo project file at the repository root pointing at `ejected/`, your configured package directories (`Packages` / `ServerPackages` or `roblox_packages` / `roblox_server_packages`), and any `[tree]` overrides from `rogrid.toml`.
+
+Example output structure:
+
+```text
+default.project.json
+ejected/
+  ReplicatedStorage/
+    RoGrid/
+      init.luau
+      Schema.luau
+      State.luau
+      Types.luau
+      Validators.luau
+    Shared/
+    Net/
+      Server/
+      Client/
+  ServerScriptService/
+    RoGridBoot.server.luau
+    Server/
+  StarterPlayer/
+    StarterPlayerScripts/
+      RoGridBoot.client.luau
+      Client/
+```
+
+## Using the ejected project
+
+After ejecting, you can serve or build directly with Rojo:
+
+```sh
+rojo serve default.project.json
+rojo build default.project.json -o my-game.rbxl
+```
+
+If you are permanently leaving RoGrid:
+
+1. Delete `rogrid.toml`, `src/`, and `.rogrid/` once you have verified the ejected build in Roblox Studio.
+2. Update `.vscode/settings.json` (or your editor's `luau-lsp` config) to remove `.rogrid/sourcemap.json` and re-enable Rojo's sourcemap generation (`"luau-lsp.sourcemap.autogenerate": true`) against the root `default.project.json`.
+3. Update `.luaurc` if you no longer want the `.rogrid/stubs` alias entries.
+
+:::caution[Editing after eject]
+`rogrid eject` is a one-way snapshot of compiled output. Once you switch to editing `ejected/` directly, adding new endpoints or changing endpoint types requires updating `ejected/ReplicatedStorage/RoGrid/Schema.luau`, the matching proxy under `ejected/ReplicatedStorage/Net/`, and `RoGridBoot.*` manually.
+:::
+
+All copy and remove steps refuse symlinks and Windows junctions inside the project directory (`RG003`).

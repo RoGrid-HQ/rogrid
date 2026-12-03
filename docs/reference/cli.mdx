@@ -1,6 +1,164 @@
 ---
 title: CLI Reference
-description: Commands and flags for the rogrid CLI.
+description: Complete reference for every rogrid subcommand, argument, flag, default value, and exit code.
+slug: reference/cli
 ---
 
-*Coming soon.*
+The `rogrid` binary provides six top-level subcommands: `init`, `dev`, `plugin`, `check`, `build`, and `eject`.
+
+Global flags:
+
+- `-h`, `--help`: Print command help.
+- `-V`, `--version`: Print the installed CLI version.
+
+## `rogrid init`
+
+Scaffolds a new RoGrid project (`rogrid.toml`, `.gitignore`, `.vscode/settings.json`, starter modules under `src/`) and runs an initial compile so `.luaurc`, `.rogrid/stubs/`, `.rogrid/default.project.json`, and `.rogrid/sourcemap.json` exist immediately.
+
+```sh
+rogrid init [dir] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[dir]` | `.` | Target project directory (created if missing). |
+| `--name <NAME>` | Directory name | Project name written to `project.name` in `rogrid.toml`. |
+| `--sync <BACKEND>` | Interactive (`rojo` with `--yes`) | Sync backend: `rojo`, `argon`, or `studio`. |
+| `--pm <MANAGER>` | Interactive (`none` with `--yes`) | Package manager: `none`, `pesde`, or `wally`. |
+| `-y`, `--yes` | `false` | Accept defaults and flags non-interactively without prompting. |
+
+Notes:
+
+- Refuses to run if `rogrid.toml` already exists in `[dir]` (`RG001`).
+- Merges `.gitignore` and `.vscode/settings.json` instead of clobbering existing entries.
+- Never overwrites existing starter files under `src/`.
+
+## `rogrid dev`
+
+Watches the project for changes, rebuilds live, pushes Studio error overlays on compile failure, runs the localhost Studio Companion server, and starts your configured sync backend.
+
+```sh
+rogrid dev [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--no-sync` | `false` | Run the file watcher without spawning `rojo serve` or `argon serve`. |
+| `--once` | `false` | Run one build cycle (including Studio error overlay on failure) and exit. Exits non-zero if the build fails. |
+| `--debounce-ms <MS>` | `150` | Debounce window in milliseconds for filesystem events. |
+| `--plugin-port <PORT>` | `34873` | Localhost port for the Studio Companion server (`127.0.0.1:<port>`). |
+| `--no-plugin` | `false` | Disable the localhost Studio Companion server and plugin auto-update check. |
+
+### Watched and ignored paths
+
+`rogrid dev` triggers a rebuild on changes to:
+
+- `src/`
+- `rogrid.toml`, `wally.toml`, `pesde.toml`
+- Package directories (`Packages/`, `ServerPackages/`, `roblox_packages/`, `roblox_server_packages/`, `luau_packages/`)
+- Your configured `project.place` file (only when its path differs from `project.out`)
+
+It ignores `.rogrid/`, `.git/`, `target/`, `.vscode/`, `ejected/`, `node_modules/`, `.luaurc`, `.gitignore`, temporary swap/backup files (`*.tmp`, `*.swp`, `*.bak`, `*~`), and unrelated `.rbxl`/`.rbxlx`/`.rbxm`/`.rbxmx` files.
+
+### Studio error overlays
+
+When a compile fails during `rogrid dev`:
+
+1. RoGrid writes `.rogrid/out/ServerScriptService/RoGridDevError.server.luau` with full sanitized `RGxxx` diagnostics and `.rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridDevError.client.luau` with redacted diagnostics (project-relative paths only, no local absolute machine paths or server source snippets).
+2. RoGrid pauses `RoGridBoot.server.luau` and `RoGridBoot.client.luau` so stale scripts do not execute alongside the error.
+3. On the next clean compile, both `RoGridDevError` scripts are removed and normal boot scripts are restored.
+
+## `rogrid plugin`
+
+Manages the optional Roblox Studio live companion plugin (`RoGrid.rbxm`). See [Studio Plugin](/docs/tooling/studio-plugin/) for full usage details.
+
+### `rogrid plugin install`
+
+Builds `RoGrid.rbxm` from the CLI's embedded plugin source and installs it into Roblox Studio's Plugins folder.
+
+```sh
+rogrid plugin install [--path <DIR>]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--path <DIR>` | Platform Plugins folder | Custom Plugins directory (required on Linux or non-standard setups). |
+
+### `rogrid plugin uninstall`
+
+Removes `RoGrid.rbxm` from Roblox Studio's Plugins folder.
+
+```sh
+rogrid plugin uninstall [--path <DIR>]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--path <DIR>` | Platform Plugins folder | Custom Plugins directory. |
+
+### `rogrid plugin status`
+
+Checks whether `RoGrid.rbxm` is installed and matches the current CLI version (`UpToDate`, `Outdated`, `NotInstalled`, or `Invalid`). Exits non-zero if the installed file is `Invalid` or if an error occurs.
+
+```sh
+rogrid plugin status [--path <DIR>]
+```
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--path <DIR>` | Platform Plugins folder | Custom Plugins directory. |
+
+### `rogrid plugin export`
+
+Writes `RoGrid.rbxm` to a specified file path for manual installation or distribution.
+
+```sh
+rogrid plugin export <OUT>
+```
+
+| Argument | Description |
+| :--- | :--- |
+| `<OUT>` | Output `.rbxm` file path (for example `dist/RoGrid.rbxm`). |
+
+## `rogrid check`
+
+Validates `rogrid.toml`, parses all Luau modules, checks types, cross-realm boundaries, and filename casing, emits `.rogrid/` and root `.luaurc`, runs post-emit package typegen (such as `wally-package-types`), and prints the public audit table (endpoints, schema revision hash, replicated states, and world tags).
+
+```sh
+rogrid check [path]
+```
+
+| Argument | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+
+Exits `0` on success and non-zero if any error diagnostics are emitted. Suitable for CI pipelines.
+
+## `rogrid build`
+
+Runs `rogrid check` and then builds a `.rbxl` place file via the configured sync backend (`rojo build` or `argon build`).
+
+```sh
+rogrid build [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `-o`, `--output <PATH>` | `project.out` or `<project.name>.rbxl` | Override the output `.rbxl` path. |
+
+Returns [`RG030`](/docs/reference/error-codes/#rg030) when `sync = "studio"` because Native Studio Script Sync does not produce `.rbxl` files directly.
+
+## `rogrid eject`
+
+Runs `rogrid check` and exports a standalone Rojo project (`ejected/` plus root `default.project.json`) with zero RoGrid CLI dependency. See [Ejecting](/docs/tooling/ejecting/).
+
+```sh
+rogrid eject [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `-f`, `--force` | `false` | Overwrite existing `ejected/` directory or root `default.project.json`. |

@@ -1,6 +1,214 @@
 ---
 title: Replicated State
-description: Sync global and per-player state from server to client.
+description: Server-authoritative global and per-player state with automatic delta batching, late-joiner hydration, and causal ordering.
+slug: core/replicated-state
 ---
 
-*Coming soon.*
+RoGrid provides two server-authoritative replicated state primitives:
+
+- `RoGrid.state` for global state replicated to all connected players (match phase, timer, map name, leaderboard).
+- `RoGrid.playerState` for private per-player state replicated only to its owning `Player` (coins, inventory, equipped gear, client settings).
+
+Both must be declared statically at module top level inside `src/server/` (`RG015`, `RG016`) on the returned module table (`RG022`), with an explicit return type annotation (`RG020`).
+
+:::caution[Never store server-only secrets in `playerState`]
+Everything inside `RoGrid.playerState` is serialized and sent to that player's client. Never store server-only data such as anti-cheat strike counts, moderation flags, server RNG seeds, or hidden loot rolls in `playerState`. Keep server-only state in plain module-local Luau tables.
+:::
+
+## Declaring state on the server
+
+### Global state (`RoGrid.state`)
+
+`RoGrid.state` takes a zero-argument factory function that returns the initial state:
+
+```luau title="src/server/Match.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Match = {}
+
+Match.state = RoGrid.state(function(): Types.MatchState
+	return {
+		phase = "lobby",
+		timeLeft = 30,
+		mapName = "Arena",
+	}
+end)
+
+function Match.startRound()
+	Match.state.update(function(s)
+		s.phase = "playing"
+		s.timeLeft = 60
+	end)
+end
+
+return Match
+```
+
+### Per-player state (`RoGrid.playerState`)
+
+`RoGrid.playerState` takes a factory function whose single parameter is `player: Player` (`RG019`):
+
+```luau title="src/server/Profile.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Profile = {}
+
+Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerData
+	return {
+		loaded = false,
+		coins = 0,
+		inventory = {},
+	}
+end)
+
+function Profile.awardCoins(player: Player, amount: number)
+	Profile.data.update(player, function(d)
+		d.coins += amount
+	end)
+end
+
+function Profile.save(player: Player)
+	local data = Profile.data.get(player)
+	if not data.loaded then
+		return
+	end
+	-- Persist `data` to DataStore here
+end
+
+return Profile
+```
+
+## Server API (`.get`, `.set`, `.update`)
+
+Always call state methods with dot syntax (`.`), not colon syntax (`:`). Calling `Match.state:get()` throws a runtime error telling you to use `.`.
+
+| Method | `RoGrid.state` signature | `RoGrid.playerState` signature | Behavior |
+| :--- | :--- | :--- | :--- |
+| `.get` | `() -> T` | `(player: Player) -> T` | Returns the latest deeply frozen snapshot immediately. |
+| `.set` | `(nextState: T) -> ()` | `(player: Player, nextState: T) -> ()` | Validates `nextState`, deep-clones and deep-freezes it, and marks state dirty. |
+| `.update` | `(mutator: (draft: T) -> ()) -> ()` | `(player: Player, mutator: (draft: T) -> ()) -> ()` | Deep-clones current state into a mutable draft, runs `mutator(draft)` synchronously, validates the draft, deep-freezes it, and marks state dirty. |
+
+### Draft and type rules
+
+RoGrid enforces strict rules on state types and mutations at both compile time and runtime:
+
+1. **No yielding in factories or `.update()`:** Both the initializer factory and `.update()` mutators execute inside a synchronous check (`State.runSyncNoYield`). Yielding (such as calling `DataStoreService:GetAsync`) throws an error. Return an unloaded default in the factory (such as `{ loaded = false, coins = 0, inventory = {} }`), load from DataStore asynchronously in `PlayerAdded`, and commit with `.set(player, loadedData)`.
+2. **Mutate the draft in place, return nothing:** Returning a non-nil value from `.update()` throws an error. Use `.set(...)` when replacing the whole value.
+3. **No nested `.set()` or `.update()`:** Calling `.set()` or re-entering `.update()` on the same state while an `.update()` mutator is running throws an error.
+4. **No circular tables:** Deep cloning rejects cyclic table references at runtime.
+5. **Top-level record fields must be mutable (`RG023`):** Do not mark top-level fields of a state record as `read`, because `.update(function(s) ... end)` needs to write to them. Nested value types inside fields (such as `{ Loadout }` where `Loadout` has `read` fields) are allowed: replace the nested item rather than mutating its `read` property.
+6. **Map keys must be `string` (`RG023`):** Any map `{ [K]: V }` inside replicated state must use `string` keys. `{ [Player]: number }` is rejected at compile time; key by `tostring(player.UserId)` instead.
+
+## Reading and watching on the client
+
+Client modules import the server module through `@net/server/<ModulePath>`. The generated stub exposes a deeply `read`-only type (`ReadOnly_<stateName>`) with only `.get()` and `.watch(fn)`. Neither `.set()` nor `.update()` exists on the client view, and `playerState` does not take a `Player` argument on the client because each client only ever receives its own slice.
+
+```luau title="src/client/main.luau"
+--!strict
+local Match = require("@net/server/Match")
+local Profile = require("@net/server/Profile")
+
+-- Hydrated before src/client/main.luau runs
+local currentMatch = Match.state.get()
+print(`[Client] Match phase: {currentMatch.phase} on {currentMatch.mapName}`)
+
+-- Watch fires immediately once with (value, nil), then on every future change
+local conn = Profile.data.watch(function(data, previous)
+	print(`[Client] Coins: {data.coins}`)
+	if previous and data.coins > previous.coins then
+		print(`[Client] Earned +{data.coins - previous.coins} coins!`)
+	end
+end)
+
+-- Later, when tearing down UI:
+conn:Disconnect()
+```
+
+Client `.watch(fn)` details:
+
+- Fires immediately once with `(currentValue, nil)` when registered.
+- Fires on future updates with `(newValue, previousValue)` only when the value actually changed (`not State.deepEqual(prevVal, nextVal)`).
+- Each watcher invocation runs via `task.spawn` + `pcall`, so a slow or throwing watcher does not block other watchers.
+- Values passed to `.get()` and `.watch()` are deeply frozen at runtime as well as deeply `read`-only in Luau types.
+- Returns a `StateConnection` with `:Disconnect()`.
+
+## Replication, batching, and ordering guarantees
+
+### Delta batching
+
+State mutations do not fire a remote on every `.set()` or `.update()` call. Instead, RoGrid marks state dirty and computes minimal `{ replace, set, remove }` patches on `RunService.Heartbeat`:
+
+- Record and map tables are diffed recursively into field-level `set` and `remove` operations.
+- Dense arrays, primitives, buffers, and Roblox DataTypes are replaced atomically at their path.
+- Multiple updates to the same state within one frame collapse into a single delta packet.
+- Global state batches are sent to all hydrated players. Per-player state batches are sent only to each player's own client.
+
+### Causal ordering ahead of reliable events and request replies
+
+Whenever the server sends a reliable client event (`.fire`, `.fireAll`, `.fireExcept`, `.fireList` on a `RoGrid.event`) or sends a successful `RoGrid.request` reply, RoGrid flushes all dirty state deltas synchronously before firing the remote.
+
+Because both state deltas (`__RoGridState`) and reliable endpoints use Roblox `RemoteEvent` FIFO ordering, any client receiving a reliable event or request reply is guaranteed to see the updated state in `.get()` immediately:
+
+```luau title="src/server/Shop.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Profile = require("@server/Profile")
+
+local Shop = {}
+
+Shop.buySword = RoGrid.request(function(player: Player): boolean
+	if Profile.data.get(player).coins < 50 then
+		return false
+	end
+	Profile.data.update(player, function(d)
+		d.coins -= 50
+		table.insert(d.inventory, "IronSword")
+	end)
+	-- State delta is flushed synchronously before this reply leaves the server
+	return true
+end)
+
+return Shop
+```
+
+Unreliable events (`RoGrid.unreliable`) do not trigger a state flush.
+
+### Late-joiner hydration
+
+When a client joins, `RoGridBoot.client.luau` runs `initClient(Schema)` before loading client modules or `src/client/main.luau`:
+
+1. If the project declares any `state` or `playerState`, the client connects to `ReplicatedStorage.__RoGridNet.__RoGridState` and sends `"hello"`.
+2. The server flushes any pending global deltas to existing players, captures a deep-cloned snapshot of every global state and that joining player's `playerState`s, marks the player hydrated, and sends `"snapshot"`.
+3. The client blocks `RoGridBoot.client.luau` until the snapshot arrives (retrying `"hello"` every 3 seconds and warning after 5 seconds if the server never responds). Any deltas arriving before the initial snapshot are ignored.
+4. On the server, `"hello"` requests are rate-limited to 3 per 10-second window per player to prevent snapshot spam.
+
+## `PlayerRemoving` and DataStore saving
+
+`RoGrid.playerState` entries are initialized lazily on the first `.get(player)`, `.set(player, ...)`, `.update(player, ...)`, or when the player completes the client hydration handshake.
+
+When `Players.PlayerRemoving` fires:
+
+1. RoGrid immediately marks the player as `"leaving"`, removes them from hydrated delta recipients, and clears their in-flight request counters.
+2. Any late async `.set(player, ...)` or `.update(player, ...)` calls (for example, a DataStore fetch that finishes after the player already left) log a warning and no-op instead of resurrecting stale entries.
+3. RoGrid defers dropping the player's entry with `task.defer`, so `Profile.data.get(player)` remains readable during synchronous `PlayerRemoving` (and `BindToClose`) save handlers:
+
+```luau title="src/server/main.luau"
+--!strict
+local Players = game:GetService("Players")
+local Profile = require("@server/Profile")
+
+Players.PlayerRemoving:Connect(function(player: Player)
+	-- Readable synchronously here; RoGrid drops the entry via task.defer
+	local data = Profile.data.get(player)
+	if not data.loaded then
+		return
+	end
+	saveToDataStore(player.UserId, data)
+end)
+```
+
+Calling `.get(player)` for a player who has already left and been cleaned up throws a runtime error. Always guard DataStore writes with a `loaded` flag so a player leaving before their initial load finishes never overwrites saved data with default values.
