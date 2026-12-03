@@ -274,33 +274,73 @@ end, function()
 end)
 
 --------------------------------------------------------------------------------
--- Theme tokens & fonts
+-- Studio-native theme tokens & fonts
 --------------------------------------------------------------------------------
 
-local C = {
-	bg = Color3.fromHex("#0A0A0A"),
-	strip = Color3.fromHex("#111111"),
-	border = Color3.fromHex("#262626"),
-	borderStrong = Color3.fromHex("#2E2E2E"),
-	borderHover = Color3.fromHex("#3A3A3A"),
-	hover = Color3.fromHex("#1A1A1A"),
-	press = Color3.fromHex("#202020"),
-	text = Color3.fromHex("#EDEDED"),
-	textHover = Color3.fromHex("#FFFFFF"),
-	muted = Color3.fromHex("#8F8F8F"),
-	mutedHover = Color3.fromHex("#A8A8A8"),
-	faint = Color3.fromHex("#6B6B6B"),
-	primaryHover = Color3.fromHex("#FFFFFF"),
-	primaryPress = Color3.fromHex("#D4D4D4"),
-	green = Color3.fromHex("#50E3C2"),
-	amber = Color3.fromHex("#F5A623"),
-	red = Color3.fromHex("#E5484D"),
-	idle = Color3.fromHex("#8F8F8F"),
-	toggleOff = Color3.fromHex("#2E2E2E"),
+type ThemePalette = {
+	bg: Color3,
+	inputBg: Color3,
+	inputBorder: Color3,
+	border: Color3,
+	btnBg: Color3,
+	btnHover: Color3,
+	btnPress: Color3,
+	btnBorder: Color3,
+	primary: Color3,
+	primaryHover: Color3,
+	primaryPress: Color3,
+	primaryText: Color3,
+	text: Color3,
+	subText: Color3,
+	muted: Color3,
+	scrollBar: Color3,
+	green: Color3,
+	amber: Color3,
+	red: Color3,
 }
 
-local RING_ALPHA = 1 - 0x29 / 255
-local RING_ALPHA_RED = 1 - 0x2E / 255
+local function readStudioTheme(): ThemePalette
+	local ok, theme = pcall(function()
+		return settings().Studio.Theme
+	end)
+	local function pick(color: Enum.StudioStyleGuideColor, mod: Enum.StudioStyleGuideModifier?, fallback: Color3): Color3
+		if ok and theme then
+			local cOk, res = pcall(function()
+				return if mod then theme:GetColor(color, mod) else theme:GetColor(color)
+			end)
+			if cOk and typeof(res) == "Color3" then
+				return res
+			end
+		end
+		return fallback
+	end
+
+	local M = Enum.StudioStyleGuideModifier
+	local G = Enum.StudioStyleGuideColor
+	return {
+		bg = pick(G.MainBackground, M.Default, Color3.fromHex("#1F2127")),
+		inputBg = pick(G.InputFieldBackground, M.Default, Color3.fromHex("#252830")),
+		inputBorder = pick(G.InputFieldBorder, M.Default, Color3.fromHex("#373B45")),
+		border = pick(G.Border, M.Default, Color3.fromHex("#323640")),
+		btnBg = pick(G.Button, M.Default, Color3.fromHex("#2B2E37")),
+		btnHover = pick(G.Button, M.Hover, Color3.fromHex("#343844")),
+		btnPress = pick(G.Button, M.Pressed, Color3.fromHex("#23262E")),
+		btnBorder = pick(G.ButtonBorder, M.Default, Color3.fromHex("#3D424F")),
+		primary = pick(G.DialogMainButton, M.Default, Color3.fromHex("#335FFF")),
+		primaryHover = pick(G.DialogMainButton, M.Hover, Color3.fromHex("#476FFF")),
+		primaryPress = pick(G.DialogMainButton, M.Pressed, Color3.fromHex("#294FD9")),
+		primaryText = pick(G.DialogMainButtonText, M.Default, Color3.fromHex("#FFFFFF")),
+		text = pick(G.MainText, M.Default, Color3.fromHex("#ECEEF2")),
+		subText = pick(G.SubText, M.Default, Color3.fromHex("#A5AAB5")),
+		muted = pick(G.DimmedText, M.Default, Color3.fromHex("#7E8492")),
+		scrollBar = pick(G.ScrollBar, M.Default, Color3.fromHex("#525866")),
+		green = Color3.fromHex("#34D399"),
+		amber = Color3.fromHex("#F5A623"),
+		red = Color3.fromHex("#F05252"),
+	}
+end
+
+local C = readStudioTheme()
 
 local function resolveFontFamily(enumName: string, fallback: Enum.Font): string
 	local ok, family = pcall(function()
@@ -317,22 +357,21 @@ local FONT_MEDIUM = Font.new(SANS_FAMILY, Enum.FontWeight.Medium)
 local FONT_BOLD = Font.new(SANS_FAMILY, Enum.FontWeight.Bold)
 local FONT_MONO = Font.new(MONO_FAMILY, Enum.FontWeight.Regular)
 local FONT_MONO_MEDIUM = Font.new(MONO_FAMILY, Enum.FontWeight.Medium)
+local FONT_MONO_BOLD = Font.new(MONO_FAMILY, Enum.FontWeight.Bold)
 
-local PAD = 14
-local GAP = 12
-local HEADER_H = 28
-local BUTTON_H = 36
-local STRIP_H = 44
-local PORT_COL_W = 114
-local RADIUS = 6
-local CARD_RADIUS = 8
-local MIN_PAGE_W = 340
-local MAX_PAGE_W = 460
-local MIN_PAGE_H = 244
-local MAX_PAGE_H = 256
-local FULL_BREAKPOINT_H = 236
-local MEDIUM_BREAKPOINT_H = 172
-local COMPACT_PAGE_H = 94
+local HEADER_H = 34
+local INPUT_H = 44
+local STATS_H = 60
+local STREAM_H = 28
+local BUTTON_H = 38
+local SETTINGS_H = 126
+local PORT_COL_W = 96
+local RADIUS = 8
+local MIN_PAGE_W = 320
+local MAX_PAGE_W = 430
+local MIN_FLOAT_H = 176
+local COMPACT_BREAKPOINT_H = 158
+local COMPACT_PAGE_H = 100
 
 local TWEEN_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local TWEEN_SMOOTH = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
@@ -375,8 +414,8 @@ local function addStroke(parent: Instance, color: Color3, thickness: number?): U
 	})
 end
 
-local function addRow(parent: Instance, gap: number, align: Enum.HorizontalAlignment?)
-	make("UIListLayout", {
+local function addRow(parent: Instance, gap: number, align: Enum.HorizontalAlignment?): UIListLayout
+	return make("UIListLayout", {
 		FillDirection = Enum.FillDirection.Horizontal,
 		Padding = UDim.new(0, gap),
 		SortOrder = Enum.SortOrder.LayoutOrder,
@@ -386,8 +425,18 @@ local function addRow(parent: Instance, gap: number, align: Enum.HorizontalAlign
 	})
 end
 
-local function addFill(parent: Instance)
-	make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = parent })
+local function addColumn(parent: Instance, gap: number): UIListLayout
+	return make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Vertical,
+		Padding = UDim.new(0, gap),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		Parent = parent,
+	})
+end
+
+local function addFill(parent: Instance): UIFlexItem
+	return make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = parent })
 end
 
 local function makeLabel(props: { [string]: any }): TextLabel
@@ -395,7 +444,7 @@ local function makeLabel(props: { [string]: any }): TextLabel
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		FontFace = FONT_REGULAR,
-		TextSize = 13,
+		TextSize = 14,
 		TextColor3 = C.text,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Center,
@@ -413,9 +462,9 @@ local function makeInput(props: { [string]: any }): TextBox
 		ClearTextOnFocus = false,
 		ClipsDescendants = true,
 		FontFace = FONT_MONO_MEDIUM,
-		TextSize = 16,
+		TextSize = 20,
 		TextColor3 = C.text,
-		PlaceholderColor3 = C.faint,
+		PlaceholderColor3 = C.muted,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Center,
 	}
@@ -438,36 +487,34 @@ end
 -- Toggle switch
 type Toggle = { track: Frame, thumb: Frame }
 local THUMB_OFF = UDim2.new(0, 2, 0.5, 0)
-local THUMB_ON = UDim2.new(0, 16, 0.5, 0)
+local THUMB_ON = UDim2.new(0, 18, 0.5, 0)
 
 local function makeToggle(parent: Instance, layoutOrder: number): Toggle
 	local track = makeFrame({
 		Name = "Toggle",
-		Size = UDim2.fromOffset(32, 18),
-		BackgroundColor3 = C.text,
+		Size = UDim2.fromOffset(36, 20),
+		BackgroundColor3 = C.primary,
 		LayoutOrder = layoutOrder,
-		ZIndex = 2,
 		Parent = parent,
 	})
-	addCorner(track, 9)
+	addCorner(track, 10)
 	local thumb = makeFrame({
 		Name = "Thumb",
 		AnchorPoint = Vector2.new(0, 0.5),
 		Position = THUMB_ON,
-		Size = UDim2.fromOffset(14, 14),
-		BackgroundColor3 = C.bg,
-		ZIndex = 2,
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor3 = C.primaryText,
 		Parent = track,
 	})
-	addCorner(thumb, 7)
+	addCorner(thumb, 8)
 	return { track = track, thumb = thumb }
 end
 
 local function styleToggle(toggle: Toggle, on: boolean, animate: boolean)
-	setProps(toggle.track, { BackgroundColor3 = if on then C.text else C.toggleOff }, animate, TWEEN_SMOOTH)
+	setProps(toggle.track, { BackgroundColor3 = if on then C.primary else C.btnBorder }, animate, TWEEN_SMOOTH)
 	setProps(toggle.thumb, {
 		Position = if on then THUMB_ON else THUMB_OFF,
-		BackgroundColor3 = if on then C.bg else C.muted,
+		BackgroundColor3 = if on then C.primaryText else C.subText,
 	}, animate, TWEEN_SMOOTH)
 end
 
@@ -483,23 +530,23 @@ type ActionButton = {
 	pressed: boolean,
 }
 
-local function setButtonCompact(btn: ActionButton, compact: boolean)
-	btn.root.AutomaticSize = if compact then Enum.AutomaticSize.X else Enum.AutomaticSize.None
+local function setButtonFill(btn: ActionButton, fill: boolean)
+	btn.root.AutomaticSize = if fill then Enum.AutomaticSize.None else Enum.AutomaticSize.X
 	btn.root.Size = UDim2.fromScale(0, 1)
-	btn.flex.FlexMode = if compact then Enum.UIFlexMode.None else Enum.UIFlexMode.Fill
+	btn.flex.FlexMode = if fill then Enum.UIFlexMode.Fill else Enum.UIFlexMode.None
 end
 
 local function styleButton(btn: ActionButton, animate: boolean)
 	if btn.primary then
-		local fill = if btn.pressed then C.primaryPress elseif btn.hovered then C.primaryHover else C.text
+		local fill = if btn.pressed then C.primaryPress elseif btn.hovered then C.primaryHover else C.primary
 		setProps(btn.root, { BackgroundColor3 = fill }, animate)
-		btn.text.TextColor3 = C.bg
-		btn.icon.ImageColor3 = C.bg
+		btn.text.TextColor3 = C.primaryText
+		btn.icon.ImageColor3 = C.primaryText
 	else
-		local fill = if btn.pressed then C.press elseif btn.hovered then C.hover else C.bg
+		local fill = if btn.pressed then C.btnPress elseif btn.hovered then C.btnHover else C.btnBg
 		setProps(btn.root, { BackgroundColor3 = fill }, animate)
 		if btn.stroke then
-			setProps(btn.stroke, { Color = if btn.hovered then C.borderHover else C.borderStrong }, animate)
+			setProps(btn.stroke, { Color = C.btnBorder }, animate)
 		end
 		btn.text.TextColor3 = C.text
 		btn.icon.ImageColor3 = C.text
@@ -512,19 +559,19 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 		Size = UDim2.fromScale(0, 1),
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
-		BackgroundColor3 = if primary then C.text else C.bg,
+		BackgroundColor3 = if primary then C.primary else C.btnBg,
 		Text = "",
 		LayoutOrder = layoutOrder,
 		Parent = parent,
 	})
 	addCorner(root, RADIUS)
-	local flex: UIFlexItem = make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = root })
-	make("UIPadding", { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14), Parent = root })
-	addRow(root, 7, Enum.HorizontalAlignment.Center)
-	local stroke = if primary then nil else addStroke(root, C.borderStrong, 1)
+	local flex = addFill(root)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 20), PaddingRight = UDim.new(0, 20), Parent = root })
+	addRow(root, 8, Enum.HorizontalAlignment.Center)
+	local stroke = if primary then nil else addStroke(root, C.btnBorder, 1)
 
 	local icon: ImageLabel = make("ImageLabel", {
-		Size = UDim2.fromOffset(15, 13),
+		Size = UDim2.fromOffset(16, 14),
 		BackgroundTransparency = 1,
 		Image = ICON_REFRESH,
 		ImageRectOffset = Vector2.new(0, 13),
@@ -536,9 +583,9 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 	})
 	local text = makeLabel({
 		AutomaticSize = Enum.AutomaticSize.X,
-		Size = UDim2.fromOffset(0, 18),
-		FontFace = FONT_MEDIUM,
-		TextSize = 15,
+		Size = UDim2.fromOffset(0, 20),
+		FontFace = if primary then FONT_BOLD else FONT_MEDIUM,
+		TextSize = 17,
 		LayoutOrder = 2,
 		Parent = root,
 	})
@@ -574,22 +621,15 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 	return btn
 end
 
-local function makeIconButton(
-	parent: Instance,
-	name: string,
-	image: string,
-	iconSize: number,
-	iconColor: Color3,
-	hoverColor: Color3?,
-	layoutOrder: number,
-	onClick: () -> ()
-): ImageButton
+type IconButton = { root: ImageButton, img: ImageLabel, hovered: boolean }
+
+local function makeIconButton(parent: Instance, name: string, image: string, iconSize: number, layoutOrder: number, onClick: () -> ()): IconButton
 	local root: ImageButton = make("ImageButton", {
 		Name = name,
 		Size = UDim2.fromOffset(HEADER_H, HEADER_H),
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
-		BackgroundColor3 = C.hover,
+		BackgroundColor3 = C.btnHover,
 		BackgroundTransparency = 1,
 		Image = "",
 		LayoutOrder = layoutOrder,
@@ -602,24 +642,23 @@ local function makeIconButton(
 		Size = UDim2.fromOffset(iconSize, iconSize),
 		BackgroundTransparency = 1,
 		Image = image,
-		ImageColor3 = iconColor,
+		ImageColor3 = C.subText,
 		ScaleType = Enum.ScaleType.Fit,
 		Parent = root,
 	})
+	local btn: IconButton = { root = root, img = img, hovered = false }
 	root.MouseEnter:Connect(function()
-		setProps(root, { BackgroundTransparency = 0 }, true)
-		if hoverColor then
-			setProps(img, { ImageColor3 = hoverColor }, true)
-		end
+		btn.hovered = true
+		setProps(root, { BackgroundTransparency = 0, BackgroundColor3 = C.btnHover }, true)
+		setProps(img, { ImageColor3 = C.text }, true)
 	end)
 	root.MouseLeave:Connect(function()
+		btn.hovered = false
 		setProps(root, { BackgroundTransparency = 1 }, true)
-		if hoverColor then
-			setProps(img, { ImageColor3 = iconColor }, true)
-		end
+		setProps(img, { ImageColor3 = C.subText }, true)
 	end)
 	root.MouseButton1Click:Connect(onClick)
-	return root
+	return btn
 end
 
 --------------------------------------------------------------------------------
@@ -632,7 +671,7 @@ toggleButton.ClickableWhenViewportHidden = true
 
 local widget = plugin:CreateDockWidgetPluginGui(
 	"RoGridCompanionWidget",
-	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 368, 254, MIN_PAGE_W, MIN_PAGE_H)
+	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 380, 200, MIN_PAGE_W, MIN_FLOAT_H)
 )
 widget.Title = "RoGrid"
 widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -645,239 +684,412 @@ local scroller: ScrollingFrame = make("ScrollingFrame", {
 	CanvasSize = UDim2.new(),
 	ScrollingDirection = Enum.ScrollingDirection.Y,
 	ScrollBarThickness = 5,
-	ScrollBarImageColor3 = Color3.fromRGB(82, 82, 82),
+	ScrollBarImageColor3 = C.scrollBar,
 	VerticalScrollBarInset = Enum.ScrollBarInset.None,
 	ElasticBehavior = Enum.ElasticBehavior.Never,
 	Parent = widget,
 })
 
-local page = makeFrame({ Name = "Page", Size = UDim2.new(1, 0, 0, MIN_PAGE_H), Parent = scroller })
+local page = makeFrame({ Name = "Page", Size = UDim2.new(1, 0, 0, MIN_FLOAT_H), Parent = scroller })
 local pagePad: UIPadding = make("UIPadding", {
-	PaddingTop = UDim.new(0, PAD),
-	PaddingRight = UDim.new(0, PAD),
-	PaddingBottom = UDim.new(0, PAD),
-	PaddingLeft = UDim.new(0, PAD),
+	PaddingTop = UDim.new(0, 16),
+	PaddingRight = UDim.new(0, 20),
+	PaddingBottom = UDim.new(0, 16),
+	PaddingLeft = UDim.new(0, 20),
 	Parent = page,
 })
+local pageLayout = addColumn(page, 14)
 
 -- Forward declarations for callbacks referenced while constructing UI
 local setSettingsOpen: (boolean) -> ()
 local handlePrimaryClick: () -> ()
 local handleSecondaryClick: () -> ()
 
--- Main Header
-local header = makeFrame({ Name = "Header", Size = UDim2.new(1, 0, 0, HEADER_H), Parent = page })
-addRow(header, 8)
+-- Main Header: [Grid icon] RoGrid  [● Status]                    [⚙]
+local header = makeFrame({ Name = "Header", Size = UDim2.new(1, 0, 0, HEADER_H), LayoutOrder = 1, Parent = page })
+addRow(header, 10)
 
-local statusRing = makeFrame({
-	Size = UDim2.fromOffset(16, 16),
-	BackgroundColor3 = C.idle,
-	BackgroundTransparency = RING_ALPHA,
+local brandIcon: ImageLabel = make("ImageLabel", {
+	Name = "BrandIcon",
+	Size = UDim2.fromOffset(22, 22),
+	BackgroundTransparency = 1,
+	Image = TOOLBAR_ICON,
+	ImageColor3 = C.text,
+	ScaleType = Enum.ScaleType.Fit,
 	LayoutOrder = 1,
 	Parent = header,
 })
-addCorner(statusRing, 8)
-local statusDot = makeFrame({
-	AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(8, 8),
-	BackgroundColor3 = C.idle,
-	Parent = statusRing,
-})
-addCorner(statusDot, 4)
 
-local titleLabel = makeLabel({
+local brandTitle = makeLabel({
 	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 20),
+	Size = UDim2.fromOffset(0, 24),
 	FontFace = FONT_BOLD,
-	TextSize = 16,
-	TextTruncate = Enum.TextTruncate.AtEnd,
+	TextSize = 22,
+	Text = "RoGrid",
 	LayoutOrder = 2,
 	Parent = header,
 })
-local titleConstraint: UISizeConstraint = make("UISizeConstraint", { Parent = titleLabel })
 
-local projectLabel = makeLabel({
-	Size = UDim2.fromOffset(0, 18),
-	FontFace = FONT_MONO,
-	TextColor3 = C.muted,
-	TextTruncate = Enum.TextTruncate.AtEnd,
+local statusChip = makeFrame({
+	Name = "StatusChip",
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, 24),
+	BackgroundColor3 = C.btnBg,
 	LayoutOrder = 3,
 	Parent = header,
 })
-addFill(projectLabel)
+addCorner(statusChip, 6)
+local statusChipStroke = addStroke(statusChip, C.border, 1)
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 9), Parent = statusChip })
+addRow(statusChip, 6)
 
-makeIconButton(header, "Settings", ICON_GEAR, 17, C.muted, C.text, 4, function()
+local statusDot = makeFrame({
+	Size = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = C.muted,
+	LayoutOrder = 1,
+	Parent = statusChip,
+})
+addCorner(statusDot, 4)
+
+local statusChipLabel = makeLabel({
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, 18),
+	FontFace = FONT_MEDIUM,
+	TextSize = 13,
+	TextColor3 = C.subText,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Text = "Offline",
+	LayoutOrder = 2,
+	Parent = statusChip,
+})
+local statusChipConstraint: UISizeConstraint = make("UISizeConstraint", { MaxSize = Vector2.new(160, 18), Parent = statusChipLabel })
+
+local headerSpacer = makeFrame({ Size = UDim2.fromOffset(0, 1), LayoutOrder = 4, Parent = header })
+addFill(headerSpacer)
+
+local settingsBtn = makeIconButton(header, "Settings", ICON_GEAR, 20, 5, function()
 	setSettingsOpen(true)
 end)
 
--- Settings Header
-local settingsHeader = makeFrame({ Name = "SettingsHeader", Size = UDim2.new(1, 0, 0, HEADER_H), Visible = false, Parent = page })
-local settingsHeaderRow = makeFrame({ Position = UDim2.fromOffset(-4, 0), Size = UDim2.new(1, 4, 1, 0), Parent = settingsHeader })
-addRow(settingsHeaderRow, 4)
-makeIconButton(settingsHeaderRow, "Back", ICON_BACK, 17, C.text, nil, 1, function()
+-- Settings Header: [←] Settings
+local settingsHeader = makeFrame({ Name = "SettingsHeader", Size = UDim2.new(1, 0, 0, HEADER_H), Visible = false, LayoutOrder = 1, Parent = page })
+addRow(settingsHeader, 6)
+local backBtn = makeIconButton(settingsHeader, "Back", ICON_BACK, 20, 1, function()
 	setSettingsOpen(false)
 end)
-makeLabel({
+local settingsTitle = makeLabel({
 	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 20),
+	Size = UDim2.fromOffset(0, 24),
 	FontFace = FONT_BOLD,
-	TextSize = 16,
+	TextSize = 21,
 	Text = "Settings",
 	LayoutOrder = 2,
-	Parent = settingsHeaderRow,
+	Parent = settingsHeader,
 })
 
--- Card shell
-local CARD_TOP = HEADER_H + GAP
-local CARD_BOTTOM = BUTTON_H + GAP
-local card = makeFrame({
-	Name = "Card",
-	Position = UDim2.fromOffset(1, CARD_TOP + 1),
-	Size = UDim2.new(1, -2, 1, -(CARD_TOP + CARD_BOTTOM + 2)),
-	BackgroundColor3 = C.bg,
+-- Address input bar (Offline / Connecting / Error): [ localhost       | 34873 ]
+local addressBar = makeFrame({
+	Name = "AddressBar",
+	Size = UDim2.new(1, 0, 0, INPUT_H),
+	BackgroundColor3 = C.inputBg,
+	LayoutOrder = 2,
 	Parent = page,
 })
-addCorner(card, CARD_RADIUS)
-addStroke(card, C.border, 1)
+addCorner(addressBar, RADIUS)
+local addressStroke = addStroke(addressBar, C.inputBorder, 1)
 
-local cardTop = makeFrame({ Name = "Top", Size = UDim2.new(1, 0, 1, -STRIP_H), Parent = card })
-
-local strip = makeFrame({
-	Name = "Strip",
-	AnchorPoint = Vector2.new(0, 1),
-	Position = UDim2.fromScale(0, 1),
-	Size = UDim2.new(1, 0, 0, STRIP_H),
-	BackgroundColor3 = C.strip,
-	Parent = card,
+local hostHit: TextButton = make("TextButton", {
+	Name = "HostHit",
+	Size = UDim2.new(1, -(PORT_COL_W + 1), 1, 0),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	Text = "",
+	Parent = addressBar,
 })
-addCorner(strip, CARD_RADIUS)
-makeFrame({ Size = UDim2.new(1, 0, 0, CARD_RADIUS), BackgroundColor3 = C.strip, ZIndex = 0, Parent = strip })
-makeFrame({ Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.border, ZIndex = 3, Parent = strip })
-
-local function makeStripBody(name: string, clickable: boolean): GuiObject
-	local body: GuiObject = make(if clickable then "TextButton" else "Frame", {
-		Name = name,
-		Position = UDim2.fromOffset(PAD, 1),
-		Size = UDim2.new(1, -PAD * 2, 1, -1),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ZIndex = 2,
-		Visible = false,
-		Parent = strip,
-	})
-	if clickable then
-		local btn = body :: TextButton
-		btn.Text = ""
-		btn.AutoButtonColor = false
-	end
-	addRow(body, GAP)
-	return body
-end
-
--- Cells (label over value)
-type Cell = { root: TextButton, caption: TextLabel, stack: Frame }
-
-local function makeCell(parent: Instance, name: string, caption: string, divider: boolean): Cell
-	local root: TextButton = make("TextButton", {
-		Name = name,
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		AutoButtonColor = false,
-		Text = "",
-		Parent = parent,
-	})
-	if divider then
-		makeFrame({ Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = C.border, Parent = root })
-	end
-	local leftOffset = PAD + (if divider then 1 else 0)
-	local stack = makeFrame({
-		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, leftOffset, 0.5, 0),
-		Size = UDim2.new(1, -(PAD + leftOffset), 0, 42),
-		Parent = root,
-	})
-	local captionLabel = makeLabel({
-		Size = UDim2.new(1, 0, 0, 17),
-		TextColor3 = C.muted,
-		Text = caption,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Parent = stack,
-	})
-	return { root = root, caption = captionLabel, stack = stack }
-end
-
--- Address inputs (Offline / Connecting / Can't connect)
-local addressTop = makeFrame({ Name = "Address", Size = UDim2.fromScale(1, 1), Parent = cardTop })
-
-local hostCell = makeCell(addressTop, "Host", "Host", false)
-hostCell.root.Size = UDim2.new(1, -PORT_COL_W, 1, 0)
 local hostInput = makeInput({
-	Position = UDim2.fromOffset(0, 20),
-	Size = UDim2.new(1, 0, 0, 22),
+	Position = UDim2.fromOffset(14, 0),
+	Size = UDim2.new(1, -22, 1, 0),
 	PlaceholderText = DEFAULT_HOST,
 	Text = currentHost,
-	Parent = hostCell.stack,
+	Parent = hostHit,
 })
 
-local portCell = makeCell(addressTop, "Port", "Port", true)
-portCell.root.Position = UDim2.new(1, -PORT_COL_W, 0, 0)
-portCell.root.Size = UDim2.new(0, PORT_COL_W, 1, 0)
+local addressDivider = makeFrame({
+	AnchorPoint = Vector2.new(0, 0.5),
+	Position = UDim2.new(1, -(PORT_COL_W + 1), 0.5, 0),
+	Size = UDim2.fromOffset(1, 22),
+	BackgroundColor3 = C.border,
+	Parent = addressBar,
+})
+
+local portHit: TextButton = make("TextButton", {
+	Name = "PortHit",
+	Position = UDim2.new(1, -PORT_COL_W, 0, 0),
+	Size = UDim2.new(0, PORT_COL_W, 1, 0),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	Text = "",
+	Parent = addressBar,
+})
 local portInput = makeInput({
-	Position = UDim2.fromOffset(0, 20),
-	Size = UDim2.new(1, 0, 0, 22),
+	Position = UDim2.fromOffset(8, 0),
+	Size = UDim2.new(1, -22, 1, 0),
+	TextXAlignment = Enum.TextXAlignment.Right,
 	PlaceholderText = tostring(DEFAULT_PORT),
 	Text = tostring(currentPort),
-	Parent = portCell.stack,
+	Parent = portHit,
 })
 
--- Connected stats (Instances / Tags / Last sync)
-local statsTop = makeFrame({ Name = "Stats", Size = UDim2.fromScale(1, 1), Visible = false, Parent = cardTop })
+-- Connected stats (3 native Studio tiles)
+local statsRow = makeFrame({
+	Name = "StatsRow",
+	Size = UDim2.new(1, 0, 0, STATS_H),
+	Visible = false,
+	LayoutOrder = 2,
+	Parent = page,
+})
+addRow(statsRow, 8)
 
-local function makeStat(name: string, caption: string, index: number): TextLabel
-	local cell = makeCell(statsTop, name, caption, index > 0)
-	cell.root.Position = UDim2.fromScale(index / 3, 0)
-	cell.root.Size = UDim2.fromScale(1 / 3, 1)
-	return makeLabel({
-		Position = UDim2.fromOffset(0, 20),
-		Size = UDim2.new(1, 0, 0, 22),
-		FontFace = FONT_MONO_MEDIUM,
-		TextSize = 18,
+type StatTile = { frame: Frame, stroke: UIStroke, value: TextLabel, caption: TextLabel }
+local statTiles: { StatTile } = {}
+
+local function makeStatTile(name: string, caption: string, order: number): TextLabel
+	local tile = makeFrame({
+		Name = name,
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = C.inputBg,
+		LayoutOrder = order,
+		Parent = statsRow,
+	})
+	addCorner(tile, RADIUS)
+	addFill(tile)
+	local stroke = addStroke(tile, C.border, 1)
+
+	local stack = makeFrame({
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 12, 0.5, 0),
+		Size = UDim2.new(1, -24, 0, 40),
+		Parent = tile,
+	})
+	local value = makeLabel({
+		Size = UDim2.new(1, 0, 0, 24),
+		FontFace = FONT_MONO_BOLD,
+		TextSize = 20,
 		RichText = true,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		Text = "—",
-		Parent = cell.stack,
+		Parent = stack,
 	})
+	local cap = makeLabel({
+		Position = UDim2.fromOffset(0, 24),
+		Size = UDim2.new(1, 0, 0, 16),
+		TextSize = 12,
+		TextColor3 = C.muted,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = caption,
+		Parent = stack,
+	})
+	table.insert(statTiles, { frame = tile, stroke = stroke, value = value, caption = cap })
+	return value
 end
 
-local instancesValue = makeStat("Instances", "Instances", 0)
-local tagsValue = makeStat("Tags", "Tags", 1)
-local lastSyncValue = makeStat("LastSync", "Last sync", 2)
+local instancesValue = makeStatTile("Instances", "Instances", 1)
+local tagsValue = makeStatTile("Tags", "Tags", 2)
+local lastSyncValue = makeStatTile("LastSync", "Synced", 3)
 
--- Strip 1: Offline / Error (`$ rogrid dev`, selectable for Ctrl+C)
-local runStrip = makeStripBody("RunStrip", false)
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), TextColor3 = C.muted, Text = "Run", LayoutOrder = 1, ZIndex = 2, Parent = runStrip })
-local commandFrame = makeFrame({ Size = UDim2.fromOffset(0, 18), LayoutOrder = 2, ZIndex = 2, Parent = runStrip })
-addFill(commandFrame)
-addRow(commandFrame, 6)
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 14, TextColor3 = C.faint, Text = "$", LayoutOrder = 1, ZIndex = 2, Parent = commandFrame })
-local commandBox = makeInput({ Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 14, Text = "rogrid dev", TextEditable = false, LayoutOrder = 2, ZIndex = 2, Parent = commandFrame })
+-- Connected inline Stream Output toggle row
+local streamRow: TextButton = make("TextButton", {
+	Name = "StreamRow",
+	Size = UDim2.new(1, 0, 0, STREAM_H),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	Text = "",
+	Visible = false,
+	LayoutOrder = 3,
+	Parent = page,
+})
+addRow(streamRow, 10)
+local streamLabel = makeLabel({
+	Size = UDim2.fromOffset(0, 20),
+	TextSize = 15,
+	TextColor3 = C.subText,
+	Text = "Stream Output to terminal",
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	LayoutOrder = 1,
+	Parent = streamRow,
+})
+addFill(streamLabel)
+local streamToggle = makeToggle(streamRow, 2)
+
+-- Settings rows container
+local settingsCard = makeFrame({
+	Name = "SettingsCard",
+	Size = UDim2.new(1, 0, 0, SETTINGS_H),
+	BackgroundColor3 = C.inputBg,
+	Visible = false,
+	LayoutOrder = 2,
+	Parent = page,
+})
+addCorner(settingsCard, RADIUS)
+local settingsCardStroke = addStroke(settingsCard, C.border, 1)
+
+local settingsDividers: { Frame } = {}
+local settingsRowLabels: { TextLabel } = {}
+
+local function makeSettingsRow(name: string, index: number, text: string, clickable: boolean): (GuiObject, Frame)
+	local row: GuiObject = make(if clickable then "TextButton" else "Frame", {
+		Name = name,
+		Position = UDim2.fromScale(0, index / 3),
+		Size = UDim2.fromScale(1, 1 / 3),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Parent = settingsCard,
+	})
+	if clickable then
+		local btn = row :: TextButton
+		btn.Text = ""
+		btn.AutoButtonColor = false
+	end
+	if index > 0 then
+		local div = makeFrame({ Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.border, ZIndex = 2, Parent = row })
+		table.insert(settingsDividers, div)
+	end
+	local body = makeFrame({ Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -28, 1, 0), Parent = row })
+	addRow(body, 10)
+	local lbl = makeLabel({
+		Size = UDim2.fromOffset(0, 20),
+		FontFace = FONT_MEDIUM,
+		TextSize = 15,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = text,
+		LayoutOrder = 1,
+		Parent = body,
+	})
+	addFill(lbl)
+	table.insert(settingsRowLabels, lbl)
+	return row, body
+end
+
+local _, serverBody = makeSettingsRow("Server", 0, "Server", false)
+local serverPill = makeFrame({
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, 28),
+	BackgroundColor3 = C.bg,
+	LayoutOrder = 2,
+	Parent = serverBody,
+})
+addCorner(serverPill, 6)
+local serverPillStroke = addStroke(serverPill, C.inputBorder, 1)
+make("UIPadding", { PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9), Parent = serverPill })
+addRow(serverPill, 0)
+
+local settingsHostInput = makeInput({
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, 20),
+	FontFace = FONT_MONO,
+	TextSize = 15,
+	TextXAlignment = Enum.TextXAlignment.Right,
+	PlaceholderText = DEFAULT_HOST,
+	Text = currentHost,
+	LayoutOrder = 1,
+	Parent = serverPill,
+})
+local settingsHostConstraint: UISizeConstraint = make("UISizeConstraint", { MinSize = Vector2.new(18, 20), MaxSize = Vector2.new(150, 20), Parent = settingsHostInput })
+local serverColon = makeLabel({
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, 20),
+	FontFace = FONT_MONO,
+	TextSize = 15,
+	TextColor3 = C.muted,
+	Text = ":",
+	LayoutOrder = 2,
+	Parent = serverPill,
+})
+local settingsPortInput = makeInput({
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, 20),
+	FontFace = FONT_MONO,
+	TextSize = 15,
+	PlaceholderText = tostring(DEFAULT_PORT),
+	Text = tostring(currentPort),
+	LayoutOrder = 3,
+	Parent = serverPill,
+})
+make("UISizeConstraint", { MinSize = Vector2.new(18, 20), MaxSize = Vector2.new(64, 20), Parent = settingsPortInput })
+
+local autoRowObj, autoBody = makeSettingsRow("AutoConnect", 1, "Auto-connect", true)
+local autoToggle = makeToggle(autoBody, 2)
+local streamRowObj, streamBody = makeSettingsRow("StreamOutput", 2, "Stream Output to terminal", true)
+local settingsStreamToggle = makeToggle(streamBody, 2)
+
+-- Action bar (bottom row)
+local actions = makeFrame({
+	Name = "Actions",
+	Size = UDim2.new(1, 0, 0, BUTTON_H),
+	LayoutOrder = 4,
+	Parent = page,
+})
+addRow(actions, 10)
+
+-- Left helper slot in Action bar (selectable `$ rogrid dev`, error hint, connecting spinner, or compact pill)
+local actionLeft = makeFrame({
+	Name = "ActionLeft",
+	Size = UDim2.fromScale(0, 1),
+	LayoutOrder = 0,
+	Parent = actions,
+})
+addFill(actionLeft)
+
+-- 1) Offline command hint (`$ rogrid dev`, selectable for Ctrl+C)
+local runHint = makeFrame({ Name = "RunHint", Size = UDim2.fromScale(1, 1), Parent = actionLeft })
+addRow(runHint, 5)
+local dollarLabel = makeLabel({
+	AutomaticSize = Enum.AutomaticSize.X,
+	Size = UDim2.fromOffset(0, 20),
+	FontFace = FONT_MONO,
+	TextSize = 14,
+	TextColor3 = C.muted,
+	Text = "$",
+	LayoutOrder = 1,
+	Parent = runHint,
+})
+local commandBox = makeInput({
+	Size = UDim2.fromOffset(0, 20),
+	FontFace = FONT_MONO,
+	TextSize = 14,
+	TextColor3 = C.subText,
+	Text = "rogrid dev",
+	TextEditable = false,
+	LayoutOrder = 2,
+	Parent = runHint,
+})
 addFill(commandBox)
-local copyHint = makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), TextSize = 12, TextColor3 = C.faint, Text = "Ctrl+C", LayoutOrder = 3, ZIndex = 2, Parent = runStrip })
 
--- Strip 2: Connecting status + spinner
-local statusStrip = makeStripBody("StatusStrip", false)
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), TextColor3 = C.muted, Text = "Status", LayoutOrder = 1, ZIndex = 2, Parent = statusStrip })
-local statusText = makeLabel({ Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd, Text = "Waiting for rogrid dev", LayoutOrder = 2, ZIndex = 2, Parent = statusStrip })
-addFill(statusText)
+-- 2) Error message
+local errorHint = makeLabel({
+	Name = "ErrorHint",
+	Size = UDim2.fromScale(1, 1),
+	FontFace = FONT_MEDIUM,
+	TextSize = 14,
+	TextColor3 = C.red,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Visible = false,
+	Parent = actionLeft,
+})
 
-local spinner = makeFrame({ Size = UDim2.fromOffset(16, 16), LayoutOrder = 3, ZIndex = 2, Parent = statusStrip })
+-- 3) Connecting spinner + text
+local connectingHint = makeFrame({ Name = "ConnectingHint", Size = UDim2.fromScale(1, 1), Visible = false, Parent = actionLeft })
+addRow(connectingHint, 8)
+local spinner = makeFrame({ Size = UDim2.fromOffset(16, 16), LayoutOrder = 1, Parent = connectingHint })
 local function makeSpinnerRing(color: Color3): UIStroke
-	local f = makeFrame({ AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(12, 12), ZIndex = 2, Parent = spinner })
-	addCorner(f, 6)
-	return addStroke(f, color, 1.5)
+	local f = makeFrame({ AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(14, 14), Parent = spinner })
+	addCorner(f, 7)
+	return addStroke(f, color, 2)
 end
-makeSpinnerRing(C.border)
+local spinnerTrackStroke = makeSpinnerRing(C.border)
 local spinnerArcStroke = makeSpinnerRing(C.amber)
 local spinnerGradient: UIGradient = make("UIGradient", {
 	Transparency = NumberSequence.new({
@@ -893,96 +1105,43 @@ local spinnerTween = TweenService:Create(
 	TweenInfo.new(0.9, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut, -1),
 	{ Rotation = 360 }
 )
-
--- Strip 3: Connected ("Stream Output to terminal" toggle)
-local streamStrip = makeStripBody("StreamStrip", true) :: TextButton
-local streamLabel = makeLabel({ Size = UDim2.fromOffset(0, 18), TextSize = 14, Text = "Stream Output to terminal", TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 1, ZIndex = 2, Parent = streamStrip })
-addFill(streamLabel)
-local streamToggle = makeToggle(streamStrip, 2)
-
--- Settings rows (Server / Auto-connect / Stream Output)
-local settingsRows = makeFrame({ Name = "SettingsRows", Size = UDim2.fromScale(1, 1), Visible = false, Parent = card })
-
-local function makeSettingsRow(name: string, index: number, text: string, clickable: boolean): (GuiObject, Frame)
-	local row: GuiObject = make(if clickable then "TextButton" else "Frame", {
-		Name = name,
-		Position = UDim2.fromScale(0, index / 3),
-		Size = UDim2.fromScale(1, 1 / 3),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		Parent = settingsRows,
-	})
-	if clickable then
-		local btn = row :: TextButton
-		btn.Text = ""
-		btn.AutoButtonColor = false
-	end
-	if index > 0 then
-		makeFrame({ Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.border, ZIndex = 3, Parent = row })
-	end
-	local body = makeFrame({ Position = UDim2.fromOffset(PAD, 0), Size = UDim2.new(1, -PAD * 2, 1, 0), Parent = row })
-	addRow(body, GAP)
-	local lbl = makeLabel({ Size = UDim2.fromOffset(0, 18), FontFace = FONT_MEDIUM, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd, Text = text, LayoutOrder = 1, Parent = body })
-	addFill(lbl)
-	return row, body
-end
-
-local _, serverBody = makeSettingsRow("Server", 0, "Server", false)
-local serverPill = makeFrame({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 26), BackgroundColor3 = C.strip, LayoutOrder = 2, Parent = serverBody })
-addCorner(serverPill, RADIUS - 1)
-addStroke(serverPill, C.borderStrong, 1)
-make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = serverPill })
-addRow(serverPill, 0)
-
-local settingsHostInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right, PlaceholderText = DEFAULT_HOST, Text = currentHost, LayoutOrder = 1, Parent = serverPill })
-local settingsHostConstraint: UISizeConstraint = make("UISizeConstraint", { MinSize = Vector2.new(14, 18), MaxSize = Vector2.new(150, 18), Parent = settingsHostInput })
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 13, TextColor3 = C.faint, Text = ":", LayoutOrder = 2, Parent = serverPill })
-local settingsPortInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 13, PlaceholderText = tostring(DEFAULT_PORT), Text = tostring(currentPort), LayoutOrder = 3, Parent = serverPill })
-make("UISizeConstraint", { MinSize = Vector2.new(14, 18), MaxSize = Vector2.new(56, 18), Parent = settingsPortInput })
-
-local autoRowObj, autoBody = makeSettingsRow("AutoConnect", 1, "Connect when Studio opens", true)
-local autoToggle = makeToggle(autoBody, 2)
-local streamRowObj, streamBody = makeSettingsRow("StreamOutput", 2, "Stream Output to terminal", true)
-local settingsStreamToggle = makeToggle(streamBody, 2)
-
--- Action bar
-local actions = makeFrame({
-	Name = "Actions",
-	AnchorPoint = Vector2.new(0, 1),
-	Position = UDim2.fromScale(0, 1),
-	Size = UDim2.new(1, 0, 0, BUTTON_H),
-	Parent = page,
+local connectingLabel = makeLabel({
+	Size = UDim2.fromOffset(0, 20),
+	TextSize = 15,
+	TextColor3 = C.subText,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Text = "Waiting for rogrid dev…",
+	LayoutOrder = 2,
+	Parent = connectingHint,
 })
-addRow(actions, 8)
+addFill(connectingLabel)
 
--- Compact summary pill (shown inside Actions when docked shorter than MEDIUM_BREAKPOINT_H)
+-- 4) Compact pill (shown when docked shorter than COMPACT_BREAKPOINT_H)
 local compactPill: TextButton = make("TextButton", {
-	Name = "CompactSummary",
-	Size = UDim2.fromScale(0, 1),
+	Name = "CompactPill",
+	Size = UDim2.fromScale(1, 1),
 	AutoButtonColor = false,
 	BorderSizePixel = 0,
-	BackgroundColor3 = C.strip,
+	BackgroundColor3 = C.inputBg,
 	Text = "",
 	Visible = false,
-	LayoutOrder = 0,
-	Parent = actions,
+	Parent = actionLeft,
 })
 addCorner(compactPill, RADIUS)
-addFill(compactPill)
-local compactPillStroke = addStroke(compactPill, C.border, 1)
+local compactPillStroke = addStroke(compactPill, C.inputBorder, 1)
 make("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), Parent = compactPill })
 local compactPillLabel = makeLabel({
 	Size = UDim2.fromScale(1, 1),
-	FontFace = FONT_MONO,
-	TextSize = 13,
+	FontFace = FONT_MONO_MEDIUM,
+	TextSize = 16,
 	TextTruncate = Enum.TextTruncate.AtEnd,
 	Parent = compactPill,
 })
 compactPill.MouseEnter:Connect(function()
-	setProps(compactPillStroke, { Color = C.borderHover }, true)
+	setProps(compactPillStroke, { Color = C.primary }, true)
 end)
 compactPill.MouseLeave:Connect(function()
-	setProps(compactPillStroke, { Color = C.border }, true)
+	setProps(compactPillStroke, { Color = C.inputBorder }, true)
 end)
 compactPill.MouseButton1Click:Connect(function()
 	setSettingsOpen(true)
@@ -996,13 +1155,16 @@ local primaryButton = makeActionButton(actions, "Primary", true, 2, function()
 end)
 
 --------------------------------------------------------------------------------
--- State -> visuals
+-- State -> visuals & responsive layout
 --------------------------------------------------------------------------------
 
 local dotPulse: Tween? = nil
 local spinning = false
-local focusedCell: Cell? = nil
-local hoveredCell: Cell? = nil
+local addressFocused = false
+local addressHovered = false
+local compactMode = false
+local showStreamRow = true
+local applyState: (boolean) -> ()
 
 local function formatCount(n: number?): string
 	if n == nil then
@@ -1018,34 +1180,31 @@ local function formatLastSync(): string
 	end
 	local elapsed = math.max(0, os.clock() - (lastSyncAt :: number))
 	if elapsed < 2 then
-		return `<font size="14">just now</font>`
+		return `<font size="15">just now</font>`
 	end
 	local unit = if elapsed < 60
 		then `{math.floor(elapsed)}s`
 		elseif elapsed < 3600 then `{math.floor(elapsed / 60)}m`
 		else `{math.floor(elapsed / 3600)}h`
-	return `{unit} <font size="13" color="#8F8F8F">ago</font>`
+	return `{unit} <font size="13">ago</font>`
 end
 
 local function canEditAddress(): boolean
 	return connectionState ~= "connecting"
 end
 
-local function styleCells(animate: boolean)
+local function styleAddressBar(animate: boolean)
 	local editable = canEditAddress()
-	for _, cell in { hostCell, portCell } do
-		local color = if editable and focusedCell == cell
-			then C.text
-			elseif editable and hoveredCell == cell then C.mutedHover
-			else C.muted
-		setProps(cell.caption, { TextColor3 = color }, animate)
-	end
+	local borderColor = if editable and addressFocused
+		then C.primary
+		elseif editable and addressHovered then C.btnBorder
+		else C.inputBorder
+	setProps(addressStroke, { Color = borderColor }, animate)
 end
 
-local function setStatusLight(color: Color3, ringAlpha: number, pulse: boolean, animate: boolean)
-	setProps(statusRing, { BackgroundColor3 = color }, animate)
-	statusRing.BackgroundTransparency = ringAlpha
+local function setStatusLight(color: Color3, pulse: boolean, animate: boolean)
 	setProps(statusDot, { BackgroundColor3 = color }, animate)
+	setProps(brandIcon, { ImageColor3 = if color == C.muted then C.text else color }, animate)
 	if pulse then
 		if dotPulse == nil then
 			statusDot.BackgroundTransparency = 0
@@ -1079,23 +1238,69 @@ local function setSpinning(on: boolean)
 	end
 end
 
-type LayoutMode = "full" | "medium" | "compact"
-local layoutMode: LayoutMode = "full"
-local applyState: (boolean) -> ()
-
-local function resolveLayoutMode(viewportH: number): LayoutMode
-	if settingsOpen or viewportH >= FULL_BREAKPOINT_H then
-		return "full"
-	elseif viewportH >= MEDIUM_BREAKPOINT_H then
-		return "medium"
+local function applyThemeColors()
+	C = readStudioTheme()
+	scroller.BackgroundColor3 = C.bg
+	scroller.ScrollBarImageColor3 = C.scrollBar
+	brandTitle.TextColor3 = C.text
+	settingsTitle.TextColor3 = C.text
+	statusChip.BackgroundColor3 = C.btnBg
+	statusChipStroke.Color = C.border
+	statusChipLabel.TextColor3 = C.subText
+	addressBar.BackgroundColor3 = C.inputBg
+	addressDivider.BackgroundColor3 = C.border
+	settingsCard.BackgroundColor3 = C.inputBg
+	settingsCardStroke.Color = C.border
+	serverPill.BackgroundColor3 = C.bg
+	serverPillStroke.Color = C.inputBorder
+	serverColon.TextColor3 = C.muted
+	dollarLabel.TextColor3 = C.muted
+	commandBox.TextColor3 = C.subText
+	errorHint.TextColor3 = C.red
+	connectingLabel.TextColor3 = C.subText
+	spinnerTrackStroke.Color = C.border
+	spinnerArcStroke.Color = C.amber
+	streamLabel.TextColor3 = C.subText
+	compactPill.BackgroundColor3 = C.inputBg
+	compactPillStroke.Color = C.inputBorder
+	for _, div in settingsDividers do
+		div.BackgroundColor3 = C.border
 	end
-	return "compact"
+	for _, lbl in settingsRowLabels do
+		lbl.TextColor3 = C.text
+	end
+	for _, tile in statTiles do
+		tile.frame.BackgroundColor3 = C.inputBg
+		tile.stroke.Color = C.border
+		tile.value.TextColor3 = C.text
+		tile.caption.TextColor3 = C.muted
+	end
+	for _, box in { hostInput, portInput, settingsHostInput, settingsPortInput } do
+		box.PlaceholderColor3 = C.muted
+	end
+	for _, btn in { settingsBtn, backBtn } do
+		btn.root.BackgroundColor3 = C.btnHover
+		btn.img.ImageColor3 = if btn.hovered then C.text else C.subText
+	end
+	applyState(false)
 end
 
 local function layoutHeader()
-	local available = header.AbsoluteSize.X - (16 + 8) - (8 + 8 + HEADER_H)
-	titleConstraint.MaxSize = Vector2.new(math.max(0, available), 20)
-	settingsHostConstraint.MaxSize = Vector2.new(math.max(14, math.floor(card.AbsoluteSize.X * 0.42)), 18)
+	local available = header.AbsoluteSize.X - (22 + 10 + 78 + 10 + HEADER_H + 10)
+	statusChipConstraint.MaxSize = Vector2.new(math.max(40, available), 18)
+	settingsHostConstraint.MaxSize = Vector2.new(math.max(18, math.floor(settingsCard.AbsoluteSize.X * 0.42)), 20)
+end
+
+local function computeNaturalHeight(isCompact: boolean, withStreamRow: boolean): number
+	if settingsOpen then
+		return 16 + HEADER_H + 12 + SETTINGS_H + 12 + BUTTON_H + 16
+	elseif isCompact then
+		return COMPACT_PAGE_H
+	elseif connectionState == "connected" then
+		local base = 16 + HEADER_H + 12 + STATS_H + 12 + BUTTON_H + 16
+		return if withStreamRow then base + 12 + STREAM_H else base
+	end
+	return 16 + HEADER_H + 14 + INPUT_H + 14 + BUTTON_H + 16
 end
 
 local function layoutPage()
@@ -1103,40 +1308,33 @@ local function layoutPage()
 	local viewportH = scroller.AbsoluteSize.Y
 	if viewportW <= 0 or viewportH <= 0 then
 		page.Position = UDim2.new()
-		page.Size = UDim2.new(1, 0, 0, MIN_PAGE_H)
+		page.Size = UDim2.new(1, 0, 0, MIN_FLOAT_H)
 		scroller.CanvasSize = UDim2.new()
 		return
 	end
 
-	local nextMode = resolveLayoutMode(viewportH)
-	local modeChanged = nextMode ~= layoutMode
-	layoutMode = nextMode
+	local nextCompact = not settingsOpen and viewportH < COMPACT_BREAKPOINT_H
+	local nextStream = connectionState == "connected" and not nextCompact and viewportH >= 220
+	local modeChanged = (nextCompact ~= compactMode) or (nextStream ~= showStreamRow)
+	compactMode = nextCompact
+	showStreamRow = nextStream
 
-	local pad, gap, minH, maxH
-	if layoutMode == "full" then
-		pad, gap, minH, maxH = PAD, GAP, MIN_PAGE_H, MAX_PAGE_H
-	elseif layoutMode == "medium" then
-		pad, gap, minH, maxH = 10, 8, MEDIUM_BREAKPOINT_H, 200
-	else
-		pad, gap, minH, maxH = 10, 10, COMPACT_PAGE_H, COMPACT_PAGE_H
-	end
-
-	pagePad.PaddingTop = UDim.new(0, pad)
-	pagePad.PaddingRight = UDim.new(0, pad)
-	pagePad.PaddingBottom = UDim.new(0, pad)
-	pagePad.PaddingLeft = UDim.new(0, pad)
-
-	card.Position = UDim2.fromOffset(1, HEADER_H + gap + 1)
-	card.Size = UDim2.new(1, -2, 1, -(HEADER_H + gap + BUTTON_H + gap + 2))
-	cardTop.Size = if layoutMode == "full" then UDim2.new(1, 0, 1, -STRIP_H) else UDim2.fromScale(1, 1)
+	local padX = if viewportW < 350 then 14 else 20
+	local padY = if compactMode then 10 else 16
+	local gap = if settingsOpen or connectionState == "connected" then 12 elseif compactMode then 8 else 14
+	pagePad.PaddingTop = UDim.new(0, padY)
+	pagePad.PaddingBottom = UDim.new(0, padY)
+	pagePad.PaddingLeft = UDim.new(0, padX)
+	pagePad.PaddingRight = UDim.new(0, padX)
+	pageLayout.Padding = UDim.new(0, gap)
 
 	local pageW = math.min(viewportW, MAX_PAGE_W)
-	local pageH = math.clamp(viewportH, minH, maxH)
+	local pageH = computeNaturalHeight(compactMode, showStreamRow)
 	local offsetX = math.max(0, math.floor((viewportW - pageW) * 0.5))
 	local offsetY = math.max(0, math.floor((viewportH - pageH) * 0.5))
 	page.Position = UDim2.fromOffset(offsetX, offsetY)
 	page.Size = UDim2.fromOffset(pageW, pageH)
-	scroller.CanvasSize = UDim2.fromOffset(0, if viewportH < minH then minH else 0)
+	scroller.CanvasSize = UDim2.fromOffset(0, if viewportH < pageH then pageH else 0)
 	if modeChanged then
 		applyState(false)
 	else
@@ -1148,75 +1346,80 @@ applyState = function(animate: boolean)
 	local connected = connectionState == "connected"
 	local connecting = connectionState == "connecting"
 	local failed = connectionState == "disconnected" and connectFailed
-	local compact = layoutMode == "compact" and not settingsOpen
+	local compact = compactMode and not settingsOpen
 
 	header.Visible = not settingsOpen
 	settingsHeader.Visible = settingsOpen
-	card.Visible = not compact
-	cardTop.Visible = not settingsOpen
-	strip.Visible = not settingsOpen and layoutMode == "full"
-	settingsRows.Visible = settingsOpen
-	addressTop.Visible = not connected
-	statsTop.Visible = connected
-	runStrip.Visible = connectionState == "disconnected"
-	statusStrip.Visible = connecting
-	streamStrip.Visible = connected
-	setSpinning(connecting and not settingsOpen and layoutMode == "full")
+	settingsCard.Visible = settingsOpen
+	addressBar.Visible = not settingsOpen and not connected and not compact
+	statsRow.Visible = not settingsOpen and connected and not compact
+	streamRow.Visible = not settingsOpen and connected and showStreamRow and not compact
 
 	if connected then
-		titleLabel.Text = "Connected"
-		projectLabel.Text = `· {connectedProject or "RoGrid"}`
-		setStatusLight(C.green, RING_ALPHA, false, animate)
+		statusChipLabel.Text = connectedProject or "Connected"
+		statusChipLabel.TextColor3 = C.text
+		setStatusLight(C.green, false, animate)
 	elseif connecting then
-		titleLabel.Text = "Connecting…"
-		projectLabel.Text = ""
-		setStatusLight(C.amber, RING_ALPHA, true, animate)
+		statusChipLabel.Text = "Connecting"
+		statusChipLabel.TextColor3 = C.subText
+		setStatusLight(C.amber, true, animate)
 	elseif failed then
-		titleLabel.Text = if failedHost == DEFAULT_HOST
-			then `No server on port {failedPort}`
-			else `No server at {failedHost}:{failedPort}`
-		projectLabel.Text = ""
-		setStatusLight(C.red, RING_ALPHA_RED, false, animate)
+		statusChipLabel.Text = "No server"
+		statusChipLabel.TextColor3 = C.red
+		setStatusLight(C.red, false, animate)
 	else
-		titleLabel.Text = "Not connected"
-		projectLabel.Text = ""
-		setStatusLight(C.idle, RING_ALPHA, false, animate)
+		statusChipLabel.Text = "Offline"
+		statusChipLabel.TextColor3 = C.subText
+		setStatusLight(C.muted, false, animate)
 	end
 
 	local editable = canEditAddress()
 	for _, box in { hostInput, portInput, settingsHostInput, settingsPortInput } do
 		box.TextEditable = editable
-		box.TextColor3 = if editable then C.text else C.faint
+		box.TextColor3 = if editable then C.text else C.muted
 		if not editable and box:IsFocused() then
 			box:ReleaseFocus()
 		end
 	end
-	styleCells(animate)
+	styleAddressBar(animate)
 
 	instancesValue.Text = if syncInFlight and lastNodeCount == nil then "…" else formatCount(lastNodeCount)
 	tagsValue.Text = if syncInFlight and lastTagCount == nil then "…" else formatCount(lastTagCount)
 	lastSyncValue.Text = formatLastSync()
 
+	styleToggle(streamToggle, streamOutput, animate)
+	styleToggle(settingsStreamToggle, streamOutput, animate)
+	styleToggle(autoToggle, autoConnect, animate)
+
+	-- Action bar layout
+	local twoEqualButtons = not settingsOpen and connected and not compact
+	actionLeft.Visible = not twoEqualButtons
+	runHint.Visible = not settingsOpen and not connected and not connecting and not failed and not compact
+	errorHint.Visible = not settingsOpen and failed and not compact
+	connectingHint.Visible = not settingsOpen and connecting and not compact
 	compactPill.Visible = compact
+	setSpinning(connectingHint.Visible)
+
+	if failed then
+		errorHint.Text = if failedHost == DEFAULT_HOST
+			then `No server on :{failedPort}`
+			else `No server at {failedHost}:{failedPort}`
+	end
 	if compact then
 		if connected then
-			compactPillLabel.Text = `{formatCount(lastNodeCount)} inst · {formatCount(lastTagCount)} tags`
+			compactPillLabel.Text = `{formatCount(lastNodeCount)} · {formatCount(lastTagCount)} tags`
 			compactPillLabel.TextColor3 = C.text
 		elseif connecting then
-			compactPillLabel.Text = "Waiting for rogrid dev"
-			compactPillLabel.TextColor3 = C.muted
+			compactPillLabel.Text = "Waiting…"
+			compactPillLabel.TextColor3 = C.subText
 		else
 			compactPillLabel.Text = `{currentHost}:{currentPort}`
 			compactPillLabel.TextColor3 = C.text
 		end
 	end
 
-	styleToggle(streamToggle, streamOutput, animate)
-	styleToggle(settingsStreamToggle, streamOutput, animate)
-	styleToggle(autoToggle, autoConnect, animate)
-
-	setButtonCompact(primaryButton, compact)
-	setButtonCompact(secondaryButton, compact)
+	setButtonFill(primaryButton, twoEqualButtons)
+	setButtonFill(secondaryButton, twoEqualButtons)
 	secondaryButton.root.Visible = not settingsOpen and (connected or connecting)
 	primaryButton.root.Visible = settingsOpen or not connecting
 	secondaryButton.text.Text = if connected then "Disconnect" else "Cancel"
@@ -1227,7 +1430,7 @@ applyState = function(animate: boolean)
 		primaryButton.text.Text = if syncInFlight then "Syncing…" elseif compact then "Sync" else "Sync now"
 		primaryButton.icon.Visible = true
 	elseif failed then
-		primaryButton.text.Text = "Try again"
+		primaryButton.text.Text = "Retry"
 		primaryButton.icon.Visible = true
 	else
 		primaryButton.text.Text = "Connect"
@@ -1356,6 +1559,7 @@ local function disconnect(markFailed: boolean?)
 	logStreamer.stop()
 	plugin:SetSetting(SETTING_ACTIVE, false)
 	resetTelemetry()
+	layoutPage()
 	applyState(true)
 end
 
@@ -1519,6 +1723,7 @@ local function connect(silent: boolean)
 	local host, port = currentHost, currentPort
 	connectionState = "connecting"
 	connectFailed = false
+	layoutPage()
 	applyState(true)
 
 	local ok, projectName = pingServer(host, port)
@@ -1533,6 +1738,7 @@ local function connect(silent: boolean)
 		connectedProject = nil
 		plugin:SetSetting(SETTING_ACTIVE, false)
 		resetTelemetry()
+		layoutPage()
 		applyState(true)
 		return
 	end
@@ -1545,6 +1751,7 @@ local function connect(silent: boolean)
 	attachWorldWatchers()
 	applyStreaming()
 	startSyncTicker()
+	layoutPage()
 	applyState(true)
 	task.spawn(pushWorldSnapshot)
 end
@@ -1556,6 +1763,7 @@ local function cancelConnect()
 	connectAttempt += 1
 	connectionState = "disconnected"
 	connectFailed = false
+	layoutPage()
 	applyState(true)
 end
 
@@ -1611,6 +1819,11 @@ end
 scroller:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutPage)
 header:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutHeader)
 
+local themeConn: RBXScriptConnection? = nil
+pcall(function()
+	themeConn = settings().Studio.ThemeChanged:Connect(applyThemeColors)
+end)
+
 toggleButton.Click:Connect(function()
 	widget.Enabled = not widget.Enabled
 end)
@@ -1618,20 +1831,18 @@ widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 	toggleButton:SetActive(widget.Enabled)
 end)
 
-local function bindAddressInput(cell: Cell?, box: TextBox, commit: (string) -> boolean)
-	if cell then
-		local c = cell :: Cell
-		c.root.MouseEnter:Connect(function()
-			hoveredCell = c
-			styleCells(true)
-		end)
-		c.root.MouseLeave:Connect(function()
-			if hoveredCell == c then
-				hoveredCell = nil
-			end
-			styleCells(true)
-		end)
-		c.root.MouseButton1Click:Connect(function()
+addressBar.MouseEnter:Connect(function()
+	addressHovered = true
+	styleAddressBar(true)
+end)
+addressBar.MouseLeave:Connect(function()
+	addressHovered = false
+	styleAddressBar(true)
+end)
+
+local function bindAddressInput(hit: TextButton?, box: TextBox, commit: (string) -> boolean, isMain: boolean)
+	if hit then
+		hit.MouseButton1Click:Connect(function()
 			if canEditAddress() then
 				box:CaptureFocus()
 			end
@@ -1642,12 +1853,15 @@ local function bindAddressInput(cell: Cell?, box: TextBox, commit: (string) -> b
 			box:ReleaseFocus()
 			return
 		end
-		focusedCell = cell
-		styleCells(true)
+		if isMain then
+			addressFocused = true
+			styleAddressBar(true)
+		end
 	end)
 	box.FocusLost:Connect(function(enterPressed: boolean)
-		if cell and focusedCell == cell then
-			focusedCell = nil
+		if isMain then
+			addressFocused = hostInput:IsFocused() or portInput:IsFocused()
+			styleAddressBar(true)
 		end
 		local changed = commit(box.Text)
 		if connectionState == "disconnected" and changed then
@@ -1667,29 +1881,27 @@ local function bindAddressInput(cell: Cell?, box: TextBox, commit: (string) -> b
 	end)
 end
 
-bindAddressInput(hostCell, hostInput, commitHost)
-bindAddressInput(portCell, portInput, commitPort)
-bindAddressInput(nil, settingsHostInput, commitHost)
-bindAddressInput(nil, settingsPortInput, commitPort)
+bindAddressInput(hostHit, hostInput, commitHost, true)
+bindAddressInput(portHit, portInput, commitPort, true)
+bindAddressInput(nil, settingsHostInput, commitHost, false)
+bindAddressInput(nil, settingsPortInput, commitPort, false)
 
 commandBox.Focused:Connect(function()
 	commandBox.CursorPosition = #commandBox.Text + 1
 	commandBox.SelectionStart = 1
-	copyHint.TextColor3 = C.muted
 end)
 commandBox.FocusLost:Connect(function()
 	commandBox.Text = "rogrid dev"
-	copyHint.TextColor3 = C.faint
 end)
 
-streamStrip.MouseButton1Click:Connect(function()
+streamRow.MouseButton1Click:Connect(function()
 	setStreamOutput(not streamOutput)
 end)
-streamStrip.MouseEnter:Connect(function()
-	setProps(streamLabel, { TextColor3 = C.textHover }, true)
-end)
-streamStrip.MouseLeave:Connect(function()
+streamRow.MouseEnter:Connect(function()
 	setProps(streamLabel, { TextColor3 = C.text }, true)
+end)
+streamRow.MouseLeave:Connect(function()
+	setProps(streamLabel, { TextColor3 = C.subText }, true)
 end)
 
 local autoRowButton = autoRowObj :: TextButton
@@ -1707,7 +1919,11 @@ end)
 plugin.Unloading:Connect(function()
 	unloading = true
 	setSpinning(false)
-	setStatusLight(C.idle, RING_ALPHA, false, false)
+	setStatusLight(C.muted, false, false)
+	if themeConn then
+		themeConn:Disconnect()
+		themeConn = nil
+	end
 	disconnect(false)
 end)
 
