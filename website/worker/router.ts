@@ -87,15 +87,6 @@ export function resolveRoute(
       };
     }
 
-    // Inactive /docs/next -> temporary 302 to /docs/...
-    if (ver === 'next' && !manifest.prerelease) {
-      return {
-        kind: 'redirect',
-        location: `/docs${rest}`,
-        status: 302,
-      };
-    }
-
     return {
       kind: 'snapshot',
       version: ver,

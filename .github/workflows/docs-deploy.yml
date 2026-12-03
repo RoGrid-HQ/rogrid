@@ -1,8 +1,13 @@
 name: Docs Deploy
 
-# Security: NEVER run on pull_request. Deploys happen ONLY after merge to a protected branch.
+# Security: NEVER run on pull_request.
+# - Live /docs/ deploys ONLY on stable release tags (v*) or manual workflow_dispatch.
+# - Pushes to main/next update /docs/next/ in R2 so unreleased changes never leak into live docs.
+# - Pushes to release/v* update that archived version snapshot in R2.
 on:
   push:
+    tags:
+      - 'v*'
     branches:
       - main
       - next
@@ -12,12 +17,21 @@ on:
       - 'website/**'
       - '.github/workflows/docs-deploy.yml'
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Which docs target to deploy'
+        type: choice
+        default: latest
+        options:
+          - latest
+          - next
+          - release
 
 permissions:
   contents: read
 
 concurrency:
-  group: docs-deploy-${{ github.ref }}
+  group: docs-deploy-${{ github.ref }}-${{ inputs.target || 'auto' }}
   cancel-in-progress: false
 
 jobs:
@@ -42,20 +56,45 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout repository
+      - name: Determine deploy target
+        id: mode
         if: steps.creds.outputs.configured == 'true'
+        working-directory: ${{ github.workspace }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          MANUAL_TARGET: ${{ inputs.target }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "target=$MANUAL_TARGET" >> "$GITHUB_OUTPUT"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            case "$REF_NAME" in
+              *-*) echo "target=next" >> "$GITHUB_OUTPUT" ;;
+              *)   echo "target=latest" >> "$GITHUB_OUTPUT" ;;
+            esac
+          elif [ "$REF_NAME" = "main" ] || [ "$REF_NAME" = "next" ]; then
+            echo "target=next" >> "$GITHUB_OUTPUT"
+          elif [[ "$REF_NAME" == release/v* ]]; then
+            echo "target=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "target=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Setup pnpm
-        if: steps.creds.outputs.configured == 'true'
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: website/package.json
 
       - name: Setup Node.js
-        if: steps.creds.outputs.configured == 'true'
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
@@ -63,11 +102,11 @@ jobs:
           cache-dependency-path: website/pnpm-lock.yaml
 
       - name: Install dependencies
-        if: steps.creds.outputs.configured == 'true'
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
         run: pnpm install --frozen-lockfile
 
-      - name: Deploy latest (main) to Cloudflare Workers
-        if: steps.creds.outputs.configured == 'true' && github.ref_name == 'main'
+      - name: Deploy latest (/docs/) to Cloudflare Workers
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'latest'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -75,8 +114,8 @@ jobs:
           pnpm build
           pnpm deploy
 
-      - name: Publish pre-release snapshot (next) to R2
-        if: steps.creds.outputs.configured == 'true' && github.ref_name == 'next'
+      - name: Publish unreleased/pre-release snapshot (/docs/next/) to R2
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'next'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -87,13 +126,17 @@ jobs:
           pnpm build
           node scripts/publish-snapshot.mjs
 
-      - name: Publish archived release snapshot (release/v*) to R2
-        if: steps.creds.outputs.configured == 'true' && startsWith(github.ref_name, 'release/v')
+      - name: Publish archived release snapshot (/docs/vX.Y/) to R2
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'release'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DOCS_NOINDEX: 'true'
         run: |
+          if [[ "$GITHUB_REF_NAME" != release/v* ]]; then
+            echo "::error::The 'release' deploy target must be run from a release/vX.Y branch."
+            exit 1
+          fi
           VERSION="${GITHUB_REF_NAME#release/}"
           DOCS_BASE="/docs/${VERSION}" DOCS_VERSION="${VERSION}" pnpm build
           DOCS_VERSION="${VERSION}" node scripts/publish-snapshot.mjs

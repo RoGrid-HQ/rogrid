@@ -73,13 +73,19 @@ async function serveSnapshot(
   version: string,
   relPath: string,
   wantsMarkdown: boolean,
+  origin: string,
 ): Promise<Response> {
+  const fallbackNextRedirect = () =>
+    Response.redirect(`${origin}/docs/${relPath.replace(/^\/+/, '')}`, 302);
+
   if (!bucket) {
+    if (version === 'next') return fallbackNextRedirect();
     return new Response('Version snapshot storage is not configured.', { status: 404 });
   }
 
   const pointerObj = await bucket.get(`pointers/${version}`);
   if (!pointerObj) {
+    if (version === 'next') return fallbackNextRedirect();
     return new Response(`Documentation version "${version}" not found.`, { status: 404 });
   }
   const sha = (await pointerObj.text()).trim();
@@ -179,6 +185,7 @@ export default {
           decision.version,
           decision.relPath,
           decision.wantsMarkdown,
+          url.origin,
         );
 
       case 'asset': {

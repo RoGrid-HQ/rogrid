@@ -59,12 +59,13 @@ test('routes legacy version to R2 snapshot with markdown negotiation', () => {
   });
 });
 
-test('redirects /docs/next to /docs/ when no prerelease is active', () => {
+test('routes /docs/next to R2 snapshot even when prerelease is hidden from dropdown', () => {
   const r = resolveRoute('/docs/next/core/endpoints', 'text/html', manifest);
   assert.deepEqual(r, {
-    kind: 'redirect',
-    location: '/docs/core/endpoints',
-    status: 302,
+    kind: 'snapshot',
+    version: 'next',
+    relPath: 'core/endpoints',
+    wantsMarkdown: false,
   });
 });
 
