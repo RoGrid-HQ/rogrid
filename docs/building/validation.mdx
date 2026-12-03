@@ -73,7 +73,7 @@ If an exploiter fires `Shop.buy` with `{ itemId = "Sword", quantity = math.huge,
 - **Enums:** Any Roblox enum such as `Enum.KeyCode` or `Enum.Material` (checked for typos at compile time).
 
 :::note[Using `Content` with Rojo]
-If any endpoint uses Roblox's `Content` type and you build with Rojo, use Rojo `7.7.1` or newer. RoGrid prints a reminder if your installed Rojo is older.
+If any event or request uses Roblox's `Content` type and you build with Rojo, use Rojo `7.7.1` or newer. RoGrid prints a reminder if your installed Rojo is older.
 :::
 
 ### Sharing types between server and client
@@ -95,7 +95,7 @@ export type Loadout = {
 return {}
 ```
 
-Import `@shared/Types` in your server module and use `Types.Loadout` in your endpoints. RoGrid preserves `Types.Loadout` in the generated client autocomplete so both sides share the exact same type name.
+Import `@shared/Types` in your server module and use `Types.Loadout` in your events and requests. RoGrid preserves `Types.Loadout` in the generated client autocomplete so both sides share the exact same type name.
 
 ## What you still need to check in game logic
 
