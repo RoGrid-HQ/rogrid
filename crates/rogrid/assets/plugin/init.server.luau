@@ -27,8 +27,11 @@ local SETTING_STREAM_OUTPUT = "RoGrid_StreamOutput"
 local SETTING_ACTIVE = "RoGrid_CompanionActive"
 
 local TOOLBAR_ICON = "rbxasset://textures/StudioSharedUI/grid@2x.png"
+local ICON_GEAR = "rbxasset://textures/ui/Settings/MenuBarIcons/GameSettingsTab@2x.png"
+local ICON_BACK = "rbxasset://textures/ui/MenuBar/arrow_left.png"
+local ICON_REFRESH = "rbxasset://textures/ui/ResetIcon.png"
 
-local SYNCED_SERVICE_NAMES = {
+local SYNCED_SERVICES = {
 	"Workspace",
 	"StarterGui",
 	"ServerStorage",
@@ -56,9 +59,9 @@ type LogEntryPayload = {
 	level: string,
 }
 
-------------------------------------------------------------------------------------------
--- Endpoint helpers
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+-- Networking & helpers
+--------------------------------------------------------------------------------
 
 local function parsePort(raw: any): number
 	local n = tonumber(raw)
@@ -68,20 +71,13 @@ local function parsePort(raw: any): number
 	return DEFAULT_PORT
 end
 
--- Accepts anything a user might paste ("http://LocalHost:34873/ ", "127.0.0.1/") and
--- reduces it to a bare hostname; falls back to localhost when nothing valid remains.
 local function sanitizeHost(raw: any): string
 	if type(raw) ~= "string" then
 		return DEFAULT_HOST
 	end
-	local host = raw:gsub("%s+", "")
-	host = host:gsub("^[hH][tT][tT][pP][sS]?://", "")
-	host = host:gsub("^/+", "")
+	local host = raw:gsub("%s+", ""):gsub("^[hH][tT][tT][pP][sS]?://", ""):gsub("^/+", "")
 	host = (host:match("^[^/]*") or ""):lower()
-	local bare = host:match("^([^:]+):%d*$")
-	if bare then
-		host = bare
-	end
+	host = host:match("^([^:]+):%d*$") or host
 	if host == "" or #host > 253 or not host:match("^[%w%.%-_]+$") then
 		return DEFAULT_HOST
 	end
@@ -119,10 +115,10 @@ local function isSkippedReplicatedStorageDescendant(inst: Instance): boolean
 	return false
 end
 
-local function postJson(url: string, payload: any): (boolean, any)
+local function postJson(url: string, payload: any): boolean
 	local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
 	if not encodeOk then
-		return false, encoded
+		return false
 	end
 	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
 		Url = url,
@@ -130,49 +126,45 @@ local function postJson(url: string, payload: any): (boolean, any)
 		Headers = { ["Content-Type"] = "application/json" },
 		Body = encoded,
 	})
-	if not reqOk then
-		return false, res
-	end
-	return res.Success, res
+	return reqOk and res.Success
 end
 
-local function pingServer(host: string, port: number): (boolean, string?, string?)
+local function pingServer(host: string, port: number): (boolean, string?)
 	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
 		Url = `{baseUrl(host, port)}/v1/ping`,
 		Method = "GET",
 	})
 	if not reqOk or not res.Success then
-		return false, nil, nil
+		return false, nil
 	end
 	local decodeOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
 	if not decodeOk or type(data) ~= "table" or data.ok ~= true then
-		return false, nil, nil
+		return false, nil
 	end
 	local projectName = if type(data.projectName) == "string" then data.projectName else "RoGrid"
-	local version = if type(data.version) == "string" then data.version else ""
-	return true, projectName, version
+	return true, projectName
 end
 
-local function createLogStreamer(getBaseUrl: () -> string, isConnected: () -> boolean)
+local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean)
 	local queue: { LogEntryPayload } = {}
 	local messageConn: RBXScriptConnection? = nil
 	local flushing = false
 	local running = false
-	local runGeneration = 0
+	local generation = 0
 
 	local function flushNow()
-		if flushing or #queue == 0 or not isConnected() then
+		if flushing or #queue == 0 or not isActive() then
 			return
 		end
 		flushing = true
-		local batchCount = math.min(#queue, MAX_LOG_BATCH)
-		local batch = table.create(batchCount) :: { LogEntryPayload }
-		for i = 1, batchCount do
+		local count = math.min(#queue, MAX_LOG_BATCH)
+		local batch = table.create(count) :: { LogEntryPayload }
+		for i = 1, count do
 			batch[i] = queue[i]
 		end
-		local remaining = #queue - batchCount
+		local remaining = #queue - count
 		for i = 1, remaining do
-			queue[i] = queue[i + batchCount]
+			queue[i] = queue[i + count]
 		end
 		for i = remaining + 1, #queue do
 			queue[i] = nil
@@ -187,8 +179,8 @@ local function createLogStreamer(getBaseUrl: () -> string, isConnected: () -> bo
 			return
 		end
 		running = true
-		runGeneration += 1
-		local gen = runGeneration
+		generation += 1
+		local gen = generation
 		messageConn = LogService.MessageOut:Connect(function(message: string, messageType: Enum.MessageType)
 			if not running then
 				return
@@ -196,16 +188,12 @@ local function createLogStreamer(getBaseUrl: () -> string, isConnected: () -> bo
 			if #queue >= MAX_LOG_QUEUE then
 				table.remove(queue, 1)
 			end
-			table.insert(queue, {
-				message = message,
-				level = mapMessageType(messageType),
-			})
+			table.insert(queue, { message = message, level = mapMessageType(messageType) })
 		end)
-
 		task.spawn(function()
-			while running and gen == runGeneration do
+			while running and gen == generation do
 				task.wait(LOG_FLUSH_INTERVAL_SECONDS)
-				if running and gen == runGeneration then
+				if running and gen == generation then
 					flushNow()
 				end
 			end
@@ -221,25 +209,17 @@ local function createLogStreamer(getBaseUrl: () -> string, isConnected: () -> bo
 		table.clear(queue)
 	end
 
-	return {
-		start = start,
-		stop = stop,
-	}
+	return { start = start, stop = stop }
 end
 
--- During Play Solo / Run mode, only stream Studio logs if the Edit-mode plugin is active
--- and Output streaming is enabled; avoid duplicating toolbar widgets or pushing transient
--- runtime Workspace clones.
+-- Play Solo / Run mode: only stream Studio logs when Edit mode is connected and streaming is enabled.
 if RunService:IsRunning() then
-	local active = plugin:GetSetting(SETTING_ACTIVE) == true
-	local streamEnabled = plugin:GetSetting(SETTING_STREAM_OUTPUT) ~= false
-	if not active or not streamEnabled then
+	if plugin:GetSetting(SETTING_ACTIVE) ~= true or plugin:GetSetting(SETTING_STREAM_OUTPUT) == false then
 		return
 	end
 	local host = sanitizeHost(plugin:GetSetting(SETTING_HOST))
 	local port = parsePort(plugin:GetSetting(SETTING_PORT))
-	local ok = pingServer(host, port)
-	if not ok then
+	if not pingServer(host, port) then
 		return
 	end
 	local url = baseUrl(host, port)
@@ -249,15 +229,13 @@ if RunService:IsRunning() then
 		return true
 	end)
 	streamer.start()
-	plugin.Unloading:Connect(function()
-		streamer.stop()
-	end)
+	plugin.Unloading:Connect(streamer.stop)
 	return
 end
 
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
 -- Edit mode state
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
 
 local currentHost = sanitizeHost(plugin:GetSetting(SETTING_HOST))
 local currentPort = parsePort(plugin:GetSetting(SETTING_PORT))
@@ -272,7 +250,6 @@ local failedPort = currentPort
 local connectAttempt = 0
 local unloading = false
 
--- Endpoint of the live session (inputs may be edited while connected without moving it).
 local activeHost = currentHost
 local activePort = currentPort
 local connectedProject: string? = nil
@@ -286,8 +263,8 @@ local lastNodeCount: number? = nil
 local lastTagCount: number? = nil
 local lastSyncAt: number? = nil
 local syncInFlight = false
+local syncPending = false
 local tickerGeneration = 0
-
 local settingsOpen = false
 
 local logStreamer = createLogStreamer(function()
@@ -296,48 +273,40 @@ end, function()
 	return connectionState == "connected" and streamOutput
 end)
 
-------------------------------------------------------------------------------------------
--- Design tokens (v5 · Next-gen)
-------------------------------------------------------------------------------------------
-
-local function hex(value: string): Color3
-	return Color3.fromHex(value)
-end
+--------------------------------------------------------------------------------
+-- Theme tokens & fonts
+--------------------------------------------------------------------------------
 
 local C = {
-	bg = hex("#0A0A0A"),
-	strip = hex("#111111"),
-	border = hex("#262626"),
-	borderStrong = hex("#2E2E2E"),
-	hover = hex("#1A1A1A"),
-	press = hex("#202020"),
-	text = hex("#EDEDED"),
-	textHover = hex("#FFFFFF"),
-	muted = hex("#8F8F8F"),
-	mutedHover = hex("#A8A8A8"),
-	faint = hex("#6B6B6B"),
-	primaryHover = hex("#FFFFFF"),
-	primaryPress = hex("#D4D4D4"),
-	green = hex("#50E3C2"),
-	amber = hex("#F5A623"),
-	red = hex("#E5484D"),
-	idle = hex("#8F8F8F"),
-	toggleOff = hex("#2E2E2E"),
+	bg = Color3.fromHex("#0A0A0A"),
+	strip = Color3.fromHex("#111111"),
+	border = Color3.fromHex("#262626"),
+	borderStrong = Color3.fromHex("#2E2E2E"),
+	borderHover = Color3.fromHex("#3A3A3A"),
+	hover = Color3.fromHex("#1A1A1A"),
+	press = Color3.fromHex("#202020"),
+	text = Color3.fromHex("#EDEDED"),
+	textHover = Color3.fromHex("#FFFFFF"),
+	muted = Color3.fromHex("#8F8F8F"),
+	mutedHover = Color3.fromHex("#A8A8A8"),
+	faint = Color3.fromHex("#6B6B6B"),
+	primaryHover = Color3.fromHex("#FFFFFF"),
+	primaryPress = Color3.fromHex("#D4D4D4"),
+	green = Color3.fromHex("#50E3C2"),
+	amber = Color3.fromHex("#F5A623"),
+	red = Color3.fromHex("#E5484D"),
+	idle = Color3.fromHex("#8F8F8F"),
+	toggleOff = Color3.fromHex("#2E2E2E"),
 }
 
-local RING_TRANSPARENCY = 1 - 0x29 / 255
-local RING_TRANSPARENCY_RED = 1 - 0x2E / 255
+local RING_ALPHA = 1 - 0x29 / 255
+local RING_ALPHA_RED = 1 - 0x2E / 255
 
--- Typography: Builder Sans (Studio's UI face) + Roboto Mono, resolved via Font.fromEnum so
--- we only reference families that ship with Studio; falls back to Gotham / Code if missing.
 local function resolveFontFamily(enumName: string, fallback: Enum.Font): string
 	local ok, family = pcall(function()
 		return Font.fromEnum((Enum.Font :: any)[enumName]).Family
 	end)
-	if ok and type(family) == "string" and family ~= "" then
-		return family
-	end
-	return Font.fromEnum(fallback).Family
+	return if ok and type(family) == "string" and family ~= "" then family else Font.fromEnum(fallback).Family
 end
 
 local SANS_FAMILY = resolveFontFamily("BuilderSans", Enum.Font.Gotham)
@@ -359,36 +328,14 @@ local RADIUS = 6
 local CARD_RADIUS = 8
 local MIN_PAGE_H = 190
 
-local ICON_GEAR = "rbxasset://textures/ui/Settings/MenuBarIcons/GameSettingsTab@2x.png"
-local ICON_BACK = "rbxasset://textures/ui/MenuBar/arrow_left.png"
-local ICON_REFRESH = "rbxasset://textures/ui/ResetIcon.png"
-
-------------------------------------------------------------------------------------------
--- Toolbar & DockWidget
-------------------------------------------------------------------------------------------
-
-local toolbar = plugin:CreateToolbar("RoGrid")
-local toggleButton = toolbar:CreateButton(
-	"RoGridCompanion",
-	"Toggle RoGrid Live Companion panel",
-	TOOLBAR_ICON,
-	"RoGrid"
-)
-toggleButton.ClickableWhenViewportHidden = true
-
-local widgetInfo = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 336, 206, 260, 190)
-local widget = plugin:CreateDockWidgetPluginGui("RoGridCompanionWidget", widgetInfo)
-widget.Title = "RoGrid"
-widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
-------------------------------------------------------------------------------------------
--- UI primitives
-------------------------------------------------------------------------------------------
-
 local TWEEN_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local TWEEN_SMOOTH = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 
-local function create(className: string, props: { [string]: any }): any
+--------------------------------------------------------------------------------
+-- UI helpers
+--------------------------------------------------------------------------------
+
+local function make(className: string, props: { [string]: any }): any
 	local inst = Instance.new(className)
 	for key, value in props do
 		if key ~= "Parent" then
@@ -401,30 +348,29 @@ local function create(className: string, props: { [string]: any }): any
 	return inst
 end
 
-local function frame(props: { [string]: any }): Frame
+local function makeFrame(props: { [string]: any }): Frame
 	props.BorderSizePixel = 0
 	if props.BackgroundColor3 == nil and props.BackgroundTransparency == nil then
 		props.BackgroundTransparency = 1
 	end
-	return create("Frame", props)
+	return make("Frame", props)
 end
 
 local function addCorner(parent: Instance, radius: number)
-	create("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
+	make("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
 end
 
-local function addPadding(parent: Instance, top: number, right: number, bottom: number, left: number)
-	create("UIPadding", {
-		PaddingTop = UDim.new(0, top),
-		PaddingRight = UDim.new(0, right),
-		PaddingBottom = UDim.new(0, bottom),
-		PaddingLeft = UDim.new(0, left),
+local function addStroke(parent: Instance, color: Color3, thickness: number?): UIStroke
+	return make("UIStroke", {
+		Color = color,
+		Thickness = thickness or 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
 		Parent = parent,
 	})
 end
 
-local function addRow(parent: Instance, gap: number, align: Enum.HorizontalAlignment?): UIListLayout
-	return create("UIListLayout", {
+local function addRow(parent: Instance, gap: number, align: Enum.HorizontalAlignment?)
+	make("UIListLayout", {
 		FillDirection = Enum.FillDirection.Horizontal,
 		Padding = UDim.new(0, gap),
 		SortOrder = Enum.SortOrder.LayoutOrder,
@@ -435,11 +381,11 @@ local function addRow(parent: Instance, gap: number, align: Enum.HorizontalAlign
 end
 
 local function addFill(parent: Instance)
-	create("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = parent })
+	make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = parent })
 end
 
-local function label(props: { [string]: any }): TextLabel
-	local defaults: { [string]: any } = {
+local function makeLabel(props: { [string]: any }): TextLabel
+	local merged: { [string]: any } = {
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		FontFace = FONT_REGULAR,
@@ -448,14 +394,14 @@ local function label(props: { [string]: any }): TextLabel
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Center,
 	}
-	for key, value in props do
-		defaults[key] = value
+	for k, v in props do
+		merged[k] = v
 	end
-	return create("TextLabel", defaults)
+	return make("TextLabel", merged)
 end
 
-local function textInput(props: { [string]: any }): TextBox
-	local defaults: { [string]: any } = {
+local function makeInput(props: { [string]: any }): TextBox
+	local merged: { [string]: any } = {
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		ClearTextOnFocus = false,
@@ -467,113 +413,111 @@ local function textInput(props: { [string]: any }): TextBox
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Center,
 	}
-	for key, value in props do
-		defaults[key] = value
+	for k, v in props do
+		merged[k] = v
 	end
-	return create("TextBox", defaults)
+	return make("TextBox", merged)
 end
 
 local function setProps(inst: Instance, props: { [string]: any }, animate: boolean, info: TweenInfo?)
 	if animate then
 		TweenService:Create(inst, info or TWEEN_FAST, props):Play()
 	else
-		for key, value in props do
-			(inst :: any)[key] = value
+		for k, v in props do
+			(inst :: any)[k] = v
 		end
 	end
 end
 
-local function vline(parent: Instance)
-	frame({ Name = "Divider", Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = C.border, Parent = parent })
-end
-
-local function hline(parent: Instance)
-	frame({ Name = "Divider", Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.border, ZIndex = 3, Parent = parent })
-end
-
--- Toggle switch --------------------------------------------------------------------------
-
+-- Toggle switch
 type Toggle = { track: Frame, thumb: Frame }
-
 local THUMB_OFF = UDim2.new(0, 2, 0.5, 0)
 local THUMB_ON = UDim2.new(0, 14, 0.5, 0)
 
 local function makeToggle(parent: Instance, layoutOrder: number): Toggle
-	local track = frame({
+	local track = makeFrame({
 		Name = "Toggle",
 		Size = UDim2.fromOffset(28, 16),
 		BackgroundColor3 = C.text,
 		LayoutOrder = layoutOrder,
+		ZIndex = 2,
 		Parent = parent,
 	})
 	addCorner(track, 8)
-	local thumb = frame({
+	local thumb = makeFrame({
 		Name = "Thumb",
 		AnchorPoint = Vector2.new(0, 0.5),
 		Position = THUMB_ON,
 		Size = UDim2.fromOffset(12, 12),
 		BackgroundColor3 = C.bg,
+		ZIndex = 2,
 		Parent = track,
 	})
 	addCorner(thumb, 6)
 	return { track = track, thumb = thumb }
 end
 
-local function styleToggle(t: Toggle, on: boolean, animate: boolean)
-	setProps(t.track, { BackgroundColor3 = if on then C.text else C.toggleOff }, animate, TWEEN_SMOOTH)
-	setProps(t.thumb, {
+local function styleToggle(toggle: Toggle, on: boolean, animate: boolean)
+	setProps(toggle.track, { BackgroundColor3 = if on then C.text else C.toggleOff }, animate, TWEEN_SMOOTH)
+	setProps(toggle.thumb, {
 		Position = if on then THUMB_ON else THUMB_OFF,
 		BackgroundColor3 = if on then C.bg else C.muted,
 	}, animate, TWEEN_SMOOTH)
 end
 
--- Buttons --------------------------------------------------------------------------------
-
-type ButtonKind = "primary" | "secondary"
-type Button = {
+-- Action button
+type ActionButton = {
 	root: TextButton,
-	inner: Frame,
+	stroke: UIStroke?,
 	icon: ImageLabel,
 	text: TextLabel,
-	kind: ButtonKind,
+	primary: boolean,
 	hovered: boolean,
 	pressed: boolean,
 }
 
--- Secondary buttons draw their 1px border as an inset (outer fill = border colour, inner
--- surface inset by 1px) so the 32px box matches the design exactly, with no outer stroke.
-local function makeButton(parent: Instance, name: string, kind: ButtonKind, layoutOrder: number): Button
-	local root: TextButton = create("TextButton", {
+local function styleButton(btn: ActionButton, animate: boolean)
+	if btn.primary then
+		local fill = if btn.pressed then C.primaryPress elseif btn.hovered then C.primaryHover else C.text
+		setProps(btn.root, { BackgroundColor3 = fill }, animate)
+		btn.text.TextColor3 = C.bg
+		btn.icon.ImageColor3 = C.bg
+	else
+		local fill = if btn.pressed then C.press elseif btn.hovered then C.hover else C.bg
+		setProps(btn.root, { BackgroundColor3 = fill }, animate)
+		if btn.stroke then
+			setProps(btn.stroke, { Color = if btn.hovered then C.borderHover else C.borderStrong }, animate)
+		end
+		btn.text.TextColor3 = C.text
+		btn.icon.ImageColor3 = C.text
+	end
+end
+
+local function makeActionButton(parent: Instance, name: string, primary: boolean, layoutOrder: number, onClick: () -> ()): ActionButton
+	local root: TextButton = make("TextButton", {
 		Name = name,
 		Size = UDim2.fromScale(0, 1),
 		AutoButtonColor = false,
 		BorderSizePixel = 0,
+		BackgroundColor3 = if primary then C.text else C.bg,
 		Text = "",
 		LayoutOrder = layoutOrder,
 		Parent = parent,
 	})
 	addCorner(root, RADIUS)
-	local inner = frame({
-		Name = "Surface",
-		Position = UDim2.fromOffset(1, 1),
-		Size = UDim2.new(1, -2, 1, -2),
-		BackgroundColor3 = C.bg,
-		Visible = kind == "secondary",
-		Parent = root,
-	})
-	addCorner(inner, RADIUS - 1)
-	local content = frame({
-		Name = "Content",
+	addFill(root)
+	local stroke = if primary then nil else addStroke(root, C.borderStrong, 1)
+
+	local content = makeFrame({
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
 		AutomaticSize = Enum.AutomaticSize.X,
 		Size = UDim2.fromOffset(0, 16),
-		ZIndex = 2,
 		Parent = root,
 	})
 	addRow(content, 6, Enum.HorizontalAlignment.Center)
-	local icon: ImageLabel = create("ImageLabel", {
-		Name = "Icon",
+
+	local icon: ImageLabel = make("ImageLabel", {
 		Size = UDim2.fromOffset(14, 12),
 		BackgroundTransparency = 1,
 		Image = ICON_REFRESH,
@@ -582,71 +526,58 @@ local function makeButton(parent: Instance, name: string, kind: ButtonKind, layo
 		ScaleType = Enum.ScaleType.Fit,
 		Visible = false,
 		LayoutOrder = 1,
-		ZIndex = 2,
 		Parent = content,
 	})
-	local text = label({
-		Name = "Label",
+	local text = makeLabel({
 		AutomaticSize = Enum.AutomaticSize.X,
 		Size = UDim2.fromOffset(0, 16),
 		FontFace = FONT_MEDIUM,
 		TextSize = 13,
 		LayoutOrder = 2,
-		ZIndex = 2,
 		Parent = content,
 	})
-	return {
+
+	local btn: ActionButton = {
 		root = root,
-		inner = inner,
+		stroke = stroke,
 		icon = icon,
 		text = text,
-		kind = kind,
+		primary = primary,
 		hovered = false,
 		pressed = false,
 	}
+	root.MouseEnter:Connect(function()
+		btn.hovered = true
+		styleButton(btn, true)
+	end)
+	root.MouseLeave:Connect(function()
+		btn.hovered = false
+		btn.pressed = false
+		styleButton(btn, true)
+	end)
+	root.MouseButton1Down:Connect(function()
+		btn.pressed = true
+		styleButton(btn, true)
+	end)
+	root.MouseButton1Up:Connect(function()
+		btn.pressed = false
+		styleButton(btn, true)
+	end)
+	root.MouseButton1Click:Connect(onClick)
+	return btn
 end
 
-local function styleButton(b: Button, animate: boolean)
-	if b.kind == "primary" then
-		local fill = if b.pressed then C.primaryPress elseif b.hovered then C.primaryHover else C.text
-		setProps(b.root, { BackgroundColor3 = fill }, animate)
-		b.text.TextColor3 = C.bg
-		b.icon.ImageColor3 = C.bg
-	else
-		local surface = if b.pressed then C.press elseif b.hovered then C.hover else C.bg
-		setProps(b.root, { BackgroundColor3 = if b.hovered then hex("#3A3A3A") else C.borderStrong }, animate)
-		setProps(b.inner, { BackgroundColor3 = surface }, animate)
-		b.text.TextColor3 = C.text
-		b.icon.ImageColor3 = C.text
-	end
-end
-
-local function bindButton(b: Button, onClick: () -> ())
-	b.root.MouseEnter:Connect(function()
-		b.hovered = true
-		styleButton(b, true)
-	end)
-	b.root.MouseLeave:Connect(function()
-		b.hovered = false
-		b.pressed = false
-		styleButton(b, true)
-	end)
-	b.root.MouseButton1Down:Connect(function()
-		b.pressed = true
-		styleButton(b, true)
-	end)
-	b.root.MouseButton1Up:Connect(function()
-		b.pressed = false
-		styleButton(b, true)
-	end)
-	b.root.MouseButton1Click:Connect(onClick)
-end
-
--- 24×24 ghost icon button (gear / back chevron).
-type IconButton = { root: ImageButton, image: ImageLabel, hovered: boolean }
-
-local function makeIconButton(parent: Instance, name: string, image: string, iconSize: number, layoutOrder: number): IconButton
-	local root: ImageButton = create("ImageButton", {
+local function makeIconButton(
+	parent: Instance,
+	name: string,
+	image: string,
+	iconSize: number,
+	iconColor: Color3,
+	hoverColor: Color3?,
+	layoutOrder: number,
+	onClick: () -> ()
+): ImageButton
+	local root: ImageButton = make("ImageButton", {
 		Name = name,
 		Size = UDim2.fromOffset(HEADER_H, HEADER_H),
 		AutoButtonColor = false,
@@ -658,34 +589,48 @@ local function makeIconButton(parent: Instance, name: string, image: string, ico
 		Parent = parent,
 	})
 	addCorner(root, RADIUS)
-	local img: ImageLabel = create("ImageLabel", {
-		Name = "Glyph",
+	local img: ImageLabel = make("ImageLabel", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.fromOffset(iconSize, iconSize),
 		BackgroundTransparency = 1,
 		Image = image,
-		ImageColor3 = C.muted,
+		ImageColor3 = iconColor,
 		ScaleType = Enum.ScaleType.Fit,
 		Parent = root,
 	})
-	local b: IconButton = { root = root, image = img, hovered = false }
 	root.MouseEnter:Connect(function()
-		b.hovered = true
 		setProps(root, { BackgroundTransparency = 0 }, true)
+		if hoverColor then
+			setProps(img, { ImageColor3 = hoverColor }, true)
+		end
 	end)
 	root.MouseLeave:Connect(function()
-		b.hovered = false
 		setProps(root, { BackgroundTransparency = 1 }, true)
+		if hoverColor then
+			setProps(img, { ImageColor3 = iconColor }, true)
+		end
 	end)
-	return b
+	root.MouseButton1Click:Connect(onClick)
+	return root
 end
 
-------------------------------------------------------------------------------------------
--- Layout: 12px padding · 24px header · 10px gap · flexible card · 10px gap · 32px actions
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+-- Toolbar, DockWidget & Layout
+--------------------------------------------------------------------------------
 
-local scroller: ScrollingFrame = create("ScrollingFrame", {
+local toolbar = plugin:CreateToolbar("RoGrid")
+local toggleButton = toolbar:CreateButton("RoGridCompanion", "Toggle RoGrid Live Companion panel", TOOLBAR_ICON, "RoGrid")
+toggleButton.ClickableWhenViewportHidden = true
+
+local widget = plugin:CreateDockWidgetPluginGui(
+	"RoGridCompanionWidget",
+	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 336, 206, 260, MIN_PAGE_H)
+)
+widget.Title = "RoGrid"
+widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local scroller: ScrollingFrame = make("ScrollingFrame", {
 	Name = "Root",
 	Size = UDim2.fromScale(1, 1),
 	BackgroundColor3 = C.bg,
@@ -699,35 +644,42 @@ local scroller: ScrollingFrame = create("ScrollingFrame", {
 	Parent = widget,
 })
 
-local page = frame({ Name = "Page", Size = UDim2.new(1, 0, 0, MIN_PAGE_H), Parent = scroller })
-addPadding(page, PAD, PAD, PAD, PAD)
+local page = makeFrame({ Name = "Page", Size = UDim2.new(1, 0, 0, MIN_PAGE_H), Parent = scroller })
+make("UIPadding", {
+	PaddingTop = UDim.new(0, PAD),
+	PaddingRight = UDim.new(0, PAD),
+	PaddingBottom = UDim.new(0, PAD),
+	PaddingLeft = UDim.new(0, PAD),
+	Parent = page,
+})
 
--- Header (status) -------------------------------------------------------------------------
+-- Forward declarations for callbacks referenced while constructing UI
+local setSettingsOpen: (boolean) -> ()
+local handlePrimaryClick: () -> ()
+local handleSecondaryClick: () -> ()
 
-local header = frame({ Name = "Header", Size = UDim2.new(1, 0, 0, HEADER_H), Parent = page })
+-- Main Header
+local header = makeFrame({ Name = "Header", Size = UDim2.new(1, 0, 0, HEADER_H), Parent = page })
 addRow(header, 8)
 
-local ring = frame({
-	Name = "StatusRing",
+local statusRing = makeFrame({
 	Size = UDim2.fromOffset(14, 14),
 	BackgroundColor3 = C.idle,
-	BackgroundTransparency = RING_TRANSPARENCY,
+	BackgroundTransparency = RING_ALPHA,
 	LayoutOrder = 1,
 	Parent = header,
 })
-addCorner(ring, 7)
-local dot = frame({
-	Name = "Dot",
+addCorner(statusRing, 7)
+local statusDot = makeFrame({
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
 	Size = UDim2.fromOffset(6, 6),
 	BackgroundColor3 = C.idle,
-	Parent = ring,
+	Parent = statusRing,
 })
-addCorner(dot, 3)
+addCorner(statusDot, 3)
 
-local titleLabel = label({
-	Name = "Title",
+local titleLabel = makeLabel({
 	AutomaticSize = Enum.AutomaticSize.X,
 	Size = UDim2.fromOffset(0, 18),
 	FontFace = FONT_BOLD,
@@ -736,10 +688,9 @@ local titleLabel = label({
 	LayoutOrder = 2,
 	Parent = header,
 })
-local titleConstraint: UISizeConstraint = create("UISizeConstraint", { Parent = titleLabel })
+local titleConstraint: UISizeConstraint = make("UISizeConstraint", { Parent = titleLabel })
 
-local projectLabel = label({
-	Name = "Project",
+local projectLabel = makeLabel({
 	Size = UDim2.fromOffset(0, 16),
 	FontFace = FONT_MONO,
 	TextColor3 = C.muted,
@@ -749,17 +700,18 @@ local projectLabel = label({
 })
 addFill(projectLabel)
 
-local gearButton = makeIconButton(header, "Settings", ICON_GEAR, 15, 4)
+makeIconButton(header, "Settings", ICON_GEAR, 15, C.muted, C.text, 4, function()
+	setSettingsOpen(true)
+end)
 
--- Header (settings) -----------------------------------------------------------------------
-
-local settingsHeader = frame({ Name = "SettingsHeader", Size = UDim2.new(1, 0, 0, HEADER_H), Visible = false, Parent = page })
-local settingsHeaderRow = frame({ Position = UDim2.fromOffset(-4, 0), Size = UDim2.new(1, 4, 1, 0), Parent = settingsHeader })
+-- Settings Header
+local settingsHeader = makeFrame({ Name = "SettingsHeader", Size = UDim2.new(1, 0, 0, HEADER_H), Visible = false, Parent = page })
+local settingsHeaderRow = makeFrame({ Position = UDim2.fromOffset(-4, 0), Size = UDim2.new(1, 4, 1, 0), Parent = settingsHeader })
 addRow(settingsHeaderRow, 4)
-local backButton = makeIconButton(settingsHeaderRow, "Back", ICON_BACK, 16, 1)
-backButton.image.ImageColor3 = C.text
-label({
-	Name = "Title",
+makeIconButton(settingsHeaderRow, "Back", ICON_BACK, 16, C.text, nil, 1, function()
+	setSettingsOpen(false)
+end)
+makeLabel({
 	AutomaticSize = Enum.AutomaticSize.X,
 	Size = UDim2.fromOffset(0, 18),
 	FontFace = FONT_BOLD,
@@ -769,31 +721,22 @@ label({
 	Parent = settingsHeaderRow,
 })
 
--- Card shell: 1px #262626 border drawn as an inset so the box is exact ------------------
-
+-- Card shell
 local CARD_TOP = HEADER_H + GAP
 local CARD_BOTTOM = BUTTON_H + GAP
-
-local cardBorder = frame({
+local card = makeFrame({
 	Name = "Card",
-	Position = UDim2.fromOffset(0, CARD_TOP),
-	Size = UDim2.new(1, 0, 1, -(CARD_TOP + CARD_BOTTOM)),
-	BackgroundColor3 = C.border,
+	Position = UDim2.fromOffset(1, CARD_TOP + 1),
+	Size = UDim2.new(1, -2, 1, -(CARD_TOP + CARD_BOTTOM + 2)),
+	BackgroundColor3 = C.bg,
 	Parent = page,
 })
-addCorner(cardBorder, CARD_RADIUS)
-local card = frame({
-	Name = "Surface",
-	Position = UDim2.fromOffset(1, 1),
-	Size = UDim2.new(1, -2, 1, -2),
-	BackgroundColor3 = C.bg,
-	Parent = cardBorder,
-})
-addCorner(card, CARD_RADIUS - 1)
+addCorner(card, CARD_RADIUS)
+addStroke(card, C.border, 1)
 
-local cardTop = frame({ Name = "Top", Size = UDim2.new(1, 0, 1, -STRIP_H), Parent = card })
+local cardTop = makeFrame({ Name = "Top", Size = UDim2.new(1, 0, 1, -STRIP_H), Parent = card })
 
-local strip = frame({
+local strip = makeFrame({
 	Name = "Strip",
 	AnchorPoint = Vector2.new(0, 1),
 	Position = UDim2.fromScale(0, 1),
@@ -801,12 +744,12 @@ local strip = frame({
 	BackgroundColor3 = C.strip,
 	Parent = card,
 })
-addCorner(strip, CARD_RADIUS - 1)
-frame({ Name = "SquareTop", Size = UDim2.new(1, 0, 0, CARD_RADIUS), BackgroundColor3 = C.strip, ZIndex = 0, Parent = strip })
-hline(strip)
+addCorner(strip, CARD_RADIUS)
+makeFrame({ Size = UDim2.new(1, 0, 0, CARD_RADIUS), BackgroundColor3 = C.strip, ZIndex = 0, Parent = strip })
+makeFrame({ Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.border, ZIndex = 3, Parent = strip })
 
-local function stripBody(name: string, className: string?): GuiObject
-	local body: GuiObject = create(className or "Frame", {
+local function makeStripBody(name: string, clickable: boolean): GuiObject
+	local body: GuiObject = make(if clickable then "TextButton" else "Frame", {
 		Name = name,
 		Position = UDim2.fromOffset(PAD, 1),
 		Size = UDim2.new(1, -PAD * 2, 1, -1),
@@ -816,34 +759,20 @@ local function stripBody(name: string, className: string?): GuiObject
 		Visible = false,
 		Parent = strip,
 	})
-	if className == "TextButton" then
-		local button = body :: TextButton
-		button.Text = ""
-		button.AutoButtonColor = false
+	if clickable then
+		local btn = body :: TextButton
+		btn.Text = ""
+		btn.AutoButtonColor = false
 	end
 	addRow(body, GAP)
 	return body
 end
 
-local function stripCaption(parent: Instance, text: string)
-	label({
-		Name = "Caption",
-		AutomaticSize = Enum.AutomaticSize.X,
-		Size = UDim2.fromOffset(0, 16),
-		TextColor3 = C.muted,
-		Text = text,
-		LayoutOrder = 1,
-		ZIndex = 2,
-		Parent = parent,
-	})
-end
-
--- Cells (label over value) ----------------------------------------------------------------
-
+-- Cells (label over value)
 type Cell = { root: TextButton, caption: TextLabel, stack: Frame }
 
 local function makeCell(parent: Instance, name: string, caption: string, divider: boolean): Cell
-	local root: TextButton = create("TextButton", {
+	local root: TextButton = make("TextButton", {
 		Name = name,
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
@@ -852,17 +781,16 @@ local function makeCell(parent: Instance, name: string, caption: string, divider
 		Parent = parent,
 	})
 	if divider then
-		vline(root)
+		makeFrame({ Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = C.border, Parent = root })
 	end
-	local stack = frame({
-		Name = "Stack",
+	local leftOffset = PAD + (if divider then 1 else 0)
+	local stack = makeFrame({
 		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, PAD + (if divider then 1 else 0), 0.5, 0),
-		Size = UDim2.new(1, -(PAD * 2 + (if divider then 1 else 0)), 0, 38),
+		Position = UDim2.new(0, leftOffset, 0.5, 0),
+		Size = UDim2.new(1, -(PAD + leftOffset), 0, 38),
 		Parent = root,
 	})
-	local captionLabel = label({
-		Name = "Caption",
+	local captionLabel = makeLabel({
 		Size = UDim2.new(1, 0, 0, 16),
 		TextColor3 = C.muted,
 		Text = caption,
@@ -872,14 +800,12 @@ local function makeCell(parent: Instance, name: string, caption: string, divider
 	return { root = root, caption = captionLabel, stack = stack }
 end
 
--- Address (Offline / Connecting / Can't connect) -----------------------------------------
-
-local addressTop = frame({ Name = "Address", Size = UDim2.fromScale(1, 1), Parent = cardTop })
+-- Address inputs (Offline / Connecting / Can't connect)
+local addressTop = makeFrame({ Name = "Address", Size = UDim2.fromScale(1, 1), Parent = cardTop })
 
 local hostCell = makeCell(addressTop, "Host", "Host", false)
 hostCell.root.Size = UDim2.new(1, -PORT_COL_W, 1, 0)
-local hostInput = textInput({
-	Name = "HostInput",
+local hostInput = makeInput({
 	Position = UDim2.fromOffset(0, 18),
 	Size = UDim2.new(1, 0, 0, 20),
 	PlaceholderText = DEFAULT_HOST,
@@ -890,8 +816,7 @@ local hostInput = textInput({
 local portCell = makeCell(addressTop, "Port", "Port", true)
 portCell.root.Position = UDim2.new(1, -PORT_COL_W, 0, 0)
 portCell.root.Size = UDim2.new(0, PORT_COL_W, 1, 0)
-local portInput = textInput({
-	Name = "PortInput",
+local portInput = makeInput({
 	Position = UDim2.fromOffset(0, 18),
 	Size = UDim2.new(1, 0, 0, 20),
 	PlaceholderText = tostring(DEFAULT_PORT),
@@ -899,16 +824,14 @@ local portInput = textInput({
 	Parent = portCell.stack,
 })
 
--- Stats (Connected) -----------------------------------------------------------------------
-
-local statsTop = frame({ Name = "Stats", Size = UDim2.fromScale(1, 1), Visible = false, Parent = cardTop })
+-- Connected stats (Instances / Tags / Last sync)
+local statsTop = makeFrame({ Name = "Stats", Size = UDim2.fromScale(1, 1), Visible = false, Parent = cardTop })
 
 local function makeStat(name: string, caption: string, index: number): TextLabel
 	local cell = makeCell(statsTop, name, caption, index > 0)
 	cell.root.Position = UDim2.fromScale(index / 3, 0)
 	cell.root.Size = UDim2.fromScale(1 / 3, 1)
-	return label({
-		Name = "Value",
+	return makeLabel({
 		Position = UDim2.fromOffset(0, 18),
 		Size = UDim2.new(1, 0, 0, 20),
 		FontFace = FONT_MONO_MEDIUM,
@@ -924,88 +847,39 @@ local instancesValue = makeStat("Instances", "Instances", 0)
 local tagsValue = makeStat("Tags", "Tags", 1)
 local lastSyncValue = makeStat("LastSync", "Last sync", 2)
 
--- Strip · Run `rogrid dev` (read-only, selectable; Studio plugins can't write the clipboard)
-
-local runStrip = stripBody("RunStrip")
-stripCaption(runStrip, "Run")
-local commandFrame = frame({ Name = "Command", Size = UDim2.fromOffset(0, 16), LayoutOrder = 2, ZIndex = 2, Parent = runStrip })
+-- Strip 1: Offline / Error (`$ rogrid dev`, selectable for Ctrl+C)
+local runStrip = makeStripBody("RunStrip", false)
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), TextColor3 = C.muted, Text = "Run", LayoutOrder = 1, ZIndex = 2, Parent = runStrip })
+local commandFrame = makeFrame({ Size = UDim2.fromOffset(0, 16), LayoutOrder = 2, ZIndex = 2, Parent = runStrip })
 addFill(commandFrame)
-addRow(commandFrame, 7)
-label({
-	Name = "Prompt",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 16),
-	FontFace = FONT_MONO,
-	TextSize = 11.5,
-	TextColor3 = C.faint,
-	Text = "$",
-	LayoutOrder = 1,
-	ZIndex = 2,
-	Parent = commandFrame,
-})
-local commandBox = textInput({
-	Name = "CommandText",
-	Size = UDim2.fromOffset(0, 16),
-	FontFace = FONT_MONO,
-	TextSize = 11.5,
-	Text = "rogrid dev",
-	TextEditable = false,
-	LayoutOrder = 2,
-	ZIndex = 2,
-	Parent = commandFrame,
-})
+addRow(commandFrame, 6)
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, TextColor3 = C.faint, Text = "$", LayoutOrder = 1, ZIndex = 2, Parent = commandFrame })
+local commandBox = makeInput({ Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, Text = "rogrid dev", TextEditable = false, LayoutOrder = 2, ZIndex = 2, Parent = commandFrame })
 addFill(commandBox)
-local copyHint = label({
-	Name = "CopyHint",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 16),
-	TextSize = 11,
-	TextColor3 = C.faint,
-	Text = "Ctrl+C",
-	LayoutOrder = 3,
-	ZIndex = 2,
-	Parent = runStrip,
-})
+local copyHint = makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), TextSize = 11, TextColor3 = C.faint, Text = "Ctrl+C", LayoutOrder = 3, ZIndex = 2, Parent = runStrip })
 
--- Strip · Connecting status + spinner
-
-local statusStrip = stripBody("StatusStrip")
-stripCaption(statusStrip, "Status")
-local statusText = label({
-	Name = "Status",
-	Size = UDim2.fromOffset(0, 16),
-	FontFace = FONT_MONO,
-	TextSize = 11.5,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	Text = "Waiting for rogrid dev",
-	LayoutOrder = 2,
-	ZIndex = 2,
-	Parent = statusStrip,
-})
+-- Strip 2: Connecting status + spinner
+local statusStrip = makeStripBody("StatusStrip", false)
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), TextColor3 = C.muted, Text = "Status", LayoutOrder = 1, ZIndex = 2, Parent = statusStrip })
+local statusText = makeLabel({ Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd, Text = "Waiting for rogrid dev", LayoutOrder = 2, ZIndex = 2, Parent = statusStrip })
 addFill(statusText)
-local spinner = frame({ Name = "Spinner", Size = UDim2.fromOffset(14, 14), LayoutOrder = 3, ZIndex = 2, Parent = statusStrip })
-local function spinnerRing(color: Color3): Frame
-	local f = frame({
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(10, 10),
-		ZIndex = 2,
-		Parent = spinner,
-	})
+
+local spinner = makeFrame({ Size = UDim2.fromOffset(14, 14), LayoutOrder = 3, ZIndex = 2, Parent = statusStrip })
+local function makeSpinnerRing(color: Color3): UIStroke
+	local f = makeFrame({ AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(10, 10), ZIndex = 2, Parent = spinner })
 	addCorner(f, 5)
-	create("UIStroke", { Color = color, Thickness = 1.5, Parent = f })
-	return f
+	return addStroke(f, color, 1.5)
 end
-spinnerRing(C.border)
-local spinnerArc = spinnerRing(C.amber)
-local spinnerGradient: UIGradient = create("UIGradient", {
+makeSpinnerRing(C.border)
+local spinnerArcStroke = makeSpinnerRing(C.amber)
+local spinnerGradient: UIGradient = make("UIGradient", {
 	Transparency = NumberSequence.new({
 		NumberSequenceKeypoint.new(0, 1),
 		NumberSequenceKeypoint.new(0.6, 1),
 		NumberSequenceKeypoint.new(0.85, 0),
 		NumberSequenceKeypoint.new(1, 0),
 	}),
-	Parent = spinnerArc:FindFirstChildOfClass("UIStroke"),
+	Parent = spinnerArcStroke,
 })
 local spinnerTween = TweenService:Create(
 	spinnerGradient,
@@ -1013,29 +887,17 @@ local spinnerTween = TweenService:Create(
 	{ Rotation = 360 }
 )
 
--- Strip · Stream Output to terminal (Connected)
-
-local streamStrip = stripBody("StreamStrip", "TextButton")
-local streamLabel = label({
-	Name = "Label",
-	Size = UDim2.fromOffset(0, 16),
-	Text = "Stream Output to terminal",
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	LayoutOrder = 1,
-	ZIndex = 2,
-	Parent = streamStrip,
-})
+-- Strip 3: Connected ("Stream Output to terminal" toggle)
+local streamStrip = makeStripBody("StreamStrip", true) :: TextButton
+local streamLabel = makeLabel({ Size = UDim2.fromOffset(0, 16), Text = "Stream Output to terminal", TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 1, ZIndex = 2, Parent = streamStrip })
 addFill(streamLabel)
 local streamToggle = makeToggle(streamStrip, 2)
-streamToggle.track.ZIndex = 2
-streamToggle.thumb.ZIndex = 2
 
--- Settings card: three equal rows --------------------------------------------------------
+-- Settings rows (Server / Auto-connect / Stream Output)
+local settingsRows = makeFrame({ Name = "SettingsRows", Size = UDim2.fromScale(1, 1), Visible = false, Parent = card })
 
-local settingsRows = frame({ Name = "SettingsRows", Size = UDim2.fromScale(1, 1), Visible = false, Parent = card })
-
-local function settingsRow(name: string, index: number, text: string, clickable: boolean): GuiObject
-	local row: GuiObject = create(if clickable then "TextButton" else "Frame", {
+local function makeSettingsRow(name: string, index: number, text: string, clickable: boolean): (GuiObject, Frame)
+	local row: GuiObject = make(if clickable then "TextButton" else "Frame", {
 		Name = name,
 		Position = UDim2.fromScale(0, index / 3),
 		Size = UDim2.fromScale(1, 1 / 3),
@@ -1044,90 +906,40 @@ local function settingsRow(name: string, index: number, text: string, clickable:
 		Parent = settingsRows,
 	})
 	if clickable then
-		local button = row :: TextButton
-		button.Text = ""
-		button.AutoButtonColor = false
+		local btn = row :: TextButton
+		btn.Text = ""
+		btn.AutoButtonColor = false
 	end
 	if index > 0 then
-		hline(row)
+		makeFrame({ Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.border, ZIndex = 3, Parent = row })
 	end
-	local body = frame({ Name = "Body", Position = UDim2.fromOffset(PAD, 0), Size = UDim2.new(1, -PAD * 2, 1, 0), Parent = row })
+	local body = makeFrame({ Position = UDim2.fromOffset(PAD, 0), Size = UDim2.new(1, -PAD * 2, 1, 0), Parent = row })
 	addRow(body, GAP)
-	local rowLabel = label({
-		Name = "Label",
-		Size = UDim2.fromOffset(0, 16),
-		FontFace = FONT_MEDIUM,
-		TextSize = 13,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		Text = text,
-		LayoutOrder = 1,
-		Parent = body,
-	})
-	addFill(rowLabel)
-	return body
+	local lbl = makeLabel({ Size = UDim2.fromOffset(0, 16), FontFace = FONT_MEDIUM, TextSize = 13, TextTruncate = Enum.TextTruncate.AtEnd, Text = text, LayoutOrder = 1, Parent = body })
+	addFill(lbl)
+	return row, body
 end
 
-local serverBody = settingsRow("Server", 0, "Server", false)
-local serverPill = frame({
-	Name = "Endpoint",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 22),
-	BackgroundColor3 = C.strip,
-	LayoutOrder = 2,
-	Parent = serverBody,
-})
+local _, serverBody = makeSettingsRow("Server", 0, "Server", false)
+local serverPill = makeFrame({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 22), BackgroundColor3 = C.strip, LayoutOrder = 2, Parent = serverBody })
 addCorner(serverPill, RADIUS - 1)
-create("UIStroke", { Color = C.borderStrong, Thickness = 1, Parent = serverPill })
-addPadding(serverPill, 0, 7, 0, 7)
+addStroke(serverPill, C.borderStrong, 1)
+make("UIPadding", { PaddingLeft = UDim.new(0, 7), PaddingRight = UDim.new(0, 7), Parent = serverPill })
 addRow(serverPill, 0)
-local settingsHostInput = textInput({
-	Name = "HostInput",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 16),
-	FontFace = FONT_MONO,
-	TextSize = 12,
-	TextXAlignment = Enum.TextXAlignment.Right,
-	PlaceholderText = DEFAULT_HOST,
-	Text = currentHost,
-	LayoutOrder = 1,
-	Parent = serverPill,
-})
-local settingsHostConstraint: UISizeConstraint = create("UISizeConstraint", {
-	MinSize = Vector2.new(12, 16),
-	MaxSize = Vector2.new(140, 16),
-	Parent = settingsHostInput,
-})
-label({
-	Name = "Colon",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 16),
-	FontFace = FONT_MONO,
-	TextColor3 = C.faint,
-	Text = ":",
-	LayoutOrder = 2,
-	Parent = serverPill,
-})
-local settingsPortInput = textInput({
-	Name = "PortInput",
-	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 16),
-	FontFace = FONT_MONO,
-	TextSize = 12,
-	PlaceholderText = tostring(DEFAULT_PORT),
-	Text = tostring(currentPort),
-	LayoutOrder = 3,
-	Parent = serverPill,
-})
-create("UISizeConstraint", { MinSize = Vector2.new(12, 16), MaxSize = Vector2.new(48, 16), Parent = settingsPortInput })
 
-local autoBody = settingsRow("AutoConnect", 1, "Connect when Studio opens", true)
+local settingsHostInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Right, PlaceholderText = DEFAULT_HOST, Text = currentHost, LayoutOrder = 1, Parent = serverPill })
+local settingsHostConstraint: UISizeConstraint = make("UISizeConstraint", { MinSize = Vector2.new(12, 16), MaxSize = Vector2.new(140, 16), Parent = settingsHostInput })
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextColor3 = C.faint, Text = ":", LayoutOrder = 2, Parent = serverPill })
+local settingsPortInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, PlaceholderText = tostring(DEFAULT_PORT), Text = tostring(currentPort), LayoutOrder = 3, Parent = serverPill })
+make("UISizeConstraint", { MinSize = Vector2.new(12, 16), MaxSize = Vector2.new(48, 16), Parent = settingsPortInput })
+
+local autoRowObj, autoBody = makeSettingsRow("AutoConnect", 1, "Connect when Studio opens", true)
 local autoToggle = makeToggle(autoBody, 2)
-local streamBody = settingsRow("StreamOutput", 2, "Stream Output to terminal", true)
+local streamRowObj, streamBody = makeSettingsRow("StreamOutput", 2, "Stream Output to terminal", true)
 local settingsStreamToggle = makeToggle(streamBody, 2)
 
--- Actions ---------------------------------------------------------------------------------
-
-local actions = frame({
+-- Action bar
+local actions = makeFrame({
 	Name = "Actions",
 	AnchorPoint = Vector2.new(0, 1),
 	Position = UDim2.fromScale(0, 1),
@@ -1136,16 +948,17 @@ local actions = frame({
 })
 addRow(actions, 8)
 
-local secondaryButton = makeButton(actions, "Secondary", "secondary", 1)
-local primaryButton = makeButton(actions, "Primary", "primary", 2)
-addFill(secondaryButton.root)
-addFill(primaryButton.root)
+local secondaryButton = makeActionButton(actions, "Secondary", false, 1, function()
+	handleSecondaryClick()
+end)
+local primaryButton = makeActionButton(actions, "Primary", true, 2, function()
+	handlePrimaryClick()
+end)
 
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
 -- State -> visuals
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
 
-local themeApplied = false
 local dotPulse: Tween? = nil
 local spinning = false
 local focusedCell: Cell? = nil
@@ -1155,15 +968,9 @@ local function formatCount(n: number?): string
 	if n == nil then
 		return "—"
 	end
-	local s = tostring(math.floor(n))
-	local formatted = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
-	if formatted:sub(1, 1) == "," then
-		formatted = formatted:sub(2)
-	end
-	return formatted
+	local formatted = tostring(math.floor(n)):reverse():gsub("(%d%d%d)", "%1,"):reverse()
+	return if formatted:sub(1, 1) == "," then formatted:sub(2) else formatted
 end
-
-local SMALL_MUTED = `<font size="12" color="#8F8F8F">%s</font>`
 
 local function formatLastSync(): string
 	if lastSyncAt == nil then
@@ -1173,47 +980,37 @@ local function formatLastSync(): string
 	if elapsed < 2 then
 		return `<font size="13">just now</font>`
 	end
-	local value: string
-	if elapsed < 60 then
-		value = `{math.floor(elapsed)}s`
-	elseif elapsed < 3600 then
-		value = `{math.floor(elapsed / 60)}m`
-	else
-		value = `{math.floor(elapsed / 3600)}h`
-	end
-	return `{value} {string.format(SMALL_MUTED, "ago")}`
-end
-
-local function updateLastSync()
-	lastSyncValue.Text = formatLastSync()
+	local unit = if elapsed < 60
+		then `{math.floor(elapsed)}s`
+		elseif elapsed < 3600 then `{math.floor(elapsed / 60)}m`
+		else `{math.floor(elapsed / 3600)}h`
+	return `{unit} <font size="12" color="#8F8F8F">ago</font>`
 end
 
 local function canEditAddress(): boolean
 	return connectionState ~= "connecting"
 end
 
-local function styleCells()
+local function styleCells(animate: boolean)
 	local editable = canEditAddress()
 	for _, cell in { hostCell, portCell } do
-		local color = C.muted
-		if editable and focusedCell == cell then
-			color = C.text
-		elseif editable and hoveredCell == cell then
-			color = C.mutedHover
-		end
-		setProps(cell.caption, { TextColor3 = color }, themeApplied)
+		local color = if editable and focusedCell == cell
+			then C.text
+			elseif editable and hoveredCell == cell then C.mutedHover
+			else C.muted
+		setProps(cell.caption, { TextColor3 = color }, animate)
 	end
 end
 
-local function setStatus(color: Color3, ringTransparency: number, pulse: boolean, animate: boolean)
-	setProps(ring, { BackgroundColor3 = color }, animate)
-	ring.BackgroundTransparency = ringTransparency
-	setProps(dot, { BackgroundColor3 = color }, animate)
+local function setStatusLight(color: Color3, ringAlpha: number, pulse: boolean, animate: boolean)
+	setProps(statusRing, { BackgroundColor3 = color }, animate)
+	statusRing.BackgroundTransparency = ringAlpha
+	setProps(statusDot, { BackgroundColor3 = color }, animate)
 	if pulse then
 		if dotPulse == nil then
-			dot.BackgroundTransparency = 0
+			statusDot.BackgroundTransparency = 0
 			local tween = TweenService:Create(
-				dot,
+				statusDot,
 				TweenInfo.new(0.7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
 				{ BackgroundTransparency = 0.6 }
 			)
@@ -1225,7 +1022,7 @@ local function setStatus(color: Color3, ringTransparency: number, pulse: boolean
 			dotPulse:Cancel()
 			dotPulse = nil
 		end
-		dot.BackgroundTransparency = 0
+		statusDot.BackgroundTransparency = 0
 	end
 end
 
@@ -1242,15 +1039,12 @@ local function setSpinning(on: boolean)
 	end
 end
 
--- Give the title its natural width but never let it push the gear out of the row.
 local function layoutHeader()
-	-- ring + gap, gap + (flexible project label) + gap, gear
 	local available = header.AbsoluteSize.X - (14 + 8) - (8 + 8 + HEADER_H)
 	titleConstraint.MaxSize = Vector2.new(math.max(0, available), 18)
 	settingsHostConstraint.MaxSize = Vector2.new(math.max(12, math.floor(card.AbsoluteSize.X * 0.42)), 16)
 end
 
--- Fill the pane; only scroll when docked shorter than the minimum layout height.
 local function layoutPage()
 	local height = math.max(scroller.AbsoluteSize.Y, MIN_PAGE_H)
 	page.Size = UDim2.new(1, 0, 0, height)
@@ -1258,12 +1052,10 @@ local function layoutPage()
 end
 
 local function applyState(animate: boolean)
-	local anim = animate and themeApplied
 	local connected = connectionState == "connected"
 	local connecting = connectionState == "connecting"
 	local failed = connectionState == "disconnected" and connectFailed
 
-	-- Which screen
 	header.Visible = not settingsOpen
 	settingsHeader.Visible = settingsOpen
 	cardTop.Visible = not settingsOpen
@@ -1276,29 +1068,26 @@ local function applyState(animate: boolean)
 	streamStrip.Visible = connected
 	setSpinning(connecting and not settingsOpen)
 
-	-- Header
 	if connected then
 		titleLabel.Text = "Connected"
 		projectLabel.Text = `· {connectedProject or "RoGrid"}`
-		setStatus(C.green, RING_TRANSPARENCY, false, anim)
+		setStatusLight(C.green, RING_ALPHA, false, animate)
 	elseif connecting then
 		titleLabel.Text = "Connecting…"
 		projectLabel.Text = ""
-		setStatus(C.amber, RING_TRANSPARENCY, true, anim)
+		setStatusLight(C.amber, RING_ALPHA, true, animate)
 	elseif failed then
 		titleLabel.Text = if failedHost == DEFAULT_HOST
 			then `No server on port {failedPort}`
 			else `No server at {failedHost}:{failedPort}`
 		projectLabel.Text = ""
-		setStatus(C.red, RING_TRANSPARENCY_RED, false, anim)
+		setStatusLight(C.red, RING_ALPHA_RED, false, animate)
 	else
 		titleLabel.Text = "Not connected"
 		projectLabel.Text = ""
-		setStatus(C.idle, RING_TRANSPARENCY, false, anim)
+		setStatusLight(C.idle, RING_ALPHA, false, animate)
 	end
-	titleLabel.TextColor3 = C.text
 
-	-- Address inputs (locked + dimmed while connecting)
 	local editable = canEditAddress()
 	for _, box in { hostInput, portInput, settingsHostInput, settingsPortInput } do
 		box.TextEditable = editable
@@ -1307,23 +1096,18 @@ local function applyState(animate: boolean)
 			box:ReleaseFocus()
 		end
 	end
-	styleCells()
+	styleCells(animate)
 
-	-- Stats
 	instancesValue.Text = if syncInFlight and lastNodeCount == nil then "…" else formatCount(lastNodeCount)
 	tagsValue.Text = if syncInFlight and lastTagCount == nil then "…" else formatCount(lastTagCount)
-	updateLastSync()
+	lastSyncValue.Text = formatLastSync()
 
-	-- Toggles
-	styleToggle(streamToggle, streamOutput, anim)
-	styleToggle(settingsStreamToggle, streamOutput, anim)
-	styleToggle(autoToggle, autoConnect, anim)
+	styleToggle(streamToggle, streamOutput, animate)
+	styleToggle(settingsStreamToggle, streamOutput, animate)
+	styleToggle(autoToggle, autoConnect, animate)
 
-	-- Actions
-	local showSecondary = not settingsOpen and (connected or connecting)
-	local showPrimary = settingsOpen or not connecting
-	secondaryButton.root.Visible = showSecondary
-	primaryButton.root.Visible = showPrimary
+	secondaryButton.root.Visible = not settingsOpen and (connected or connecting)
+	primaryButton.root.Visible = settingsOpen or not connecting
 	secondaryButton.text.Text = if connected then "Disconnect" else "Cancel"
 	if settingsOpen then
 		primaryButton.text.Text = "Done"
@@ -1338,16 +1122,14 @@ local function applyState(animate: boolean)
 		primaryButton.text.Text = "Connect"
 		primaryButton.icon.Visible = false
 	end
-	styleButton(primaryButton, anim)
-	styleButton(secondaryButton, anim)
-
-	themeApplied = true
+	styleButton(primaryButton, animate)
+	styleButton(secondaryButton, animate)
 	layoutHeader()
 end
 
-------------------------------------------------------------------------------------------
--- World sync
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+-- World sync & connection lifecycle
+--------------------------------------------------------------------------------
 
 local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { string } }, number)
 	local nodeCount = 0
@@ -1362,15 +1144,15 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 		end
 	end
 
-	local function visitInstance(inst: Instance, depth: number, skipRoGridChildren: boolean): WorldNodePayload?
+	local function visitInstance(inst: Instance, depth: number, skipRoGrid: boolean): WorldNodePayload?
 		if depth > MAX_WORLD_DEPTH or nodeCount >= MAX_WORLD_NODES then
 			return nil
 		end
 		nodeCount += 1
 
 		if not allTagsOk then
-			local instTagsOk, instTags = pcall(CollectionService.GetTags, CollectionService, inst)
-			if instTagsOk and type(instTags) == "table" then
+			local ok, instTags = pcall(CollectionService.GetTags, CollectionService, inst)
+			if ok and type(instTags) == "table" then
 				for _, tag in instTags do
 					if type(tag) == "string" and tag ~= "" then
 						tagSet[tag] = true
@@ -1382,7 +1164,7 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 		local childrenOut: { WorldNodePayload }? = nil
 		if depth < MAX_WORLD_DEPTH and nodeCount < MAX_WORLD_NODES then
 			for _, child in inst:GetChildren() do
-				if skipRoGridChildren and SKIPPED_REPLICATED_STORAGE_CHILDREN[child.Name] then
+				if skipRoGrid and SKIPPED_REPLICATED_STORAGE_CHILDREN[child.Name] then
 					continue
 				end
 				if nodeCount >= MAX_WORLD_NODES then
@@ -1398,19 +1180,14 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 			end
 		end
 
-		return {
-			name = inst.Name,
-			className = inst.ClassName,
-			children = childrenOut,
-		}
+		return { name = inst.Name, className = inst.ClassName, children = childrenOut }
 	end
 
 	local servicesOut: { WorldNodePayload } = {}
-	for _, serviceName in SYNCED_SERVICE_NAMES do
+	for _, serviceName in SYNCED_SERVICES do
 		local service = game:FindService(serviceName)
 		if service then
-			local isRepStorage = serviceName == "ReplicatedStorage"
-			local node = visitInstance(service, 1, isRepStorage)
+			local node = visitInstance(service, 1, serviceName == "ReplicatedStorage")
 			if node then
 				table.insert(servicesOut, node)
 			end
@@ -1423,10 +1200,7 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 	end
 	table.sort(tagsOut)
 
-	return {
-		services = servicesOut,
-		tags = tagsOut,
-	}, nodeCount
+	return { services = servicesOut, tags = tagsOut }, nodeCount
 end
 
 local function clearWorldConnections()
@@ -1434,7 +1208,6 @@ local function clearWorldConnections()
 		conn:Disconnect()
 	end
 	table.clear(worldConnections)
-
 	for _, conn in nameWatchers do
 		conn:Disconnect()
 	end
@@ -1442,20 +1215,73 @@ local function clearWorldConnections()
 	nameWatcherCount = 0
 end
 
+local function resetTelemetry()
+	lastNodeCount = nil
+	lastTagCount = nil
+	lastSyncAt = nil
+	syncInFlight = false
+	syncPending = false
+end
+
+local function applyStreaming()
+	if connectionState == "connected" and streamOutput and not unloading then
+		logStreamer.start()
+	else
+		logStreamer.stop()
+	end
+end
+
+local function disconnect(markFailed: boolean?)
+	connectAttempt += 1
+	connectionState = "disconnected"
+	connectFailed = markFailed == true
+	if connectFailed then
+		failedHost, failedPort = activeHost, activePort
+	end
+	connectedProject = nil
+	worldSyncGeneration += 1
+	tickerGeneration += 1
+	clearWorldConnections()
+	logStreamer.stop()
+	plugin:SetSetting(SETTING_ACTIVE, false)
+	resetTelemetry()
+	applyState(true)
+end
+
+-- Coalesces overlapping sync requests and cleanly drops connection if `rogrid dev` has stopped.
 local function pushWorldSnapshot()
 	if connectionState ~= "connected" then
 		return
 	end
+	if syncInFlight then
+		syncPending = true
+		return
+	end
+
 	syncInFlight = true
 	applyState(true)
-	local snapshot, nodeCount = buildWorldSnapshot()
-	local ok = postJson(`{baseUrl(activeHost, activePort)}/v1/world`, snapshot)
+
+	repeat
+		syncPending = false
+		local snapshot, nodeCount = buildWorldSnapshot()
+		local ok = postJson(`{baseUrl(activeHost, activePort)}/v1/world`, snapshot)
+		if connectionState ~= "connected" or unloading then
+			break
+		end
+		if ok then
+			lastNodeCount = nodeCount
+			lastTagCount = #snapshot.tags
+			lastSyncAt = os.clock()
+		else
+			local alive = pingServer(activeHost, activePort)
+			if not alive and connectionState == "connected" then
+				disconnect(true)
+				return
+			end
+		end
+	until not syncPending or connectionState ~= "connected" or unloading
+
 	syncInFlight = false
-	if ok and connectionState == "connected" then
-		lastNodeCount = nodeCount
-		lastTagCount = #snapshot.tags
-		lastSyncAt = os.clock()
-	end
 	applyState(true)
 end
 
@@ -1477,14 +1303,12 @@ local function watchInstanceName(inst: Instance)
 		return
 	end
 	nameWatcherCount += 1
-	nameWatchers[inst] = inst:GetPropertyChangedSignal("Name"):Connect(function()
-		scheduleWorldSync()
-	end)
+	nameWatchers[inst] = inst:GetPropertyChangedSignal("Name"):Connect(scheduleWorldSync)
 end
 
 local function unwatchInstanceName(inst: Instance)
 	local conn = nameWatchers[inst]
-	if conn ~= nil then
+	if conn then
 		conn:Disconnect()
 		nameWatchers[inst] = nil
 		nameWatcherCount -= 1
@@ -1494,20 +1318,17 @@ end
 local function attachWorldWatchers()
 	clearWorldConnections()
 
-	for _, serviceName in SYNCED_SERVICE_NAMES do
+	for _, serviceName in SYNCED_SERVICES do
 		local service = game:FindService(serviceName)
 		if service then
 			local isRepStorage = serviceName == "ReplicatedStorage"
-
-			-- Watch Name changes on existing instances (up to cap) so Explorer renames sync live
 			for _, desc in service:GetDescendants() do
 				if nameWatcherCount >= MAX_NAME_WATCHERS then
 					break
 				end
-				if isRepStorage and isSkippedReplicatedStorageDescendant(desc) then
-					continue
+				if not (isRepStorage and isSkippedReplicatedStorageDescendant(desc)) then
+					watchInstanceName(desc)
 				end
-				watchInstanceName(desc)
 			end
 
 			table.insert(
@@ -1524,85 +1345,35 @@ local function attachWorldWatchers()
 				worldConnections,
 				service.DescendantRemoving:Connect(function(descendant: Instance)
 					unwatchInstanceName(descendant)
-					if isRepStorage and isSkippedReplicatedStorageDescendant(descendant) then
-						return
+					if not (isRepStorage and isSkippedReplicatedStorageDescendant(descendant)) then
+						scheduleWorldSync()
 					end
-					scheduleWorldSync()
 				end)
 			)
 		end
 	end
 
-	-- Connect CollectionService TagAdded / TagRemoved safely (older Studio builds may omit these signals)
-	local tagAddedOk, tagAddedConn = pcall(function()
-		return (CollectionService :: any).TagAdded:Connect(function()
-			scheduleWorldSync()
+	for _, signalName in { "TagAdded", "TagRemoved" } do
+		local ok, conn = pcall(function()
+			return (CollectionService :: any)[signalName]:Connect(scheduleWorldSync)
 		end)
-	end)
-	if tagAddedOk and typeof(tagAddedConn) == "RBXScriptConnection" then
-		table.insert(worldConnections, tagAddedConn)
-	end
-
-	local tagRemovedOk, tagRemovedConn = pcall(function()
-		return (CollectionService :: any).TagRemoved:Connect(function()
-			scheduleWorldSync()
-		end)
-	end)
-	if tagRemovedOk and typeof(tagRemovedConn) == "RBXScriptConnection" then
-		table.insert(worldConnections, tagRemovedConn)
+		if ok and typeof(conn) == "RBXScriptConnection" then
+			table.insert(worldConnections, conn)
+		end
 	end
 end
 
-------------------------------------------------------------------------------------------
--- Connection lifecycle
-------------------------------------------------------------------------------------------
-
-local function resetTelemetry()
-	lastNodeCount = nil
-	lastTagCount = nil
-	lastSyncAt = nil
-	syncInFlight = false
-end
-
--- Re-renders "Last sync" once a second while connected; a new generation stops the old loop.
 local function startSyncTicker()
 	tickerGeneration += 1
 	local gen = tickerGeneration
 	task.spawn(function()
 		while not unloading and gen == tickerGeneration and connectionState == "connected" do
 			task.wait(SYNC_TICK_SECONDS)
-			if unloading or gen ~= tickerGeneration or connectionState ~= "connected" then
-				break
+			if not unloading and gen == tickerGeneration and connectionState == "connected" then
+				lastSyncValue.Text = formatLastSync()
 			end
-			updateLastSync()
 		end
 	end)
-end
-
-local function stopSyncTicker()
-	tickerGeneration += 1
-end
-
-local function applyStreaming()
-	if connectionState == "connected" and streamOutput and not unloading then
-		logStreamer.start()
-	else
-		logStreamer.stop()
-	end
-end
-
-local function disconnect()
-	connectAttempt += 1
-	connectionState = "disconnected"
-	connectFailed = false
-	connectedProject = nil
-	worldSyncGeneration += 1
-	stopSyncTicker()
-	clearWorldConnections()
-	logStreamer.stop()
-	plugin:SetSetting(SETTING_ACTIVE, false)
-	resetTelemetry()
-	applyState(true)
 end
 
 local function commitHost(raw: string): boolean
@@ -1629,8 +1400,8 @@ local function connect(silent: boolean)
 	if connectionState == "connecting" or unloading then
 		return
 	end
-	commitHost(hostInput.Text)
-	commitPort(portInput.Text)
+	commitHost(if settingsOpen then settingsHostInput.Text else hostInput.Text)
+	commitPort(if settingsOpen then settingsPortInput.Text else portInput.Text)
 
 	connectAttempt += 1
 	local attempt = connectAttempt
@@ -1640,8 +1411,6 @@ local function connect(silent: boolean)
 	applyState(true)
 
 	local ok, projectName = pingServer(host, port)
-
-	-- Cancelled, superseded, or unloaded while the request was in flight: ignore the result.
 	if attempt ~= connectAttempt or connectionState ~= "connecting" or unloading then
 		return
 	end
@@ -1679,26 +1448,40 @@ local function cancelConnect()
 	applyState(true)
 end
 
-local function setSettingsOpen(open: boolean)
+setSettingsOpen = function(open: boolean)
+	if settingsOpen and not open then
+		commitHost(settingsHostInput.Text)
+		commitPort(settingsPortInput.Text)
+	end
 	settingsOpen = open
 	for _, box in { hostInput, portInput, settingsHostInput, settingsPortInput } do
 		if box:IsFocused() then
 			box:ReleaseFocus()
 		end
 	end
+	if not open and connectionState == "connected" and (currentHost ~= activeHost or currentPort ~= activePort) then
+		disconnect(false)
+		task.spawn(connect, false)
+		return
+	end
 	applyState(true)
 end
 
--- Enter in Host or Port: connect immediately (or reconnect if the endpoint changed).
-local function connectFromInput(endpointChanged: boolean)
+handlePrimaryClick = function()
 	if settingsOpen then
 		setSettingsOpen(false)
+	elseif connectionState == "connected" then
+		task.spawn(pushWorldSnapshot)
+	elseif connectionState == "disconnected" then
+		task.spawn(connect, false)
 	end
-	if connectionState == "disconnected" then
-		task.spawn(connect, false)
-	elseif connectionState == "connected" and endpointChanged then
-		disconnect()
-		task.spawn(connect, false)
+end
+
+handleSecondaryClick = function()
+	if connectionState == "connecting" then
+		cancelConnect()
+	elseif connectionState == "connected" then
+		disconnect(false)
 	end
 end
 
@@ -1709,9 +1492,9 @@ local function setStreamOutput(on: boolean)
 	applyState(true)
 end
 
-------------------------------------------------------------------------------------------
--- Events
-------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------
+-- Event wiring
+--------------------------------------------------------------------------------
 
 scroller:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutPage)
 header:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutHeader)
@@ -1719,24 +1502,22 @@ header:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutHeader)
 toggleButton.Click:Connect(function()
 	widget.Enabled = not widget.Enabled
 end)
-
 widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 	toggleButton:SetActive(widget.Enabled)
 end)
 
--- Host / Port cells: whole cell focuses its input; caption brightens on hover / focus.
 local function bindAddressInput(cell: Cell?, box: TextBox, commit: (string) -> boolean)
 	if cell then
 		local c = cell :: Cell
 		c.root.MouseEnter:Connect(function()
 			hoveredCell = c
-			styleCells()
+			styleCells(true)
 		end)
 		c.root.MouseLeave:Connect(function()
 			if hoveredCell == c then
 				hoveredCell = nil
 			end
-			styleCells()
+			styleCells(true)
 		end)
 		c.root.MouseButton1Click:Connect(function()
 			if canEditAddress() then
@@ -1750,7 +1531,7 @@ local function bindAddressInput(cell: Cell?, box: TextBox, commit: (string) -> b
 			return
 		end
 		focusedCell = cell
-		styleCells()
+		styleCells(true)
 	end)
 	box.FocusLost:Connect(function(enterPressed: boolean)
 		if cell and focusedCell == cell then
@@ -1762,7 +1543,14 @@ local function bindAddressInput(cell: Cell?, box: TextBox, commit: (string) -> b
 		end
 		applyState(true)
 		if enterPressed and canEditAddress() then
-			connectFromInput(changed)
+			if settingsOpen then
+				setSettingsOpen(false)
+			elseif connectionState == "disconnected" then
+				task.spawn(connect, false)
+			elseif connectionState == "connected" and changed then
+				disconnect(false)
+				task.spawn(connect, false)
+			end
 		end
 	end)
 end
@@ -1772,7 +1560,6 @@ bindAddressInput(portCell, portInput, commitPort)
 bindAddressInput(nil, settingsHostInput, commitHost)
 bindAddressInput(nil, settingsPortInput, commitPort)
 
--- Select the whole command on focus so Ctrl+C copies it in one go.
 commandBox.Focused:Connect(function()
 	commandBox.CursorPosition = #commandBox.Text + 1
 	commandBox.SelectionStart = 1
@@ -1783,74 +1570,37 @@ commandBox.FocusLost:Connect(function()
 	copyHint.TextColor3 = C.faint
 end)
 
-bindButton(primaryButton, function()
-	if settingsOpen then
-		setSettingsOpen(false)
-	elseif connectionState == "connected" then
-		if not syncInFlight then
-			task.spawn(pushWorldSnapshot)
-		end
-	elseif connectionState == "disconnected" then
-		task.spawn(connect, false)
-	end
-end)
-
-bindButton(secondaryButton, function()
-	if connectionState == "connecting" then
-		cancelConnect()
-	elseif connectionState == "connected" then
-		disconnect()
-	end
-end)
-
-gearButton.root.MouseButton1Click:Connect(function()
-	setSettingsOpen(true)
-end)
-gearButton.root.MouseEnter:Connect(function()
-	setProps(gearButton.image, { ImageColor3 = C.text }, true)
-end)
-gearButton.root.MouseLeave:Connect(function()
-	setProps(gearButton.image, { ImageColor3 = C.muted }, true)
-end)
-
-backButton.root.MouseButton1Click:Connect(function()
-	setSettingsOpen(false)
-end)
-
-local streamButton = streamStrip :: TextButton
-streamButton.MouseButton1Click:Connect(function()
+streamStrip.MouseButton1Click:Connect(function()
 	setStreamOutput(not streamOutput)
 end)
-streamButton.MouseEnter:Connect(function()
+streamStrip.MouseEnter:Connect(function()
 	setProps(streamLabel, { TextColor3 = C.textHover }, true)
 end)
-streamButton.MouseLeave:Connect(function()
+streamStrip.MouseLeave:Connect(function()
 	setProps(streamLabel, { TextColor3 = C.text }, true)
 end)
 
-local autoRow = autoBody.Parent :: TextButton
-autoRow.MouseButton1Click:Connect(function()
+local autoRowButton = autoRowObj :: TextButton
+autoRowButton.MouseButton1Click:Connect(function()
 	autoConnect = not autoConnect
 	plugin:SetSetting(SETTING_AUTO_CONNECT, autoConnect)
 	applyState(true)
 end)
 
-local streamRow = streamBody.Parent :: TextButton
-streamRow.MouseButton1Click:Connect(function()
+local streamRowButton = streamRowObj :: TextButton
+streamRowButton.MouseButton1Click:Connect(function()
 	setStreamOutput(not streamOutput)
 end)
 
 plugin.Unloading:Connect(function()
 	unloading = true
 	setSpinning(false)
-	setStatus(C.idle, RING_TRANSPARENCY, false, false)
-	disconnect()
+	setStatusLight(C.idle, RING_ALPHA, false, false)
+	disconnect(false)
 end)
 
 applyState(false)
 layoutPage()
 if autoConnect then
-	task.defer(function()
-		connect(true)
-	end)
+	task.defer(connect, true)
 end
