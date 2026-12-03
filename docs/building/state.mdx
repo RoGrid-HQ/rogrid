@@ -1,0 +1,177 @@
+---
+title: Game & Player State
+description: Sync live shared game state and private per-player session state from server to client with automatic batching and late-joiner sync.
+slug: building/state
+---
+
+Almost every Roblox game has two kinds of live UI data: **shared game state** that everyone sees (like a round timer and current map), and **private player state** that only one player sees (like their coins, inventory, and settings).
+
+RoGrid gives you two server-owned state primitives:
+- `RoGrid.state` syncs a single shared value to **every player**.
+- `RoGrid.playerState` syncs a separate slice to **each individual player**.
+
+:::caution[`playerState` is live session sync, NOT DataStore saving]
+`RoGrid.playerState` keeps a player's client UI in sync while they are in the server. It does **not** save to Roblox DataStores automatically. Load and save with `DataStoreService` in `PlayerAdded` and `PlayerRemoving` (pattern below).
+
+Also, never put server secrets (anti-cheat strikes, admin flags, hidden loot rolls, or RNG seeds) in `playerState`. Everything inside `playerState` is sent to that player's client. Keep server-only data in plain server Luau tables.
+:::
+
+## Shared game state (`RoGrid.state`)
+
+Define shared types in `src/shared/Types.luau`:
+
+```luau title="src/shared/Types.luau"
+--!strict
+
+export type MatchState = {
+	phase: "lobby" | "playing",
+	timeLeft: number,
+	mapName: string,
+}
+
+export type PlayerProfile = {
+	loaded: boolean,
+	coins: number,
+	inventory: { string },
+}
+
+return {}
+```
+
+Create `RoGrid.state` in `src/server/` with a factory function that returns the initial value:
+
+```luau title="src/server/Match.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Match = {}
+
+Match.state = RoGrid.state(function(): Types.MatchState
+	return {
+		phase = "lobby",
+		timeLeft = 30,
+		mapName = "Arena",
+	}
+end)
+
+function Match.startRound(mapName: string)
+	Match.state.update(function(s)
+		s.phase = "playing"
+		s.timeLeft = 90
+		s.mapName = mapName
+	end)
+end
+
+return Match
+```
+
+## Per-player session state (`RoGrid.playerState`)
+
+`RoGrid.playerState` takes a factory function with `player: Player` and creates a separate slice per player, replicated only to that player:
+
+```luau title="src/server/Profile.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Profile = {}
+
+Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerProfile
+	return {
+		loaded = false,
+		coins = 0,
+		inventory = {},
+	}
+end)
+
+function Profile.awardCoins(player: Player, amount: number)
+	Profile.data.update(player, function(d)
+		d.coins += amount
+	end)
+end
+
+return Profile
+```
+
+## Reading and updating on the server
+
+Always call state methods with dot syntax (`.`), not colon syntax (`:`).
+
+| Method | `RoGrid.state` | `RoGrid.playerState` | What it does |
+| :--- | :--- | :--- | :--- |
+| `.get` | `() -> T` | `(player: Player) -> T` | Returns the latest read-only snapshot |
+| `.set` | `(nextValue: T) -> ()` | `(player: Player, nextValue: T) -> ()` | Replaces the entire value and schedules sync |
+| `.update` | `(fn: (draft: T) -> ()) -> ()` | `(player: Player, fn: (draft: T) -> ()) -> ()` | Gives you a mutable draft, validates changes, and schedules sync |
+
+### Rules to keep in mind
+
+- **Never yield inside factories or `.update()`:** Do not call `DataStoreService:GetAsync` or `task.wait` inside a factory or `.update()`. Return a default `{ loaded = false, ... }` in the factory, load asynchronously in `PlayerAdded`, and call `.set(player, loadedData)` when it finishes.
+- **Mutate the draft in place:** Inside `.update(function(s) ... end)`, edit fields on `s` and return nothing. Use `.set(...)` if you want to replace the whole table.
+- **No nested `.set()` or `.update()`:** Do not call `.set()` or `.update()` on the same state while an `.update()` callback is still running.
+- **Top-level fields must be writable ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Do not mark top-level fields of a state record as `read` (nested value types can still have `read` fields).
+- **Map keys must be `string` ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Key player maps by `tostring(player.UserId)` instead of `{ [Player]: number }`.
+
+## Reading and watching on the client
+
+On the client, import the server module through `@net/server/*`. You get a read-only view with `.get()` and `.watch(fn)`. Clients cannot call `.set()` or `.update()`, and `playerState` does not take a `Player` argument on the client because each client only sees its own slice.
+
+```luau title="src/client/HudUI.luau"
+--!strict
+local Match = require("@net/server/Match")
+local Profile = require("@net/server/Profile")
+
+-- Initial state is already synced before src/client/main.luau runs
+local current = Match.state.get()
+print(`Map: {current.mapName} ({current.timeLeft}s)`)
+
+-- .watch runs once right away with (value, nil), then on every change
+local conn = Profile.data.watch(function(data, previous)
+	print(`Coins: {data.coins}`)
+	if previous and data.coins > previous.coins then
+		print(`+{data.coins - previous.coins} coins!`)
+	end
+end)
+
+-- Call conn:Disconnect() when cleaning up UI
+```
+
+Key client details:
+- **Late joiners work automatically:** RoGrid syncs all global state and the player's own `playerState` before `src/client/main.luau` runs, so `.get()` always has valid data immediately.
+- **`.watch` runs safely:** Each callback runs in its own protected thread, so an error in one UI widget will not break others.
+- **State arrives before events and replies:** Multiple changes in one frame are batched into small diffs on `Heartbeat`. If you update state and then fire a reliable `RoGrid.event` or return from a `RoGrid.request`, RoGrid flushes the state update first so the client's `.get()` already shows the new values when the event or reply arrives.
+
+## Loading and saving with DataStores
+
+Because `RoGrid.playerState` handles live replication while a player is online, pair it with `PlayerAdded` and `PlayerRemoving` for permanent saves:
+
+```luau title="src/server/main.luau"
+--!strict
+local Players = game:GetService("Players")
+local Profile = require("@server/Profile")
+
+Players.PlayerAdded:Connect(function(player: Player)
+	local saved = loadFromDataStore(player.UserId)
+	-- If the player left while DataStore was loading, RoGrid safely ignores .set()
+	Profile.data.set(player, {
+		loaded = true,
+		coins = saved.coins or 0,
+		inventory = saved.inventory or {},
+	})
+end)
+
+Players.PlayerRemoving:Connect(function(player: Player)
+	-- Profile.data.get(player) stays readable during synchronous PlayerRemoving handlers
+	local data = Profile.data.get(player)
+	if not data.loaded then
+		return
+	end
+	saveToDataStore(player.UserId, data)
+end)
+```
+
+Notice two helpful details built into `playerState`:
+1. If an async DataStore load finishes after the player has already left, `.set(player, ...)` logs a warning and does nothing instead of leaking memory.
+2. When `PlayerRemoving` fires, RoGrid keeps the player's data readable during synchronous `PlayerRemoving` handlers before cleaning it up on the next defer. Always check a `loaded` flag before saving so a player who leaves mid-load never overwrites their saved file with zeros.
+
+For delta diffing details, wire format, and hydration retry/rate-limit behavior, see [How RoGrid Works](/docs/reference/how-rogrid-works/).

@@ -5,7 +5,7 @@ use full_moon::ast::luau::{IndexedTypeInfo, TypeDeclaration, TypeFieldKey, TypeI
 use full_moon::node::Node;
 use full_moon::tokenizer::{TokenReference, TokenType};
 
-use crate::diagnostics::{Diagnostic, SourceSpan};
+use crate::diagnostics::{Diagnostic, SourceSpan, codes};
 use crate::ir::{PropertyAccess, Realm, RecordField, TypeIR};
 use crate::roblox_api;
 
@@ -142,7 +142,7 @@ fn resolve_inner(
                 "buffer" => Ok(TypeIR::Buffer),
                 "nil" => Ok(TypeIR::Nil),
                 "any" | "unknown" | "never" | "thread" | "userdata" => Err(make_err(
-                    "RG020",
+                    codes::TYPE_UNSUPPORTED,
                     format!("type `{name}` is not allowed in RoGrid network endpoint signatures"),
                     Some("replace it with a concrete, runtime-validatable Luau or Roblox type"),
                 )),
@@ -153,7 +153,7 @@ fn resolve_inner(
                     {
                         if decl.has_generics {
                             return Err(make_err(
-                                "RG020",
+                                codes::TYPE_UNSUPPORTED,
                                 format!(
                                     "generic type `{name}` is not supported in RoGrid network endpoints"
                                 ),
@@ -164,7 +164,7 @@ fn resolve_inner(
                             format!("{}:{}::{}", current_key.0.as_str(), current_key.1, name);
                         if !visiting.insert(visit_key.clone()) {
                             return Err(make_err(
-                                "RG020",
+                                codes::TYPE_UNSUPPORTED,
                                 format!(
                                     "recursive type alias `{name}` is not supported in RoGrid endpoints"
                                 ),
@@ -192,7 +192,7 @@ fn resolve_inner(
                     if roblox_api::is_datatype(&name) {
                         if is_unreplicable_datatype(&name) {
                             return Err(make_err(
-                                "RG020",
+                                codes::TYPE_UNSUPPORTED,
                                 format!(
                                     "Roblox datatype `{name}` cannot be replicated across Roblox remotes"
                                 ),
@@ -208,7 +208,7 @@ fn resolve_inner(
                     }
 
                     Err(make_err(
-                        "RG021",
+                        codes::TYPE_UNRESOLVED,
                         format!("unknown or unresolved type `{name}`"),
                         Some(
                             "define a local `type`, import an exported type from `@shared/*`, or use a valid Roblox class/datatype",
@@ -278,7 +278,7 @@ fn resolve_inner(
                     TypeFieldKey::Name(name_tok) => {
                         if map_sig.is_some() {
                             return Err(make_err(
-                                "RG020",
+                                codes::TYPE_UNSUPPORTED,
                                 "cannot mix named fields and `[key]: value` indexers in a single validated table type".to_string(),
                                 Some("split into either a record table or a map table"),
                             ));
@@ -303,7 +303,7 @@ fn resolve_inner(
                     TypeFieldKey::IndexSignature { inner, .. } => {
                         if !record_fields.is_empty() || map_sig.is_some() {
                             return Err(make_err(
-                                "RG020",
+                                codes::TYPE_UNSUPPORTED,
                                 "only a single `[key]: value` index signature is supported per map type".to_string(),
                                 None,
                             ));
@@ -332,7 +332,7 @@ fn resolve_inner(
                     }
                     _ => {
                         return Err(make_err(
-                            "RG020",
+                            codes::TYPE_UNSUPPORTED,
                             "unsupported table type field syntax".to_string(),
                             None,
                         ));
@@ -408,7 +408,7 @@ fn resolve_inner(
                 )
             } else {
                 Err(make_err(
-                    "RG020",
+                    codes::TYPE_UNSUPPORTED,
                     "multi-value tuple types are not supported in RoGrid endpoints".to_string(),
                     Some("return a typed record table `{ a: ..., b: ... }` instead"),
                 ))
@@ -423,7 +423,7 @@ fn resolve_inner(
                 IndexedTypeInfo::Basic(tok) => extract_ident(tok),
                 IndexedTypeInfo::Generic { base, .. } => {
                     return Err(make_err(
-                        "RG020",
+                        codes::TYPE_UNSUPPORTED,
                         format!(
                             "generic type `{mod_name}.{}` is not supported in RoGrid network endpoints",
                             extract_ident(base)
@@ -433,7 +433,7 @@ fn resolve_inner(
                 }
                 _ => {
                     return Err(make_err(
-                        "RG020",
+                        codes::TYPE_UNSUPPORTED,
                         format!("unsupported module-qualified type on `{mod_name}`"),
                         None,
                     ));
@@ -446,7 +446,7 @@ fn resolve_inner(
                     return Ok(TypeIR::RobloxEnum(item_name));
                 }
                 return Err(make_err(
-                    "RG021",
+                    codes::TYPE_UNRESOLVED,
                     format!("unknown Roblox Enum `Enum.{item_name}`"),
                     Some("verify the enum name against the official Roblox API"),
                 ));
@@ -455,7 +455,7 @@ fn resolve_inner(
             // Look up imported module alias in current file
             let mod_table = index.modules.get(current_key).ok_or_else(|| {
                 make_err(
-                    "RG021",
+                    codes::TYPE_UNRESOLVED,
                     format!("cannot resolve module `{mod_name}` for type `{mod_name}.{item_name}`"),
                     None,
                 )
@@ -464,7 +464,7 @@ fn resolve_inner(
             let (target_realm, target_path, raw_alias) =
                 mod_table.imports.get(&mod_name).ok_or_else(|| {
                     make_err(
-                        "RG021",
+                        codes::TYPE_UNRESOLVED,
                         format!(
                             "module `{mod_name}` is not imported via `local {mod_name} = require(...)`"
                         ),
@@ -475,7 +475,7 @@ fn resolve_inner(
             let target_key = (*target_realm, target_path.clone());
             let target_table = index.modules.get(&target_key).ok_or_else(|| {
                 make_err(
-                    "RG021",
+                    codes::TYPE_UNRESOLVED,
                     format!("imported type module `{raw_alias}` could not be resolved"),
                     None,
                 )
@@ -483,7 +483,7 @@ fn resolve_inner(
 
             let decl = target_table.types.get(&item_name).ok_or_else(|| {
                 make_err(
-                    "RG021",
+                    codes::TYPE_UNRESOLVED,
                     format!("type `{item_name}` is not defined in `{raw_alias}`"),
                     Some("make sure the type is declared with `export type`"),
                 )
@@ -491,14 +491,14 @@ fn resolve_inner(
 
             if !decl.is_exported {
                 return Err(make_err(
-                    "RG021",
+                    codes::TYPE_UNRESOLVED,
                     format!("type `{item_name}` in `{raw_alias}` is not exported"),
                     Some("change `type` to `export type`"),
                 ));
             }
             if decl.has_generics {
                 return Err(make_err(
-                    "RG020",
+                    codes::TYPE_UNSUPPORTED,
                     format!(
                         "generic type `{mod_name}.{item_name}` is not supported in RoGrid endpoints"
                     ),
@@ -517,7 +517,7 @@ fn resolve_inner(
             let visit_key = format!("{}:{}::{}", target_key.0.as_str(), target_key.1, item_name);
             if !visiting.insert(visit_key.clone()) {
                 return Err(make_err(
-                    "RG020",
+                    codes::TYPE_UNSUPPORTED,
                     format!("recursive type alias `{mod_name}.{item_name}` is not supported"),
                     None,
                 ));
@@ -537,7 +537,7 @@ fn resolve_inner(
         }
 
         TypeInfo::Generic { base, .. } => Err(make_err(
-            "RG020",
+            codes::TYPE_UNSUPPORTED,
             format!(
                 "generic type `{}<...>` is not supported in RoGrid network endpoints",
                 extract_ident(base)
@@ -546,19 +546,19 @@ fn resolve_inner(
         )),
 
         TypeInfo::Callback { .. } => Err(make_err(
-            "RG020",
+            codes::TYPE_UNSUPPORTED,
             "function/callback types cannot be serialized across Roblox remotes".to_string(),
             None,
         )),
 
         TypeInfo::Intersection(_) => Err(make_err(
-            "RG020",
+            codes::TYPE_UNSUPPORTED,
             "intersection types (`&`) are not supported in RoGrid network endpoints".to_string(),
             Some("combine fields into a single record table type instead"),
         )),
 
         TypeInfo::Typeof { .. } => Err(make_err(
-            "RG020",
+            codes::TYPE_UNSUPPORTED,
             "`typeof(...)` types are not supported in RoGrid network endpoints".to_string(),
             Some("use an explicit type annotation instead"),
         )),
@@ -566,14 +566,14 @@ fn resolve_inner(
         TypeInfo::Variadic { .. }
         | TypeInfo::VariadicPack { .. }
         | TypeInfo::GenericPack { .. } => Err(make_err(
-            "RG020",
+            codes::TYPE_UNSUPPORTED,
             "variadic and generic pack types are not supported in RoGrid network endpoints"
                 .to_string(),
             None,
         )),
 
         _ => Err(make_err(
-            "RG020",
+            codes::TYPE_UNSUPPORTED,
             format!("unsupported Luau type `{}` in RoGrid endpoint", type_info),
             None,
         )),

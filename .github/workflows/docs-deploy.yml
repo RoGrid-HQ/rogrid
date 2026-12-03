@@ -30,6 +30,7 @@ jobs:
     steps:
       - name: Check Cloudflare credentials
         id: creds
+        working-directory: ${{ github.workspace }}
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

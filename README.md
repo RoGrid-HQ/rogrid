@@ -30,12 +30,6 @@ rokit add RoGrid-HQ/rogrid
 cargo install --git https://github.com/RoGrid-HQ/rogrid rogrid
 ```
 
-### Aftman (Legacy)
-
-```sh
-aftman add RoGrid-HQ/rogrid
-```
-
 ---
 
 ## Quickstart
@@ -116,7 +110,7 @@ Notifications.show.fireAll("Round starting")
 Notifications.show.fireExcept(player, "Someone joined")
 ```
 
-Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[RG012]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
+Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[import/cross-realm]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
 
 ### Replicated State (`RoGrid.state` & `RoGrid.playerState`)
 
@@ -258,7 +252,3 @@ RoGrid works in **any editor** that supports `luau-lsp` — including VS Code, C
 ## License
 
 [MIT](LICENSE)
-
----
-
-<sub>Looking for the previous RoGrid generation? The earlier codebase (`v0.5.0` CLI / `v0.3.0` runtime) is archived under the [`legacy-v0`](https://github.com/RoGrid-HQ/rogrid/tree/legacy-v0) tag.</sub>

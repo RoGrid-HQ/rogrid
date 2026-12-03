@@ -1,0 +1,86 @@
+---
+title: Tagged World Objects
+description: Attach typed Luau scripts and cleanup functions to CollectionService-tagged objects in Roblox Studio and get tag autocomplete in your editor.
+slug: building/world-tags
+---
+
+Suppose your map has 50 spinning coins and 12 interactive doors in `Workspace`. Putting a copy of a script inside every coin is hard to maintain and does not play well with external editors.
+
+With `RoGrid.tag`, you tag objects in Roblox Studio using `CollectionService` (the Tag Editor) and write one typed module per behavior in `src/server/` or `src/client/`.
+
+```luau title="src/server/world/Door.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+RoGrid.tag("Door", function(door: Model)
+	local prompt = door:WaitForChild("ProximityPrompt") :: ProximityPrompt
+	local conn = prompt.Triggered:Connect(function(player: Player)
+		print(`{player.Name} opened {door.Name}`)
+	end)
+
+	-- Runs automatically when the door is untagged or destroyed
+	return function()
+		conn:Disconnect()
+	end
+end)
+```
+
+You can do the same on the client for visuals and local effects:
+
+```luau title="src/client/world/Coin.luau"
+--!strict
+local RunService = game:GetService("RunService")
+local RoGrid = require("@rogrid")
+
+RoGrid.tag("Coin", function(coin: BasePart)
+	local conn = RunService.RenderStepped:Connect(function(dt: number)
+		coin.CFrame *= CFrame.Angles(0, dt * 2, 0)
+	end)
+
+	return function()
+		conn:Disconnect()
+	end
+end)
+```
+
+## How `RoGrid.tag` works in your game
+
+- **Loaded automatically:** Any file under `src/server/` or `src/client/` containing `RoGrid.tag(...)` is loaded automatically before `main.luau` runs. Tag-only files do not need a `return` statement at the bottom.
+- **Handles existing and newly spawned objects:** RoGrid runs your function for every object already carrying the tag and for any object tagged or cloned later at runtime.
+- **Isolated per object:** Each tagged instance runs in its own protected thread, so an error on one broken door will not stop the rest of your map from working.
+- **Safe cleanup, even with `WaitForChild`:** If your handler returns a `function() ... end`, RoGrid runs it when the tag or object is removed. Even if your handler yields on `WaitForChild` and the object is destroyed before setup finishes, RoGrid still runs your returned cleanup function right away so connections never leak.
+- **Automatic class checks:** If you annotate `function(coin: BasePart)` and someone accidentally tags a `Folder` as `"Coin"` in Studio, RoGrid logs a clear warning and skips that object instead of crashing.
+
+### Quick rules
+
+- Call `RoGrid.tag("TagName", function(inst: Model) ... end)` at the top level of a file in `src/server/` or `src/client/` (never in `src/shared/`, and never inside a loop or `if` block).
+- The tag name must be a non-empty string literal.
+- If you annotate the parameter, use a valid Roblox `Instance` class (`Model`, `BasePart`, `Part`, `Instance`, etc.).
+
+## Getting tag and `Workspace` autocomplete
+
+Out of the box, your editor only knows about files in `src/`. To get `luau-lsp` autocomplete for `Workspace` objects and strict autocomplete for your Studio tag names (`WorldTag`), you have two options:
+
+### Option 1: Save a `.rbxl` or `.rbxlx` file (`project.place`)
+
+Point `project.place` in `rogrid.toml` at your saved Studio place file:
+
+```toml title="rogrid.toml"
+[project]
+name = "my-game"
+place = "map.rbxl"
+extra_tags = ["RuntimeSpawned", "BossEnemy"]
+```
+
+When you run `rogrid dev` or `rogrid check`, RoGrid reads your place file and:
+1. Merges your Studio hierarchy (`Workspace`, `StarterGui`, `ServerStorage`, `Lighting`, and other services) into `.rogrid/sourcemap.json` so `workspace.Lobby.SpawnLocation` autocompletes in your editor.
+2. Scans every `CollectionService` tag in the place, combines them with `extra_tags`, and turns `RoGrid.tag(...)`'s first argument into a strict string union (`"BossEnemy" | "Coin" | "Door" | "RuntimeSpawned"`). Typos in tag names become editor errors right away.
+3. Watches `map.rbxl` during `rogrid dev` so saving your place in Studio refreshes autocomplete automatically.
+
+Use `extra_tags` for tags that only get added by server scripts at runtime (not placed in Studio ahead of time). If `project.place` does not exist on disk yet, RoGrid prints a warning and keeps compiling with `extra_tags` alone.
+
+### Option 2: Live updates with the Studio Plugin
+
+If you do not want to save `.rbxl` files every time you rename a part or add a tag in Studio, install the optional [Roblox Studio Plugin](/docs/workflow/studio-plugin/). It streams Explorer edits and tag changes straight to `rogrid dev` in real time.
+
+For place-file safety limits and how RoGrid stores server vs. client tag class checks internally, see [How RoGrid Works](/docs/reference/how-rogrid-works/).

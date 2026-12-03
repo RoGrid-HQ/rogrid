@@ -7,7 +7,7 @@ use rogrid::config::RoGridConfig;
 use rogrid::dev::{
     BuildCycleOutcome, CLIENT_ERROR_OVERLAY_REL, SERVER_ERROR_OVERLAY_REL, run_build_cycle,
 };
-use rogrid::diagnostics::Diagnostic;
+use rogrid::diagnostics::{Diagnostic, codes};
 use rogrid::emitter::validators::{luau_string_literal, render_validator_expr};
 use rogrid::ir::TypeIR;
 use tempfile::TempDir;
@@ -83,7 +83,7 @@ fn rejects_symlink_or_junction_output_dir() {
     let diags = result
         .err()
         .expect("check_project must reject linked .rogrid");
-    expect_error_code(&diags, "RG003");
+    expect_error_code(&diags, codes::FS_UNSAFE_PATH);
 
     assert!(
         sentinel.exists(),
@@ -120,7 +120,7 @@ client = "src/client"
 
     let err = RoGridConfig::load_from_dir(tmp.path())
         .expect_err("shared root containing server root must be rejected");
-    assert_eq!(err.code, "RG001");
+    assert_eq!(err.code, codes::CONFIG_INVALID);
     assert!(
         err.message.contains("overlap"),
         "unexpected diagnostic message: {}",
@@ -130,7 +130,7 @@ client = "src/client"
     let diags = check_project(tmp.path())
         .err()
         .expect("check_project must also reject overlapping realms");
-    expect_error_code(&diags, "RG001");
+    expect_error_code(&diags, codes::CONFIG_INVALID);
 }
 
 #[test]
@@ -162,7 +162,11 @@ fn rejects_config_paths_escaping_project_root() {
             Ok(_) => panic!("{label} traversal must fail config load"),
             Err(err) => err,
         };
-        assert_eq!(err.code, "RG001", "unexpected code for {label}: {err:?}");
+        assert_eq!(
+            err.code,
+            codes::CONFIG_INVALID,
+            "unexpected code for {label}: {err:?}"
+        );
         assert!(
             !outer.path().join("nested").join(outside_name).exists()
                 && !outer.path().join(outside_name).exists(),
@@ -194,7 +198,7 @@ fn rejects_unreplicable_roblox_datatypes() {
         let diags = check_project(dir.path())
             .err()
             .unwrap_or_else(|| panic!("datatype `{bad_type}` must fail compilation"));
-        let d = expect_error_code(&diags, "RG020");
+        let d = expect_error_code(&diags, codes::TYPE_UNSUPPORTED);
         assert!(
             d.message.contains(bad_type),
             "expected diagnostic to mention `{bad_type}`, got: {}",
@@ -241,7 +245,7 @@ fn redacts_client_dev_error_overlay_on_server_compile_error() {
 
     match run_build_cycle(&project) {
         BuildCycleOutcome::Err { diagnostics, .. } => {
-            expect_error_code(&diagnostics, "RG019");
+            expect_error_code(&diagnostics, codes::API_MISSING_PLAYER);
         }
         BuildCycleOutcome::Ok { .. } => panic!("expected server compile error"),
     }
@@ -249,8 +253,8 @@ fn redacts_client_dev_error_overlay_on_server_compile_error() {
     let server_overlay = fs::read_to_string(project.join(SERVER_ERROR_OVERLAY_REL)).unwrap();
     let client_overlay = fs::read_to_string(project.join(CLIENT_ERROR_OVERLAY_REL)).unwrap();
 
-    assert!(server_overlay.contains("RG019"));
-    assert!(client_overlay.contains("RG019"));
+    assert!(server_overlay.contains(codes::API_MISSING_PLAYER));
+    assert!(client_overlay.contains(codes::API_MISSING_PLAYER));
     assert!(client_overlay.contains("src/server/Vault.luau"));
 
     let abs_raw = project.display().to_string();
@@ -270,7 +274,7 @@ fn redacts_client_dev_error_overlay_on_server_compile_error() {
 
 #[test]
 fn rejects_object_form_tree_path_escape_deep_xml_and_sanitizes_summary() {
-    // 1. Object-form `$path = { optional = "../../escape" }` in [tree] must be rejected (RG001)
+    // 1. Object-form `$path = { optional = "../../escape" }` in [tree] must be rejected (config/invalid)
     let dir = TempDir::new().unwrap();
     write_file(
         dir.path(),
@@ -279,9 +283,9 @@ fn rejects_object_form_tree_path_escape_deep_xml_and_sanitizes_summary() {
     );
     write_file(dir.path(), "src/server/Main.luau", "--!strict\nreturn {}\n");
     let diags = check_project(dir.path()).err().unwrap();
-    expect_error_code(&diags, "RG001");
+    expect_error_code(&diags, codes::CONFIG_INVALID);
 
-    // 2. Deeply nested XML `.rbxlx` must return RG031 cleanly without stack overflow
+    // 2. Deeply nested XML `.rbxlx` must return world/invalid-place cleanly without stack overflow
     let xml_dir = TempDir::new().unwrap();
     let depth = 120;
     let mut xml = String::from("<roblox version=\"4\">");
@@ -306,11 +310,11 @@ fn rejects_object_form_tree_path_escape_deep_xml_and_sanitizes_summary() {
         "--!strict\nreturn {}\n",
     );
     let xml_diags = check_project(xml_dir.path()).err().unwrap();
-    expect_error_code(&xml_diags, "RG031");
+    expect_error_code(&xml_diags, codes::WORLD_INVALID_PLACE);
 
     // 3. Client-safe diagnostic rendering redacts embedded project_root paths in message/help
     let msg_diag = rogrid::diagnostics::Diagnostic::error(
-        "RG012",
+        codes::IMPORT_CROSS_REALM,
         format!(
             "cannot import `{}/src/server/Secret.luau`",
             dir.path().display()

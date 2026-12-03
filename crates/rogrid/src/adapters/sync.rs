@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use crate::config::SyncBackendKind;
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::ir::{ProjectIR, TypeIR};
 
 /// Managed child process for live sync backends (`rojo serve`, `argon serve`).
@@ -150,7 +150,7 @@ impl SyncBackend for RojoAdapter {
         {
             std::fs::create_dir_all(parent).map_err(|e| {
                 Diagnostic::error(
-                    "RG030",
+                    codes::BUILD_FAILED,
                     format!(
                         "failed to create output directory {}: {e}",
                         parent.display()
@@ -166,7 +166,7 @@ impl SyncBackend for RojoAdapter {
             .arg(output_path)
             .output()
             .map_err(|e| {
-                Diagnostic::error("RG030", format!("failed to invoke `rojo build`: {e}"))
+                Diagnostic::error(codes::BUILD_FAILED, format!("failed to invoke `rojo build`: {e}"))
                     .with_help(
                         "install Rojo 7.7.1+ (e.g. `rokit add rojo-rbx/rojo`) and ensure `rojo` is on PATH",
                     )
@@ -177,7 +177,7 @@ impl SyncBackend for RojoAdapter {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             return Err(Diagnostic::error(
-                "RG030",
+                codes::BUILD_FAILED,
                 format!("`rojo build` failed: {detail}"),
             ));
         }
@@ -197,7 +197,7 @@ impl SyncBackend for RojoAdapter {
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| {
-                Diagnostic::error("RG030", format!("failed to start `rojo serve`: {e}"))
+                Diagnostic::error(codes::BUILD_FAILED, format!("failed to start `rojo serve`: {e}"))
                     .with_help(
                         "install Rojo 7.7.1+ (`rokit add rojo-rbx/rojo`) or pass `--no-sync` to run the watcher without Rojo",
                     )
@@ -233,7 +233,7 @@ impl SyncBackend for ArgonAdapter {
         {
             std::fs::create_dir_all(parent).map_err(|e| {
                 Diagnostic::error(
-                    "RG030",
+                    codes::BUILD_FAILED,
                     format!(
                         "failed to create output directory {}: {e}",
                         parent.display()
@@ -249,7 +249,7 @@ impl SyncBackend for ArgonAdapter {
             .arg(output_path)
             .output()
             .map_err(|e| {
-                Diagnostic::error("RG030", format!("failed to invoke `argon build`: {e}"))
+                Diagnostic::error(codes::BUILD_FAILED, format!("failed to invoke `argon build`: {e}"))
                     .with_help(
                         "install Argon CLI (`rokit add DervexHero/Argon`) and ensure `argon` is on PATH",
                     )
@@ -260,7 +260,7 @@ impl SyncBackend for ArgonAdapter {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             return Err(Diagnostic::error(
-                "RG030",
+                codes::BUILD_FAILED,
                 format!("`argon build` failed: {detail}"),
             ));
         }
@@ -280,7 +280,7 @@ impl SyncBackend for ArgonAdapter {
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| {
-                Diagnostic::error("RG030", format!("failed to start `argon serve`: {e}"))
+                Diagnostic::error(codes::BUILD_FAILED, format!("failed to start `argon serve`: {e}"))
                     .with_help(
                         "install Argon CLI (`rokit add DervexHero/Argon`) or pass `--no-sync` to run the watcher without Argon",
                     )
@@ -330,7 +330,7 @@ impl SyncBackend for StudioScriptSyncAdapter {
         _ir: &ProjectIR,
     ) -> Result<Vec<String>, Diagnostic> {
         Err(Diagnostic::error(
-            "RG030",
+            codes::BUILD_FAILED,
             "native Studio Script Sync does not produce `.rbxl` files directly (your compiled scripts are ready in `.rogrid/out/`)",
         )
         .with_help(format!(

@@ -1,0 +1,130 @@
+---
+title: Validating Client Input
+description: How your Luau types automatically block bad client payloads from exploiters, what types are supported, and what game rules you still need to check.
+slug: building/validation
+---
+
+On Roblox, an exploiter can fire any remote with anything they want: `0/0` (`NaN`), `math.huge`, a table where you expected a string, extra arguments, or unexpected table fields like `{ item = "Sword", isAdmin = true }`.
+
+With RoGrid, you do not write boilerplate `typeof(...)` checks by hand. Your Luau type annotations are enforced automatically before your handler ever runs:
+
+```luau title="src/server/Shop.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+export type BuyPayload = {
+	itemId: string,
+	quantity: number,
+	currency: "coins" | "gems",
+}
+
+local Shop = {}
+
+Shop.buy = RoGrid.event(function(player: Player, payload: BuyPayload)
+	-- By the time this line runs, RoGrid has already verified:
+	-- 1. `payload` is a table with ONLY `itemId`, `quantity`, and `currency`
+	-- 2. `itemId` is a string, `quantity` is a finite number (not NaN or inf)
+	-- 3. `currency` is literally "coins" or "gems"
+	-- 4. No extra arguments were sent after `payload`
+
+	-- Now check your own game rules!
+	if payload.quantity < 1 or payload.quantity > 99 or payload.quantity ~= math.floor(payload.quantity) then
+		return
+	end
+	processPurchase(player, payload)
+end)
+
+return Shop
+```
+
+If an exploiter fires `Shop.buy` with `{ itemId = "Sword", quantity = math.huge, currency = "coins" }` or `{ itemId = "Sword", quantity = 1, currency = "coins", free = true }`, RoGrid drops the call and logs a rate-limited server warning.
+
+## What RoGrid checks automatically
+
+- **Exact types:** Strings, booleans, numbers, buffers, Roblox DataTypes, Instances, and Enums are all checked at runtime.
+- **No `NaN` or `inf`:** Every `number` must be finite. Roblox types with numeric fields (`Vector3`, `CFrame`, `Color3`, `UDim2`, and more) also reject `NaN` and `inf` inside their components.
+- **No extra keys on records:** Sending `{ ready = true, isAdmin = true }` to `{ ready: boolean }` is rejected.
+- **No extra arguments:** Firing a remote with extra trailing arguments beyond your declared parameters is rejected. Missing optional (`T?`) trailing arguments are allowed.
+- **Dense arrays only:** `{ string }` requires contiguous integer keys `1..#t` with no holes and no string keys.
+- **Subclass-aware Instances:** A `BasePart` parameter accepts a `Part` or `MeshPart` (`v:IsA("BasePart")`), but rejects a `Folder` or `Model`.
+
+## Supported types
+
+### Common Luau types
+
+| Luau type | Example | What passes |
+| :--- | :--- | :--- |
+| `boolean` | `ready: boolean` | `true` or `false` |
+| `number` | `amount: number` | Any finite number (rejects `NaN`, `math.huge`, `-math.huge`) |
+| `string` | `itemId: string` | Any string |
+| `buffer` | `chunk: buffer` | Any Luau `buffer` |
+| Literals | `"coins" \| "gems"`, `true` | Exact string or boolean match |
+| Optional | `nickname: string?` | `nil` or a value of the inner type |
+| Unions | `number \| string` | Any value matching one of the options |
+| Arrays | `{ string }` | Contiguous 1-based array where every item matches |
+| Maps | `{ [string]: number }` | Table where every key and value matches |
+| Records | `{ id: number, name: string }` | Table with exact keys (missing keys allowed only if optional) |
+| Empty table | `{}` | Table with zero keys |
+
+### Roblox types
+
+- **Replicable Roblox DataTypes:** `Vector2`, `Vector3`, `CFrame`, `Color3`, `BrickColor`, `UDim`, `UDim2`, `Content`, `Rect`, `Ray`, `NumberRange`, `NumberSequence`, `ColorSequence`, `Font`, `DateTime`, and more.
+- **Instances:** Any Roblox class such as `Instance`, `Player`, `BasePart`, `Part`, `Model`, `Tool`.
+- **Enums:** Any Roblox enum such as `Enum.KeyCode` or `Enum.Material` (checked for typos at compile time).
+
+:::note[Using `Content` with Rojo]
+If any endpoint uses Roblox's `Content` type and you build with Rojo, use Rojo `7.7.1` or newer. RoGrid prints a reminder if your installed Rojo is older.
+:::
+
+### Sharing types between server and client
+
+Put shared types in `src/shared/` using `export type`:
+
+```luau title="src/shared/Types.luau"
+--!strict
+
+export type Rarity = "common" | "rare" | "legendary"
+
+export type Loadout = {
+	read id: number,
+	read name: string,
+	read rarity: Rarity,
+	read tags: { string },
+}
+
+return {}
+```
+
+Import `@shared/Types` in your server module and use `Types.Loadout` in your endpoints. RoGrid preserves `Types.Loadout` in the generated client autocomplete so both sides share the exact same type name.
+
+## What you still need to check in game logic
+
+Type validation guarantees the **shape** of the data, not whether the action is legal in your game. Always enforce game rules on the server:
+
+- **Number ranges and integers:** `number` allows negative numbers and decimals like `0.5` or `-100`. Check bounds (`quantity >= 1 and quantity <= 99`) and integers (`quantity == math.floor(quantity)`).
+- **String length and valid IDs:** `string` allows empty strings or huge strings. Check `#name <= 32` or look up `itemId` in your server's item catalog.
+- **Ownership, currency, and cooldowns:** Check that the player actually owns the weapon, has enough coins, is within interaction distance of a door, and is not spamming attacks faster than your cooldown allows.
+- **Instance validity:** Even if a `BasePart` passes `IsA("BasePart")`, verify that it is actually a valid target in your world (for example, tagged or inside an allowed folder), not an arbitrary part in the player's own character.
+
+## Types RoGrid rejects at compile time
+
+To guarantee every remote has a sound runtime check, RoGrid rejects a few Luau constructs with [`type/unsupported`](/docs/reference/error-codes/#type-unsupported) or [`type/unresolved`](/docs/reference/error-codes/#type-unresolved):
+
+| Not allowed on remotes | What to use instead |
+| :--- | :--- |
+| Untyped parameters or missing `request` / `state` return types | Add explicit type annotations |
+| `any`, `unknown`, `never`, `thread`, `userdata` | Use concrete types or a union |
+| Functions / callbacks (`(number) -> ()`) | Functions cannot be sent across Roblox remotes |
+| Generic types (`Box<T>`) or generic handlers | Define a concrete non-generic type alias |
+| Recursive types (`type Node = { next: Node? }`) | Flatten into an array or ID map |
+| Intersections (`A & B`) | Combine the fields into one record type |
+| Multi-value tuple returns (`(boolean, string)`) | Return a record table `{ ok: boolean, reason: string }` |
+| Variadic parameters (`...string`) | Pass an array `{ string }` |
+| Mixed record + map tables (`{ id: number, [string]: string }`) | Nest the map as a field: `{ id: number, extra: { [string]: string } }` |
+| Unreplicable Roblox types (like `TweenInfo`, `RaycastParams`, `Random`) | Pass plain fields (such as duration and easing style) and construct them on the receiving side |
+
+## Reusing `RoGrid.Validators` in your own code
+
+If you want to validate untrusted data outside remotes (for example, old tables loaded from a DataStore), the runtime exposes `RoGrid.Validators` directly: `boolean`, `number`, `string`, `buffer`, `nilType`, `literal`, `datatype`, `instance`, `enum`, `enumItem`, `optional`, `array`, `map`, `record`, `union`, and `tuple`. Each returns `(boolean, string?)`.
+
+For the full list of finite-checked Roblox DataTypes, the exact 16 unreplicable Roblox DataTypes, and how runtime validation is generated, see [How RoGrid Works](/docs/reference/how-rogrid-works/).

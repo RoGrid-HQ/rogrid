@@ -12,6 +12,7 @@ use rogrid::companion::{
     map_studio_log_message,
 };
 use rogrid::dev::{BuildCycleOutcome, run_build_cycle_with_live_world};
+use rogrid::diagnostics::codes;
 use rogrid::plugin::{
     PLUGIN_FILENAME, PLUGIN_SOURCE, PluginStatus, UninstallOutcome, export_plugin, install_plugin,
     plugin_status, uninstall_plugin,
@@ -162,13 +163,13 @@ fn plugin_install_status_and_uninstall_roundtrip_and_refuses_symlinks() {
     let exported = export_plugin(&tmp.path().join("dist/RoGrid.rbxm")).unwrap();
     assert!(exported.is_file());
 
-    // 5. Symlink/junction target directory is refused with RG003
+    // 5. Symlink/junction target directory is refused with fs/unsafe-path
     let victim_dir = tmp.path().join("victim");
     fs::create_dir_all(&victim_dir).unwrap();
     let link_dir = tmp.path().join("linked_plugins");
     create_dir_link(&link_dir, &victim_dir);
     let err = install_plugin(Some(&link_dir)).expect_err("symlink plugin dir must be rejected");
-    assert_eq!(err.code, "RG003");
+    assert_eq!(err.code, codes::FS_UNSAFE_PATH);
     assert!(!victim_dir.join(PLUGIN_FILENAME).exists());
     remove_dir_link(&link_dir);
 

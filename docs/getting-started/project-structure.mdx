@@ -1,0 +1,82 @@
+---
+title: Project Structure
+description: Organize server, client, and shared Luau modules, use @server/@client/@shared/@net imports, and keep server code off the client.
+slug: getting-started/project-structure
+---
+
+A typical Roblox game splits cleanly into three places: server code that owns game rules, client code that runs UI and input, and shared types or helpers used by both.
+
+```text
+src/
+  server/
+    Shop.luau          # ServerScriptService/Server/Shop
+    main.luau          # Runs automatically after server endpoints and tags load
+  client/
+    ui/
+      ShopUI.luau      # StarterPlayerScripts/Client/ui/ShopUI
+    main.luau          # Runs automatically after state syncs and client tags load
+  shared/
+    Items.luau         # ReplicatedStorage/Shared/Items
+```
+
+Inside each of the three folders, you can nest subfolders and modules however you like.
+
+## The three source folders
+
+| Folder | Where it goes in Roblox | Put this here |
+| :--- | :--- | :--- |
+| `src/server/` | `ServerScriptService/Server` | Game rules, DataStores, server endpoints, replicated state, server world tags |
+| `src/client/` | `StarterPlayer/StarterPlayerScripts/Client` | UI, input, camera, audio, client endpoints, client world tags |
+| `src/shared/` | `ReplicatedStorage/Shared` | Shared `export type` definitions, item tables, constants, pure math helpers |
+
+These three paths can be customized under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths), as long as they do not overlap or nest inside each other ([`config/invalid`](/docs/reference/error-codes/#config-invalid)). RoGrid only collects `.luau` files and refuses symlinks or Windows junctions inside your project ([`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)).
+
+### Folder modules (`init.luau`)
+
+Both `src/client/ui/ShopUI.luau` and `src/client/ui/ShopUI/init.luau` import as `@client/ui/ShopUI`. Inside an `init.luau` module, you can import child modules with `@client/ui/ShopUI/Button` or `@self/Button`.
+
+### Startup order and `main.luau`
+
+You do not need to manually wire up boot scripts or worry about whether remotes exist before a client fires them. RoGrid generates boot scripts that start your game in a predictable order:
+
+- **On the server:** Creates all remotes and state channels -> registers server endpoints and state -> loads modules with `RoGrid.tag(...)` -> runs `src/server/main.luau` (if present).
+- **On the client:** Waits for the server to finish booting and downloads initial replicated state -> registers client endpoints -> loads modules with `RoGrid.tag(...)` -> runs `src/client/main.luau` (if present).
+
+Neither `main.luau` nor tag-only modules need a trailing `return` statement.
+
+## Import aliases
+
+Instead of long `script.Parent.Parent` chains, import modules using RoGrid's `@` aliases. RoGrid writes them into a root `.luaurc` so `luau-lsp` and Roblox resolve them the same way.
+
+| Alias | Where you can use it | What it imports |
+| :--- | :--- | :--- |
+| `@rogrid` | Server, Client, Shared | The RoGrid API (`event`, `request`, `state`, `tag`, etc.) |
+| `@shared/<Path>` | Server, Client, Shared | Modules in `src/shared/` |
+| `@server/<Path>` | Server only | Modules in `src/server/` (direct calls, no network) |
+| `@client/<Path>` | Client only | Modules in `src/client/` (direct calls, no network) |
+| `@net/server/<Path>` | Client only | Network view of a server module's endpoints and state |
+| `@net/client/<Path>` | Server only | Network view of a client module's endpoints |
+| `@packages/<Path>` | Server, Client, Shared | Installed Pesde or Wally packages (`ReplicatedStorage/Packages`) |
+| `@serverpackages/<Path>` | Server only | Server-only packages (`ServerStorage/ServerPackages`) |
+| `@game/...`, `@self/...` | Any folder | Native Roblox require paths (passed through unchanged) |
+
+Relative paths (`./Helper`, `../util/Math`) also work inside the same folder tree.
+
+:::note[Why `@client/*` is safe in `PlayerScripts`]
+On Roblox, `StarterPlayerScripts` is cloned into each player's `PlayerScripts` when they join. RoGrid rewrites `@client/*` to relative paths inside `Client/` so your client scripts always require the live copy inside `PlayerScripts`, never a duplicate copy from `StarterPlayer`.
+:::
+
+## Keeping server code off the client
+
+RoGrid checks every `require("...")` every time you run `rogrid dev`, `rogrid check`, or `rogrid build`:
+
+1. **No accidental server leaks ([`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm)):** Client code cannot import `@server/*`, `@net/client/*`, or `@serverpackages/*`. Server code cannot import `@client/*` or `@net/server/*`. Shared code cannot import server, client, `@net/*`, or `@serverpackages/*`. Relative paths (`../..`) cannot escape out of their folder either.
+2. **Only declared endpoints appear on `@net/*` ([`import/invalid-net-target`](/docs/reference/error-codes/#import-invalid-net-target)):** Plain server functions (like `Shop.restockDailyDeals`) never show up on `@net/server/Shop`. Importing `@net/*` for a module that has no endpoints or state fails at compile time.
+3. **No missing files ([`import/not-found`](/docs/reference/error-codes/#import-not-found)):** Every aliased or relative require must point to a real `.luau` file or `init.luau` directory.
+4. **Exact filename casing ([`import/case-mismatch`](/docs/reference/error-codes/#import-case-mismatch)):** Even on Windows or macOS, requiring `@server/shop` when the file is `src/server/Shop.luau` fails immediately, catching bugs before they break on Roblox's case-sensitive instance tree.
+
+## What goes into Git
+
+Commit `rogrid.toml`, `src/`, and your package manifests (`wally.toml`, `pesde.toml`, `rokit.toml`). Keep `.rogrid/` in `.gitignore` (`rogrid init` adds it for you). You can commit `.luaurc` or let `rogrid check` regenerate it.
+
+For the exact layout of `.rogrid/out/`, generated stubs, and how line-preserving compilation works under the hood, see [How RoGrid Works](/docs/reference/how-rogrid-works/).

@@ -1,6 +1,102 @@
 ---
 title: Configuration (rogrid.toml)
-description: All options supported in rogrid.toml.
+description: Complete reference for rogrid.toml options, defaults, and path safety rules.
+slug: reference/config
 ---
 
-*Coming soon.*
+Every RoGrid project has a `rogrid.toml` file in its root directory. Missing or invalid configuration fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
+
+## Full example
+
+```toml title="rogrid.toml"
+sync = "rojo"
+package_manager = "none"
+
+[project]
+name = "my-game"
+out = "my-game.rbxl"
+place = "map.rbxl"
+extra_tags = ["RuntimeSpawned"]
+
+[paths]
+server = "src/server"
+client = "src/client"
+shared = "src/shared"
+# packages = "Packages"
+# server_packages = "ServerPackages"
+
+[network]
+default_timeout = 10.0
+max_in_flight = 16
+
+[tree.ReplicatedStorage.Assets]
+"$path" = "assets/shared"
+```
+
+## Top-level options
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `sync` | `"rojo" \| "argon" \| "studio"` | `"rojo"` | Sync backend used by `rogrid dev` and `rogrid build`. |
+| `package_manager` | `"none" \| "pesde" \| "wally"` | `"none"` | Package manager adapter. |
+
+## `[project]`
+
+| Key | Type | Default | Constraints / Description |
+| :--- | :--- | :--- | :--- |
+| `name` | `string` | `"rogrid-game"` | 1 to 128 characters. Must not be `.` or `..`, and must not contain `/`, `\`, `..`, or control characters. Used as the Rojo project `name` and default build filename. |
+| `out` | `string` (optional) | `<project.name>.rbxl` | Relative output path for `rogrid build`. Overridden by `-o` / `--output`. |
+| `place` | `string` (optional) | Unset | Relative path to a Studio-saved `.rbxl` or `.rbxlx` place file for world sourcemap and `CollectionService` tag sync. |
+| `extra_tags` | `string[]` | `[]` | Additional `CollectionService` tag names (such as tags applied purely at runtime) included in the generated `WorldTag` union type. Blank/whitespace-only entries are ignored. |
+
+## `[paths]`
+
+All paths must be relative paths strictly inside the project root ([`config/invalid`](/docs/reference/error-codes/#config-invalid)), with no symlinks or Windows junctions ([`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)).
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `server` | `string` | `"src/server"` | Server realm directory (`@server/*`). Must be strictly disjoint from `client` and `shared`. |
+| `client` | `string` | `"src/client"` | Client realm directory (`@client/*`). Must be strictly disjoint from `server` and `shared`. |
+| `shared` | `string` | `"src/shared"` | Shared realm directory (`@shared/*`). Must be strictly disjoint from `server` and `client`. |
+| `packages` | `string` (optional) | `"roblox_packages"` (`pesde`) or `"Packages"` (`wally` / `none`) | Shared packages directory (`@packages/*`, mapped to `ReplicatedStorage/Packages`). |
+| `server_packages` | `string` (optional) | `"roblox_server_packages"` (`pesde`) or `"ServerPackages"` (`wally` / `none`) | Server-only packages directory (`@serverpackages/*`, mapped to `ServerStorage/ServerPackages`). |
+
+:::note[Custom directories and `rogrid dev` watching]
+`rogrid dev`'s watcher checks top-level path segments against `src`, `rogrid.toml`, `wally.toml`, `pesde.toml`, standard package directories (`Packages`, `ServerPackages`, `roblox_packages`, `roblox_server_packages`, `luau_packages`), and `project.place`. Keeping `server`, `client`, and `shared` inside `src/` ensures automatic live rebuilds on save.
+:::
+
+## `[network]`
+
+| Key | Type | Default | Constraints / Description |
+| :--- | :--- | :--- | :--- |
+| `default_timeout` | `number` (seconds) | `10.0` | Must be a positive finite number (`> 0`). Default timeout for client `RoGrid.request` `.invoke()` calls when an endpoint does not specify `{ timeout = ... }`. |
+| `max_in_flight` | `integer` | `16` | Must be `>= 1`. Default per-player per-endpoint concurrent request cap when an endpoint does not specify `{ maxInFlight = ... }`. |
+
+## `[tree]`
+
+Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project.json` (and `default.project.json` emitted by `rogrid eject`). The table is deep-merged into the generated `tree` object:
+
+```toml
+[tree.ReplicatedStorage.Audio]
+"$path" = "assets/audio"
+
+[tree.ServerStorage.OptionalData]
+"$path" = { optional = "assets/optional" }
+
+[tree.Lighting]
+"$className" = "Lighting"
+"$properties" = { Brightness = 2 }
+```
+
+Validation rules for `[tree]`:
+
+- Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
+- Every path is validated against the project containment rules below.
+
+## Path safety and realm rules
+
+RoGrid enforces strict filesystem containment on every configured path (`paths.*`, `project.out`, `project.place`, and `[tree]` `$path` values):
+
+1. **Relative paths only:** Absolute POSIX paths (`/etc/...`), UNC paths (`\\server\...`), Windows drive paths (`C:\...`), and parent traversals (`..`) are rejected with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
+2. **No symlinks or Windows junctions:** Traversing or writing through a symlink or NTFS junction inside the project fails with [`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path).
+3. **Disjoint realms:** `paths.server`, `paths.client`, and `paths.shared` cannot be identical or nested inside each other ([`config/invalid`](/docs/reference/error-codes/#config-invalid)).

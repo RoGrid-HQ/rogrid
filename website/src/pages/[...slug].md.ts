@@ -6,6 +6,7 @@ import {
   docEntryMdSlug,
   getDocsBase,
   getDocsVersion,
+  rewriteDocsBaseLinks,
 } from '../lib/docs-meta';
 
 export const getStaticPaths: GetStaticPaths = async () => {
@@ -26,7 +27,13 @@ export const GET: APIRoute = ({ props }) => {
   if (entry.data.description) {
     parts.push('', `> ${entry.data.description}`);
   }
-  parts.push('', `Version: ${version} | URL: ${pageUrl}`, '', (entry.body || '').trim(), '');
+  parts.push(
+    '',
+    `Version: ${version} | URL: ${pageUrl}`,
+    '',
+    rewriteDocsBaseLinks((entry.body || '').trim(), base),
+    '',
+  );
 
   return new Response(parts.join('\n'), {
     headers: {

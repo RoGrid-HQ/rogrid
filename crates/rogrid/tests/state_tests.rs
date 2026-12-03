@@ -3,7 +3,7 @@ use std::path::Path;
 
 use full_moon::LuaVersion;
 use rogrid::check_project;
-use rogrid::diagnostics::Diagnostic;
+use rogrid::diagnostics::{Diagnostic, codes};
 use rogrid::summary::format_endpoint_summary;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -257,7 +257,7 @@ return {}
 }
 
 #[test]
-fn rejects_top_level_read_fields_on_state_with_rg023() {
+fn rejects_top_level_read_fields_on_state() {
     let dir = TempDir::new().unwrap();
     write_file(dir.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -276,8 +276,10 @@ return Match
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail RG023");
-    let d = expect_error_code(&diags, "RG023");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail state/invalid-type");
+    let d = expect_error_code(&diags, codes::STATE_INVALID_TYPE);
     assert!(d.message.contains("timeLeft") && d.message.contains("read"));
     assert!(
         d.help
@@ -306,8 +308,10 @@ return Scores
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail RG023");
-    let d = expect_error_code(&diags, "RG023");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail state/invalid-type");
+    let d = expect_error_code(&diags, codes::STATE_INVALID_TYPE);
     assert!(d.message.contains("Player") && d.message.contains("not replicable"));
     assert!(
         d.help
@@ -318,7 +322,7 @@ return Scores
 
 #[test]
 fn rejects_state_in_client_shared_inside_function_or_missing_annotations() {
-    // 1. State declared in client -> RG015
+    // 1. State declared in client -> api/disallowed-realm
     let d1 = TempDir::new().unwrap();
     write_file(d1.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -333,9 +337,12 @@ end)
 return Bad
 "#,
     );
-    expect_error_code(&check_project(d1.path()).err().unwrap(), "RG015");
+    expect_error_code(
+        &check_project(d1.path()).err().unwrap(),
+        codes::API_DISALLOWED_REALM,
+    );
 
-    // 2. State declared in shared -> RG015
+    // 2. State declared in shared -> api/disallowed-realm
     let d2 = TempDir::new().unwrap();
     write_file(d2.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -350,9 +357,12 @@ end)
 return Bad
 "#,
     );
-    expect_error_code(&check_project(d2.path()).err().unwrap(), "RG015");
+    expect_error_code(
+        &check_project(d2.path()).err().unwrap(),
+        codes::API_DISALLOWED_REALM,
+    );
 
-    // 3. RoGrid.state declared inside a function -> RG016 suggesting RoGrid.playerState
+    // 3. RoGrid.state declared inside a function -> api/malformed-call suggesting RoGrid.playerState
     let d3 = TempDir::new().unwrap();
     write_file(d3.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -370,7 +380,7 @@ return Dynamic
 "#,
     );
     let err3 = check_project(d3.path()).err().unwrap();
-    let diag3 = expect_error_code(&err3, "RG016");
+    let diag3 = expect_error_code(&err3, codes::API_MALFORMED_CALL);
     assert!(
         diag3
             .help
@@ -380,7 +390,7 @@ return Dynamic
         diag3.help
     );
 
-    // 4. Missing return annotation on RoGrid.state -> RG020
+    // 4. Missing return annotation on RoGrid.state -> type/unsupported
     let d4 = TempDir::new().unwrap();
     write_file(d4.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -395,9 +405,12 @@ end)
 return NoRet
 "#,
     );
-    expect_error_code(&check_project(d4.path()).err().unwrap(), "RG020");
+    expect_error_code(
+        &check_project(d4.path()).err().unwrap(),
+        codes::TYPE_UNSUPPORTED,
+    );
 
-    // 5. Missing player: Player on RoGrid.playerState -> RG019
+    // 5. Missing player: Player on RoGrid.playerState -> api/missing-player
     let d5 = TempDir::new().unwrap();
     write_file(d5.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -412,5 +425,8 @@ end)
 return NoPlayer
 "#,
     );
-    expect_error_code(&check_project(d5.path()).err().unwrap(), "RG019");
+    expect_error_code(
+        &check_project(d5.path()).err().unwrap(),
+        codes::API_MISSING_PLAYER,
+    );
 }

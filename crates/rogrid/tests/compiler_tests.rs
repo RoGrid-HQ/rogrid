@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use rogrid::check_project;
-use rogrid::diagnostics::Diagnostic;
+use rogrid::diagnostics::{Diagnostic, codes};
 use rogrid::ir::{EndpointKind, Realm};
 use tempfile::TempDir;
 
@@ -228,7 +228,7 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
 }
 
 #[test]
-fn rejects_cross_boundary_imports_with_rg012() {
+fn rejects_cross_boundary_imports() {
     // Client importing @server/*
     let client_dir = create_minimal_project();
     write_file(
@@ -241,8 +241,8 @@ local _ = Lobby
     );
     let diags = check_project(client_dir.path())
         .err()
-        .expect("client importing @server should fail RG012");
-    let d = expect_error_code(&diags, "RG012");
+        .expect("client importing @server should fail import/cross-realm");
+    let d = expect_error_code(&diags, codes::IMPORT_CROSS_REALM);
     assert!(
         d.help
             .as_deref()
@@ -263,8 +263,8 @@ local _ = Notifications
     );
     let diags = check_project(server_dir.path())
         .err()
-        .expect("server importing @client should fail RG012");
-    let d = expect_error_code(&diags, "RG012");
+        .expect("server importing @client should fail import/cross-realm");
+    let d = expect_error_code(&diags, codes::IMPORT_CROSS_REALM);
     assert!(
         d.help
             .as_deref()
@@ -273,7 +273,7 @@ local _ = Notifications
 }
 
 #[test]
-fn rejects_case_sensitivity_mismatch_on_windows_with_rg013() {
+fn rejects_case_sensitivity_mismatch_on_windows() {
     let dir = create_minimal_project();
     write_file(
         dir.path(),
@@ -284,18 +284,22 @@ local _ = Types
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail RG013");
-    // On case-insensitive FS (Windows/macOS) this triggers RG013; on case-sensitive Linux it triggers RG011.
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail import/case-mismatch");
+    // On case-insensitive FS (Windows/macOS) this triggers import/case-mismatch; on case-sensitive Linux it triggers import/not-found.
     assert!(
-        diags.iter().any(|d| d.code == "RG013" || d.code == "RG011"),
-        "expected RG013 (or RG011 on case-sensitive FS), got: {diags:#?}"
+        diags
+            .iter()
+            .any(|d| d.code == codes::IMPORT_CASE_MISMATCH || d.code == codes::IMPORT_NOT_FOUND),
+        "expected import/case-mismatch (or import/not-found on case-sensitive FS), got: {diags:#?}"
     );
     #[cfg(windows)]
-    expect_error_code(&diags, "RG013");
+    expect_error_code(&diags, codes::IMPORT_CASE_MISMATCH);
 }
 
 #[test]
-fn rejects_client_request_with_rg014() {
+fn rejects_client_request_as_disallowed_realm() {
     let dir = create_minimal_project();
     write_file(
         dir.path(),
@@ -310,12 +314,14 @@ return Notifications
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail RG014");
-    expect_error_code(&diags, "RG014");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail api/disallowed-realm");
+    expect_error_code(&diags, codes::API_DISALLOWED_REALM);
 }
 
 #[test]
-fn rejects_shared_endpoint_with_rg015() {
+fn rejects_shared_endpoint_as_disallowed_realm() {
     let dir = create_minimal_project();
     write_file(
         dir.path(),
@@ -328,12 +334,14 @@ return Bad
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail RG015");
-    expect_error_code(&diags, "RG015");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail api/disallowed-realm");
+    expect_error_code(&diags, codes::API_DISALLOWED_REALM);
 }
 
 #[test]
-fn rejects_dynamic_and_nested_rogrid_calls_with_rg016() {
+fn rejects_dynamic_and_nested_rogrid_calls() {
     // Non-inline function reference
     let dir1 = create_minimal_project();
     write_file(
@@ -353,8 +361,10 @@ Dynamic.bad = RoGrid.event(handler)
 return Dynamic
 "#,
     );
-    let diags1 = check_project(dir1.path()).err().expect("should fail RG016");
-    expect_error_code(&diags1, "RG016");
+    let diags1 = check_project(dir1.path())
+        .err()
+        .expect("should fail api/malformed-call");
+    expect_error_code(&diags1, codes::API_MALFORMED_CALL);
 
     // Conditional/nested declaration inside `if`
     let dir2 = create_minimal_project();
@@ -372,12 +382,14 @@ end
 return Nested
 "#,
     );
-    let diags2 = check_project(dir2.path()).err().expect("should fail RG016");
-    expect_error_code(&diags2, "RG016");
+    let diags2 = check_project(dir2.path())
+        .err()
+        .expect("should fail api/malformed-call");
+    expect_error_code(&diags2, codes::API_MALFORMED_CALL);
 }
 
 #[test]
-fn rejects_missing_player_param_on_server_with_rg019() {
+fn rejects_missing_player_param_on_server() {
     let dir = create_minimal_project();
     write_file(
         dir.path(),
@@ -390,12 +402,14 @@ return Lobby
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail RG019");
-    expect_error_code(&diags, "RG019");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail api/missing-player");
+    expect_error_code(&diags, codes::API_MISSING_PLAYER);
 }
 
 #[test]
-fn rejects_missing_annotation_and_any_and_generics_with_rg020() {
+fn rejects_missing_annotation_and_any_and_generics() {
     // Missing parameter annotation
     let dir1 = create_minimal_project();
     write_file(
@@ -409,7 +423,7 @@ return Lobby
 "#,
     );
     let d1 = check_project(dir1.path()).err().unwrap();
-    expect_error_code(&d1, "RG020");
+    expect_error_code(&d1, codes::TYPE_UNSUPPORTED);
 
     // `any` type
     let dir2 = create_minimal_project();
@@ -424,7 +438,7 @@ return Lobby
 "#,
     );
     let d2 = check_project(dir2.path()).err().unwrap();
-    expect_error_code(&d2, "RG020");
+    expect_error_code(&d2, codes::TYPE_UNSUPPORTED);
 
     // Generic type
     let dir3 = create_minimal_project();
@@ -440,7 +454,7 @@ return Lobby
 "#,
     );
     let d3 = check_project(dir3.path()).err().unwrap();
-    expect_error_code(&d3, "RG020");
+    expect_error_code(&d3, codes::TYPE_UNSUPPORTED);
 }
 
 #[test]
@@ -493,7 +507,7 @@ name = "custom-tree-game"
 }
 
 #[test]
-fn rejects_net_import_targeting_module_with_zero_endpoints_with_rg014() {
+fn rejects_net_import_targeting_module_with_zero_endpoints() {
     let dir = create_minimal_project();
     write_file(
         dir.path(),
@@ -515,8 +529,10 @@ local _ = Helper
 "#,
     );
 
-    let diags = check_project(dir.path()).err().expect("should fail RG014");
-    let d = expect_error_code(&diags, "RG014");
+    let diags = check_project(dir.path())
+        .err()
+        .expect("should fail import/invalid-net-target");
+    let d = expect_error_code(&diags, codes::IMPORT_INVALID_NET_TARGET);
     assert!(
         d.message.contains("PrivateHelper") && d.message.contains("no RoGrid endpoints"),
         "unexpected diagnostic message: {}",
@@ -596,15 +612,4 @@ local _ = Lobby
     // Meanwhile `@shared/Types` named reference stays ergonomic
     assert!(stub.contains("local Types = require(\"@shared/Types\")"));
     assert!(stub.contains("loadout: Types.Loadout"));
-}
-
-#[test]
-fn removes_stale_legacy_project_json_on_emit() {
-    let dir = create_minimal_project();
-    write_file(dir.path(), ".rogrid/project.json", "{ \"stale\": true }");
-    assert!(dir.path().join(".rogrid/project.json").exists());
-
-    check_project(dir.path()).expect("should compile");
-    assert!(!dir.path().join(".rogrid/project.json").exists());
-    assert!(dir.path().join(".rogrid/default.project.json").exists());
 }

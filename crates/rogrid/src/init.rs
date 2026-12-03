@@ -6,7 +6,7 @@ use dialoguer::{Input, Select, theme::ColorfulTheme};
 use serde_json::{Map, Value, json};
 
 use crate::config::{PackageManagerKind, SyncBackendKind};
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::{CheckResult, check_project};
 
 #[derive(Debug, Clone)]
@@ -67,10 +67,12 @@ fn prompt_line(prompt: &str, default: &str) -> Result<String, Diagnostic> {
     let _ = io::stdout().flush();
     let stdin = io::stdin();
     let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| Diagnostic::error("RG001", format!("failed to read user input: {e}")))?;
+    stdin.lock().read_line(&mut line).map_err(|e| {
+        Diagnostic::error(
+            codes::CONFIG_INVALID,
+            format!("failed to read user input: {e}"),
+        )
+    })?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         Ok(default.to_string())
@@ -107,7 +109,9 @@ fn resolve_init_choices(
                     .with_prompt("Project name")
                     .default(default_name)
                     .interact_text()
-                    .map_err(|e| Diagnostic::error("RG001", format!("setup cancelled: {e}")))?;
+                    .map_err(|e| {
+                        Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}"))
+                    })?;
                 sanitize_project_name(&raw)
             }
         };
@@ -125,7 +129,9 @@ fn resolve_init_choices(
                     .items(&items)
                     .default(0)
                     .interact()
-                    .map_err(|e| Diagnostic::error("RG001", format!("setup cancelled: {e}")))?;
+                    .map_err(|e| {
+                        Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}"))
+                    })?;
                 match selection {
                     0 => SyncBackendKind::Rojo,
                     1 => SyncBackendKind::Studio,
@@ -148,7 +154,9 @@ fn resolve_init_choices(
                     .items(&items)
                     .default(0)
                     .interact()
-                    .map_err(|e| Diagnostic::error("RG001", format!("setup cancelled: {e}")))?;
+                    .map_err(|e| {
+                        Diagnostic::error(codes::CONFIG_INVALID, format!("setup cancelled: {e}"))
+                    })?;
                 match selection {
                     0 => PackageManagerKind::None,
                     1 => PackageManagerKind::Pesde,
@@ -176,7 +184,7 @@ fn resolve_init_choices(
                 "argon" => SyncBackendKind::Argon,
                 other => {
                     return Err(Diagnostic::error(
-                        "RG001",
+                        codes::CONFIG_INVALID,
                         format!(
                             "unknown sync backend `{other}`; expected `rojo`, `studio`, or `argon`"
                         ),
@@ -196,7 +204,7 @@ fn resolve_init_choices(
                 "wally" => PackageManagerKind::Wally,
                 other => {
                     return Err(Diagnostic::error(
-                        "RG001",
+                        codes::CONFIG_INVALID,
                         format!(
                             "unknown package manager `{other}`; expected `none`, `pesde`, or `wally`"
                         ),
@@ -223,7 +231,7 @@ pub fn init_project(options: InitOptions) -> Result<InitResult, Vec<Diagnostic>>
 
     fs::create_dir_all(&target_dir).map_err(|e| {
         vec![Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("failed to create directory {}: {e}", target_dir.display()),
         )]
     })?;
@@ -233,7 +241,7 @@ pub fn init_project(options: InitOptions) -> Result<InitResult, Vec<Diagnostic>>
     if project_root.join("rogrid.toml").exists() {
         return Err(vec![
             Diagnostic::error(
-                "RG001",
+                codes::CONFIG_INVALID,
                 format!("`rogrid.toml` already exists in {}", project_root.display()),
             )
             .with_help("choose an empty directory or edit the existing `rogrid.toml`"),
@@ -360,14 +368,14 @@ fn write_init_file(path: &Path, content: &str) -> Result<(), Vec<Diagnostic>> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             vec![Diagnostic::error(
-                "RG001",
+                codes::CONFIG_INVALID,
                 format!("failed to create directory {}: {e}", parent.display()),
             )]
         })?;
     }
     fs::write(path, content).map_err(|e| {
         vec![Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("failed to write {}: {e}", path.display()),
         )]
     })
@@ -474,7 +482,7 @@ fn write_vscode_settings(project_root: &Path) -> Result<(), Vec<Diagnostic>> {
 
     let pretty = serde_json::to_string_pretty(&Value::Object(obj)).map_err(|e| {
         vec![Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("failed to serialize `.vscode/settings.json`: {e}"),
         )]
     })?;

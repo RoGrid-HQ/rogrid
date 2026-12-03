@@ -3,48 +3,20 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
-#[derive(Default)]
 pub struct RoGridConfig {
     pub project: ProjectConfig,
     pub paths: PathsConfig,
     pub network: NetworkConfig,
-    /// Supports both `[sync] backend = "rojo"` and top-level `sync = "rojo"`.
-    pub sync: SyncConfigField,
-    /// Supports both `[packages] manager = "wally"` and top-level `package_manager = "wally"`.
-    pub packages: PackagesConfig,
-    #[serde(default)]
-    pub package_manager: Option<PackageManagerKind>,
+    pub sync: SyncBackendKind,
+    pub package_manager: PackageManagerKind,
     /// Optional Rojo tree escape hatch merged into `.rogrid/default.project.json` under `tree`.
     #[serde(default)]
     pub tree: Option<toml::Value>,
-}
-
-/// Accepts either `sync = "rojo"` (string shorthand) or `[sync]\nbackend = "rojo"` (table).
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum SyncConfigField {
-    Shorthand(SyncBackendKind),
-    Table(SyncConfig),
-}
-
-impl Default for SyncConfigField {
-    fn default() -> Self {
-        Self::Table(SyncConfig::default())
-    }
-}
-
-impl SyncConfigField {
-    pub fn backend(&self) -> SyncBackendKind {
-        match self {
-            SyncConfigField::Shorthand(kind) => *kind,
-            SyncConfigField::Table(tbl) => tbl.backend,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -61,7 +33,6 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PathsConfig {
-    pub src: String,
     pub server: String,
     pub client: String,
     pub shared: String,
@@ -78,15 +49,10 @@ pub struct NetworkConfig {
     pub max_in_flight: u32,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct SyncConfig {
-    pub backend: SyncBackendKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncBackendKind {
+    #[default]
     Rojo,
     Argon,
     Studio,
@@ -102,15 +68,10 @@ impl SyncBackendKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PackagesConfig {
-    pub manager: PackageManagerKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum PackageManagerKind {
+    #[default]
     None,
     Wally,
     Pesde,
@@ -140,7 +101,6 @@ impl Default for ProjectConfig {
 impl Default for PathsConfig {
     fn default() -> Self {
         Self {
-            src: "src".to_string(),
             server: "src/server".to_string(),
             client: "src/client".to_string(),
             shared: "src/shared".to_string(),
@@ -159,60 +119,47 @@ impl Default for NetworkConfig {
     }
 }
 
-impl Default for SyncConfig {
-    fn default() -> Self {
-        Self {
-            backend: SyncBackendKind::Rojo,
-        }
-    }
-}
-
-impl Default for PackagesConfig {
-    fn default() -> Self {
-        Self {
-            manager: PackageManagerKind::None,
-        }
-    }
-}
-
 impl RoGridConfig {
     pub fn load_from_dir(project_root: &Path) -> Result<Self, Diagnostic> {
         let config_path = project_root.join("rogrid.toml");
         if !config_path.exists() {
             return Err(Diagnostic::error(
-                "RG001",
+                codes::CONFIG_INVALID,
                 format!("missing `rogrid.toml` in {}", project_root.display()),
             )
             .with_help("run `rogrid init` or create a `rogrid.toml` file in your project root"));
         }
 
         let raw = fs::read_to_string(&config_path).map_err(|e| {
-            Diagnostic::error("RG001", format!("failed to read `rogrid.toml`: {e}"))
-                .with_file(config_path.clone())
+            Diagnostic::error(
+                codes::CONFIG_INVALID,
+                format!("failed to read `rogrid.toml`: {e}"),
+            )
+            .with_file(config_path.clone())
         })?;
 
         let cfg: RoGridConfig = toml::from_str(&raw).map_err(|e| {
-            Diagnostic::error("RG001", format!("invalid `rogrid.toml`: {e}"))
+            Diagnostic::error(codes::CONFIG_INVALID, format!("invalid `rogrid.toml`: {e}"))
                 .with_file(config_path.clone())
         })?;
 
         validate_project_name(&cfg.project.name, &config_path)?;
         if !cfg.network.default_timeout.is_finite() || cfg.network.default_timeout <= 0.0 {
             return Err(Diagnostic::error(
-                "RG001",
+                codes::CONFIG_INVALID,
                 "`network.default_timeout` must be a positive finite number",
             )
             .with_file(config_path));
         }
         if cfg.network.max_in_flight == 0 {
-            return Err(
-                Diagnostic::error("RG001", "`network.max_in_flight` must be at least 1")
-                    .with_file(config_path),
-            );
+            return Err(Diagnostic::error(
+                codes::CONFIG_INVALID,
+                "`network.max_in_flight` must be at least 1",
+            )
+            .with_file(config_path));
         }
 
         // Validate all configured paths stay strictly inside `project_root` (no absolute paths or `..`)
-        validate_relative_project_path(project_root, &cfg.paths.src, "paths.src", &config_path)?;
         validate_relative_project_path(
             project_root,
             &cfg.paths.server,
@@ -258,20 +205,12 @@ impl RoGridConfig {
         Ok(cfg)
     }
 
-    pub fn effective_sync_backend(&self) -> SyncBackendKind {
-        self.sync.backend()
-    }
-
-    pub fn effective_package_manager(&self) -> PackageManagerKind {
-        self.package_manager.unwrap_or(self.packages.manager)
-    }
-
     /// Relative path to shared packages directory (used for `@packages/*`).
     pub fn resolved_packages_rel(&self) -> String {
         if let Some(explicit) = &self.paths.packages {
             return explicit.clone();
         }
-        match self.effective_package_manager() {
+        match self.package_manager {
             PackageManagerKind::Pesde => "roblox_packages".to_string(),
             PackageManagerKind::Wally | PackageManagerKind::None => "Packages".to_string(),
         }
@@ -282,7 +221,7 @@ impl RoGridConfig {
         if let Some(explicit) = &self.paths.server_packages {
             return explicit.clone();
         }
-        match self.effective_package_manager() {
+        match self.package_manager {
             PackageManagerKind::Pesde => "roblox_server_packages".to_string(),
             PackageManagerKind::Wally | PackageManagerKind::None => "ServerPackages".to_string(),
         }
@@ -310,7 +249,7 @@ fn validate_project_name(name: &str, config_path: &Path) -> Result<(), Diagnosti
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             "`project.name` in `rogrid.toml` must be between 1 and 128 characters",
         )
         .with_file(config_path.to_path_buf()));
@@ -323,7 +262,7 @@ fn validate_project_name(name: &str, config_path: &Path) -> Result<(), Diagnosti
         || trimmed.chars().any(|c| c == '\0' || c.is_control())
     {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!(
                 "invalid `project.name` `{trimmed}`: must not contain path separators, `..`, or control characters"
             ),
@@ -342,7 +281,7 @@ fn validate_relative_project_path(
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{field}` in `rogrid.toml` must be a valid non-empty relative path"),
         )
         .with_file(config_path.to_path_buf()));
@@ -356,7 +295,7 @@ fn validate_relative_project_path(
             && trimmed.as_bytes()[1] == b':')
     {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{field}` (`{trimmed}`) must be a relative path inside the project root"),
         )
         .with_file(config_path.to_path_buf()));
@@ -365,7 +304,7 @@ fn validate_relative_project_path(
     let rel_path = Path::new(trimmed);
     if rel_path.is_absolute() {
         return Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{field}` (`{trimmed}`) must be a relative path inside the project root"),
         )
         .with_file(config_path.to_path_buf()));
@@ -375,7 +314,7 @@ fn validate_relative_project_path(
         match comp {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(Diagnostic::error(
-                    "RG001",
+                    codes::CONFIG_INVALID,
                     format!(
                         "`{field}` (`{trimmed}`) must not traverse outside the project root (`..` or root prefixes are disallowed)"
                     ),
@@ -438,7 +377,7 @@ fn validate_tree_path_value(
         toml::Value::Table(obj) => {
             if obj.is_empty() {
                 return Err(Diagnostic::error(
-                    "RG001",
+                    codes::CONFIG_INVALID,
                     format!("`{key_path}` object must specify an `optional` path string"),
                 )
                 .with_file(config_path.to_path_buf()));
@@ -446,7 +385,7 @@ fn validate_tree_path_value(
             for (sub_k, sub_v) in obj {
                 if sub_k != "optional" {
                     return Err(Diagnostic::error(
-                        "RG001",
+                        codes::CONFIG_INVALID,
                         format!(
                             "unsupported key `{sub_k}` inside `{key_path}` (only `optional` is allowed)"
                         ),
@@ -455,7 +394,7 @@ fn validate_tree_path_value(
                 }
                 let Some(path_str) = sub_v.as_str() else {
                     return Err(Diagnostic::error(
-                        "RG001",
+                        codes::CONFIG_INVALID,
                         format!("`{key_path}.optional` must be a relative path string"),
                     )
                     .with_file(config_path.to_path_buf()));
@@ -470,7 +409,7 @@ fn validate_tree_path_value(
             Ok(())
         }
         _ => Err(Diagnostic::error(
-            "RG001",
+            codes::CONFIG_INVALID,
             format!("`{key_path}` must be a relative path string or `{{ optional = \"...\" }}`"),
         )
         .with_file(config_path.to_path_buf())),
@@ -516,7 +455,7 @@ fn validate_disjoint_realms(
                 || path_b.starts_with(&format!("{path_a}/"));
             if overlaps {
                 return Err(Diagnostic::error(
-                    "RG001",
+                    codes::CONFIG_INVALID,
                     format!(
                         "realm directories `{name_a}` and `{name_b}` overlap; server, client, and shared paths must be strictly disjoint"
                     ),

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use walkdir::WalkDir;
 
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -79,7 +79,7 @@ pub fn ensure_no_symlink_or_escape(
         (normalize_lexical(&canon_root.join(&rel)), rel)
     } else {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to access path `{}` outside project root `{}`",
                 to_posix(&raw_norm_target),
@@ -100,7 +100,7 @@ pub fn ensure_no_symlink_or_escape(
                     Ok(meta) => {
                         if is_symlink_or_reparse(&meta) {
                             return Err(Diagnostic::error(
-                                "RG003",
+                                codes::FS_UNSAFE_PATH,
                                 format!(
                                     "refusing to traverse or modify symlink/junction `{}`",
                                     to_posix(&cursor)
@@ -115,7 +115,7 @@ pub fn ensure_no_symlink_or_escape(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                     Err(e) => {
                         return Err(Diagnostic::error(
-                            "RG003",
+                            codes::FS_UNSAFE_PATH,
                             format!("failed to inspect `{}`: {e}", to_posix(&cursor)),
                         ));
                     }
@@ -123,7 +123,7 @@ pub fn ensure_no_symlink_or_escape(
             }
             _ => {
                 return Err(Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!(
                         "refusing invalid path component in `{}`",
                         to_posix(&norm_target)
@@ -137,7 +137,7 @@ pub fn ensure_no_symlink_or_escape(
     let canon_existing = canonicalize_clean(&deepest_existing);
     if !path_starts_with_clean(&canon_existing, &canon_root) {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "canonical path `{}` escapes project root `{}`",
                 to_posix(&canon_existing),
@@ -154,7 +154,7 @@ pub fn safe_create_dir_all(project_root: &Path, dir: &Path) -> Result<PathBuf, D
     let safe_dir = ensure_no_symlink_or_escape(project_root, dir)?;
     fs::create_dir_all(&safe_dir).map_err(|e| {
         Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!("failed to create directory `{}`: {e}", to_posix(&safe_dir)),
         )
     })?;
@@ -168,7 +168,7 @@ pub fn safe_remove_dir_all(project_root: &Path, dir: &Path) -> Result<(), Diagno
     let safe_dir = ensure_no_symlink_or_escape(project_root, dir)?;
     if paths_equal_clean(&safe_dir, &canon_root) {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             "refusing to delete project root directory",
         ));
     }
@@ -177,14 +177,14 @@ pub fn safe_remove_dir_all(project_root: &Path, dir: &Path) -> Result<(), Diagno
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!("failed to inspect `{}`: {e}", to_posix(&safe_dir)),
             ));
         }
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
                 return Err(Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!(
                         "refusing to remove symlink/junction `{}`",
                         to_posix(&safe_dir)
@@ -198,19 +198,19 @@ pub fn safe_remove_dir_all(project_root: &Path, dir: &Path) -> Result<(), Diagno
     for entry in WalkDir::new(&safe_dir).follow_links(false) {
         let entry = entry.map_err(|e| {
             Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!("failed to walk `{}`: {e}", to_posix(&safe_dir)),
             )
         })?;
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
             Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!("failed to inspect `{}`: {e}", to_posix(entry.path())),
             )
         })?;
         if is_symlink_or_reparse(&meta) {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!(
                     "refusing to remove directory containing symlink/junction `{}`",
                     to_posix(entry.path())
@@ -221,7 +221,7 @@ pub fn safe_remove_dir_all(project_root: &Path, dir: &Path) -> Result<(), Diagno
 
     fs::remove_dir_all(&safe_dir).map_err(|e| {
         Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!("failed to remove directory `{}`: {e}", to_posix(&safe_dir)),
         )
     })
@@ -233,13 +233,13 @@ pub fn safe_remove_file(project_root: &Path, path: &Path) -> Result<(), Diagnost
     match fs::symlink_metadata(&safe_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!("failed to inspect `{}`: {e}", to_posix(&safe_path)),
         )),
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
                 return Err(Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!(
                         "refusing to remove symlink/junction `{}`",
                         to_posix(&safe_path)
@@ -248,7 +248,7 @@ pub fn safe_remove_file(project_root: &Path, path: &Path) -> Result<(), Diagnost
             }
             fs::remove_file(&safe_path).map_err(|e| {
                 Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!("failed to remove `{}`: {e}", to_posix(&safe_path)),
                 )
             })
@@ -292,7 +292,7 @@ pub fn write_exclusive_temp_file(
                 if let Err(e) = file.write_all(content).and_then(|()| file.flush()) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(Diagnostic::error(
-                        "RG003",
+                        codes::FS_UNSAFE_PATH,
                         format!(
                             "failed to write temporary file `{}`: {e}",
                             to_posix(&tmp_path)
@@ -304,7 +304,7 @@ pub fn write_exclusive_temp_file(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(Diagnostic::error(
-                    "RG003",
+                    codes::FS_UNSAFE_PATH,
                     format!(
                         "failed to create temporary file in `{}`: {e}",
                         to_posix(parent)
@@ -315,7 +315,7 @@ pub fn write_exclusive_temp_file(
     }
 
     Err(Diagnostic::error(
-        "RG003",
+        codes::FS_UNSAFE_PATH,
         format!(
             "failed to allocate unique temporary file in `{}` after 16 attempts",
             to_posix(parent)
@@ -331,7 +331,7 @@ pub fn safe_write_file(
     let safe_path = ensure_no_symlink_or_escape(project_root, path)?;
     let parent = safe_path.parent().ok_or_else(|| {
         Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!("invalid target path `{}`", to_posix(&safe_path)),
         )
     })?;
@@ -342,7 +342,7 @@ pub fn safe_write_file(
         && is_symlink_or_reparse(&meta)
     {
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to overwrite symlink/junction `{}`",
                 to_posix(&safe_path)
@@ -358,7 +358,7 @@ pub fn safe_write_file(
     {
         let _ = fs::remove_file(&tmp_path);
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!(
                 "refusing to overwrite symlink/junction `{}`",
                 to_posix(&safe_path)
@@ -379,7 +379,7 @@ pub fn safe_write_file(
         }
         let _ = fs::remove_file(&tmp_path);
         return Err(Diagnostic::error(
-            "RG003",
+            codes::FS_UNSAFE_PATH,
             format!("failed to replace `{}`: {rename_err}", to_posix(&safe_path)),
         ));
     }

@@ -1,6 +1,242 @@
 ---
 title: Error Codes
-description: Diagnostics catalog (RG001–RG032).
+description: Complete catalog of all 20 RoGrid compiler and CLI diagnostic codes with causes and fixes.
+slug: reference/error-codes
 ---
 
-*Coming soon.*
+RoGrid emits structured `error[category/name]` diagnostics with source spans, notes, suggested fixes, and a direct link back to this page.
+
+## Config, syntax, and filesystem
+
+### `config/invalid`
+
+**Configuration or initialization error.**
+
+Common causes:
+- `rogrid.toml` is missing, unreadable, or contains invalid TOML syntax.
+- `project.name` is empty, longer than 128 characters, or contains `/`, `\`, `..`, or control characters.
+- `network.default_timeout` is `<= 0` or non-finite, or `network.max_in_flight` is `0`.
+- Any path in `[paths]`, `project.out`, `project.place`, or `[tree]` `$path` is empty, absolute, contains `..`, or uses an unsupported key inside a `$path` object (only `optional` is allowed).
+- `paths.server`, `paths.client`, and `paths.shared` overlap or nest inside each other.
+- `rogrid init` was run in a directory that already has `rogrid.toml`, received an invalid backend/package manager choice, or failed to create/write starter files.
+
+**Fix:** Run `rogrid init` if starting a new project, or fix the reported field in [`rogrid.toml`](/docs/reference/config/).
+
+### `source/syntax-error`
+
+**Source file read failure or Luau syntax error.**
+
+Common causes:
+- A `.luau` file under `src/` could not be read from disk.
+- `full_moon` encountered a Luau syntax error while parsing a `.luau` file.
+
+**Fix:** Check the file and line/column highlighted in the diagnostic and fix the Luau syntax error.
+
+### `fs/unsafe-path`
+
+**Filesystem containment, symlink, or I/O safety error.**
+
+Common causes:
+- A target path resolves outside the project root.
+- A symlink or Windows NTFS junction exists along a read, write, copy, delete, or plugin install/uninstall/status path.
+- Creating, writing, replacing, or removing a file or directory failed at the OS level.
+
+**Fix:** Remove symlinks or junctions inside the project directory or Plugins target folder, and verify file permissions and locks (for example close programs holding a lock on `.rogrid/` or `RoGrid.rbxm`).
+
+## Imports and module boundaries
+
+### `import/unknown-alias`
+
+**Invalid or unknown `require` alias.**
+
+Common causes:
+- Unknown `@alias` prefix (for example `require("@utils/Math")`).
+- Subpath passed to `@rogrid` (for example `require("@rogrid/foo")` instead of `require("@rogrid")`).
+- Missing module path after `@shared/`, `@server/`, `@client/`, `@packages/`, or `@serverpackages/`.
+- Invalid `@net` path that does not start with `@net/server/` or `@net/client/`.
+
+**Fix:** Use one of the supported aliases: `@rogrid`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
+
+### `import/not-found`
+
+**Required module not found.**
+
+Common causes:
+- `require("...")` points to a module that does not exist as `<path>.luau` or `<path>/init.luau` under the target realm or package directory.
+- A package has not been installed yet (`pesde install` or `wally install`).
+
+**Fix:** Verify the file exists at the expected path under `src/` or your configured package directory.
+
+### `import/cross-realm`
+
+**Cross-realm boundary violation.**
+
+Common causes:
+- Client code importing `@server/*`, `@net/client/*`, or `@serverpackages/*`.
+- Server code importing `@client/*` or `@net/server/*`.
+- Shared code importing `@server/*`, `@client/*`, `@net/*`, or `@serverpackages/*`.
+- A relative require (`../...`) escaping its realm directory.
+
+**Fix:**
+- From client code calling server endpoints or reading replicated state, use `@net/server/<Module>`.
+- From server code firing client endpoints, use `@net/client/<Module>`.
+- From same-realm code, use `@server/<Module>` or `@client/<Module>` directly instead of `@net/*`.
+- Move shared types and utilities into `src/shared/` and import them via `@shared/<Module>`.
+
+### `import/case-mismatch`
+
+**Case-sensitivity mismatch in `require` path.**
+
+Common causes:
+- On case-insensitive filesystems (Windows or default macOS), the casing in `require("...")` differs from the actual directory or filename on disk (for example requiring `@server/lobby` when the file is `src/server/Lobby.luau`).
+
+**Fix:** Update the `require("...")` string to match the exact filename casing reported by the diagnostic.
+
+### `import/invalid-net-target`
+
+**Network import targets a module with no exported endpoints or state.**
+
+Common causes:
+- Importing `@net/server/<Module>` or `@net/client/<Module>` where the target module declares no `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`.
+
+**Fix:** Declare at least one RoGrid endpoint or state in the target module, or remove the `@net/*` import.
+
+## `RoGrid.*` declarations
+
+### `api/disallowed-realm`
+
+**RoGrid declaration in a disallowed realm.**
+
+Common causes:
+- Declaring `RoGrid.request(...)` inside `src/client/`. Invoking a client from the server (`InvokeClient`) is disallowed because it can hang server threads indefinitely.
+- Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, or `RoGrid.tag` inside `src/shared/`.
+- Declaring `RoGrid.state` or `RoGrid.playerState` outside `src/server/` (in `src/client/` or `src/shared/`).
+
+**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move `RoGrid.state` and `RoGrid.playerState` into `src/server/` and read/watch them from the client through `@net/server/*`.
+
+### `api/malformed-call`
+
+**Malformed, unknown, dynamic, or non-top-level `RoGrid.*` call.**
+
+Common causes:
+- Calling `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.tag` inside a function, loop, or conditional block instead of statically at module top level.
+- Passing a variable reference instead of an inline `function(...) ... end` literal.
+- Calling `RoGrid.*` without parentheses, with the wrong number of arguments, or chaining calls on the result.
+- Passing a non-literal or empty tag name to `RoGrid.tag`.
+- Giving `RoGrid.state` an initializer with parameters (use `RoGrid.playerState` for per-player state).
+- Calling an unknown method on `RoGrid`.
+
+**Fix:** Declare endpoints and state statically at module top level on the returned module table with inline function literals, and declare `RoGrid.tag("TagName", function(inst: Model) ... end)` as a top-level statement.
+
+### `api/duplicate-name`
+
+**Duplicate endpoint or state export name in the same module.**
+
+Common causes:
+- Two RoGrid declarations (endpoints and/or replicated states) share the same field name on the same module table.
+
+**Fix:** Rename one of the duplicate fields so every exported endpoint and state in the module has a unique name.
+
+### `api/unreturned-table`
+
+**Endpoint or state assigned to a non-returned table.**
+
+Common causes:
+- Assigning `Foo.bar = RoGrid.event(...)` (or `state` / `playerState` / `request` / `unreliable`) when the module returns a different table or does not `return Foo` at the bottom.
+
+**Fix:** Assign RoGrid declarations to the same module table returned at the bottom of the file (`return Foo`).
+
+### `api/invalid-options`
+
+**Invalid `RoGrid.request` options table.**
+
+Common causes:
+- Passing an options table to `RoGrid.event` or `RoGrid.unreliable` (only `RoGrid.request` accepts options).
+- Passing a non-literal variable instead of a static table literal `{ ... }`.
+- Using non-named keys or unknown option names (only `timeout` and `maxInFlight` are supported).
+- Setting `timeout` to a non-number or value `<= 0`, or setting `maxInFlight` to a non-integer or value `< 1`.
+
+**Fix:** Pass a static literal with valid values, for example `{ timeout = 5, maxInFlight = 8 }`, only on `RoGrid.request`.
+
+### `api/missing-player`
+
+**Missing or invalid `player: Player` first parameter.**
+
+Common causes:
+- A server endpoint (`RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request` in `src/server/`) does not declare `player: Player` as its first parameter.
+- A `RoGrid.playerState` initializer does not take exactly one parameter annotated as `Player`.
+
+**Fix:** Add `player: Player` as the first parameter of the server endpoint handler or the single parameter of the `RoGrid.playerState` factory.
+
+## Types and replicated state
+
+### `type/unsupported`
+
+**Unsupported or missing Luau type.**
+
+Common causes:
+- Missing type annotation on an endpoint parameter, or missing explicit return type annotation on `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`.
+- Using disallowed types: `any`, `unknown`, `never`, `thread`, `userdata`, generic functions/types, recursive type aliases, function/callback types, intersections (`&`), `typeof(...)`, variadic/generic packs, or multi-value tuple returns.
+- Using one of the 16 unreplicable Roblox DataTypes (`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`).
+- Mixing named record fields and `[key]: value` indexers in one table type, or declaring multiple index signatures.
+- Annotating a `RoGrid.tag` handler parameter with a non-Instance type.
+
+**Fix:** Replace the type with a concrete, runtime-validatable Luau or Roblox type. See [Validating Client Input](/docs/building/validation/) and [How RoGrid Works](/docs/reference/how-rogrid-works/) for supported and unreplicable types.
+
+### `type/unresolved`
+
+**Unknown or unresolved type.**
+
+Common causes:
+- Referencing a type name that is not a Luau primitive, local `type`, Roblox `DataType`, or Roblox `Instance` class.
+- Referencing an unknown Roblox enum `Enum.<Name>`.
+- Referencing `Mod.MyType` where `Mod` was not imported via top-level `local Mod = require(...)`, or `MyType` is missing from `Mod`, or `MyType` was declared with `type` instead of `export type`.
+
+**Fix:** Define the type locally, check enum/class spelling, or declare `export type` in a `@shared/*` module and import it at module top level.
+
+### `state/invalid-type`
+
+**Invalid replicated state type.**
+
+Common causes:
+- Marking a top-level field of a `RoGrid.state` or `RoGrid.playerState` record as `read` (prevents `.update()` draft mutation).
+- Using a non-`string` map key anywhere inside replicated state (for example `{ [Player]: number }` or `{ [number]: string }`).
+
+**Fix:**
+- Remove `read` from top-level fields on the state record type (nested value types may still use `read`).
+- Change map keys to `string`, keying players by `tostring(player.UserId)`.
+
+## Build, world place, and plugin
+
+### `build/failed`
+
+**Emit, sync, build, or eject error.**
+
+Common causes:
+- Emitting `.rogrid/` runtime, schema, stubs, boot scripts, `.luaurc`, `default.project.json`, or `sourcemap.json` failed.
+- Invoking `rojo build`, `rojo serve`, `argon build`, or `argon serve` failed (tool missing from `PATH` or returned a non-zero exit status).
+- Running `rogrid build` when `sync = "studio"` (Native Studio Script Sync does not build `.rbxl` files directly).
+- Running `rogrid eject` when `ejected/` or root `default.project.json` already exists without `--force`.
+
+**Fix:** Check that your configured sync tool (`rojo` or `argon`) is installed on `PATH`, save directly from Studio (or switch to Rojo) for `.rbxl` builds, or pass `rogrid eject --force` when intentionally overwriting an existing eject.
+
+### `world/invalid-place`
+
+**Studio place file (`project.place`) error.**
+
+Common causes:
+- Unsupported file extension on `project.place` (expected `.rbxl` or `.rbxlx`).
+- Place file could not be opened, is corrupt, or failed binary/XML parsing.
+- Place file exceeds the 64 MiB size limit, exceeds 64 levels of instance nesting depth, or contains more than 4,096 unique `CollectionService` tags.
+
+**Fix:** Re-save the place from Roblox Studio as `.rbxl` or `.rbxlx`, ensure it is within the safety limits, or use the [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for live syncing.
+
+### `plugin/error`
+
+**Studio Companion plugin error.**
+
+Common causes:
+- `rogrid plugin install`, `uninstall`, or `status` could not detect the default Roblox Studio Plugins directory (for example on Linux or when `LOCALAPPDATA` / `HOME` is unset).
+- Failed to serialize or open `RoGrid.rbxm`.
+
+**Fix:** Pass `--path <plugins-dir>` explicitly (or use `rogrid plugin export RoGrid.rbxm` to save a copy and install it manually).

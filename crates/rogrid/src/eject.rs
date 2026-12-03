@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::check_project;
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::emitter::project::build_rojo_project_json_value;
 use crate::fs_util;
 
@@ -40,7 +40,7 @@ pub fn eject_project(
         if ejected_dir.exists() {
             return Err(vec![
                 Diagnostic::error(
-                    "RG030",
+                    codes::BUILD_FAILED,
                     format!(
                         "`{}` already exists; refusing to overwrite without `--force`",
                         ejected_dir.display()
@@ -52,7 +52,7 @@ pub fn eject_project(
         if project_json.exists() {
             return Err(vec![
                 Diagnostic::error(
-                    "RG030",
+                    codes::BUILD_FAILED,
                     format!(
                         "`{}` already exists; refusing to overwrite without `--force`",
                         project_json.display()
@@ -77,7 +77,7 @@ pub fn eject_project(
     );
     let pretty = serde_json::to_string_pretty(&standalone_json).map_err(|e| {
         vec![Diagnostic::error(
-            "RG030",
+            codes::BUILD_FAILED,
             format!("failed to serialize standalone `default.project.json`: {e}"),
         )]
     })?;
@@ -106,13 +106,13 @@ fn copy_dir_recursive_safe(
     {
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
             Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!("failed to inspect `{}`: {e}", entry.path().display()),
             )
         })?;
         if fs_util::is_symlink_or_reparse(&meta) {
             return Err(Diagnostic::error(
-                "RG003",
+                codes::FS_UNSAFE_PATH,
                 format!(
                     "refusing to copy symlink/junction `{}`",
                     entry.path().display()
@@ -127,7 +127,7 @@ fn copy_dir_recursive_safe(
         } else if entry.file_type().is_file() {
             let bytes = fs::read(entry.path()).map_err(|e| {
                 Diagnostic::error(
-                    "RG030",
+                    codes::BUILD_FAILED,
                     format!("failed to read `{}`: {e}", entry.path().display()),
                 )
             })?;

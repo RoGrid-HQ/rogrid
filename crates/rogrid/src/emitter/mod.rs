@@ -7,7 +7,7 @@ pub mod validators;
 use std::path::PathBuf;
 
 use crate::config::RoGridConfig;
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 use crate::ir::{ProjectIR, Realm};
 
@@ -32,10 +32,6 @@ pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput,
     fs_util::ensure_no_symlink_or_escape(project_root, &rogrid_dir)?;
     fs_util::safe_remove_dir_all(project_root, &out_dir)?;
     fs_util::safe_remove_dir_all(project_root, &stubs_dir)?;
-
-    // Remove any legacy `.rogrid/project.json` superseded by `.rogrid/default.project.json`.
-    let legacy_project_json = rogrid_dir.join("project.json");
-    fs_util::safe_remove_file(project_root, &legacy_project_json)?;
 
     fs_util::safe_create_dir_all(
         project_root,
@@ -86,20 +82,27 @@ pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput,
     }
 
     // 2. Emit bundled runtime
-    runtime::emit_runtime(&out_dir)
-        .map_err(|e| Diagnostic::error("RG030", format!("failed to emit runtime: {e}")))?;
+    runtime::emit_runtime(&out_dir).map_err(|e| {
+        Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit runtime: {e}"))
+    })?;
 
     // 3. Emit generated Schema.luau with runtime validators & revision hash
-    validators::emit_schema(ir, &out_dir)
-        .map_err(|e| Diagnostic::error("RG030", format!("failed to emit schema: {e}")))?;
+    validators::emit_schema(ir, &out_dir).map_err(|e| {
+        Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit schema: {e}"))
+    })?;
 
     // 4. Emit editor `read`-only stubs & runtime Net proxies
-    stubs::emit_stubs_and_proxies(ir, &stubs_dir, &out_dir)
-        .map_err(|e| Diagnostic::error("RG030", format!("failed to emit stubs: {e}")))?;
+    stubs::emit_stubs_and_proxies(ir, &stubs_dir, &out_dir).map_err(|e| {
+        Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit stubs: {e}"))
+    })?;
 
     // 5. Emit server & client auto-boot scripts (including server-only tag metadata)
-    bootstrap::emit_bootstrap_scripts(ir, &out_dir)
-        .map_err(|e| Diagnostic::error("RG030", format!("failed to emit boot scripts: {e}")))?;
+    bootstrap::emit_bootstrap_scripts(ir, &out_dir).map_err(|e| {
+        Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!("failed to emit boot scripts: {e}"),
+        )
+    })?;
 
     // 6. Emit root `.luaurc`, `.rogrid/default.project.json`, `.rogrid/sourcemap.json` safely
     project::emit_project_files(ir, config, &rogrid_dir)?;
