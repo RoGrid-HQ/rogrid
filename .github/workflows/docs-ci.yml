@@ -59,3 +59,10 @@ jobs:
 
       - name: Build latest docs (and validate internal links)
         run: pnpm build
+
+      - name: Build versioned snapshot (and validate base-path links)
+        env:
+          DOCS_BASE: /docs/v0.6
+          DOCS_VERSION: v0.6
+          DOCS_NOINDEX: 'true'
+        run: pnpm build

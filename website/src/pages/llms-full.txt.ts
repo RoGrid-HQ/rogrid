@@ -6,6 +6,7 @@ import {
   docEntrySlug,
   getDocsBase,
   getDocsVersion,
+  rewriteDocsBaseLinks,
 } from '../lib/docs-meta';
 
 export const GET: APIRoute = async () => {
@@ -24,7 +25,7 @@ export const GET: APIRoute = async () => {
 
   for (const entry of entries) {
     const pageUrl = `${SITE_URL}${docEntryHtmlPath(base, entry.id)}`;
-    const body = (entry.body || '').trim();
+    const body = rewriteDocsBaseLinks((entry.body || '').trim(), base);
     sections.push('---', '');
     sections.push(`# ${entry.data.title}`);
     if (entry.data.description) {

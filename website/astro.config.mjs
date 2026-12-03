@@ -18,6 +18,31 @@ const docsVersion = (process.env.DOCS_VERSION || versionsManifest.latest || 'v0.
 const docsNoIndex = process.env.DOCS_NOINDEX === 'true';
 const outDir = `./dist${docsBase}`;
 
+function rewriteDocsBaseIntegration() {
+  return {
+    name: 'rogrid-rewrite-docs-base',
+    hooks: {
+      'astro:config:setup': ({ config }) => {
+        if (docsBase === '/docs') return;
+        const mdastPlugins = config.markdown?.processor?.options?.mdastPlugins;
+        if (!Array.isArray(mdastPlugins)) return;
+        mdastPlugins.push({
+          name: 'rogrid-rewrite-docs-base-links',
+          link(node) {
+            if (typeof node.url !== 'string') return;
+            if (node.url === '/docs' || node.url === '/docs/') {
+              return { ...node, url: `${docsBase}/` };
+            }
+            if (node.url.startsWith('/docs/')) {
+              return { ...node, url: `${docsBase}${node.url.slice('/docs'.length)}` };
+            }
+          },
+        });
+      },
+    },
+  };
+}
+
 const head = [
   {
     tag: 'meta',
@@ -51,6 +76,7 @@ export default defineConfig({
   outDir,
   trailingSlash: 'ignore',
   integrations: [
+    rewriteDocsBaseIntegration(),
     starlight({
       title: 'RoGrid',
       description: 'The typed Luau framework for Roblox games.',

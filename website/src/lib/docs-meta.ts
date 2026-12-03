@@ -53,3 +53,8 @@ export function docEntryHtmlPath(base: string, id: string): string {
 export function docEntryMdPath(base: string, id: string): string {
   return `${base}/${docEntryMdSlug(id)}.md`;
 }
+
+export function rewriteDocsBaseLinks(markdown: string, base: string): string {
+  if (base === '/docs') return markdown;
+  return markdown.replace(/\]\(\/docs(\/[^)\s]*)?\)/g, (_, rest) => `](${base}${rest || '/'})`);
+}
