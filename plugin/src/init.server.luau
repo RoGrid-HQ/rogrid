@@ -318,16 +318,18 @@ local FONT_BOLD = Font.new(SANS_FAMILY, Enum.FontWeight.Bold)
 local FONT_MONO = Font.new(MONO_FAMILY, Enum.FontWeight.Regular)
 local FONT_MONO_MEDIUM = Font.new(MONO_FAMILY, Enum.FontWeight.Medium)
 
-local PAD = 12
-local GAP = 10
-local HEADER_H = 24
-local BUTTON_H = 32
-local STRIP_H = 40
-local PORT_COL_W = 104
+local PAD = 14
+local GAP = 12
+local HEADER_H = 28
+local BUTTON_H = 36
+local STRIP_H = 44
+local PORT_COL_W = 114
 local RADIUS = 6
 local CARD_RADIUS = 8
-local MIN_PAGE_H = 190
-local MAX_PAGE_H = 212
+local MIN_PAGE_W = 340
+local MAX_PAGE_W = 460
+local MIN_PAGE_H = 244
+local MAX_PAGE_H = 256
 
 local TWEEN_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local TWEEN_SMOOTH = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
@@ -390,7 +392,7 @@ local function makeLabel(props: { [string]: any }): TextLabel
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		FontFace = FONT_REGULAR,
-		TextSize = 12,
+		TextSize = 13,
 		TextColor3 = C.text,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextYAlignment = Enum.TextYAlignment.Center,
@@ -408,7 +410,7 @@ local function makeInput(props: { [string]: any }): TextBox
 		ClearTextOnFocus = false,
 		ClipsDescendants = true,
 		FontFace = FONT_MONO_MEDIUM,
-		TextSize = 14,
+		TextSize = 16,
 		TextColor3 = C.text,
 		PlaceholderColor3 = C.faint,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -433,28 +435,28 @@ end
 -- Toggle switch
 type Toggle = { track: Frame, thumb: Frame }
 local THUMB_OFF = UDim2.new(0, 2, 0.5, 0)
-local THUMB_ON = UDim2.new(0, 14, 0.5, 0)
+local THUMB_ON = UDim2.new(0, 16, 0.5, 0)
 
 local function makeToggle(parent: Instance, layoutOrder: number): Toggle
 	local track = makeFrame({
 		Name = "Toggle",
-		Size = UDim2.fromOffset(28, 16),
+		Size = UDim2.fromOffset(32, 18),
 		BackgroundColor3 = C.text,
 		LayoutOrder = layoutOrder,
 		ZIndex = 2,
 		Parent = parent,
 	})
-	addCorner(track, 8)
+	addCorner(track, 9)
 	local thumb = makeFrame({
 		Name = "Thumb",
 		AnchorPoint = Vector2.new(0, 0.5),
 		Position = THUMB_ON,
-		Size = UDim2.fromOffset(12, 12),
+		Size = UDim2.fromOffset(14, 14),
 		BackgroundColor3 = C.bg,
 		ZIndex = 2,
 		Parent = track,
 	})
-	addCorner(thumb, 6)
+	addCorner(thumb, 7)
 	return { track = track, thumb = thumb }
 end
 
@@ -513,13 +515,13 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
 		AutomaticSize = Enum.AutomaticSize.X,
-		Size = UDim2.fromOffset(0, 16),
+		Size = UDim2.fromOffset(0, 18),
 		Parent = root,
 	})
-	addRow(content, 6, Enum.HorizontalAlignment.Center)
+	addRow(content, 7, Enum.HorizontalAlignment.Center)
 
 	local icon: ImageLabel = make("ImageLabel", {
-		Size = UDim2.fromOffset(14, 12),
+		Size = UDim2.fromOffset(15, 13),
 		BackgroundTransparency = 1,
 		Image = ICON_REFRESH,
 		ImageRectOffset = Vector2.new(0, 13),
@@ -531,9 +533,9 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 	})
 	local text = makeLabel({
 		AutomaticSize = Enum.AutomaticSize.X,
-		Size = UDim2.fromOffset(0, 16),
+		Size = UDim2.fromOffset(0, 18),
 		FontFace = FONT_MEDIUM,
-		TextSize = 13,
+		TextSize = 15,
 		LayoutOrder = 2,
 		Parent = content,
 	})
@@ -626,7 +628,7 @@ toggleButton.ClickableWhenViewportHidden = true
 
 local widget = plugin:CreateDockWidgetPluginGui(
 	"RoGridCompanionWidget",
-	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 336, 206, 260, MIN_PAGE_H)
+	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 368, 254, MIN_PAGE_W, MIN_PAGE_H)
 )
 widget.Title = "RoGrid"
 widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -664,27 +666,27 @@ local header = makeFrame({ Name = "Header", Size = UDim2.new(1, 0, 0, HEADER_H),
 addRow(header, 8)
 
 local statusRing = makeFrame({
-	Size = UDim2.fromOffset(14, 14),
+	Size = UDim2.fromOffset(16, 16),
 	BackgroundColor3 = C.idle,
 	BackgroundTransparency = RING_ALPHA,
 	LayoutOrder = 1,
 	Parent = header,
 })
-addCorner(statusRing, 7)
+addCorner(statusRing, 8)
 local statusDot = makeFrame({
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(6, 6),
+	Size = UDim2.fromOffset(8, 8),
 	BackgroundColor3 = C.idle,
 	Parent = statusRing,
 })
-addCorner(statusDot, 3)
+addCorner(statusDot, 4)
 
 local titleLabel = makeLabel({
 	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 18),
+	Size = UDim2.fromOffset(0, 20),
 	FontFace = FONT_BOLD,
-	TextSize = 14,
+	TextSize = 16,
 	TextTruncate = Enum.TextTruncate.AtEnd,
 	LayoutOrder = 2,
 	Parent = header,
@@ -692,7 +694,7 @@ local titleLabel = makeLabel({
 local titleConstraint: UISizeConstraint = make("UISizeConstraint", { Parent = titleLabel })
 
 local projectLabel = makeLabel({
-	Size = UDim2.fromOffset(0, 16),
+	Size = UDim2.fromOffset(0, 18),
 	FontFace = FONT_MONO,
 	TextColor3 = C.muted,
 	TextTruncate = Enum.TextTruncate.AtEnd,
@@ -701,7 +703,7 @@ local projectLabel = makeLabel({
 })
 addFill(projectLabel)
 
-makeIconButton(header, "Settings", ICON_GEAR, 15, C.muted, C.text, 4, function()
+makeIconButton(header, "Settings", ICON_GEAR, 17, C.muted, C.text, 4, function()
 	setSettingsOpen(true)
 end)
 
@@ -709,14 +711,14 @@ end)
 local settingsHeader = makeFrame({ Name = "SettingsHeader", Size = UDim2.new(1, 0, 0, HEADER_H), Visible = false, Parent = page })
 local settingsHeaderRow = makeFrame({ Position = UDim2.fromOffset(-4, 0), Size = UDim2.new(1, 4, 1, 0), Parent = settingsHeader })
 addRow(settingsHeaderRow, 4)
-makeIconButton(settingsHeaderRow, "Back", ICON_BACK, 16, C.text, nil, 1, function()
+makeIconButton(settingsHeaderRow, "Back", ICON_BACK, 17, C.text, nil, 1, function()
 	setSettingsOpen(false)
 end)
 makeLabel({
 	AutomaticSize = Enum.AutomaticSize.X,
-	Size = UDim2.fromOffset(0, 18),
+	Size = UDim2.fromOffset(0, 20),
 	FontFace = FONT_BOLD,
-	TextSize = 14,
+	TextSize = 16,
 	Text = "Settings",
 	LayoutOrder = 2,
 	Parent = settingsHeaderRow,
@@ -788,11 +790,11 @@ local function makeCell(parent: Instance, name: string, caption: string, divider
 	local stack = makeFrame({
 		AnchorPoint = Vector2.new(0, 0.5),
 		Position = UDim2.new(0, leftOffset, 0.5, 0),
-		Size = UDim2.new(1, -(PAD + leftOffset), 0, 38),
+		Size = UDim2.new(1, -(PAD + leftOffset), 0, 42),
 		Parent = root,
 	})
 	local captionLabel = makeLabel({
-		Size = UDim2.new(1, 0, 0, 16),
+		Size = UDim2.new(1, 0, 0, 17),
 		TextColor3 = C.muted,
 		Text = caption,
 		TextTruncate = Enum.TextTruncate.AtEnd,
@@ -807,8 +809,8 @@ local addressTop = makeFrame({ Name = "Address", Size = UDim2.fromScale(1, 1), P
 local hostCell = makeCell(addressTop, "Host", "Host", false)
 hostCell.root.Size = UDim2.new(1, -PORT_COL_W, 1, 0)
 local hostInput = makeInput({
-	Position = UDim2.fromOffset(0, 18),
-	Size = UDim2.new(1, 0, 0, 20),
+	Position = UDim2.fromOffset(0, 20),
+	Size = UDim2.new(1, 0, 0, 22),
 	PlaceholderText = DEFAULT_HOST,
 	Text = currentHost,
 	Parent = hostCell.stack,
@@ -818,8 +820,8 @@ local portCell = makeCell(addressTop, "Port", "Port", true)
 portCell.root.Position = UDim2.new(1, -PORT_COL_W, 0, 0)
 portCell.root.Size = UDim2.new(0, PORT_COL_W, 1, 0)
 local portInput = makeInput({
-	Position = UDim2.fromOffset(0, 18),
-	Size = UDim2.new(1, 0, 0, 20),
+	Position = UDim2.fromOffset(0, 20),
+	Size = UDim2.new(1, 0, 0, 22),
 	PlaceholderText = tostring(DEFAULT_PORT),
 	Text = tostring(currentPort),
 	Parent = portCell.stack,
@@ -833,10 +835,10 @@ local function makeStat(name: string, caption: string, index: number): TextLabel
 	cell.root.Position = UDim2.fromScale(index / 3, 0)
 	cell.root.Size = UDim2.fromScale(1 / 3, 1)
 	return makeLabel({
-		Position = UDim2.fromOffset(0, 18),
-		Size = UDim2.new(1, 0, 0, 20),
+		Position = UDim2.fromOffset(0, 20),
+		Size = UDim2.new(1, 0, 0, 22),
 		FontFace = FONT_MONO_MEDIUM,
-		TextSize = 16,
+		TextSize = 18,
 		RichText = true,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 		Text = "—",
@@ -850,25 +852,25 @@ local lastSyncValue = makeStat("LastSync", "Last sync", 2)
 
 -- Strip 1: Offline / Error (`$ rogrid dev`, selectable for Ctrl+C)
 local runStrip = makeStripBody("RunStrip", false)
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), TextColor3 = C.muted, Text = "Run", LayoutOrder = 1, ZIndex = 2, Parent = runStrip })
-local commandFrame = makeFrame({ Size = UDim2.fromOffset(0, 16), LayoutOrder = 2, ZIndex = 2, Parent = runStrip })
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), TextColor3 = C.muted, Text = "Run", LayoutOrder = 1, ZIndex = 2, Parent = runStrip })
+local commandFrame = makeFrame({ Size = UDim2.fromOffset(0, 18), LayoutOrder = 2, ZIndex = 2, Parent = runStrip })
 addFill(commandFrame)
 addRow(commandFrame, 6)
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, TextColor3 = C.faint, Text = "$", LayoutOrder = 1, ZIndex = 2, Parent = commandFrame })
-local commandBox = makeInput({ Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, Text = "rogrid dev", TextEditable = false, LayoutOrder = 2, ZIndex = 2, Parent = commandFrame })
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 14, TextColor3 = C.faint, Text = "$", LayoutOrder = 1, ZIndex = 2, Parent = commandFrame })
+local commandBox = makeInput({ Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 14, Text = "rogrid dev", TextEditable = false, LayoutOrder = 2, ZIndex = 2, Parent = commandFrame })
 addFill(commandBox)
-local copyHint = makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), TextSize = 11, TextColor3 = C.faint, Text = "Ctrl+C", LayoutOrder = 3, ZIndex = 2, Parent = runStrip })
+local copyHint = makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), TextSize = 12, TextColor3 = C.faint, Text = "Ctrl+C", LayoutOrder = 3, ZIndex = 2, Parent = runStrip })
 
 -- Strip 2: Connecting status + spinner
 local statusStrip = makeStripBody("StatusStrip", false)
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), TextColor3 = C.muted, Text = "Status", LayoutOrder = 1, ZIndex = 2, Parent = statusStrip })
-local statusText = makeLabel({ Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd, Text = "Waiting for rogrid dev", LayoutOrder = 2, ZIndex = 2, Parent = statusStrip })
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), TextColor3 = C.muted, Text = "Status", LayoutOrder = 1, ZIndex = 2, Parent = statusStrip })
+local statusText = makeLabel({ Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd, Text = "Waiting for rogrid dev", LayoutOrder = 2, ZIndex = 2, Parent = statusStrip })
 addFill(statusText)
 
-local spinner = makeFrame({ Size = UDim2.fromOffset(14, 14), LayoutOrder = 3, ZIndex = 2, Parent = statusStrip })
+local spinner = makeFrame({ Size = UDim2.fromOffset(16, 16), LayoutOrder = 3, ZIndex = 2, Parent = statusStrip })
 local function makeSpinnerRing(color: Color3): UIStroke
-	local f = makeFrame({ AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(10, 10), ZIndex = 2, Parent = spinner })
-	addCorner(f, 5)
+	local f = makeFrame({ AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(12, 12), ZIndex = 2, Parent = spinner })
+	addCorner(f, 6)
 	return addStroke(f, color, 1.5)
 end
 makeSpinnerRing(C.border)
@@ -890,7 +892,7 @@ local spinnerTween = TweenService:Create(
 
 -- Strip 3: Connected ("Stream Output to terminal" toggle)
 local streamStrip = makeStripBody("StreamStrip", true) :: TextButton
-local streamLabel = makeLabel({ Size = UDim2.fromOffset(0, 16), Text = "Stream Output to terminal", TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 1, ZIndex = 2, Parent = streamStrip })
+local streamLabel = makeLabel({ Size = UDim2.fromOffset(0, 18), TextSize = 14, Text = "Stream Output to terminal", TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 1, ZIndex = 2, Parent = streamStrip })
 addFill(streamLabel)
 local streamToggle = makeToggle(streamStrip, 2)
 
@@ -916,23 +918,23 @@ local function makeSettingsRow(name: string, index: number, text: string, clicka
 	end
 	local body = makeFrame({ Position = UDim2.fromOffset(PAD, 0), Size = UDim2.new(1, -PAD * 2, 1, 0), Parent = row })
 	addRow(body, GAP)
-	local lbl = makeLabel({ Size = UDim2.fromOffset(0, 16), FontFace = FONT_MEDIUM, TextSize = 13, TextTruncate = Enum.TextTruncate.AtEnd, Text = text, LayoutOrder = 1, Parent = body })
+	local lbl = makeLabel({ Size = UDim2.fromOffset(0, 18), FontFace = FONT_MEDIUM, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd, Text = text, LayoutOrder = 1, Parent = body })
 	addFill(lbl)
 	return row, body
 end
 
 local _, serverBody = makeSettingsRow("Server", 0, "Server", false)
-local serverPill = makeFrame({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 22), BackgroundColor3 = C.strip, LayoutOrder = 2, Parent = serverBody })
+local serverPill = makeFrame({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 26), BackgroundColor3 = C.strip, LayoutOrder = 2, Parent = serverBody })
 addCorner(serverPill, RADIUS - 1)
 addStroke(serverPill, C.borderStrong, 1)
-make("UIPadding", { PaddingLeft = UDim.new(0, 7), PaddingRight = UDim.new(0, 7), Parent = serverPill })
+make("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = serverPill })
 addRow(serverPill, 0)
 
-local settingsHostInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Right, PlaceholderText = DEFAULT_HOST, Text = currentHost, LayoutOrder = 1, Parent = serverPill })
-local settingsHostConstraint: UISizeConstraint = make("UISizeConstraint", { MinSize = Vector2.new(12, 16), MaxSize = Vector2.new(140, 16), Parent = settingsHostInput })
-makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextColor3 = C.faint, Text = ":", LayoutOrder = 2, Parent = serverPill })
-local settingsPortInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 16), FontFace = FONT_MONO, TextSize = 12, PlaceholderText = tostring(DEFAULT_PORT), Text = tostring(currentPort), LayoutOrder = 3, Parent = serverPill })
-make("UISizeConstraint", { MinSize = Vector2.new(12, 16), MaxSize = Vector2.new(48, 16), Parent = settingsPortInput })
+local settingsHostInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right, PlaceholderText = DEFAULT_HOST, Text = currentHost, LayoutOrder = 1, Parent = serverPill })
+local settingsHostConstraint: UISizeConstraint = make("UISizeConstraint", { MinSize = Vector2.new(14, 18), MaxSize = Vector2.new(150, 18), Parent = settingsHostInput })
+makeLabel({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 13, TextColor3 = C.faint, Text = ":", LayoutOrder = 2, Parent = serverPill })
+local settingsPortInput = makeInput({ AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), FontFace = FONT_MONO, TextSize = 13, PlaceholderText = tostring(DEFAULT_PORT), Text = tostring(currentPort), LayoutOrder = 3, Parent = serverPill })
+make("UISizeConstraint", { MinSize = Vector2.new(14, 18), MaxSize = Vector2.new(56, 18), Parent = settingsPortInput })
 
 local autoRowObj, autoBody = makeSettingsRow("AutoConnect", 1, "Connect when Studio opens", true)
 local autoToggle = makeToggle(autoBody, 2)
@@ -979,13 +981,13 @@ local function formatLastSync(): string
 	end
 	local elapsed = math.max(0, os.clock() - (lastSyncAt :: number))
 	if elapsed < 2 then
-		return `<font size="13">just now</font>`
+		return `<font size="14">just now</font>`
 	end
 	local unit = if elapsed < 60
 		then `{math.floor(elapsed)}s`
 		elseif elapsed < 3600 then `{math.floor(elapsed / 60)}m`
 		else `{math.floor(elapsed / 3600)}h`
-	return `{unit} <font size="12" color="#8F8F8F">ago</font>`
+	return `{unit} <font size="13" color="#8F8F8F">ago</font>`
 end
 
 local function canEditAddress(): boolean
@@ -1041,16 +1043,28 @@ local function setSpinning(on: boolean)
 end
 
 local function layoutHeader()
-	local available = header.AbsoluteSize.X - (14 + 8) - (8 + 8 + HEADER_H)
-	titleConstraint.MaxSize = Vector2.new(math.max(0, available), 18)
-	settingsHostConstraint.MaxSize = Vector2.new(math.max(12, math.floor(card.AbsoluteSize.X * 0.42)), 16)
+	local available = header.AbsoluteSize.X - (16 + 8) - (8 + 8 + HEADER_H)
+	titleConstraint.MaxSize = Vector2.new(math.max(0, available), 20)
+	settingsHostConstraint.MaxSize = Vector2.new(math.max(14, math.floor(card.AbsoluteSize.X * 0.42)), 18)
 end
 
 local function layoutPage()
+	local viewportW = scroller.AbsoluteSize.X
 	local viewportH = scroller.AbsoluteSize.Y
-	local height = math.clamp(viewportH, MIN_PAGE_H, MAX_PAGE_H)
-	page.Size = UDim2.new(1, 0, 0, height)
+	if viewportW <= 0 or viewportH <= 0 then
+		page.Position = UDim2.new()
+		page.Size = UDim2.new(1, 0, 0, MIN_PAGE_H)
+		scroller.CanvasSize = UDim2.new()
+		return
+	end
+	local pageW = math.min(viewportW, MAX_PAGE_W)
+	local pageH = math.clamp(viewportH, MIN_PAGE_H, MAX_PAGE_H)
+	local offsetX = math.max(0, math.floor((viewportW - pageW) * 0.5))
+	local offsetY = math.max(0, math.floor((viewportH - pageH) * 0.5))
+	page.Position = UDim2.fromOffset(offsetX, offsetY)
+	page.Size = UDim2.fromOffset(pageW, pageH)
 	scroller.CanvasSize = UDim2.fromOffset(0, if viewportH < MIN_PAGE_H then MIN_PAGE_H else 0)
+	layoutHeader()
 end
 
 local function applyState(animate: boolean)
