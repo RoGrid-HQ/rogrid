@@ -10,7 +10,7 @@ A typical Roblox game splits cleanly into three places: server code that owns ga
 src/
   server/
     Shop.luau          # ServerScriptService/Server/Shop
-    main.luau          # Runs automatically after server endpoints and tags load
+    main.luau          # Runs automatically after server handlers and tags load
   client/
     ui/
       ShopUI.luau      # StarterPlayerScripts/Client/ui/ShopUI
@@ -25,8 +25,8 @@ Inside each of the three folders, you can nest subfolders and modules however yo
 
 | Folder | Where it goes in Roblox | Put this here |
 | :--- | :--- | :--- |
-| `src/server/` | `ServerScriptService/Server` | Game rules, DataStores, server endpoints, replicated state, server world tags |
-| `src/client/` | `StarterPlayer/StarterPlayerScripts/Client` | UI, input, camera, audio, client endpoints, client world tags |
+| `src/server/` | `ServerScriptService/Server` | Game rules, DataStores, server events and requests, synced state, server world tags |
+| `src/client/` | `StarterPlayer/StarterPlayerScripts/Client` | UI, input, camera, audio, client events, client world tags |
 | `src/shared/` | `ReplicatedStorage/Shared` | Shared `export type` definitions, item tables, constants, pure math helpers |
 
 These three paths can be customized under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths), as long as they do not overlap or nest inside each other ([`config/invalid`](/docs/reference/error-codes/#config-invalid)). RoGrid only collects `.luau` files and refuses symlinks or Windows junctions inside your project ([`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)).
@@ -39,8 +39,8 @@ Both `src/client/ui/ShopUI.luau` and `src/client/ui/ShopUI/init.luau` import as 
 
 You do not need to manually wire up boot scripts or worry about whether remotes exist before a client fires them. RoGrid generates boot scripts that start your game in a predictable order:
 
-- **On the server:** Creates all remotes and state channels -> registers server endpoints and state -> loads modules with `RoGrid.tag(...)` -> runs `src/server/main.luau` (if present).
-- **On the client:** Waits for the server to finish booting and downloads initial replicated state -> registers client endpoints -> loads modules with `RoGrid.tag(...)` -> runs `src/client/main.luau` (if present).
+- **On the server:** Creates all remotes and state channels -> registers server handlers and state -> loads modules with `RoGrid.tag(...)` -> runs `src/server/main.luau` (if present).
+- **On the client:** Waits for the server to finish booting and downloads initial synced state -> registers client handlers -> loads modules with `RoGrid.tag(...)` -> runs `src/client/main.luau` (if present).
 
 Neither `main.luau` nor tag-only modules need a trailing `return` statement.
 
@@ -54,8 +54,8 @@ Instead of long `script.Parent.Parent` chains, import modules using RoGrid's `@`
 | `@shared/<Path>` | Server, Client, Shared | Modules in `src/shared/` |
 | `@server/<Path>` | Server only | Modules in `src/server/` (direct calls, no network) |
 | `@client/<Path>` | Client only | Modules in `src/client/` (direct calls, no network) |
-| `@net/server/<Path>` | Client only | Network view of a server module's endpoints and state |
-| `@net/client/<Path>` | Server only | Network view of a client module's endpoints |
+| `@net/server/<Path>` | Client only | Network view of a server module's events, requests, and state |
+| `@net/client/<Path>` | Server only | Network view of a client module's events |
 | `@packages/<Path>` | Server, Client, Shared | Installed Pesde or Wally packages (`ReplicatedStorage/Packages`) |
 | `@serverpackages/<Path>` | Server only | Server-only packages (`ServerStorage/ServerPackages`) |
 | `@game/...`, `@self/...` | Any folder | Native Roblox require paths (passed through unchanged) |
@@ -71,7 +71,7 @@ On Roblox, `StarterPlayerScripts` is cloned into each player's `PlayerScripts` w
 RoGrid checks every `require("...")` every time you run `rogrid dev`, `rogrid check`, or `rogrid build`:
 
 1. **No accidental server leaks ([`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm)):** Client code cannot import `@server/*`, `@net/client/*`, or `@serverpackages/*`. Server code cannot import `@client/*` or `@net/server/*`. Shared code cannot import server, client, `@net/*`, or `@serverpackages/*`. Relative paths (`../..`) cannot escape out of their folder either.
-2. **Only declared endpoints appear on `@net/*` ([`import/invalid-net-target`](/docs/reference/error-codes/#import-invalid-net-target)):** Plain server functions (like `Shop.restockDailyDeals`) never show up on `@net/server/Shop`. Importing `@net/*` for a module that has no endpoints or state fails at compile time.
+2. **Only declared network APIs appear on `@net/*` ([`import/invalid-net-target`](/docs/reference/error-codes/#import-invalid-net-target)):** Plain server functions (like `Shop.restockDailyDeals`) never show up on `@net/server/Shop`. Importing `@net/*` for a module that has no events, requests, or state fails at compile time.
 3. **No missing files ([`import/not-found`](/docs/reference/error-codes/#import-not-found)):** Every aliased or relative require must point to a real `.luau` file or `init.luau` directory.
 4. **Exact filename casing ([`import/case-mismatch`](/docs/reference/error-codes/#import-case-mismatch)):** Even on Windows or macOS, requiring `@server/shop` when the file is `src/server/Shop.luau` fails immediately, catching bugs before they break on Roblox's case-sensitive instance tree.
 
@@ -79,4 +79,4 @@ RoGrid checks every `require("...")` every time you run `rogrid dev`, `rogrid ch
 
 Commit `rogrid.toml`, `src/`, and your package manifests (`wally.toml`, `pesde.toml`, `rokit.toml`). Keep `.rogrid/` in `.gitignore` (`rogrid init` adds it for you). You can commit `.luaurc` or let `rogrid check` regenerate it.
 
-For the exact layout of `.rogrid/out/`, generated stubs, and how line-preserving compilation works under the hood, see [How RoGrid Works](/docs/reference/how-rogrid-works/).
+For the generated `.rogrid/` layout and compiler details, see [How RoGrid Works](/docs/reference/how-rogrid-works/).

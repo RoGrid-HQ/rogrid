@@ -104,7 +104,7 @@ export default defineConfig({
     rewriteDocsBaseIntegration(),
     starlight({
       title: 'RoGrid',
-      description: 'The typed Luau framework for Roblox games.',
+      description: 'The modern Luau framework for building Roblox games.',
       social: [
         {
           icon: 'github',

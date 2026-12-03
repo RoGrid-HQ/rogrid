@@ -90,7 +90,7 @@ Before printing each line, `rogrid dev` strips ANSI escape sequences and rewrite
 | `StarterPlayer.StarterPlayerScripts.Client.<Path>:<line>` | `<paths.client>/<path>.luau:<line>` |
 | `ReplicatedStorage.Shared.<Path>:<line>` | `<paths.shared>/<path>.luau:<line>` |
 
-Folder modules (`init.luau`) resolve to `<path>/init.luau:<line>`. Because RoGrid preserves line numbers 1:1, clicking the path in VS Code, Cursor, or a modern terminal jumps straight to that exact line in `src/`.
+Folder modules (`init.luau`) resolve to `<path>/init.luau:<line>`. Clicking the rewritten path in VS Code, Cursor, or a modern terminal jumps straight to that file and line in `src/`.
 
 ## Localhost-only security
 

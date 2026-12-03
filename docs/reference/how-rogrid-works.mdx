@@ -1,21 +1,21 @@
 ---
 title: How RoGrid Works
-description: Technical specification of RoGrid's line-preserving compiler, __RoGridNet layout, Schema.luau validators, request/state wire protocols, rate limits, and security bounds.
+description: Technical specification of RoGrid's compiler, __RoGridNet layout, Schema.luau validators, request/state wire protocols, rate limits, and security bounds.
 slug: reference/how-rogrid-works
 ---
 
 This page documents RoGrid's compiler architecture, generated runtime artifacts, validation details, wire protocols, rate limits, and safety caps.
 
-## Line-preserving compilation
+## Source compilation
 
-RoGrid does not transpile or reformat your Luau source. For every `.luau` file under `src/server/`, `src/client/`, and `src/shared/`, the compiler:
+For every `.luau` file under `src/server/`, `src/client/`, and `src/shared/`, the compiler:
 
 1. Parses the file with `full_moon`.
 2. Extracts top-level `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, and `RoGrid.tag` declarations, plus local `type` / `export type` aliases.
 3. Validates every `require("...")` target for realm isolation (`import/cross-realm`), existence (`import/not-found`), valid `@net/*` target (`import/invalid-net-target`), and exact on-disk filename casing (`import/case-mismatch`).
-4. Applies exact byte-range replacements only to `@alias` string literals inside `require("...")` calls, leaving all whitespace, comments, and line breaks untouched.
+4. Rewrites `@alias` string literals inside `require("...")` calls in place, leaving your formatting and comments intact.
 
-Because line breaks never shift, line `N` in `.rogrid/out/...` is always line `N` in `src/...`. For `main.luau` and tag-only modules that omit a top-level `return`, RoGrid appends `return nil` at the very end of the compiled file so `RoGridBoot` can `require(...)` them without shifting any earlier line numbers.
+For `main.luau` and tag-only modules that omit a top-level `return`, RoGrid appends `return nil` at the end of the compiled file so `RoGridBoot` can `require(...)` them cleanly.
 
 ### Accepted static declaration forms
 
