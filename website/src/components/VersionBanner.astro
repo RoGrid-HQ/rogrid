@@ -1,0 +1,72 @@
+---
+import Default from '@astrojs/starlight/components/Banner.astro';
+import { getDocsBase, getDocsVersion } from '../lib/docs-meta';
+
+const currentVersion = getDocsVersion();
+const currentBase = getDocsBase();
+---
+
+<Default><slot /></Default>
+<div
+  id="rg-version-banner"
+  class="rg-version-banner"
+  data-current-version={currentVersion}
+  data-current-base={currentBase}
+  data-pagefind-ignore
+  hidden
+></div>
+
+<script>
+  (() => {
+    const banner = document.getElementById('rg-version-banner');
+    if (!banner) return;
+
+    const currentVersion = banner.dataset.currentVersion || '';
+    const currentBase = (banner.dataset.currentBase || '/docs').replace(/\/+$/, '');
+
+    function mapToLatest(latestPath: string): string {
+      const cleanLatest = latestPath.replace(/\/+$/, '');
+      const pathname = window.location.pathname;
+      const suffix = pathname.startsWith(currentBase)
+        ? pathname.slice(currentBase.length)
+        : '/';
+      return `${cleanLatest}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
+    }
+
+    fetch('/versions.json')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((manifest) => {
+        if (!manifest || !manifest.latest) return;
+
+        const isPrerelease =
+          currentVersion === 'next' ||
+          (manifest.prerelease && manifest.prerelease.id === currentVersion);
+        const isLegacy = !isPrerelease && currentVersion !== manifest.latest;
+        if (!isPrerelease && !isLegacy) return;
+
+        const latestEntry = Array.isArray(manifest.versions)
+          ? manifest.versions.find((v: { id: string; path: string }) => v.id === manifest.latest)
+          : null;
+        const latestHref = mapToLatest(latestEntry?.path || '/docs/');
+
+        banner.textContent = '';
+        banner.dataset.kind = isPrerelease ? 'prerelease' : 'legacy';
+
+        const text = document.createTextNode(
+          isPrerelease
+            ? `You are viewing pre-release docs (${manifest.prerelease?.label || currentVersion}). APIs may change. `
+            : `You are viewing archived docs for RoGrid ${currentVersion}. `,
+        );
+        const link = document.createElement('a');
+        link.href = latestHref;
+        link.textContent = `Switch to latest (${manifest.latest})`;
+
+        banner.appendChild(text);
+        banner.appendChild(link);
+        banner.hidden = false;
+      })
+      .catch(() => {
+        // Ignore if /versions.json is unavailable in local dev.
+      });
+  })();
+</script>

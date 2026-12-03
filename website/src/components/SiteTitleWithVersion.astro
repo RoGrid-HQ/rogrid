@@ -1,0 +1,102 @@
+---
+import Default from '@astrojs/starlight/components/SiteTitle.astro';
+import { getDocsBase, getDocsVersion } from '../lib/docs-meta';
+
+const currentVersion = getDocsVersion();
+const currentBase = getDocsBase();
+---
+
+<div class="rg-title-wrap">
+  <Default><slot /></Default>
+  <label class="rg-version-picker" aria-label="Documentation version">
+    <select
+      id="rg-version-select"
+      data-current-version={currentVersion}
+      data-current-base={currentBase}
+    >
+      <option value={currentBase} selected>{currentVersion}</option>
+    </select>
+  </label>
+</div>
+
+<script>
+  (() => {
+    const select = document.getElementById('rg-version-select') as HTMLSelectElement | null;
+    if (!select) return;
+
+    const currentVersion = select.dataset.currentVersion || '';
+    const currentBase = (select.dataset.currentBase || '/docs').replace(/\/+$/, '');
+
+    function mapPath(targetBase: string): string {
+      const cleanTarget = targetBase.replace(/\/+$/, '');
+      const pathname = window.location.pathname;
+      const suffix = pathname.startsWith(currentBase)
+        ? pathname.slice(currentBase.length)
+        : '/';
+      return `${cleanTarget}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
+    }
+
+    select.addEventListener('change', () => {
+      const targetBase = select.value;
+      if (targetBase && targetBase.startsWith('/')) {
+        window.location.assign(mapPath(targetBase));
+      }
+    });
+
+    fetch('/versions.json')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((manifest) => {
+        if (!manifest || !Array.isArray(manifest.versions)) return;
+        const items: Array<{ id: string; label: string; path: string }> = [...manifest.versions];
+        if (manifest.prerelease && manifest.prerelease.path) {
+          items.unshift({
+            id: manifest.prerelease.id || 'next',
+            label: `${manifest.prerelease.label} (pre-release)`,
+            path: manifest.prerelease.path,
+          });
+        }
+
+        select.textContent = '';
+        for (const item of items) {
+          const opt = document.createElement('option');
+          opt.value = item.path.replace(/\/+$/, '');
+          opt.textContent = item.label;
+          if (item.id === currentVersion || opt.value === currentBase) {
+            opt.selected = true;
+          }
+          select.appendChild(opt);
+        }
+      })
+      .catch(() => {
+        // Offline or local dev without root versions.json: keep build-time option.
+      });
+  })();
+</script>
+
+<style>
+  .rg-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    min-width: 0;
+  }
+
+  .rg-version-picker select {
+    appearance: none;
+    background: var(--sl-color-bg-nav);
+    color: var(--sl-color-gray-2);
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.375rem;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.78rem;
+    font-weight: 500;
+    line-height: 1.3;
+    cursor: pointer;
+  }
+
+  .rg-version-picker select:hover,
+  .rg-version-picker select:focus-visible {
+    border-color: var(--sl-color-text-accent);
+    color: var(--sl-color-white);
+  }
+</style>
