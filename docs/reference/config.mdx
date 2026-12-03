@@ -1,6 +1,6 @@
 ---
-title: Configuration
-description: Full reference for rogrid.toml fields, defaults, shorthand forms, and path validation rules.
+title: Configuration (rogrid.toml)
+description: Complete reference for rogrid.toml options, defaults, shorthand forms, and path safety rules.
 slug: reference/config
 ---
 
@@ -62,7 +62,7 @@ manager = "wally"
 
 ## `[paths]`
 
-All paths must be relative paths strictly inside the project root (`RG001`), with no symlinks or Windows junctions (`RG003`).
+All paths must be relative paths strictly inside the project root ([`RG001`](/docs/reference/error-codes/#rg001)), with no symlinks or Windows junctions ([`RG003`](/docs/reference/error-codes/#rg003)).
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -102,13 +102,13 @@ Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project
 
 Validation rules for `[tree]`:
 
-- Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with `RG001`.
+- Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with [`RG001`](/docs/reference/error-codes/#rg001).
 - Every path is validated against the project containment rules below.
 
 ## Path safety and realm rules
 
 RoGrid enforces strict filesystem containment on every configured path (`paths.*`, `project.out`, `project.place`, and `[tree]` `$path` values):
 
-1. **Relative paths only:** Absolute POSIX paths (`/etc/...`), UNC paths (`\\server\...`), Windows drive paths (`C:\...`), and parent traversals (`..`) are rejected with `RG001`.
-2. **No symlinks or Windows junctions:** Traversing or writing through a symlink or NTFS junction inside the project fails with `RG003`.
-3. **Disjoint realms:** `paths.server`, `paths.client`, and `paths.shared` cannot be identical or nested inside each other (`RG001`).
+1. **Relative paths only:** Absolute POSIX paths (`/etc/...`), UNC paths (`\\server\...`), Windows drive paths (`C:\...`), and parent traversals (`..`) are rejected with [`RG001`](/docs/reference/error-codes/#rg001).
+2. **No symlinks or Windows junctions:** Traversing or writing through a symlink or NTFS junction inside the project fails with [`RG003`](/docs/reference/error-codes/#rg003).
+3. **Disjoint realms:** `paths.server`, `paths.client`, and `paths.shared` cannot be identical or nested inside each other ([`RG001`](/docs/reference/error-codes/#rg001)).

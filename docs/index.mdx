@@ -1,88 +1,81 @@
 ---
 title: Introduction
-description: RoGrid compiles typed Luau modules into validated Roblox remotes, replicated state, and CollectionService tag bindings with automatic editor stubs.
+description: Write typed Roblox games in Luau without manual RemoteEvent wiring, hand-written server input checks, or boilerplate project files.
 ---
 
-RoGrid is a compiler and runtime framework for Roblox games written in strict Luau. You organize code in `src/server/`, `src/client/`, and `src/shared/`, declare network endpoints, replicated state, and world tag bindings directly in your modules, and run `rogrid dev`.
+In most Roblox games, adding a single shop button means creating a `RemoteEvent` or `RemoteFunction`, wiring up `OnServerEvent`, writing manual `typeof` and `NaN` checks so exploiters cannot break your server, and repeating the same parameter types on both the client and server.
 
-RoGrid reads your Luau type annotations at compile time and generates:
+RoGrid removes that boilerplate. You write normal Luau modules in `src/server/`, `src/client/`, and `src/shared/`, annotate your parameters with Luau types, and run `rogrid dev`. RoGrid generates the remotes, the runtime input checks, and full `luau-lsp` autocomplete across both sides.
 
-- Runtime payload validators in `Schema.luau` for every remote boundary and state update.
-- Read-only `@net/server/*` and `@net/client/*` type stubs for `luau-lsp`.
-- Runtime remote proxies, `RemoteEvent` / `UnreliableRemoteEvent` instances, and auto-boot scripts (`RoGridBoot.server.luau` and `RoGridBoot.client.luau`).
-- A root `.luaurc`, a Rojo/Argon-compatible `.rogrid/default.project.json`, and a `.rogrid/sourcemap.json` mapped directly back to `src/`.
-
-## What problem it solves
-
-In a typical external-editor Roblox setup, wiring a single client-to-server feature requires maintaining `default.project.json`, creating `RemoteEvent` or `RemoteFunction` instances, writing manual argument checks to block malformed client payloads, duplicating type definitions across realms, and managing startup order.
-
-RoGrid replaces that wiring with static analysis over standard Luau modules:
-
-```luau title="src/server/Lobby.luau"
+```luau title="src/server/Shop.luau"
 --!strict
 local RoGrid = require("@rogrid")
-local Types = require("@shared/Types")
 
-local Lobby = {}
+local Shop = {}
 
-Lobby.setReady = RoGrid.event(function(player: Player, ready: boolean)
-	-- `ready` is validated before this handler runs
-end)
-
-Lobby.getLoadout = RoGrid.request(function(player: Player, slot: number): Types.Loadout
-	return loadouts[player][slot]
+-- Clients can call this over the network.
+-- RoGrid checks that `itemId` is a string and `quantity` is a finite number before your code runs.
+Shop.buyItem = RoGrid.request(function(player: Player, itemId: string, quantity: number): boolean
+	if quantity < 1 or quantity > 99 or quantity ~= math.floor(quantity) then
+		return false
+	end
+	return tryPurchase(player, itemId, quantity)
 end, { timeout = 5 })
 
--- Plain functions stay server-only and never appear on @net/server/Lobby
-function Lobby.resetAll()
+-- Plain functions stay server-only and are never exposed to the client.
+function Shop.restockDailyDeals()
 end
 
-return Lobby
+return Shop
 ```
 
-Client code imports the generated network view instead of the server module:
+On the client, you import the server module through `@net/server/Shop` and call it like a normal typed function:
 
-```luau title="src/client/main.luau"
+```luau title="src/client/ShopUI.luau"
 --!strict
-local Lobby = require("@net/server/Lobby")
+local Shop = require("@net/server/Shop")
 
-Lobby.setReady.fire(true)
-
-local ok, loadout = pcall(Lobby.getLoadout.invoke, 1)
-if ok then
-	print(loadout.name)
+local function onBuyButtonClicked(itemId: string)
+	local ok, bought = pcall(Shop.buyItem.invoke, itemId, 1)
+	if ok and bought then
+		print(`Purchased {itemId}!`)
+	end
 end
 ```
 
-Importing `@server/Lobby` directly from client code fails at compile time with [`RG012`](/docs/reference/error-codes/#rg012) and points to `@net/server/Lobby`.
+Notice what you did not have to do:
+- You did not create a `RemoteEvent` or `RemoteFunction` in `ReplicatedStorage`.
+- You did not write `if typeof(itemId) ~= "string" then return end` on the server.
+- You did not maintain a `default.project.json` or duplicate type definitions.
+- If a client script tries to `require("@server/Shop")` directly, RoGrid stops the build with [`RG012`](/docs/reference/error-codes/#rg012) and points you to `@net/server/Shop`.
 
-## Primitives overview
+## What you get in one tool
 
-RoGrid provides six top-level primitives on `require("@rogrid")`:
+RoGrid gives you six building blocks on `require("@rogrid")`:
 
-| Primitive | Scope / Direction | Use when |
+| API | What it does | Game example |
 | :--- | :--- | :--- |
-| `RoGrid.event` | Reliable client to server, or server to client | Discrete events (button clicked, round started, notification shown) |
-| `RoGrid.unreliable` | Unreliable client to server, or server to client | High-frequency or transient updates (aim vectors, position hints) |
-| `RoGrid.request` | Client to server RPC with return value | Client asks server for a result (loadout lookup, purchase action) |
-| `RoGrid.state` | Server to all clients | Shared server-authoritative state (match phase, timer, map name) |
-| `RoGrid.playerState` | Server to owning client only | Private per-player state (coins, inventory, settings) |
-| `RoGrid.tag` | Server or client `CollectionService` | Attaching typed lifecycle logic and cleanup to tagged world instances |
+| `RoGrid.event` | Reliable one-way message (client to server, or server to client) | Player swings a sword, server sends a kill-feed alert |
+| `RoGrid.unreliable` | Fast, droppable one-way message | Aim direction, footstep hints, camera tilt |
+| `RoGrid.request` | Client asks server for an answer and waits for the reply | Buying an item, claiming a daily reward |
+| `RoGrid.state` | Live game state synced from server to every player | Match phase, round timer, current map |
+| `RoGrid.playerState` | Live session state synced only to one player's client | Player's current coins, inventory, settings |
+| `RoGrid.tag` | Typed behavior attached to `CollectionService`-tagged objects | Spinning coins, interactive doors, jump pads |
 
-## Design properties
+## Built for real Roblox workflows
 
-- **Line-preserving compilation:** RoGrid only rewrites `@alias` string literals inside `require("...")` calls. Line numbers in compiled `.rogrid/out/` files match `src/` 1:1, so Roblox Studio stack traces point to the exact line in your source file.
-- **Strict runtime validation:** Incoming payloads are validated against generated runtime validators before your handler runs. Numbers reject `NaN` and `inf`, records reject unknown keys, arrays must be dense, and Roblox DataTypes check component finiteness.
-- **No lock-in:** RoGrid works with Rojo, Argon, and Roblox Studio's built-in Script Sync, alongside Pesde, Wally, or no package manager. At any point, `rogrid eject` exports a standalone Rojo project with zero RoGrid CLI dependency.
+- **Exact line numbers in Studio:** RoGrid never reformats your Luau code. Line 42 in Roblox Studio Output is always line 42 in your `src/` file.
+- **Works with your existing tools:** Use Rojo, Argon, or Roblox Studio's built-in Script Sync, alongside Pesde, Wally, or no package manager.
+- **Zero lock-in:** Run [`rogrid eject`](/docs/workflow/ejecting/) at any time to export a plain, standalone Rojo project that no longer depends on the `rogrid` CLI.
 
-## When to use RoGrid
+## Is RoGrid right for your game?
 
-RoGrid fits projects built in external editors (`luau-lsp` in VS Code, Cursor, Neovim, Zed, or Helix) where you want strict Luau typing across the client/server boundary, automatic runtime input validation, and minimal project configuration.
+RoGrid works best when you write strict Luau in an external editor (VS Code, Cursor, Neovim, Zed, or Helix) and sync scripts into Roblox Studio.
 
-RoGrid may not be the right fit if you need custom binary bit-packing codecs for extreme bandwidth budgets, dynamic runtime-registered remote names, or if you author all scripts directly inside Roblox Studio without syncing files from disk.
+RoGrid is probably not the right fit if you write all scripts directly inside Roblox Studio without files on disk, if you register remote names dynamically at runtime, or if you need custom bit-packed binary buffers for extreme bandwidth budgets.
 
-## Next steps
+## Where to go next
 
-- [Installation](/docs/getting-started/installation/) to install the `rogrid` CLI and configure your editor.
-- [Quick Start](/docs/getting-started/quick-start/) to scaffold a project and run `rogrid dev`.
-- [Project Layout & Aliases](/docs/getting-started/project-layout/) for directory structure, require aliases, and boundary rules.
+- [Installation & Editor Setup](/docs/getting-started/installation/) to install the `rogrid` CLI and connect `luau-lsp`.
+- [Quickstart](/docs/getting-started/quickstart/) to create your first project and run it in Roblox Studio.
+- [Client-Server Networking](/docs/building/networking/) to learn events, requests, and unreliable messages.

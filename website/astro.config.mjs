@@ -100,40 +100,38 @@ export default defineConfig({
       plugins: [starlightLinksValidator()],
       sidebar: [
         {
-          label: 'Overview',
-          items: [{ label: 'Introduction', slug: 'index' }],
-        },
-        {
           label: 'Getting Started',
           items: [
-            { label: 'Installation', slug: 'getting-started/installation' },
-            { label: 'Quick Start', slug: 'getting-started/quick-start' },
-            { label: 'Project Layout & Aliases', slug: 'getting-started/project-layout' },
+            { label: 'Introduction', slug: 'index' },
+            { label: 'Installation & Editor Setup', slug: 'getting-started/installation' },
+            { label: 'Quickstart', slug: 'getting-started/quickstart' },
+            { label: 'Project Structure', slug: 'getting-started/project-structure' },
           ],
         },
         {
-          label: 'Core',
+          label: 'Building Your Game',
           items: [
-            { label: 'Endpoints', slug: 'core/endpoints' },
-            { label: 'Types & Validation', slug: 'core/types-validation' },
-            { label: 'Replicated State', slug: 'core/replicated-state' },
-            { label: 'World Tags', slug: 'core/world-tags' },
+            { label: 'Client-Server Networking', slug: 'building/networking' },
+            { label: 'Validating Client Input', slug: 'building/validation' },
+            { label: 'Game & Player State', slug: 'building/state' },
+            { label: 'Tagged World Objects', slug: 'building/world-tags' },
           ],
         },
         {
-          label: 'Tooling',
+          label: 'Studio & Workflow',
           items: [
-            { label: 'Studio Plugin', slug: 'tooling/studio-plugin' },
-            { label: 'Sync & Package Adapters', slug: 'tooling/adapters' },
-            { label: 'Ejecting', slug: 'tooling/ejecting' },
+            { label: 'Roblox Studio Plugin', slug: 'workflow/studio-plugin' },
+            { label: 'Sync Tools & Packages', slug: 'workflow/sync-and-packages' },
+            { label: 'Ejecting to Plain Luau', slug: 'workflow/ejecting' },
           ],
         },
         {
           label: 'Reference',
           items: [
-            { label: 'CLI Reference', slug: 'reference/cli' },
-            { label: 'Configuration', slug: 'reference/config' },
-            { label: 'Error Codes', slug: 'reference/error-codes' },
+            { label: 'CLI Commands', slug: 'reference/cli' },
+            { label: 'Configuration (rogrid.toml)', slug: 'reference/config' },
+            { label: 'Error Codes (RG001-RG032)', slug: 'reference/error-codes' },
+            { label: 'How RoGrid Works', slug: 'reference/how-rogrid-works' },
           ],
         },
       ],

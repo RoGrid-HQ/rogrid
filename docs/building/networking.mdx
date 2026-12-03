@@ -1,0 +1,180 @@
+---
+title: Client-Server Networking
+description: Send typed events from client to server, push updates from server to client, ask the server for answers with requests, and stream fast unreliable updates.
+slug: building/networking
+---
+
+Suppose a player clicks a button to swing their sword, buys a potion from a shop, and receives a kill-feed banner from the server. Instead of setting up `RemoteEvent` and `RemoteFunction` objects by hand, you write typed handlers in `src/server/` or `src/client/` and call them through `@net/*`.
+
+## Which one do I use?
+
+| What you want to do | Familiar Roblox API | RoGrid API | Where you define it |
+| :--- | :--- | :--- | :--- |
+| Client tells server something happened | `RemoteEvent:FireServer(...)` | `RoGrid.event` | `src/server/` |
+| Server tells one or more clients something | `FireClient` / `FireAllClients` | `RoGrid.event` | `src/client/` |
+| Client asks server for a result and waits | `RemoteFunction:InvokeServer(...)` | `RoGrid.request` | `src/server/` only |
+| Frequent, droppable updates (either direction) | `UnreliableRemoteEvent` | `RoGrid.unreliable` | `src/server/` or `src/client/` |
+
+If you want to keep data synced automatically (like a round timer or a player's coin count), use [Game & Player State](/docs/building/state/) instead of firing events manually.
+
+## Client to server (`RoGrid.event`)
+
+Define the handler in `src/server/`. Every server handler takes `player: Player` as its first parameter, followed by your typed arguments:
+
+```luau title="src/server/Combat.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+local Combat = {}
+
+Combat.swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
+	-- `targetPosition` is already verified to be a finite Vector3
+	print(`{player.Name} swung toward {targetPosition}`)
+end)
+
+-- Plain functions stay server-only and are not callable by clients
+function Combat.resetCooldowns()
+end
+
+return Combat
+```
+
+On the client, import `@net/server/Combat` and call `.fire(...)`. Notice that you do **not** pass `player`; Roblox supplies it automatically on the server:
+
+```luau title="src/client/CombatInput.luau"
+--!strict
+local Combat = require("@net/server/Combat")
+
+Combat.swingSword.fire(Vector3.new(12, 4, -8))
+```
+
+## Server to client (`RoGrid.event`)
+
+To send messages from the server to clients, define the handler in `src/client/` without a `player: Player` parameter:
+
+```luau title="src/client/ui/KillFeed.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+local KillFeed = {}
+
+KillFeed.showMessage = RoGrid.event(function(text: string, isHighlight: boolean)
+	print(`[KillFeed] {text} (highlight: {isHighlight})`)
+end)
+
+return KillFeed
+```
+
+On the server, import `@net/client/ui/KillFeed`. Every client event gives you four ways to send:
+
+```luau title="src/server/RoundManager.luau"
+--!strict
+local KillFeed = require("@net/client/ui/KillFeed")
+
+-- Send to one player (like FireClient)
+KillFeed.showMessage.fire(winner, "You won the round!", true)
+
+-- Send to everyone (like FireAllClients)
+KillFeed.showMessage.fireAll("New round starting!", false)
+
+-- Send to everyone except one player
+KillFeed.showMessage.fireExcept(winner, `{winner.Name} won the round!`, false)
+
+-- Send to a specific list of players (like one team)
+KillFeed.showMessage.fireList(redTeamPlayers, "Your flag was captured!", true)
+```
+
+| Method | Signature | Who receives it |
+| :--- | :--- | :--- |
+| `.fire` | `(player: Player, ...args) -> ()` | One player |
+| `.fireAll` | `(...args) -> ()` | All connected players |
+| `.fireExcept` | `(excluded: Player, ...args) -> ()` | Everyone except `excluded` |
+| `.fireList` | `(players: { Player }, ...args) -> ()` | Each player in the list |
+
+When you update [Game & Player State](/docs/building/state/) and then fire a reliable `RoGrid.event`, the state update always arrives on the client before the event runs.
+
+## Asking the server for an answer (`RoGrid.request`)
+
+Use `RoGrid.request` when the client needs a return value back from the server, like buying an item or fetching a loadout. Always annotate the return type:
+
+```luau title="src/server/Shop.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Shop = {}
+
+Shop.buyItem = RoGrid.request(function(player: Player, itemId: string): Types.PurchaseResult
+	local ok, reason = tryBuy(player, itemId)
+	return {
+		ok = ok,
+		reason = reason,
+	}
+end, { timeout = 5, maxInFlight = 4 })
+
+return Shop
+```
+
+On the client, call `.invoke(...)`. Always wrap `.invoke` in `pcall` because network requests can time out or be rejected if a player spams too many at once:
+
+```luau title="src/client/ShopUI.luau"
+--!strict
+local Shop = require("@net/server/Shop")
+
+local ok, result = pcall(Shop.buyItem.invoke, "IronSword")
+if not ok then
+	warn("Purchase request failed:", result)
+elseif result.ok then
+	print("Purchased IronSword!")
+else
+	print("Could not buy:", result.reason)
+end
+```
+
+### Request options
+
+You can pass an optional settings table to `RoGrid.request`:
+
+| Option | Default | What it controls |
+| :--- | :--- | :--- |
+| `timeout` | `10.0` seconds (from `rogrid.toml`) | How long `.invoke()` waits before failing with a timeout error |
+| `maxInFlight` | `16` (from `rogrid.toml`) | How many simultaneous requests one player can have running at once |
+
+If your server handler throws an error, RoGrid logs the real error on the server and returns `"Internal server error"` to the client so server internals are never exposed. Just like reliable events, any replicated state changes made inside a `RoGrid.request` arrive on the client before `.invoke()` returns.
+
+:::note[`RoGrid.request` is client-to-server only]
+You can only define `RoGrid.request` in `src/server/`. Defining it in `src/client/` is rejected with [`RG014`](/docs/reference/error-codes/#rg014) because asking a client for a reply (`InvokeClient`) can freeze a server thread forever if that player lags out or leaves. If the server needs a response from a client, send a server-to-client `RoGrid.event` and have the client reply through a client-to-server `RoGrid.event`.
+:::
+
+## Frequent updates (`RoGrid.unreliable`)
+
+For data sent many times per second where dropping an occasional packet is fine (aim vectors, head look direction, particle hints), use `RoGrid.unreliable`. It works in both directions with the same `.fire` methods as `RoGrid.event`:
+
+```luau title="src/server/LookTracker.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+local LookTracker = {}
+
+LookTracker.updateAim = RoGrid.unreliable(function(player: Player, direction: Vector3)
+	-- Broadcast to other players or update character tilt
+end)
+
+return LookTracker
+```
+
+```luau title="src/client/LookClient.luau"
+--!strict
+local LookTracker = require("@net/server/LookTracker")
+
+LookTracker.updateAim.fire(camera.CFrame.LookVector)
+```
+
+Unreliable events are faster for high-frequency data, but packets can arrive out of order or be dropped, and they do not flush replicated state updates ahead of them.
+
+## Handy tips
+
+- **Define handlers at the top level of your module:** Put `RoGrid.event`, `RoGrid.unreliable`, and `RoGrid.request` on the table you `return` at the bottom of the file, with the handler written inline (`function(...) ... end`) and every parameter typed.
+- **Calling a handler from the same side:** Inside `src/server/`, you can import `@server/Combat` and call `Combat.swingSword(player, pos)` directly like a normal function. Direct same-side calls run locally without crossing the network or running remote checks.
+
+For the underlying remote layout, request correlation, schema revision checks, and rate-limit details, see [How RoGrid Works](/docs/reference/how-rogrid-works/).

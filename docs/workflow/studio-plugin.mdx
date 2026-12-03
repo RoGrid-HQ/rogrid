@@ -1,0 +1,97 @@
+---
+title: Roblox Studio Plugin
+description: Install the optional RoGrid Studio Companion Plugin for live Workspace autocomplete, live CollectionService tags, and clickable terminal logs.
+slug: workflow/studio-plugin
+---
+
+The RoGrid Studio Companion Plugin (`RoGrid.rbxm`) connects an open Roblox Studio window to `rogrid dev` over localhost. It gives you two quality-of-life upgrades without saving `.rbxl` files to disk:
+
+1. **Live `Workspace` and tag autocomplete:** Streams Explorer changes and `CollectionService` tag edits straight into `.rogrid/sourcemap.json` and `WorldTag` autocomplete in your editor.
+2. **Clickable Studio Output in your terminal:** Streams `LogService.MessageOut` from Studio into your `rogrid dev` terminal and rewrites Roblox stack traces back to clickable `src/...luau:line` paths.
+
+The plugin is completely optional. If you prefer zero plugins, point `project.place` in [`rogrid.toml`](/docs/reference/config/#project) at a saved `.rbxl`/`.rbxlx` file, and pass `--no-plugin` to `rogrid dev` if you want to turn off the companion listener.
+
+## Install and manage the plugin
+
+The `rogrid` CLI bundles the plugin source and builds `RoGrid.rbxm` automatically:
+
+```sh
+rogrid plugin install                  # Install RoGrid.rbxm into Studio's Plugins folder
+rogrid plugin status                   # Check if the installed plugin matches your CLI version
+rogrid plugin uninstall                # Remove RoGrid.rbxm
+rogrid plugin export dist/RoGrid.rbxm  # Export a standalone .rbxm file
+```
+
+### Default Plugins folders
+
+| Platform | Default path |
+| :--- | :--- |
+| Windows | `%LOCALAPPDATA%\Roblox\Plugins\RoGrid.rbxm` |
+| macOS | `~/Documents/Roblox/Plugins/RoGrid.rbxm` |
+| Linux / custom | Pass `--path <plugins-dir>` to `install`, `uninstall`, or `status` ([`RG032`](/docs/reference/error-codes/#rg032) without `--path`) |
+
+:::tip[Auto-update without restarting Studio]
+In Roblox Studio, enable **File > Studio Settings > Studio > Reload plugins on file changed**. Whenever you upgrade the `rogrid` CLI, `rogrid dev` detects an outdated `RoGrid.rbxm` and updates it in place automatically.
+:::
+
+All plugin file operations write atomically and refuse symlinks or Windows junctions ([`RG003`](/docs/reference/error-codes/#rg003)).
+
+## Connect to `rogrid dev`
+
+Start the dev loop:
+
+```sh
+rogrid dev
+```
+
+By default, `rogrid dev` listens on `127.0.0.1:34873`. You can change the port or disable the listener with flags:
+
+```sh
+rogrid dev --plugin-port 34880
+rogrid dev --no-plugin
+```
+
+In Roblox Studio, click the **RoGrid** button on the Plugins toolbar to open the dock widget.
+
+- **Auto-connect is enabled by default** for loopback hosts (`localhost` or `127.0.0.1`).
+- While disconnected, the plugin checks every 2 seconds and reconnects automatically as soon as `rogrid dev` starts or restarts.
+- Clicking **Disconnect** (or **Cancel** while connecting) pauses auto-reconnect until you click **Connect** again or re-enable **Auto-connect** in the widget settings.
+- Editing the host or port field also pauses auto-reconnect while focused.
+
+## Live `Workspace` autocomplete and tags
+
+While connected in Edit mode, the plugin watches seven Studio services:
+
+- `Workspace`
+- `StarterGui`
+- `ServerStorage`
+- `Lighting`
+- `SoundService`
+- `ReplicatedFirst`
+- `ReplicatedStorage` (skipping RoGrid-managed folders `RoGrid`, `Shared`, `Net`, and `__RoGridNet`)
+
+It listens for added or removed instances, instance renames, and `CollectionService` tag edits, debouncing changes by `0.25` seconds before updating `rogrid dev`. You can also click **Sync now** in the widget to push a snapshot immediately.
+
+When a live snapshot arrives:
+1. It replaces any offline `project.place` tree in `.rogrid/sourcemap.json` while keeping your `src/` script nodes untouched.
+2. It merges live `CollectionService` tags with `project.extra_tags` from `rogrid.toml` and refreshes `WorldTag` autocomplete.
+3. Subsequent `src/` saves during the same `rogrid dev` session keep your live Studio hierarchy intact.
+
+## Clickable Studio Output logs
+
+With **Stream Output to terminal** enabled (default: on), the plugin streams Studio Output to your terminal in both **Edit mode** and **Play Solo / Run mode**. When Play Solo starts, the plugin detects an active Edit-mode connection and continues streaming Play Solo output straight to `rogrid dev`.
+
+Before printing each line, `rogrid dev` strips ANSI escape sequences and rewrites compiled Roblox script paths back to your source files:
+
+| Roblox Studio runtime path | Rewritten terminal path |
+| :--- | :--- |
+| `ServerScriptService.Server.<Path>:<line>` | `<paths.server>/<path>.luau:<line>` |
+| `Players.<Name>.PlayerScripts.Client.<Path>:<line>` | `<paths.client>/<path>.luau:<line>` |
+| `StarterPlayer.StarterPlayerScripts.Client.<Path>:<line>` | `<paths.client>/<path>.luau:<line>` |
+| `ReplicatedStorage.Shared.<Path>:<line>` | `<paths.shared>/<path>.luau:<line>` |
+
+Folder modules (`init.luau`) resolve to `<path>/init.luau:<line>`. Because RoGrid preserves line numbers 1:1, clicking the path in VS Code, Cursor, or a modern terminal jumps straight to that exact line in `src/`.
+
+## Localhost-only security
+
+The companion server only binds to `127.0.0.1` (never `0.0.0.0`), rejects cross-origin browser requests and non-loopback `Host` headers, and caps payload size, node counts, and log batches. See [How RoGrid Works](/docs/reference/how-rogrid-works/#studio-companion-and-place-file-limits) for the exact security checks and resource limits.

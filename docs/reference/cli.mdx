@@ -1,6 +1,6 @@
 ---
-title: CLI Reference
-description: Complete reference for every rogrid subcommand, argument, flag, default value, and exit code.
+title: CLI Commands
+description: Reference for every rogrid subcommand, argument, flag, default value, and exit code.
 slug: reference/cli
 ---
 
@@ -29,8 +29,8 @@ rogrid init [dir] [OPTIONS]
 
 Notes:
 
-- Refuses to run if `rogrid.toml` already exists in `[dir]` (`RG001`).
-- Merges `.gitignore` and `.vscode/settings.json` instead of clobbering existing entries.
+- Refuses to run if `rogrid.toml` already exists in `[dir]` ([`RG001`](/docs/reference/error-codes/#rg001)).
+- Merges `.gitignore` and `.vscode/settings.json` instead of overwriting existing entries.
 - Never overwrites existing starter files under `src/`.
 
 ## `rogrid dev`
@@ -63,15 +63,11 @@ It ignores `.rogrid/`, `.git/`, `target/`, `.vscode/`, `ejected/`, `node_modules
 
 ### Studio error overlays
 
-When a compile fails during `rogrid dev`:
-
-1. RoGrid writes `.rogrid/out/ServerScriptService/RoGridDevError.server.luau` with full sanitized `RGxxx` diagnostics and `.rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridDevError.client.luau` with redacted diagnostics (project-relative paths only, no local absolute machine paths or server source snippets).
-2. RoGrid pauses `RoGridBoot.server.luau` and `RoGridBoot.client.luau` so stale scripts do not execute alongside the error.
-3. On the next clean compile, both `RoGridDevError` scripts are removed and normal boot scripts are restored.
+When a compile fails during `rogrid dev`, RoGrid pauses `RoGridBoot.*` and writes `RoGridDevError.server.luau` and `RoGridDevError.client.luau` into `.rogrid/out/` so Studio Output prints the `RGxxx` errors immediately. On the next clean compile, both overlay scripts are removed and normal boot scripts are restored. See [How RoGrid Works](/docs/reference/how-rogrid-works/#dev-error-overlay-redaction) for redaction details.
 
 ## `rogrid plugin`
 
-Manages the optional Roblox Studio live companion plugin (`RoGrid.rbxm`). See [Studio Plugin](/docs/tooling/studio-plugin/) for full usage details.
+Manages the optional Roblox Studio live companion plugin (`RoGrid.rbxm`). See [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for full usage details.
 
 ### `rogrid plugin install`
 
@@ -152,7 +148,7 @@ Returns [`RG030`](/docs/reference/error-codes/#rg030) when `sync = "studio"` bec
 
 ## `rogrid eject`
 
-Runs `rogrid check` and exports a standalone Rojo project (`ejected/` plus root `default.project.json`) with zero RoGrid CLI dependency. See [Ejecting](/docs/tooling/ejecting/).
+Runs `rogrid check` and exports a standalone Rojo project (`ejected/` plus root `default.project.json`) with zero RoGrid CLI dependency. See [Ejecting to Plain Luau](/docs/workflow/ejecting/).
 
 ```sh
 rogrid eject [path] [OPTIONS]

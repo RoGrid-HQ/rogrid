@@ -1,10 +1,10 @@
 ---
-title: Error Codes
-description: Complete catalog of RoGrid compiler and CLI diagnostic codes (RG001-RG032) with causes and fixes.
+title: Error Codes (RG001-RG032)
+description: Complete catalog of all 20 active RoGrid compiler and CLI diagnostic codes (RG001-RG032) with causes and fixes.
 slug: reference/error-codes
 ---
 
-RoGrid emits structured `error[RGxxx]` diagnostics with source spans, notes, and suggested fixes. This page lists every diagnostic code in RoGrid v0.6.
+RoGrid emits structured `error[RGxxx]` diagnostics with source spans, notes, and suggested fixes. This page lists every active diagnostic code in RoGrid v0.6.
 
 ## Configuration and parsing (`RG001-RG003`)
 
@@ -170,7 +170,7 @@ Common causes:
 - Mixing named record fields and `[key]: value` indexers in one table type, or declaring multiple index signatures.
 - Annotating a `RoGrid.tag` handler parameter with a non-Instance type.
 
-**Fix:** Replace the type with a concrete, runtime-validatable Luau or Roblox type. See [Types & Validation](/docs/core/types-validation/) for the full list of supported types and alternatives.
+**Fix:** Replace the type with a concrete, runtime-validatable Luau or Roblox type. See [Validating Client Input](/docs/building/validation/) and [How RoGrid Works](/docs/reference/how-rogrid-works/) for supported and unreplicable types.
 
 ### RG021
 
@@ -227,7 +227,7 @@ Common causes:
 - Place file could not be opened, is corrupt, or failed binary/XML parsing.
 - Place file exceeds the 64 MiB size limit, exceeds 64 levels of instance nesting depth, or contains more than 4,096 unique `CollectionService` tags.
 
-**Fix:** Re-save the place from Roblox Studio as `.rbxl` or `.rbxlx`, ensure it is within the safety limits, or use the [Studio Companion Plugin](/docs/tooling/studio-plugin/) for live syncing.
+**Fix:** Re-save the place from Roblox Studio as `.rbxl` or `.rbxlx`, ensure it is within the safety limits, or use the [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for live syncing.
 
 ### RG032
 
