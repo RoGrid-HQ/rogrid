@@ -330,6 +330,9 @@ local MIN_PAGE_W = 340
 local MAX_PAGE_W = 460
 local MIN_PAGE_H = 244
 local MAX_PAGE_H = 256
+local FULL_BREAKPOINT_H = 236
+local MEDIUM_BREAKPOINT_H = 172
+local COMPACT_PAGE_H = 94
 
 local TWEEN_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local TWEEN_SMOOTH = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
@@ -471,6 +474,7 @@ end
 -- Action button
 type ActionButton = {
 	root: TextButton,
+	flex: UIFlexItem,
 	stroke: UIStroke?,
 	icon: ImageLabel,
 	text: TextLabel,
@@ -478,6 +482,12 @@ type ActionButton = {
 	hovered: boolean,
 	pressed: boolean,
 }
+
+local function setButtonCompact(btn: ActionButton, compact: boolean)
+	btn.root.AutomaticSize = if compact then Enum.AutomaticSize.X else Enum.AutomaticSize.None
+	btn.root.Size = UDim2.fromScale(0, 1)
+	btn.flex.FlexMode = if compact then Enum.UIFlexMode.None else Enum.UIFlexMode.Fill
+end
 
 local function styleButton(btn: ActionButton, animate: boolean)
 	if btn.primary then
@@ -508,17 +518,10 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 		Parent = parent,
 	})
 	addCorner(root, RADIUS)
-	addFill(root)
+	local flex: UIFlexItem = make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = root })
+	make("UIPadding", { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14), Parent = root })
+	addRow(root, 7, Enum.HorizontalAlignment.Center)
 	local stroke = if primary then nil else addStroke(root, C.borderStrong, 1)
-
-	local content = makeFrame({
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		AutomaticSize = Enum.AutomaticSize.X,
-		Size = UDim2.fromOffset(0, 18),
-		Parent = root,
-	})
-	addRow(content, 7, Enum.HorizontalAlignment.Center)
 
 	local icon: ImageLabel = make("ImageLabel", {
 		Size = UDim2.fromOffset(15, 13),
@@ -529,7 +532,7 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 		ScaleType = Enum.ScaleType.Fit,
 		Visible = false,
 		LayoutOrder = 1,
-		Parent = content,
+		Parent = root,
 	})
 	local text = makeLabel({
 		AutomaticSize = Enum.AutomaticSize.X,
@@ -537,11 +540,12 @@ local function makeActionButton(parent: Instance, name: string, primary: boolean
 		FontFace = FONT_MEDIUM,
 		TextSize = 15,
 		LayoutOrder = 2,
-		Parent = content,
+		Parent = root,
 	})
 
 	local btn: ActionButton = {
 		root = root,
+		flex = flex,
 		stroke = stroke,
 		icon = icon,
 		text = text,
@@ -640,15 +644,15 @@ local scroller: ScrollingFrame = make("ScrollingFrame", {
 	BorderSizePixel = 0,
 	CanvasSize = UDim2.new(),
 	ScrollingDirection = Enum.ScrollingDirection.Y,
-	ScrollBarThickness = 3,
-	ScrollBarImageColor3 = C.borderStrong,
+	ScrollBarThickness = 5,
+	ScrollBarImageColor3 = Color3.fromRGB(82, 82, 82),
 	VerticalScrollBarInset = Enum.ScrollBarInset.None,
 	ElasticBehavior = Enum.ElasticBehavior.Never,
 	Parent = widget,
 })
 
 local page = makeFrame({ Name = "Page", Size = UDim2.new(1, 0, 0, MIN_PAGE_H), Parent = scroller })
-make("UIPadding", {
+local pagePad: UIPadding = make("UIPadding", {
 	PaddingTop = UDim.new(0, PAD),
 	PaddingRight = UDim.new(0, PAD),
 	PaddingBottom = UDim.new(0, PAD),
@@ -951,6 +955,39 @@ local actions = makeFrame({
 })
 addRow(actions, 8)
 
+-- Compact summary pill (shown inside Actions when docked shorter than MEDIUM_BREAKPOINT_H)
+local compactPill: TextButton = make("TextButton", {
+	Name = "CompactSummary",
+	Size = UDim2.fromScale(0, 1),
+	AutoButtonColor = false,
+	BorderSizePixel = 0,
+	BackgroundColor3 = C.strip,
+	Text = "",
+	Visible = false,
+	LayoutOrder = 0,
+	Parent = actions,
+})
+addCorner(compactPill, RADIUS)
+addFill(compactPill)
+local compactPillStroke = addStroke(compactPill, C.border, 1)
+make("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12), Parent = compactPill })
+local compactPillLabel = makeLabel({
+	Size = UDim2.fromScale(1, 1),
+	FontFace = FONT_MONO,
+	TextSize = 13,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Parent = compactPill,
+})
+compactPill.MouseEnter:Connect(function()
+	setProps(compactPillStroke, { Color = C.borderHover }, true)
+end)
+compactPill.MouseLeave:Connect(function()
+	setProps(compactPillStroke, { Color = C.border }, true)
+end)
+compactPill.MouseButton1Click:Connect(function()
+	setSettingsOpen(true)
+end)
+
 local secondaryButton = makeActionButton(actions, "Secondary", false, 1, function()
 	handleSecondaryClick()
 end)
@@ -1042,6 +1079,19 @@ local function setSpinning(on: boolean)
 	end
 end
 
+type LayoutMode = "full" | "medium" | "compact"
+local layoutMode: LayoutMode = "full"
+local applyState: (boolean) -> ()
+
+local function resolveLayoutMode(viewportH: number): LayoutMode
+	if settingsOpen or viewportH >= FULL_BREAKPOINT_H then
+		return "full"
+	elseif viewportH >= MEDIUM_BREAKPOINT_H then
+		return "medium"
+	end
+	return "compact"
+end
+
 local function layoutHeader()
 	local available = header.AbsoluteSize.X - (16 + 8) - (8 + 8 + HEADER_H)
 	titleConstraint.MaxSize = Vector2.new(math.max(0, available), 20)
@@ -1057,32 +1107,61 @@ local function layoutPage()
 		scroller.CanvasSize = UDim2.new()
 		return
 	end
+
+	local nextMode = resolveLayoutMode(viewportH)
+	local modeChanged = nextMode ~= layoutMode
+	layoutMode = nextMode
+
+	local pad, gap, minH, maxH
+	if layoutMode == "full" then
+		pad, gap, minH, maxH = PAD, GAP, MIN_PAGE_H, MAX_PAGE_H
+	elseif layoutMode == "medium" then
+		pad, gap, minH, maxH = 10, 8, MEDIUM_BREAKPOINT_H, 200
+	else
+		pad, gap, minH, maxH = 10, 10, COMPACT_PAGE_H, COMPACT_PAGE_H
+	end
+
+	pagePad.PaddingTop = UDim.new(0, pad)
+	pagePad.PaddingRight = UDim.new(0, pad)
+	pagePad.PaddingBottom = UDim.new(0, pad)
+	pagePad.PaddingLeft = UDim.new(0, pad)
+
+	card.Position = UDim2.fromOffset(1, HEADER_H + gap + 1)
+	card.Size = UDim2.new(1, -2, 1, -(HEADER_H + gap + BUTTON_H + gap + 2))
+	cardTop.Size = if layoutMode == "full" then UDim2.new(1, 0, 1, -STRIP_H) else UDim2.fromScale(1, 1)
+
 	local pageW = math.min(viewportW, MAX_PAGE_W)
-	local pageH = math.clamp(viewportH, MIN_PAGE_H, MAX_PAGE_H)
+	local pageH = math.clamp(viewportH, minH, maxH)
 	local offsetX = math.max(0, math.floor((viewportW - pageW) * 0.5))
 	local offsetY = math.max(0, math.floor((viewportH - pageH) * 0.5))
 	page.Position = UDim2.fromOffset(offsetX, offsetY)
 	page.Size = UDim2.fromOffset(pageW, pageH)
-	scroller.CanvasSize = UDim2.fromOffset(0, if viewportH < MIN_PAGE_H then MIN_PAGE_H else 0)
-	layoutHeader()
+	scroller.CanvasSize = UDim2.fromOffset(0, if viewportH < minH then minH else 0)
+	if modeChanged then
+		applyState(false)
+	else
+		layoutHeader()
+	end
 end
 
-local function applyState(animate: boolean)
+applyState = function(animate: boolean)
 	local connected = connectionState == "connected"
 	local connecting = connectionState == "connecting"
 	local failed = connectionState == "disconnected" and connectFailed
+	local compact = layoutMode == "compact" and not settingsOpen
 
 	header.Visible = not settingsOpen
 	settingsHeader.Visible = settingsOpen
+	card.Visible = not compact
 	cardTop.Visible = not settingsOpen
-	strip.Visible = not settingsOpen
+	strip.Visible = not settingsOpen and layoutMode == "full"
 	settingsRows.Visible = settingsOpen
 	addressTop.Visible = not connected
 	statsTop.Visible = connected
 	runStrip.Visible = connectionState == "disconnected"
 	statusStrip.Visible = connecting
 	streamStrip.Visible = connected
-	setSpinning(connecting and not settingsOpen)
+	setSpinning(connecting and not settingsOpen and layoutMode == "full")
 
 	if connected then
 		titleLabel.Text = "Connected"
@@ -1118,10 +1197,26 @@ local function applyState(animate: boolean)
 	tagsValue.Text = if syncInFlight and lastTagCount == nil then "…" else formatCount(lastTagCount)
 	lastSyncValue.Text = formatLastSync()
 
+	compactPill.Visible = compact
+	if compact then
+		if connected then
+			compactPillLabel.Text = `{formatCount(lastNodeCount)} inst · {formatCount(lastTagCount)} tags`
+			compactPillLabel.TextColor3 = C.text
+		elseif connecting then
+			compactPillLabel.Text = "Waiting for rogrid dev"
+			compactPillLabel.TextColor3 = C.muted
+		else
+			compactPillLabel.Text = `{currentHost}:{currentPort}`
+			compactPillLabel.TextColor3 = C.text
+		end
+	end
+
 	styleToggle(streamToggle, streamOutput, animate)
 	styleToggle(settingsStreamToggle, streamOutput, animate)
 	styleToggle(autoToggle, autoConnect, animate)
 
+	setButtonCompact(primaryButton, compact)
+	setButtonCompact(secondaryButton, compact)
 	secondaryButton.root.Visible = not settingsOpen and (connected or connecting)
 	primaryButton.root.Visible = settingsOpen or not connecting
 	secondaryButton.text.Text = if connected then "Disconnect" else "Cancel"
@@ -1129,7 +1224,7 @@ local function applyState(animate: boolean)
 		primaryButton.text.Text = "Done"
 		primaryButton.icon.Visible = false
 	elseif connected then
-		primaryButton.text.Text = if syncInFlight then "Syncing…" else "Sync now"
+		primaryButton.text.Text = if syncInFlight then "Syncing…" elseif compact then "Sync" else "Sync now"
 		primaryButton.icon.Visible = true
 	elseif failed then
 		primaryButton.text.Text = "Try again"
@@ -1475,6 +1570,7 @@ setSettingsOpen = function(open: boolean)
 			box:ReleaseFocus()
 		end
 	end
+	layoutPage()
 	if not open and connectionState == "connected" and (currentHost ~= activeHost or currentPort ~= activePort) then
 		disconnect(false)
 		task.spawn(connect, false)
