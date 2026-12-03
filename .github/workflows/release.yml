@@ -76,6 +76,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -143,6 +145,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -156,6 +160,13 @@ jobs:
         run: |
           sha256sum rogrid-*.zip RoGrid.rbxm > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: |
+            dist/rogrid-*.zip
+            dist/RoGrid.rbxm
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -172,9 +183,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Package and verify crate without registry credentials
+        shell: bash
+        run: cargo package -p rogrid --locked
 
       - name: Publish rogrid crate (if CARGO_REGISTRY_TOKEN is configured)
         shell: bash
@@ -185,4 +202,4 @@ jobs:
             echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
             exit 0
           fi
-          cargo publish -p rogrid --locked
+          cargo publish -p rogrid --locked --no-verify

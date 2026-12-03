@@ -1,8 +1,13 @@
 use std::fmt::Write as _;
 
+use crate::diagnostics::sanitize_terminal_text;
 use crate::ir::{EndpointKind, ProjectIR, Realm};
 
-/// Formats the public endpoint audit table printed on every `rogrid check` / `rogrid build`.
+fn clean_cell(raw: &str) -> String {
+    sanitize_terminal_text(raw).replace(['\n', '\t'], " ")
+}
+
+/// Formats the public endpoint table printed on every `rogrid check` / `rogrid build`.
 pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
     let mut rows: Vec<(String, String, String, String)> = Vec::new();
 
@@ -28,8 +33,8 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
             rows.push((
                 direction.to_string(),
                 ep.kind.as_str().to_string(),
-                format!("{}.{}", m.module_path, ep.name),
-                sig,
+                clean_cell(&format!("{}.{}", m.module_path, ep.name)),
+                clean_cell(&sig),
             ));
         }
     }
@@ -107,8 +112,8 @@ fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
             state_rows.push((
                 scope.to_string(),
                 st.kind.as_str().to_string(),
-                format!("{}.{}", m.module_path, st.name),
-                st.display_type.clone(),
+                clean_cell(&format!("{}.{}", m.module_path, st.name)),
+                clean_cell(&st.display_type),
             ));
         }
     }
@@ -168,11 +173,9 @@ fn append_world_tags_summary(ir: &ProjectIR, out: &mut String) {
         for tb in &m.tags {
             tag_rows.push((
                 m.realm.as_str().to_string(),
-                tb.tag.clone(),
-                tb.expected_class
-                    .clone()
-                    .unwrap_or_else(|| "Instance".to_string()),
-                m.module_path.clone(),
+                clean_cell(&tb.tag),
+                clean_cell(tb.expected_class.as_deref().unwrap_or("Instance")),
+                clean_cell(&m.module_path),
             ));
         }
     }

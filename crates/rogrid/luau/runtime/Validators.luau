@@ -173,6 +173,77 @@ local function checkFiniteDatatype(typeName: string, v: any): (boolean, string?)
 				end
 			end
 		end
+	elseif typeName == "NumberSequenceKeypoint" then
+		if not (isFinite(v.Time) and isFinite(v.Value) and isFinite(v.Envelope)) then
+			return false, "NumberSequenceKeypoint contains non-finite component"
+		end
+	elseif typeName == "ColorSequenceKeypoint" then
+		local col = v.Value
+		if col == nil or not (isFinite(v.Time) and isFinite(col.R) and isFinite(col.G) and isFinite(col.B)) then
+			return false, "ColorSequenceKeypoint contains non-finite component"
+		end
+	elseif typeName == "PhysicalProperties" then
+		if
+			not (
+				isFinite(v.Density)
+				and isFinite(v.Friction)
+				and isFinite(v.Elasticity)
+				and isFinite(v.FrictionWeight)
+				and isFinite(v.ElasticityWeight)
+			)
+		then
+			return false, "PhysicalProperties contains non-finite component"
+		end
+	elseif typeName == "Path2DControlPoint" then
+		local pos = v.Position
+		local lt = v.LeftTangent
+		local rt = v.RightTangent
+		if
+			pos == nil
+			or lt == nil
+			or rt == nil
+			or not (
+				isFinite(pos.X.Scale)
+				and isFinite(pos.X.Offset)
+				and isFinite(pos.Y.Scale)
+				and isFinite(pos.Y.Offset)
+				and isFinite(lt.X.Scale)
+				and isFinite(lt.X.Offset)
+				and isFinite(lt.Y.Scale)
+				and isFinite(lt.Y.Offset)
+				and isFinite(rt.X.Scale)
+				and isFinite(rt.X.Offset)
+				and isFinite(rt.Y.Scale)
+				and isFinite(rt.Y.Offset)
+			)
+		then
+			return false, "Path2DControlPoint contains non-finite component"
+		end
+	elseif typeName == "FloatCurveKey" then
+		if
+			not (
+				isFinite(v.Time)
+				and isFinite(v.Value)
+				and isFinite(v.LeftTangent)
+				and isFinite(v.RightTangent)
+			)
+		then
+			return false, "FloatCurveKey contains non-finite component"
+		end
+	elseif typeName == "RotationCurveKey" then
+		if
+			v.Value == nil
+			or not (isFinite(v.Time) and checkFiniteCFrame(v.Value) and isFinite(v.LeftTangent) and isFinite(v.RightTangent))
+		then
+			return false, "RotationCurveKey contains non-finite component"
+		end
+	elseif typeName == "ValueCurveKey" then
+		if not isFinite(v.Time) then
+			return false, "ValueCurveKey contains non-finite time"
+		end
+		if type(v.Value) == "number" and not isFinite(v.Value) then
+			return false, "ValueCurveKey contains non-finite value"
+		end
 	end
 	return true, nil
 end

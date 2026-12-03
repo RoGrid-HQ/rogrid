@@ -2039,6 +2039,28 @@ test("Validators.datatype: rejects NaN and infinity in Vector3 and CFrame", func
 		isCF(roblox.CFrame.new(0, 0, 0, 1, 0, 0, 0, 0 / 0, 0, 0, 0, 1)),
 		"CFrame NaN rotation component must fail"
 	)
+
+	-- PhysicalProperties finite component checks
+	local env = createMockEnv()
+	RoGrid._internal.setEnv(env)
+	local isPhys = Validators.datatype("PhysicalProperties")
+	local goodPhys = makeMockDatatype("PhysicalProperties", {
+		Density = 1,
+		Friction = 0.5,
+		Elasticity = 0.3,
+		FrictionWeight = 1,
+		ElasticityWeight = 1,
+	})
+	local badPhys = makeMockDatatype("PhysicalProperties", {
+		Density = 0 / 0,
+		Friction = 0.5,
+		Elasticity = 0.3,
+		FrictionWeight = 1,
+		ElasticityWeight = 1,
+	})
+	assertTrue(isPhys(goodPhys), "finite PhysicalProperties must pass")
+	assertFalse(isPhys(badPhys), "NaN PhysicalProperties must fail")
+	RoGrid._internal.resetEnv()
 end)
 
 test("initServer: attaches OnServerEvent sink listeners to client-bound remotes", function()

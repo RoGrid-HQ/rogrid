@@ -1,7 +1,6 @@
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rbx_dom_weak::types::Variant;
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
@@ -12,9 +11,8 @@ use crate::fs_util;
 
 pub const PLUGIN_SOURCE: &str = assets::PLUGIN_SOURCE;
 pub const PLUGIN_FILENAME: &str = "RoGrid.rbxm";
+pub const MAX_PLUGIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const PLUGIN_INSTALL_TIP: &str = "tip: run 'rogrid plugin install' for live Workspace autocomplete & Studio Output in your terminal";
-
-static PLUGIN_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginStatus {
@@ -214,6 +212,16 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
         ));
     }
 
+    if meta.len() > MAX_PLUGIN_FILE_BYTES {
+        return Ok(PluginStatus::Invalid {
+            path: dest,
+            reason: format!(
+                "installed `.rbxm` ({} bytes) exceeds maximum supported size ({MAX_PLUGIN_FILE_BYTES} bytes)",
+                meta.len()
+            ),
+        });
+    }
+
     let file = File::open(&dest).map_err(|e| {
         Diagnostic::error(
             "RG032",
@@ -221,12 +229,20 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
         )
     })?;
 
-    let dom = match rbx_binary::from_reader(BufReader::new(file)) {
-        Ok(dom) => dom,
-        Err(e) => {
+    let dom = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rbx_binary::from_reader(BufReader::new(file))
+    })) {
+        Ok(Ok(dom)) => dom,
+        Ok(Err(e)) => {
             return Ok(PluginStatus::Invalid {
                 path: dest,
                 reason: format!("corrupt or unreadable `.rbxm`: {e}"),
+            });
+        }
+        Err(_) => {
+            return Ok(PluginStatus::Invalid {
+                path: dest,
+                reason: "corrupt `.rbxm` triggered binary parser error".to_string(),
             });
         }
     };
@@ -398,19 +414,7 @@ fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), D
         ));
     }
 
-    let id = PLUGIN_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".rogrid-plugin-tmp-{}-{id}", std::process::id()));
-
-    fs::write(&tmp_path, content).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        Diagnostic::error(
-            "RG003",
-            format!(
-                "failed to write temporary file `{}`: {e}",
-                fs_util::to_posix(&tmp_path)
-            ),
-        )
-    })?;
+    let tmp_path = fs_util::write_exclusive_temp_file(parent, ".rogrid-plugin-tmp", content)?;
 
     if let Ok(meta) = fs::symlink_metadata(dest)
         && fs_util::is_symlink_or_reparse(&meta)

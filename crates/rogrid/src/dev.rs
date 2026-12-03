@@ -140,17 +140,14 @@ pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic
     )
     .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
 
-    // Ensure `.rogrid/default.project.json` exists so sync tools can still serve the overlay
-    // even if the very first build failed.
+    // Always regenerate `.rogrid/default.project.json` so sync tools serve the error overlay
+    // and never reuse a stale or untrusted pre-existing project file.
     let project_json_path = rogrid_dir.join("default.project.json");
-    if !project_json_path.exists() {
-        let cfg = RoGridConfig::load_from_dir(project_root).unwrap_or_default();
-        let proj =
-            build_rojo_project_json_value(&cfg.project.name, project_root, &cfg, "out", "../");
-        let pretty = serde_json::to_string_pretty(&proj)?;
-        fs_util::safe_write_file(project_root, &project_json_path, format!("{pretty}\n"))
-            .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
-    }
+    let cfg = RoGridConfig::load_from_dir(project_root).unwrap_or_default();
+    let proj = build_rojo_project_json_value(&cfg.project.name, project_root, &cfg, "out", "../");
+    let pretty = serde_json::to_string_pretty(&proj)?;
+    fs_util::safe_write_file(project_root, &project_json_path, format!("{pretty}\n"))
+        .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
 
     Ok(())
 }

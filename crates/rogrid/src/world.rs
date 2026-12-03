@@ -158,6 +158,88 @@ fn insert_bounded_tag(
     Ok(())
 }
 
+/// Pre-scans XML bytes to reject deeply nested `<Item>` tags before `rbx_xml`'s recursive
+/// deserializer can exhaust the call stack.
+fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
+    let max_item_depth = MAX_WORLD_DEPTH + 4;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let len = bytes.len();
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // Skip comments (`<!-- ... -->`) and CDATA (`<![CDATA[ ... ]]>`)
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = bytes[i + 4..].windows(3).position(|w| w == b"-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
+                i = i + 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+
+        let is_close = i + 1 < len && bytes[i + 1] == b'/';
+        let name_start = if is_close { i + 2 } else { i + 1 };
+        let mut name_end = name_start;
+        while name_end < len
+            && !bytes[name_end].is_ascii_whitespace()
+            && bytes[name_end] != b'>'
+            && bytes[name_end] != b'/'
+        {
+            name_end += 1;
+        }
+        let tag_name = &bytes[name_start..name_end];
+
+        // Advance to closing `>`, respecting quoted attribute values
+        let mut j = name_end;
+        let mut quote: Option<u8> = None;
+        while j < len {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        let self_closing = !is_close && j > name_start && bytes[j.saturating_sub(1)] == b'/';
+
+        if tag_name == b"Item" {
+            if is_close {
+                depth = depth.saturating_sub(1);
+            } else if !self_closing {
+                depth += 1;
+                if depth > max_item_depth {
+                    return Err(Diagnostic::error(
+                        "RG031",
+                        format!(
+                            "XML Roblox place `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
+                            path.display()
+                        ),
+                    )
+                    .with_file(path.to_path_buf()));
+                }
+            }
+        }
+
+        i = if j < len { j + 1 } else { len };
+    }
+    Ok(())
+}
+
 fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
     let ext = path
         .extension()
@@ -192,26 +274,62 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
         .with_file(path.to_path_buf()));
     }
 
-    let reader = BufReader::new(file);
-
     match ext.as_str() {
-        "rbxl" | "rbxm" => rbx_binary::from_reader(reader).map_err(|e| {
-            Diagnostic::error(
-                "RG031",
-                format!(
-                    "failed to parse binary Roblox place `{}`: {e}",
-                    path.display()
-                ),
-            )
-            .with_file(path.to_path_buf())
-        }),
-        "rbxlx" | "rbxmx" => rbx_xml::from_reader_default(reader).map_err(|e| {
-            Diagnostic::error(
-                "RG031",
-                format!("failed to parse XML Roblox place `{}`: {e}", path.display()),
-            )
-            .with_file(path.to_path_buf())
-        }),
+        "rbxl" | "rbxm" => {
+            let reader = BufReader::new(file);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rbx_binary::from_reader(reader)
+            })) {
+                Ok(Ok(dom)) => Ok(dom),
+                Ok(Err(e)) => Err(Diagnostic::error(
+                    "RG031",
+                    format!(
+                        "failed to parse binary Roblox place `{}`: {e}",
+                        path.display()
+                    ),
+                )
+                .with_file(path.to_path_buf())),
+                Err(_) => Err(Diagnostic::error(
+                    "RG031",
+                    format!(
+                        "corrupt binary Roblox place `{}` triggered binary parser error",
+                        path.display()
+                    ),
+                )
+                .with_file(path.to_path_buf())),
+            }
+        }
+        "rbxlx" | "rbxmx" => {
+            use std::io::Read as _;
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.take(MAX_PLACE_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    Diagnostic::error(
+                        "RG031",
+                        format!("failed to read XML Roblox place `{}`: {e}", path.display()),
+                    )
+                    .with_file(path.to_path_buf())
+                })?;
+            if bytes.len() as u64 > MAX_PLACE_FILE_BYTES {
+                return Err(Diagnostic::error(
+                    "RG031",
+                    format!(
+                        "place file `{}` exceeds maximum supported size ({MAX_PLACE_FILE_BYTES} bytes)",
+                        path.display()
+                    ),
+                )
+                .with_file(path.to_path_buf()));
+            }
+            check_xml_item_depth(&bytes, path)?;
+            rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| {
+                Diagnostic::error(
+                    "RG031",
+                    format!("failed to parse XML Roblox place `{}`: {e}", path.display()),
+                )
+                .with_file(path.to_path_buf())
+            })
+        }
         other => Err(Diagnostic::error(
             "RG031",
             format!(

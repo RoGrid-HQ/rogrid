@@ -47,7 +47,7 @@ type RequestRemoteState = {
 }
 
 local injectedEnv: RuntimeEnv? = nil
-local inFlight: { [any]: { [any]: number } } = {}
+local inFlight: { [any]: { [any]: number } } = setmetatable({}, { __mode = "k" }) :: any
 local playerRemovingConnection: any = nil
 local heartbeatConnection: any = nil
 local stateServerConnection: any = nil
@@ -61,10 +61,10 @@ local nextRequestId = 0
 local serverStateRemote: any = nil
 local globalStates: { [string]: any } = {}
 local playerStates: { [string]: any } = {}
-local playerLifecycle: { [any]: "active" | "leaving" | "left" } = {}
+local playerLifecycle: { [any]: "active" | "leaving" } = {}
 local hydratedPlayers: { [any]: boolean } = {}
-local helloRateState: { [any]: { count: number, windowStart: number } } = {}
-local warnRateState: { [any]: { count: number, windowStart: number } } = {}
+local helloRateState: { [any]: { count: number, windowStart: number } } = setmetatable({}, { __mode = "k" }) :: any
+local warnRateState: { [any]: { count: number, windowStart: number } } = setmetatable({}, { __mode = "k" }) :: any
 
 -- Client replicated state store
 local clientHydrated = false

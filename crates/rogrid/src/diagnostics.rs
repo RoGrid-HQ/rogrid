@@ -73,11 +73,51 @@ pub fn sanitize_diagnostic_text(input: &str) -> String {
             }
             continue;
         }
-        if ch == '\n' || ch == '\t' || !ch.is_control() {
+        let is_bidi_override = matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        );
+        if !is_bidi_override && (ch == '\n' || ch == '\t' || !ch.is_control()) {
             out.push(ch);
         }
     }
     out
+}
+
+fn redact_project_root_paths(input: &str, project_root: &Path) -> String {
+    let mut text = input.to_string();
+    let mut prefixes = Vec::new();
+    let raw_str = project_root.display().to_string();
+    prefixes.push(raw_str.clone());
+    prefixes.push(raw_str.replace('\\', "/"));
+    if let Ok(canon) = fs::canonicalize(project_root) {
+        let canon_str = canon.display().to_string();
+        let clean_canon = canon_str
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&canon_str)
+            .to_string();
+        prefixes.push(canon_str);
+        prefixes.push(clean_canon.clone());
+        prefixes.push(clean_canon.replace('\\', "/"));
+    }
+    prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    prefixes.dedup();
+
+    for prefix in prefixes {
+        if prefix.len() < 2 {
+            continue;
+        }
+        let with_slash = format!("{}/", prefix.trim_end_matches(['/', '\\']));
+        let with_backslash = format!("{}\\", prefix.trim_end_matches(['/', '\\']));
+        text = text.replace(&with_slash, "");
+        text = text.replace(&with_backslash, "");
+        text = text.replace(&prefix, "<project>");
+    }
+    text
 }
 
 /// Sanitizes untrusted text (such as live Roblox Studio log output) before printing to the terminal.
@@ -183,7 +223,8 @@ impl Diagnostic {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        let safe_msg = sanitize_diagnostic_text(&self.message);
+        let safe_msg =
+            sanitize_diagnostic_text(&redact_project_root_paths(&self.message, project_root));
         writeln!(out, "{sev}[{}]: {safe_msg}", self.code).unwrap();
 
         if let Some(file) = &self.file {
@@ -204,7 +245,9 @@ impl Diagnostic {
         }
 
         if let Some(help) = &self.help {
-            writeln!(out, "  = help: {}", sanitize_diagnostic_text(help)).unwrap();
+            let safe_help =
+                sanitize_diagnostic_text(&redact_project_root_paths(help, project_root));
+            writeln!(out, "  = help: {safe_help}").unwrap();
         }
 
         out
