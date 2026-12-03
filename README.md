@@ -51,7 +51,8 @@ rogrid dev
 | Command | Description |
 | :--- | :--- |
 | `rogrid init [dir]` | Scaffold a new project (`rogrid.toml`, `.gitignore`, `.vscode/settings.json`, starter modules) and emit initial stubs/sourcemap. Supports `--name`, `--sync rojo\|argon\|studio`, `--pm none\|pesde\|wally`, and `--yes`. |
-| `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`). |
+| `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--plugin-port`, `--no-plugin`). |
+| `rogrid plugin <cmd>` | Manage the optional Roblox Studio live companion plugin (`install`, `uninstall`, `status`, `export`). |
 | `rogrid check [path]` | Type-check endpoints, verify cross-boundary imports and filename casing, print the public endpoint audit table, and update `.rogrid/`. |
 | `rogrid build [path]` | Compile and build a `.rbxl` place file via your configured sync backend (`-o <path>` to override output). |
 | `rogrid eject [path]` | Materialize a standalone Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency. |
@@ -197,6 +198,18 @@ name = "my-game"
 place = "map.rbxl"              # Optional: .rbxl or .rbxlx saved from Roblox Studio
 extra_tags = ["RuntimeSpawned"] # Optional: tags created purely at runtime
 ```
+
+### Live Studio Companion Plugin (Optional)
+
+For zero-save live `Workspace` autocomplete, live `WorldTag` updates, and clickable Roblox Studio Output logs straight in your terminal, install the lightweight companion plugin:
+
+```sh
+rogrid plugin install   # Installs RoGrid.rbxm into Roblox Studio's Plugins folder
+rogrid plugin status    # Checks installed version against your CLI
+rogrid plugin uninstall # Removes RoGrid.rbxm
+```
+
+When `rogrid dev` is running, the companion plugin connects over localhost (`127.0.0.1:34873` by default; configurable with `--plugin-port` or disabled with `--no-plugin`), streams DataModel and `CollectionService` tag edits into `.rogrid/sourcemap.json` and `WorldTag`, and rewrites Studio stack traces back to clickable `src/...luau:line` paths.
 
 See the complete runnable reference project in [examples/basic](examples/basic/README.md).
 

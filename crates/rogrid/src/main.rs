@@ -3,11 +3,16 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use rogrid::companion::DEFAULT_COMPANION_PORT;
 use rogrid::config::{PackageManagerKind, SyncBackendKind};
 use rogrid::dev::{DevOptions, run_dev};
 use rogrid::diagnostics::render_diagnostics;
 use rogrid::eject::{EjectOptions, eject_project};
 use rogrid::init::{InitOptions, init_project};
+use rogrid::plugin::{
+    PLUGIN_INSTALL_TIP, PluginStatus, UninstallOutcome, export_plugin, install_plugin,
+    plugin_status, should_show_plugin_install_tip, uninstall_plugin,
+};
 use rogrid::summary::format_endpoint_summary;
 
 #[derive(Parser)]
@@ -55,6 +60,17 @@ enum Command {
         /// Debounce window in milliseconds for filesystem events
         #[arg(long, default_value_t = 150)]
         debounce_ms: u64,
+        /// Localhost port for the Roblox Studio companion plugin server
+        #[arg(long, default_value_t = DEFAULT_COMPANION_PORT)]
+        plugin_port: u16,
+        /// Disable the localhost Roblox Studio companion plugin server
+        #[arg(long)]
+        no_plugin: bool,
+    },
+    /// Manage the optional Roblox Studio live companion plugin (`RoGrid.rbxm`)
+    Plugin {
+        #[command(subcommand)]
+        action: PluginCommand,
     },
     /// Validate types, boundaries, and emit `.rogrid/` stubs, validators, and sourcemap
     Check {
@@ -79,6 +95,33 @@ enum Command {
         /// Overwrite existing `ejected/` directory or `default.project.json`
         #[arg(short = 'f', long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// Install `RoGrid.rbxm` into Roblox Studio's Plugins folder
+    Install {
+        /// Custom Plugins directory (required on Linux or non-standard setups)
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Remove `RoGrid.rbxm` from Roblox Studio's Plugins folder
+    Uninstall {
+        /// Custom Plugins directory
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Check whether `RoGrid.rbxm` is installed and up to date
+    Status {
+        /// Custom Plugins directory
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Export `RoGrid.rbxm` to a given file path
+    Export {
+        /// Output `.rbxm` path (e.g. `dist/RoGrid.rbxm`)
+        out: PathBuf,
     },
 }
 
@@ -122,6 +165,9 @@ fn main() -> ExitCode {
                     }
                     println!("  rogrid dev");
                     println!("  rogrid build");
+                    if should_show_plugin_install_tip() {
+                        println!("\n{PLUGIN_INSTALL_TIP}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(diags) => {
@@ -136,12 +182,16 @@ fn main() -> ExitCode {
             no_sync,
             once,
             debounce_ms,
+            plugin_port,
+            no_plugin,
         } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
             let options = DevOptions {
                 no_sync,
                 once,
                 debounce_ms,
+                plugin_port,
+                no_plugin,
             };
             match run_dev(&root, options) {
                 Ok(true) => ExitCode::SUCCESS,
@@ -152,6 +202,92 @@ fn main() -> ExitCode {
                 }
             }
         }
+
+        Command::Plugin { action } => match action {
+            PluginCommand::Install { path } => match install_plugin(path.as_deref()) {
+                Ok(dest) => {
+                    println!(
+                        "Installed RoGrid Studio Companion Plugin (v{}) -> {}",
+                        env!("CARGO_PKG_VERSION"),
+                        dest.display()
+                    );
+                    println!(
+                        "Restart Roblox Studio (if open) and click the 'RoGrid' toolbar button."
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(diag) => {
+                    eprint!("{}", diag.render());
+                    ExitCode::FAILURE
+                }
+            },
+            PluginCommand::Uninstall { path } => match uninstall_plugin(path.as_deref()) {
+                Ok(UninstallOutcome::Removed(dest)) => {
+                    println!(
+                        "Removed RoGrid Studio Companion Plugin from {}",
+                        dest.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(UninstallOutcome::NotInstalled(dest)) => {
+                    println!(
+                        "RoGrid Studio Companion Plugin is not installed at {}",
+                        dest.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(diag) => {
+                    eprint!("{}", diag.render());
+                    ExitCode::FAILURE
+                }
+            },
+            PluginCommand::Status { path } => match plugin_status(path.as_deref()) {
+                Ok(PluginStatus::UpToDate { path, version }) => {
+                    println!(
+                        "RoGrid Studio Companion Plugin: installed and up to date (v{version})"
+                    );
+                    println!("  path: {}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Ok(PluginStatus::Outdated { path, version }) => {
+                    println!(
+                        "RoGrid Studio Companion Plugin: outdated (CLI is v{version}) — run `rogrid plugin install` to update"
+                    );
+                    println!("  path: {}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Ok(PluginStatus::NotInstalled { path }) => {
+                    println!("RoGrid Studio Companion Plugin: not installed");
+                    println!("  expected path: {}", path.display());
+                    println!("  run `rogrid plugin install` to install");
+                    ExitCode::SUCCESS
+                }
+                Ok(PluginStatus::Invalid { path, reason }) => {
+                    eprintln!("RoGrid Studio Companion Plugin: invalid ({reason})");
+                    eprintln!("  path: {}", path.display());
+                    eprintln!("  run `rogrid plugin install` to reinstall");
+                    ExitCode::FAILURE
+                }
+                Err(diag) => {
+                    eprint!("{}", diag.render());
+                    ExitCode::FAILURE
+                }
+            },
+            PluginCommand::Export { out } => match export_plugin(&out) {
+                Ok(dest) => {
+                    println!(
+                        "Exported RoGrid Studio Companion Plugin (v{}) -> {}",
+                        env!("CARGO_PKG_VERSION"),
+                        dest.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(diag) => {
+                    eprint!("{}", diag.render());
+                    ExitCode::FAILURE
+                }
+            },
+        },
 
         Command::Check { path } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);

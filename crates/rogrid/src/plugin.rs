@@ -1,0 +1,478 @@
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+use crate::diagnostics::Diagnostic;
+use crate::fs_util;
+
+pub const PLUGIN_SOURCE: &str = include_str!("../assets/plugin/init.server.luau");
+pub const PLUGIN_FILENAME: &str = "RoGrid.rbxm";
+pub const PLUGIN_INSTALL_TIP: &str = "tip: run 'rogrid plugin install' for live Workspace autocomplete & Studio Output in your terminal";
+
+static PLUGIN_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginStatus {
+    NotInstalled {
+        path: PathBuf,
+    },
+    UpToDate {
+        path: PathBuf,
+        version: &'static str,
+    },
+    Outdated {
+        path: PathBuf,
+        version: &'static str,
+    },
+    Invalid {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UninstallOutcome {
+    Removed(PathBuf),
+    NotInstalled(PathBuf),
+}
+
+/// Returns the default Roblox Studio Plugins directory on Windows and macOS.
+/// Returns `None` on Linux (or if the required environment variable is missing),
+/// where callers should pass `--path <dir>`.
+pub fn default_studio_plugins_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.join("Roblox").join("Plugins"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.join("Documents").join("Roblox").join("Plugins"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when we are on a platform with a default Studio Plugins folder
+/// and `RoGrid.rbxm` is not yet installed there.
+pub fn should_show_plugin_install_tip() -> bool {
+    default_studio_plugins_dir().is_some_and(|dir| !dir.join(PLUGIN_FILENAME).exists())
+}
+
+/// Builds the binary `RoGrid.rbxm` model directly in memory using `rbx_dom_weak` + `rbx_binary`.
+/// Structure: `Folder("RoGrid")` -> `Script("init")` with `Source = PLUGIN_SOURCE`.
+pub fn build_plugin_rbxm_bytes() -> Result<Vec<u8>, Diagnostic> {
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root_ref = dom.root_ref();
+    let folder_ref = dom.insert(root_ref, InstanceBuilder::new("Folder").with_name("RoGrid"));
+    dom.insert(
+        folder_ref,
+        InstanceBuilder::new("Script")
+            .with_name("init")
+            .with_property("Source", normalize_lf(PLUGIN_SOURCE)),
+    );
+
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, &[folder_ref]).map_err(|e| {
+        Diagnostic::error(
+            "RG032",
+            format!("failed to serialize `{PLUGIN_FILENAME}`: {e}"),
+        )
+    })?;
+    Ok(bytes)
+}
+
+/// Installs `RoGrid.rbxm` into the target Plugins folder (or default Studio Plugins folder).
+/// Refuses symlinks and Windows junctions and writes atomically via temp file + rename.
+pub fn install_plugin(custom_dir: Option<&Path>) -> Result<PathBuf, Diagnostic> {
+    let dir = resolve_target_dir(custom_dir)?;
+    ensure_dir_not_symlink(&dir)?;
+    let dest = dir.join(PLUGIN_FILENAME);
+    let bytes = build_plugin_rbxm_bytes()?;
+    write_file_atomically_no_symlink(&dest, &bytes)?;
+    Ok(dest)
+}
+
+/// Removes `RoGrid.rbxm` safely from the target Plugins folder, refusing symlinks/junctions.
+pub fn uninstall_plugin(custom_dir: Option<&Path>) -> Result<UninstallOutcome, Diagnostic> {
+    let dir = resolve_target_dir(custom_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && fs_util::is_symlink_or_reparse(&meta)
+    {
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to traverse symlink/junction `{}`",
+                fs_util::to_posix(&dir)
+            ),
+        ));
+    }
+
+    let dest = dir.join(PLUGIN_FILENAME);
+    match fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(UninstallOutcome::NotInstalled(dest))
+        }
+        Err(e) => Err(Diagnostic::error(
+            "RG003",
+            format!("failed to inspect `{}`: {e}", fs_util::to_posix(&dest)),
+        )),
+        Ok(meta) => {
+            if fs_util::is_symlink_or_reparse(&meta) {
+                return Err(Diagnostic::error(
+                    "RG003",
+                    format!(
+                        "refusing to remove symlink/junction `{}`",
+                        fs_util::to_posix(&dest)
+                    ),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(Diagnostic::error(
+                    "RG003",
+                    format!(
+                        "refusing to remove non-file target `{}`",
+                        fs_util::to_posix(&dest)
+                    ),
+                ));
+            }
+            fs::remove_file(&dest).map_err(|e| {
+                Diagnostic::error(
+                    "RG003",
+                    format!("failed to remove `{}`: {e}", fs_util::to_posix(&dest)),
+                )
+            })?;
+            Ok(UninstallOutcome::Removed(dest))
+        }
+    }
+}
+
+/// Reports whether `RoGrid.rbxm` is installed and matches the current CLI's embedded plugin source.
+pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnostic> {
+    let dir = resolve_target_dir(custom_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && fs_util::is_symlink_or_reparse(&meta)
+    {
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to inspect symlink/junction `{}`",
+                fs_util::to_posix(&dir)
+            ),
+        ));
+    }
+
+    let dest = dir.join(PLUGIN_FILENAME);
+    let meta = match fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PluginStatus::NotInstalled { path: dest });
+        }
+        Err(e) => {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!("failed to inspect `{}`: {e}", fs_util::to_posix(&dest)),
+            ));
+        }
+        Ok(m) => m,
+    };
+
+    if fs_util::is_symlink_or_reparse(&meta) {
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to read symlink/junction `{}`",
+                fs_util::to_posix(&dest)
+            ),
+        ));
+    }
+
+    let file = File::open(&dest).map_err(|e| {
+        Diagnostic::error(
+            "RG032",
+            format!("failed to open `{}`: {e}", fs_util::to_posix(&dest)),
+        )
+    })?;
+
+    let dom = match rbx_binary::from_reader(BufReader::new(file)) {
+        Ok(dom) => dom,
+        Err(e) => {
+            return Ok(PluginStatus::Invalid {
+                path: dest,
+                reason: format!("corrupt or unreadable `.rbxm`: {e}"),
+            });
+        }
+    };
+
+    let installed_source = extract_plugin_script_source(&dom);
+    match installed_source {
+        Some(source) if normalize_lf(&source) == normalize_lf(PLUGIN_SOURCE) => {
+            Ok(PluginStatus::UpToDate {
+                path: dest,
+                version: env!("CARGO_PKG_VERSION"),
+            })
+        }
+        Some(_) => Ok(PluginStatus::Outdated {
+            path: dest,
+            version: env!("CARGO_PKG_VERSION"),
+        }),
+        None => Ok(PluginStatus::Invalid {
+            path: dest,
+            reason: "missing `RoGrid/init` Script inside `.rbxm`".to_string(),
+        }),
+    }
+}
+
+/// Exports `RoGrid.rbxm` to a given output file path atomically, refusing symlinks/junctions.
+pub fn export_plugin(out_path: &Path) -> Result<PathBuf, Diagnostic> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_dir_not_symlink(parent)?;
+    }
+    let bytes = build_plugin_rbxm_bytes()?;
+    write_file_atomically_no_symlink(out_path, &bytes)?;
+    Ok(out_path.to_path_buf())
+}
+
+fn resolve_target_dir(custom_dir: Option<&Path>) -> Result<PathBuf, Diagnostic> {
+    if let Some(dir) = custom_dir {
+        return Ok(dir.to_path_buf());
+    }
+    default_studio_plugins_dir().ok_or_else(|| {
+        Diagnostic::error(
+            "RG032",
+            "could not determine the default Roblox Studio Plugins directory on this platform",
+        )
+        .with_help("pass `--path <plugins-dir>` to specify your Roblox Studio Plugins folder")
+    })
+}
+
+fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
+    // Check existing path and any parent we might create without rejecting OS root symlinks
+    // (like macOS `/var` -> `/private/var`).
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if fs_util::is_symlink_or_reparse(&meta) {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!(
+                    "refusing to write through symlink/junction directory `{}`",
+                    fs_util::to_posix(dir)
+                ),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!(
+                    "target directory `{}` exists and is not a directory",
+                    fs_util::to_posix(dir)
+                ),
+            ));
+        }
+        return Ok(());
+    }
+
+    // Walk ancestors up to the first existing ancestor to ensure no symlink blocks creation.
+    let mut missing_tail = Vec::new();
+    let mut cursor = dir.to_path_buf();
+    while !cursor.as_os_str().is_empty() {
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if fs_util::is_symlink_or_reparse(&meta) {
+                    return Err(Diagnostic::error(
+                        "RG003",
+                        format!(
+                            "refusing to traverse symlink/junction `{}`",
+                            fs_util::to_posix(&cursor)
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(Diagnostic::error(
+                        "RG003",
+                        format!(
+                            "ancestor `{}` is not a directory",
+                            fs_util::to_posix(&cursor)
+                        ),
+                    ));
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = cursor.file_name() {
+                    missing_tail.push(name.to_os_string());
+                }
+                if !cursor.pop() {
+                    break;
+                }
+            }
+            Err(e) => {
+                return Err(Diagnostic::error(
+                    "RG003",
+                    format!("failed to inspect `{}`: {e}", fs_util::to_posix(&cursor)),
+                ));
+            }
+        }
+    }
+
+    for seg in missing_tail.into_iter().rev() {
+        cursor.push(seg);
+        fs::create_dir(&cursor).map_err(|e| {
+            Diagnostic::error(
+                "RG003",
+                format!(
+                    "failed to create directory `{}`: {e}",
+                    fs_util::to_posix(&cursor)
+                ),
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), Diagnostic> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if fs_util::is_symlink_or_reparse(&meta) {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!(
+                    "refusing to overwrite symlink/junction `{}`",
+                    fs_util::to_posix(dest)
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(Diagnostic::error(
+                "RG003",
+                format!(
+                    "refusing to overwrite directory `{}`",
+                    fs_util::to_posix(dest)
+                ),
+            ));
+        }
+    }
+
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && fs_util::is_symlink_or_reparse(&meta)
+    {
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to write inside symlink/junction `{}`",
+                fs_util::to_posix(parent)
+            ),
+        ));
+    }
+
+    let id = PLUGIN_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".rogrid-plugin-tmp-{}-{id}", std::process::id()));
+
+    fs::write(&tmp_path, content).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        Diagnostic::error(
+            "RG003",
+            format!(
+                "failed to write temporary file `{}`: {e}",
+                fs_util::to_posix(&tmp_path)
+            ),
+        )
+    })?;
+
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && fs_util::is_symlink_or_reparse(&meta)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "refusing to overwrite symlink/junction `{}`",
+                fs_util::to_posix(dest)
+            ),
+        ));
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, dest) {
+        if let Ok(meta) = fs::symlink_metadata(dest)
+            && !fs_util::is_symlink_or_reparse(&meta)
+            && meta.is_file()
+            && fs::remove_file(dest).is_ok()
+            && fs::rename(&tmp_path, dest).is_ok()
+        {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            "RG003",
+            format!(
+                "failed to replace `{}`: {rename_err}",
+                fs_util::to_posix(dest)
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn extract_plugin_script_source(dom: &WeakDom) -> Option<String> {
+    let root = dom.root();
+    for &child_ref in root.children() {
+        let folder = dom.get_by_ref(child_ref)?;
+        if folder.class.as_str() == "Folder" && folder.name == "RoGrid" {
+            for &script_ref in folder.children() {
+                if let Some(script) = dom.get_by_ref(script_ref)
+                    && script.class.as_str() == "Script"
+                    && script.name == "init"
+                    && let Some(Variant::String(src)) = script.properties.get(&"Source".into())
+                {
+                    return Some(src.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_lf(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_plugin_matches_workspace_plugin_source() {
+        let workspace_plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugin")
+            .join("src")
+            .join("init.server.luau");
+        if !workspace_plugin.exists() {
+            // Running outside the git workspace (e.g. from a packaged crates.io tarball).
+            return;
+        }
+
+        assert_eq!(
+            normalize_lf(PLUGIN_SOURCE),
+            normalize_lf(&fs::read_to_string(&workspace_plugin).unwrap()),
+            "crates/rogrid/assets/plugin/init.server.luau is out of sync with plugin/src/init.server.luau"
+        );
+    }
+}
