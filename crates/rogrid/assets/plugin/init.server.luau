@@ -327,6 +327,7 @@ local PORT_COL_W = 104
 local RADIUS = 6
 local CARD_RADIUS = 8
 local MIN_PAGE_H = 190
+local MAX_PAGE_H = 212
 
 local TWEEN_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 local TWEEN_SMOOTH = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
@@ -1046,9 +1047,10 @@ local function layoutHeader()
 end
 
 local function layoutPage()
-	local height = math.max(scroller.AbsoluteSize.Y, MIN_PAGE_H)
+	local viewportH = scroller.AbsoluteSize.Y
+	local height = math.clamp(viewportH, MIN_PAGE_H, MAX_PAGE_H)
 	page.Size = UDim2.new(1, 0, 0, height)
-	scroller.CanvasSize = UDim2.fromOffset(0, height)
+	scroller.CanvasSize = UDim2.fromOffset(0, if viewportH < MIN_PAGE_H then MIN_PAGE_H else 0)
 end
 
 local function applyState(animate: boolean)
