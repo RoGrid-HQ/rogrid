@@ -392,3 +392,72 @@ fn studio_log_mapper_rewrites_stack_traces_to_src_and_strips_ansi() {
         "expected ReplicatedStorage.Shared rewrite without `game.` prefix, got:\n{mapped}"
     );
 }
+
+fn send_raw_http(port: u16, raw_request: &[u8]) -> u16 {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to companion server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(raw_request).unwrap();
+    stream.flush().unwrap();
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    raw.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn companion_blocks_csrf_bad_host_oversized_headers_and_quadratic_logs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    write_file(&root, "rogrid.toml", "[project]\nname = \"csrf-test\"\n");
+    write_file(&root, "src/server/Ping.luau", "--!strict\nreturn {}\n");
+    let check = check_project(&root).unwrap();
+
+    let shared = Arc::new(Mutex::new(CompanionSharedState::new(
+        root.clone(),
+        check.config.clone(),
+        Some(check.ir.clone()),
+    )));
+    let emit_lock = Arc::new(Mutex::new(()));
+    let mut server = CompanionServer::start(0, shared, emit_lock, default_log_emitter()).unwrap();
+    let port = server.port();
+
+    // 1. Cross-origin browser request with Origin header -> 403
+    let origin_req = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{{\"entries\":[]}}"
+    );
+    assert_eq!(send_raw_http(port, origin_req.as_bytes()), 403);
+
+    // 2. DNS rebinding / unexpected Host header -> 403
+    let rebind_req = "GET /v1/ping HTTP/1.1\r\nHost: attacker.example\r\n\r\n";
+    assert_eq!(send_raw_http(port, rebind_req.as_bytes()), 403);
+
+    // 3. Simple POST with text/plain (no CORS preflight) -> 415
+    let text_plain_req = format!(
+        "POST /v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\n{{\"entries\":[]}}"
+    );
+    assert_eq!(send_raw_http(port, text_plain_req.as_bytes()), 415);
+
+    // 4. Unbounded header line without newline -> 400 (bounded memory, never hangs)
+    let huge_header = vec![b'A'; rogrid::companion::MAX_HEADER_BYTES + 256];
+    assert_eq!(send_raw_http(port, &huge_header), 400);
+
+    // 5. Pathological repeated prefix log maps in linear time (< 500ms)
+    let pathological = "ReplicatedStorage.Shared.".repeat(4000);
+    let started = std::time::Instant::now();
+    let _ = map_studio_log_message(&pathological, &check.config, Some(&check.ir), Some(&root));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "log mapper must run in linear time, took {:?}",
+        started.elapsed()
+    );
+
+    server.shutdown();
+}

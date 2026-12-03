@@ -258,6 +258,71 @@ pub fn safe_remove_file(project_root: &Path, path: &Path) -> Result<(), Diagnost
 
 /// Safely writes a file inside `project_root` using a same-directory temp file + rename
 /// after verifying no ancestor or target path is a symlink/junction.
+/// Creates a brand-new temporary file in `parent` using `create_new(true)` and an unpredictable
+/// suffix so pre-planted symlinks cannot redirect the write.
+pub fn write_exclusive_temp_file(
+    parent: &Path,
+    prefix: &str,
+    content: &[u8],
+) -> Result<PathBuf, Diagnostic> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    for _ in 0..16 {
+        let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u64(id);
+        hasher.write_u128(nanos);
+        let nonce = hasher.finish();
+        let tmp_path = parent.join(format!("{prefix}-{nonce:016x}"));
+
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(content).and_then(|()| file.flush()) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(Diagnostic::error(
+                        "RG003",
+                        format!(
+                            "failed to write temporary file `{}`: {e}",
+                            to_posix(&tmp_path)
+                        ),
+                    ));
+                }
+                return Ok(tmp_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Diagnostic::error(
+                    "RG003",
+                    format!(
+                        "failed to create temporary file in `{}`: {e}",
+                        to_posix(parent)
+                    ),
+                ));
+            }
+        }
+    }
+
+    Err(Diagnostic::error(
+        "RG003",
+        format!(
+            "failed to allocate unique temporary file in `{}` after 16 attempts",
+            to_posix(parent)
+        ),
+    ))
+}
+
 pub fn safe_write_file(
     project_root: &Path,
     path: &Path,
@@ -285,20 +350,7 @@ pub fn safe_write_file(
         ));
     }
 
-    let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".rogrid-tmp-{}-{id}", std::process::id());
-    let tmp_path = parent.join(tmp_name);
-
-    fs::write(&tmp_path, content.as_ref()).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        Diagnostic::error(
-            "RG003",
-            format!(
-                "failed to write temporary file `{}`: {e}",
-                to_posix(&tmp_path)
-            ),
-        )
-    })?;
+    let tmp_path = write_exclusive_temp_file(parent, ".rogrid-tmp", content.as_ref())?;
 
     // Final non-symlink check immediately before replacing destination
     if let Ok(meta) = fs::symlink_metadata(&safe_path)

@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -21,7 +21,11 @@ pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_WORLD_NODES: usize = 25_000;
 pub const MAX_LOG_ENTRIES_PER_REQUEST: usize = 500;
+pub const MAX_LOG_ENTRY_BYTES: usize = 16 * 1024;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_MODULE_PATH_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,17 +127,51 @@ impl CompanionServer {
 
         let running = Arc::new(AtomicBool::new(true));
         let running_thread = Arc::clone(&running);
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let bound_port = local_addr.port();
 
         let thread = thread::Builder::new()
             .name("rogrid-companion".to_string())
             .spawn(move || {
                 while running_thread.load(Ordering::SeqCst) {
                     match listener.accept() {
-                        Ok((stream, _peer)) => {
-                            let shared_ref = Arc::clone(&shared);
-                            let emit_ref = Arc::clone(&emit_lock);
-                            let log_ref = Arc::clone(&log_emitter);
-                            handle_connection(stream, &shared_ref, &emit_ref, &log_ref);
+                        Ok((mut stream, _peer)) => {
+                            if try_acquire_worker(&active_workers) {
+                                let shared_ref = Arc::clone(&shared);
+                                let emit_ref = Arc::clone(&emit_lock);
+                                let log_ref = Arc::clone(&log_emitter);
+                                let workers_ref = Arc::clone(&active_workers);
+                                let spawned = thread::Builder::new()
+                                    .name("rogrid-companion-worker".to_string())
+                                    .spawn(move || {
+                                        struct WorkerGuard(Arc<AtomicUsize>);
+                                        impl Drop for WorkerGuard {
+                                            fn drop(&mut self) {
+                                                self.0.fetch_sub(1, Ordering::AcqRel);
+                                            }
+                                        }
+                                        let _guard = WorkerGuard(workers_ref);
+                                        handle_connection(
+                                            stream,
+                                            bound_port,
+                                            &shared_ref,
+                                            &emit_ref,
+                                            &log_ref,
+                                        );
+                                    });
+                                if spawned.is_err() {
+                                    active_workers.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            } else {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                                write_json_response(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    &json!({ "ok": false, "error": "companion server busy" }),
+                                );
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(25));
@@ -337,6 +375,33 @@ fn match_roblox_prefix(s: &str, idx: usize) -> Option<(Realm, usize, bool)> {
     None
 }
 
+fn try_acquire_worker(active: &AtomicUsize) -> bool {
+    let mut current = active.load(Ordering::Acquire);
+    while current < MAX_CONCURRENT_CONNECTIONS {
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(next) => current = next,
+        }
+    }
+    false
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn parse_module_and_line(s: &str, start: usize) -> Option<(String, String, usize)> {
     let rest = &s[start..];
     let mut mod_end = 0usize;
@@ -346,6 +411,9 @@ fn parse_module_and_line(s: &str, start: usize) -> Option<(String, String, usize
         }
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
             mod_end += ch.len_utf8();
+            if mod_end > MAX_MODULE_PATH_BYTES {
+                return None;
+            }
         } else {
             return None;
         }
@@ -420,6 +488,8 @@ fn format_source_path(
 
 enum HttpParseError {
     BadRequest(&'static str),
+    Forbidden(&'static str),
+    UnsupportedMediaType(&'static str),
     PayloadTooLarge,
     Io,
 }
@@ -430,21 +500,71 @@ struct ParsedRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, HttpParseError> {
-    let mut reader = BufReader::new(stream);
-    let mut header_bytes = 0usize;
+fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == format!("127.0.0.1:{expected_port}")
+        || h == format!("localhost:{expected_port}")
+        || h == format!("[::1]:{expected_port}")
+        || h == "127.0.0.1"
+        || h == "localhost"
+}
 
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|_| HttpParseError::Io)?;
-    if n == 0 {
+fn apply_remaining_timeout(stream: &TcpStream, deadline: Instant) -> Result<(), HttpParseError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
         return Err(HttpParseError::Io);
     }
-    header_bytes += n;
-    if header_bytes > MAX_HEADER_BYTES {
-        return Err(HttpParseError::BadRequest("request headers too large"));
+    let _ = stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)));
+    Ok(())
+}
+
+/// Reads a single LF-terminated header line without ever allocating beyond `max_bytes`.
+fn read_bounded_line(
+    reader: &mut BufReader<&mut TcpStream>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Option<String>, HttpParseError> {
+    let mut line = Vec::new();
+    loop {
+        apply_remaining_timeout(reader.get_ref(), deadline)?;
+        let buf = reader.fill_buf().map_err(|_| HttpParseError::Io)?;
+        if buf.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Err(HttpParseError::BadRequest("unexpected EOF in headers"));
+        }
+        let newline_pos = buf.iter().position(|&b| b == b'\n');
+        let to_take = match newline_pos {
+            Some(pos) => pos + 1,
+            None => buf.len(),
+        };
+        if line.len() + to_take > max_bytes {
+            return Err(HttpParseError::BadRequest("request headers too large"));
+        }
+        line.extend_from_slice(&buf[..to_take]);
+        reader.consume(to_take);
+        if newline_pos.is_some() {
+            let text = String::from_utf8(line)
+                .map_err(|_| HttpParseError::BadRequest("invalid UTF-8 in headers"))?;
+            return Ok(Some(text));
+        }
     }
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    expected_port: u16,
+    deadline: Instant,
+) -> Result<ParsedRequest, HttpParseError> {
+    let mut reader = BufReader::new(stream);
+    let mut remaining_header_bytes = MAX_HEADER_BYTES;
+
+    let Some(request_line) = read_bounded_line(&mut reader, remaining_header_bytes, deadline)?
+    else {
+        return Err(HttpParseError::Io);
+    };
+    remaining_header_bytes = remaining_header_bytes.saturating_sub(request_line.len());
 
     let mut parts = request_line.split_whitespace();
     let method = parts
@@ -462,38 +582,90 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, HttpParseE
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut host_header: Option<String> = None;
+    let mut has_origin = false;
+    let mut forbidden_fetch_site = false;
+    let mut content_type: Option<String> = None;
 
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|_| HttpParseError::Io)?;
-        if read == 0 {
-            return Err(HttpParseError::BadRequest("unexpected EOF in headers"));
-        }
-        header_bytes += read;
-        if header_bytes > MAX_HEADER_BYTES {
+        if remaining_header_bytes == 0 {
             return Err(HttpParseError::BadRequest("request headers too large"));
         }
+        let Some(line) = read_bounded_line(&mut reader, remaining_header_bytes, deadline)? else {
+            return Err(HttpParseError::BadRequest("unexpected EOF in headers"));
+        };
+        remaining_header_bytes = remaining_header_bytes.saturating_sub(line.len());
         if line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((name, val)) = line.split_once(':') {
             let name_lower = name.trim().to_ascii_lowercase();
             let val_trimmed = val.trim();
-            if name_lower == "content-length" {
-                let parsed = val_trimmed
-                    .parse::<usize>()
-                    .map_err(|_| HttpParseError::BadRequest("invalid Content-Length"))?;
-                if parsed > MAX_BODY_BYTES {
-                    return Err(HttpParseError::PayloadTooLarge);
+            match name_lower.as_str() {
+                "content-length" => {
+                    let parsed = val_trimmed
+                        .parse::<usize>()
+                        .map_err(|_| HttpParseError::BadRequest("invalid Content-Length"))?;
+                    if parsed > MAX_BODY_BYTES {
+                        return Err(HttpParseError::PayloadTooLarge);
+                    }
+                    if let Some(prev) = content_length
+                        && prev != parsed
+                    {
+                        return Err(HttpParseError::BadRequest(
+                            "conflicting Content-Length headers",
+                        ));
+                    }
+                    content_length = Some(parsed);
                 }
-                content_length = Some(parsed);
-            } else if name_lower == "transfer-encoding"
-                && val_trimmed.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+                "transfer-encoding" => {
+                    if val_trimmed.to_ascii_lowercase().contains("chunked") {
+                        chunked = true;
+                    }
+                }
+                "host" => {
+                    if host_header.is_some() {
+                        return Err(HttpParseError::BadRequest("duplicate Host header"));
+                    }
+                    host_header = Some(val_trimmed.to_string());
+                }
+                "origin" => {
+                    has_origin = true;
+                }
+                "sec-fetch-site" => {
+                    let site = val_trimmed.to_ascii_lowercase();
+                    if site != "none" && site != "same-origin" {
+                        forbidden_fetch_site = true;
+                    }
+                }
+                "content-type" => {
+                    content_type = Some(val_trimmed.to_string());
+                }
+                _ => {}
             }
+        }
+    }
+
+    let Some(host) = host_header else {
+        return Err(HttpParseError::BadRequest("missing Host header"));
+    };
+    if !is_allowed_loopback_host(&host, expected_port) {
+        return Err(HttpParseError::Forbidden("disallowed Host header"));
+    }
+    if has_origin || forbidden_fetch_site {
+        return Err(HttpParseError::Forbidden(
+            "cross-origin requests are not allowed",
+        ));
+    }
+    if method == "POST" {
+        let is_json = content_type
+            .as_deref()
+            .and_then(|ct| ct.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        if !is_json {
+            return Err(HttpParseError::UnsupportedMediaType(
+                "POST requests must use Content-Type: application/json",
+            ));
         }
     }
 
@@ -506,18 +678,34 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, HttpParseE
     let mut body = Vec::new();
     if let Some(len) = content_length {
         if len > 0 {
-            body.resize(len, 0);
-            reader
-                .read_exact(&mut body)
-                .map_err(|_| HttpParseError::BadRequest("truncated request body"))?;
+            body.reserve_exact(len);
+            let mut remaining = len;
+            let mut chunk = [0u8; 8192];
+            while remaining > 0 {
+                apply_remaining_timeout(reader.get_ref(), deadline)?;
+                let want = remaining.min(chunk.len());
+                let n = reader
+                    .read(&mut chunk[..want])
+                    .map_err(|_| HttpParseError::BadRequest("truncated request body"))?;
+                if n == 0 {
+                    return Err(HttpParseError::BadRequest("truncated request body"));
+                }
+                body.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
         }
     } else if method == "POST" {
-        let mut limited = reader.take((MAX_BODY_BYTES as u64) + 1);
-        limited
-            .read_to_end(&mut body)
-            .map_err(|_| HttpParseError::Io)?;
-        if body.len() > MAX_BODY_BYTES {
-            return Err(HttpParseError::PayloadTooLarge);
+        let mut chunk = [0u8; 8192];
+        loop {
+            apply_remaining_timeout(reader.get_ref(), deadline)?;
+            let n = reader.read(&mut chunk).map_err(|_| HttpParseError::Io)?;
+            if n == 0 {
+                break;
+            }
+            if body.len() + n > MAX_BODY_BYTES {
+                return Err(HttpParseError::PayloadTooLarge);
+            }
+            body.extend_from_slice(&chunk[..n]);
         }
     }
 
@@ -542,6 +730,7 @@ fn write_json_response(
 
 fn handle_connection(
     mut stream: TcpStream,
+    expected_port: u16,
     shared: &Arc<Mutex<CompanionSharedState>>,
     emit_lock: &Arc<Mutex<()>>,
     log_emitter: &LogEmitter,
@@ -549,8 +738,9 @@ fn handle_connection(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let deadline = Instant::now() + REQUEST_DEADLINE;
 
-    let req = match read_http_request(&mut stream) {
+    let req = match read_http_request(&mut stream, expected_port, deadline) {
         Ok(r) => r,
         Err(HttpParseError::PayloadTooLarge) => {
             write_json_response(
@@ -558,6 +748,24 @@ fn handle_connection(
                 413,
                 "Payload Too Large",
                 &json!({ "ok": false, "error": format!("request body exceeds {MAX_BODY_BYTES} byte limit") }),
+            );
+            return;
+        }
+        Err(HttpParseError::Forbidden(msg)) => {
+            write_json_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "ok": false, "error": msg }),
+            );
+            return;
+        }
+        Err(HttpParseError::UnsupportedMediaType(msg)) => {
+            write_json_response(
+                &mut stream,
+                415,
+                "Unsupported Media Type",
+                &json!({ "ok": false, "error": msg }),
             );
             return;
         }
@@ -691,22 +899,30 @@ fn handle_connection(
                 return;
             }
 
-            let mapped_entries: Vec<(String, String)> = {
+            // Clone config/IR out of the shared lock before mapping log messages.
+            let (config, latest_ir, project_root) = {
                 let state = shared.lock().unwrap_or_else(|e| e.into_inner());
-                payload
-                    .entries
-                    .iter()
-                    .map(|entry| {
-                        let mapped = map_studio_log_message(
-                            &entry.message,
-                            &state.config,
-                            state.latest_ir.as_ref(),
-                            Some(&state.project_root),
-                        );
-                        (entry.level.to_ascii_lowercase(), mapped)
-                    })
-                    .collect()
+                (
+                    state.config.clone(),
+                    state.latest_ir.clone(),
+                    state.project_root.clone(),
+                )
             };
+
+            let mapped_entries: Vec<(String, String)> = payload
+                .entries
+                .iter()
+                .map(|entry| {
+                    let capped = truncate_utf8(&entry.message, MAX_LOG_ENTRY_BYTES);
+                    let mapped = map_studio_log_message(
+                        capped,
+                        &config,
+                        latest_ir.as_ref(),
+                        Some(&project_root),
+                    );
+                    (entry.level.to_ascii_lowercase(), mapped)
+                })
+                .collect();
 
             for (level, msg) in &mapped_entries {
                 log_emitter(level, msg);

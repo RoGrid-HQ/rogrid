@@ -84,6 +84,10 @@ local function sanitizeHost(raw: any): string
 	return host
 end
 
+local function isLoopbackHost(host: string): boolean
+	return host == "localhost" or host == "127.0.0.1"
+end
+
 local function baseUrl(host: string, port: number): string
 	local target = if host == "localhost" then "127.0.0.1" else host
 	return `http://{target}:{port}`
@@ -1493,6 +1497,7 @@ local function startAutoReconnectLoop()
 				unloading
 				or not autoConnect
 				or manualDisconnect
+				or not isLoopbackHost(currentHost)
 				or connectionState ~= "disconnected"
 				or hostField.box:IsFocused()
 				or portField.box:IsFocused()
@@ -1572,7 +1577,7 @@ end)
 toggleButton:SetActive(widget.Enabled)
 applyState(false)
 layoutPage()
-if autoConnect then
+if autoConnect and isLoopbackHost(currentHost) then
 	task.defer(connect, true)
 end
 startAutoReconnectLoop()

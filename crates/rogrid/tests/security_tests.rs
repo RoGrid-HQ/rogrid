@@ -267,3 +267,74 @@ fn redacts_client_dev_error_overlay_on_server_compile_error() {
         "client overlay must not leak server source snippets:\n{client_overlay}"
     );
 }
+
+#[test]
+fn rejects_object_form_tree_path_escape_deep_xml_and_sanitizes_summary() {
+    // 1. Object-form `$path = { optional = "../../escape" }` in [tree] must be rejected (RG001)
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"tree-opt\"\n\n[tree.ReplicatedStorage.Loot]\n\"$path\" = { optional = \"../../outside.json\" }\n",
+    );
+    write_file(dir.path(), "src/server/Main.luau", "--!strict\nreturn {}\n");
+    let diags = check_project(dir.path()).err().unwrap();
+    expect_error_code(&diags, "RG001");
+
+    // 2. Deeply nested XML `.rbxlx` must return RG031 cleanly without stack overflow
+    let xml_dir = TempDir::new().unwrap();
+    let depth = 120;
+    let mut xml = String::from("<roblox version=\"4\">");
+    for _ in 0..depth {
+        xml.push_str(
+            "<Item class=\"Folder\"><Properties><string name=\"Name\">F</string></Properties>",
+        );
+    }
+    for _ in 0..depth {
+        xml.push_str("</Item>");
+    }
+    xml.push_str("</roblox>");
+    write_file(xml_dir.path(), "deep.rbxlx", &xml);
+    write_file(
+        xml_dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"deep-xml\"\nplace = \"deep.rbxlx\"\n",
+    );
+    write_file(
+        xml_dir.path(),
+        "src/server/Main.luau",
+        "--!strict\nreturn {}\n",
+    );
+    let xml_diags = check_project(xml_dir.path()).err().unwrap();
+    expect_error_code(&xml_diags, "RG031");
+
+    // 3. Client-safe diagnostic rendering redacts embedded project_root paths in message/help
+    let msg_diag = rogrid::diagnostics::Diagnostic::error(
+        "RG012",
+        format!(
+            "cannot import `{}/src/server/Secret.luau`",
+            dir.path().display()
+        ),
+    )
+    .with_help(format!("check {}", dir.path().display()));
+    let client_text = msg_diag.render_client_safe(dir.path());
+    assert!(
+        !client_text.contains(&dir.path().display().to_string()),
+        "client-safe diagnostic must redact project root from message/help: {client_text}"
+    );
+
+    // 4. Summary table sanitizes raw ANSI ESC sequences in tag literals
+    let esc_dir = TempDir::new().unwrap();
+    write_file(esc_dir.path(), "rogrid.toml", "[project]\nname = \"esc\"\n");
+    write_file(
+        esc_dir.path(),
+        "src/server/Tag.luau",
+        "--!strict\nlocal RoGrid = require(\"@rogrid\")\nRoGrid.tag(\"Tag\x1b[31mRed\", function(_i: BasePart) end)\nreturn {}\n",
+    );
+    let check = check_project(esc_dir.path()).unwrap();
+    let summary = rogrid::summary::format_endpoint_summary(&check.ir);
+    assert!(
+        !summary.contains('\x1b'),
+        "endpoint/tag summary must not contain raw ESC bytes: {summary:?}"
+    );
+}

@@ -407,15 +407,8 @@ fn validate_tree_paths(
         toml::Value::Table(map) => {
             for (k, v) in map {
                 let child_key = format!("{key_path}.{k}");
-                if k == "$path"
-                    && let Some(path_str) = v.as_str()
-                {
-                    validate_relative_project_path(
-                        project_root,
-                        path_str,
-                        &child_key,
-                        config_path,
-                    )?;
+                if k == "$path" {
+                    validate_tree_path_value(project_root, v, &child_key, config_path)?;
                 } else {
                     validate_tree_paths(project_root, v, &child_key, config_path)?;
                 }
@@ -430,6 +423,58 @@ fn validate_tree_paths(
         _ => {}
     }
     Ok(())
+}
+
+fn validate_tree_path_value(
+    project_root: &Path,
+    val: &toml::Value,
+    key_path: &str,
+    config_path: &Path,
+) -> Result<(), Diagnostic> {
+    match val {
+        toml::Value::String(path_str) => {
+            validate_relative_project_path(project_root, path_str, key_path, config_path)
+        }
+        toml::Value::Table(obj) => {
+            if obj.is_empty() {
+                return Err(Diagnostic::error(
+                    "RG001",
+                    format!("`{key_path}` object must specify an `optional` path string"),
+                )
+                .with_file(config_path.to_path_buf()));
+            }
+            for (sub_k, sub_v) in obj {
+                if sub_k != "optional" {
+                    return Err(Diagnostic::error(
+                        "RG001",
+                        format!(
+                            "unsupported key `{sub_k}` inside `{key_path}` (only `optional` is allowed)"
+                        ),
+                    )
+                    .with_file(config_path.to_path_buf()));
+                }
+                let Some(path_str) = sub_v.as_str() else {
+                    return Err(Diagnostic::error(
+                        "RG001",
+                        format!("`{key_path}.optional` must be a relative path string"),
+                    )
+                    .with_file(config_path.to_path_buf()));
+                };
+                validate_relative_project_path(
+                    project_root,
+                    path_str,
+                    &format!("{key_path}.optional"),
+                    config_path,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Err(Diagnostic::error(
+            "RG001",
+            format!("`{key_path}` must be a relative path string or `{{ optional = \"...\" }}`"),
+        )
+        .with_file(config_path.to_path_buf())),
+    }
 }
 
 fn validate_disjoint_realms(
