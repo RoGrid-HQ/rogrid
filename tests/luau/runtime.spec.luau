@@ -4,7 +4,7 @@ local process = require("@lune/process")
 local roblox = require("@lune/roblox")
 local task = require("@lune/task")
 
-local RoGrid = require("../src")
+local RoGrid = require("../../crates/rogrid/luau/runtime")
 local Validators = RoGrid.Validators
 
 --------------------------------------------------------------------------------

@@ -1933,8 +1933,11 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ctrlc",
+ "notify-debouncer-mini",
  "serde",
  "serde_json",
+ "toml",
  "ureq",
 ]
 

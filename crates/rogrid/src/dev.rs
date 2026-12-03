@@ -11,6 +11,7 @@ use notify_debouncer_mini::{DebouncedEventBatch, new_debouncer};
 use crate::adapters::{
     PackageSyncReport, SyncProcess, create_package_manager, create_sync_backend,
 };
+use crate::assets;
 use crate::companion::{
     CompanionServer, CompanionSharedState, DEFAULT_COMPANION_PORT, default_log_emitter,
 };
@@ -346,8 +347,23 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let initial_ok = matches!(initial, BuildCycleOutcome::Ok { .. });
     print_cycle_outcome(&initial, &mut last_revision, true);
 
-    if !options.no_plugin && plugin::should_show_plugin_install_tip() {
-        println!("{}", plugin::PLUGIN_INSTALL_TIP);
+    if !options.no_plugin {
+        match plugin::sync_installed_plugin_if_outdated() {
+            Ok(Some(dest)) => {
+                println!("[rogrid] Updated Studio plugin -> {}", dest.display());
+            }
+            Ok(None) => {
+                if plugin::should_show_plugin_install_tip() {
+                    println!("{}", plugin::PLUGIN_INSTALL_TIP);
+                }
+            }
+            Err(diag) => {
+                eprintln!(
+                    "[rogrid] warning: failed to update Studio plugin: {}",
+                    diag.message
+                );
+            }
+        }
     }
 
     if options.once {
@@ -434,6 +450,18 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         .watch(project_root, RecursiveMode::Recursive)
         .with_context(|| format!("failed to watch {}", project_root.display()))?;
 
+    let dev_luau_dir = assets::dev_luau_dir().map(|d| fs_util::canonicalize_clean(&d));
+    if let Some(ref luau_dir) = dev_luau_dir {
+        debouncer
+            .watcher()
+            .watch(luau_dir, RecursiveMode::Recursive)
+            .with_context(|| format!("failed to watch {}", luau_dir.display()))?;
+        println!(
+            "[rogrid] Live Luau assets enabled — watching {}",
+            luau_dir.display()
+        );
+    }
+
     println!(
         "[rogrid] Watching {} for changes (Ctrl+C to stop)...",
         project_root.display()
@@ -442,14 +470,63 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     while running.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(batch)) => {
-                let relevant = match batch {
-                    DebouncedEventBatch::Events(events) => events
-                        .iter()
-                        .any(|ev| should_trigger_rebuild(project_root, &ev.path)),
-                    DebouncedEventBatch::Rescan => true,
-                    _ => false,
-                };
-                if relevant {
+                let mut rebuild_project = false;
+                let mut update_plugin = false;
+
+                match batch {
+                    DebouncedEventBatch::Events(events) => {
+                        for ev in &events {
+                            if let Some(ref luau_dir) = dev_luau_dir {
+                                let clean = fs_util::canonicalize_clean(&ev.path);
+                                if let Ok(rel) = clean.strip_prefix(luau_dir) {
+                                    let is_luau = rel
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e == "luau");
+                                    if is_luau {
+                                        if rel.starts_with("plugin") {
+                                            update_plugin = true;
+                                        } else if rel.starts_with("runtime") {
+                                            rebuild_project = true;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            if should_trigger_rebuild(project_root, &ev.path) {
+                                rebuild_project = true;
+                            }
+                        }
+                    }
+                    DebouncedEventBatch::Rescan => {
+                        rebuild_project = true;
+                    }
+                    _ => {}
+                }
+
+                if update_plugin && !options.no_plugin {
+                    let src = assets::plugin_source();
+                    match full_moon::parse(src.as_ref()) {
+                        Ok(_) => match plugin::install_plugin(None) {
+                            Ok(dest) => {
+                                println!("[rogrid] Updated Studio plugin -> {}", dest.display());
+                            }
+                            Err(diag) => {
+                                eprintln!(
+                                    "[rogrid] warning: failed to update Studio plugin: {}",
+                                    diag.message
+                                );
+                            }
+                        },
+                        Err(errs) => {
+                            eprintln!(
+                                "[rogrid] Studio plugin syntax error (skipped install): {errs:?}"
+                            );
+                        }
+                    }
+                }
+
+                if rebuild_project {
                     let live_world = shared_state.lock().ok().and_then(|s| s.live_world.clone());
                     let outcome = {
                         let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());

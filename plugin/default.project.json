@@ -1,9 +1,0 @@
-{
-  "name": "RoGrid",
-  "tree": {
-    "$className": "Folder",
-    "init": {
-      "$path": "src/init.server.luau"
-    }
-  }
-}

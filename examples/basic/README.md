@@ -15,12 +15,12 @@ A minimal Roblox project demonstrating RoGrid's typed networking, runtime payloa
 
 ## Commands
 
-From the repository root:
+From the repository root (uses your local workspace source):
 
 ```sh
-cargo run -p rogrid -- check examples/basic
-cargo run -p rogrid -- build examples/basic
-cargo run -p rogrid -- dev examples/basic
+cargo dev                        # live dev loop against examples/basic
+cargo rg check examples/basic
+cargo rg build examples/basic
 ```
 
 Or from inside `examples/basic/` once `rogrid` is installed:
