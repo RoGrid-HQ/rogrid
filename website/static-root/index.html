@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RoGrid – Coming soon</title>
+  <style>
+    :root {
+      --bg: #e9edf2;
+      --ink: #14213d;
+      --muted: #6b7a90;
+      --line: #c9d2de;
+      --accent: #1f4fd8;
+      --cell: 56px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      overflow: hidden;
+    }
+    #grid {
+      position: fixed;
+      inset: 0;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, var(--cell));
+      grid-auto-rows: var(--cell);
+      justify-content: center;
+      align-content: center;
+    }
+    .cell {
+      border: 1px solid var(--line);
+      margin: -0.5px;
+      background: var(--accent);
+      opacity: 0;
+      transition: opacity 600ms ease-out;
+    }
+    .cell.lit { opacity: 0.18; transition: opacity 80ms; }
+    main {
+      position: relative;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      pointer-events: none;
+    }
+    h1 {
+      font-size: clamp(3rem, 12vw, 8rem);
+      font-weight: 700;
+      letter-spacing: -0.04em;
+      line-height: 1;
+    }
+    p {
+      margin-top: 1rem;
+      font-size: clamp(1rem, 2.4vw, 1.5rem);
+      color: var(--muted);
+      letter-spacing: 0.01em;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .cell { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="grid" aria-hidden="true"></div>
+  <main>
+    <h1>RoGrid</h1>
+    <p>Coming soon.</p>
+  </main>
+  <script>
+    const grid = document.getElementById('grid');
+    const size = 56;
+
+    function build() {
+      grid.innerHTML = '';
+      const cols = Math.ceil(window.innerWidth / size) + 1;
+      const rows = Math.ceil(window.innerHeight / size) + 1;
+      for (let i = 0; i < cols * rows; i++) {
+        const c = document.createElement('div');
+        c.className = 'cell';
+        grid.appendChild(c);
+      }
+    }
+
+    let last = null;
+    function light(x, y) {
+      const el = document.elementFromPoint(x, y);
+      if (el && el.classList.contains('cell') && el !== last) {
+        el.classList.add('lit');
+        setTimeout(() => el.classList.remove('lit'), 300);
+        last = el;
+      }
+    }
+
+    window.addEventListener('pointermove', e => light(e.clientX, e.clientY));
+    window.addEventListener('touchmove', e => {
+      const t = e.touches[0];
+      if (t) light(t.clientX, t.clientY);
+    }, { passive: true });
+    window.addEventListener('resize', build);
+    build();
+  </script>
+</body>
+</html>

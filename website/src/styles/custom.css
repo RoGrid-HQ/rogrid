@@ -1,0 +1,54 @@
+:root {
+  --sl-color-accent-low: #172554;
+  --sl-color-accent: #3b82f6;
+  --sl-color-accent-high: #bfdbfe;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #dbeafe;
+  --sl-color-accent: #2563eb;
+  --sl-color-accent-high: #1e3a8a;
+}
+
+.rg-version-banner {
+  padding: 0.6rem 1rem;
+  text-align: center;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  border-bottom: 1px solid transparent;
+}
+
+.rg-version-banner[hidden] {
+  display: none;
+}
+
+.rg-version-banner[data-kind='legacy'] {
+  background: #451a03;
+  color: #fef3c7;
+  border-bottom-color: #92400e;
+}
+
+:root[data-theme='light'] .rg-version-banner[data-kind='legacy'] {
+  background: #fef3c7;
+  color: #78350f;
+  border-bottom-color: #f59e0b;
+}
+
+.rg-version-banner[data-kind='prerelease'] {
+  background: #172554;
+  color: #dbeafe;
+  border-bottom-color: #1d4ed8;
+}
+
+:root[data-theme='light'] .rg-version-banner[data-kind='prerelease'] {
+  background: #dbeafe;
+  color: #1e3a8a;
+  border-bottom-color: #60a5fa;
+}
+
+.rg-version-banner a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

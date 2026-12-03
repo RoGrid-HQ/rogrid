@@ -1,0 +1,18 @@
+---
+title: Introduction
+description: Documentation for RoGrid — the typed Luau framework for Roblox games.
+---
+
+*Documentation content coming soon.*
+
+```luau title="src/server/Lobby.luau"
+local RoGrid = require("@rogrid")
+
+local Lobby = {}
+
+Lobby.setReady = RoGrid.event(function(player: Player, ready: boolean)
+  print(player.Name, ready)
+end)
+
+return Lobby
+```

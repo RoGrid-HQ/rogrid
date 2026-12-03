@@ -1,0 +1,75 @@
+---
+import Default from '@astrojs/starlight/components/PageTitle.astro';
+import { docEntryMdPath, getDocsBase } from '../lib/docs-meta';
+
+const base = getDocsBase();
+const entryId = Astro.locals.starlightRoute.entry.id;
+const mdHref = docEntryMdPath(base, entryId);
+const llmsHref = `${base}/llms.txt`;
+---
+
+<Default><slot /></Default>
+<div class="rg-doc-actions" data-pagefind-ignore>
+  <button type="button" class="rg-action-btn" data-copy-md={mdHref}>
+    Copy Markdown
+  </button>
+  <a class="rg-action-link" href={mdHref}>View .md</a>
+  <a class="rg-action-link" href={llmsHref}>llms.txt</a>
+</div>
+
+<script>
+  (() => {
+    const btn = document.querySelector<HTMLButtonElement>('[data-copy-md]');
+    if (!btn) return;
+    const mdUrl = btn.dataset.copyMd;
+    if (!mdUrl) return;
+
+    btn.addEventListener('click', async () => {
+      const original = btn.textContent || 'Copy Markdown';
+      try {
+        const res = await fetch(mdUrl);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied!';
+      } catch {
+        btn.textContent = 'Copy failed';
+      }
+      window.setTimeout(() => {
+        btn.textContent = original;
+      }, 1800);
+    });
+  })();
+</script>
+
+<style>
+  .rg-doc-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.55rem;
+  }
+
+  .rg-action-btn,
+  .rg-action-link {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.78rem;
+    font-weight: 500;
+    line-height: 1.4;
+    border-radius: 0.375rem;
+    border: 1px solid var(--sl-color-gray-5);
+    background: transparent;
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .rg-action-btn:hover,
+  .rg-action-link:hover {
+    border-color: var(--sl-color-text-accent);
+    color: var(--sl-color-white);
+  }
+</style>

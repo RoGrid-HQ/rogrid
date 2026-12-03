@@ -1,0 +1,27 @@
+{
+  "name": "rogrid-website",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.22.0",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "node scripts/build.mjs",
+    "build:astro": "astro build",
+    "preview": "astro preview",
+    "check": "astro check && tsc --noEmit -p tsconfig.worker.json",
+    "test:worker": "node --test worker/router.test.mjs",
+    "check:media": "node scripts/check-media.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.2",
+    "astro": "^7.4.14"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.12",
+    "@cloudflare/workers-types": "^5.20261202.1",
+    "starlight-links-validator": "^0.27.1",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.171.0"
+  }
+}
