@@ -8,28 +8,49 @@ export type EndpointKind = "event" | "unreliable" | "request"
 
 export type EventKind = "event" | "unreliable"
 
-export type RequestOptions = {
-	maxInFlight: number?,
-	timeout: number?,
+export type Endpoint = {
+	read module: string,
+	read name: string,
+	read kind: EndpointKind,
+}
+
+export type Check = (player: any, endpoint: Endpoint, ...any) -> (boolean, ...string?)
+
+export type EndpointOptions = {
+	read checks: { read Check }?,
+}
+
+export type ServerModuleCheckMeta = {
+	read hasModuleChecks: boolean?,
+	read moduleCheckCount: number?,
+	read endpoints: { [string]: number | boolean }?,
 }
 
 export type EventMarker<T = (...any) -> ()> = {
 	__rogrid_endpoint: boolean,
 	kind: "event",
 	handler: T,
+	options: EndpointOptions?,
+	checks: { Check }?,
+	source: string?,
 }
 
 export type UnreliableMarker<T = (...any) -> ()> = {
 	__rogrid_endpoint: boolean,
 	kind: "unreliable",
 	handler: T,
+	options: EndpointOptions?,
+	checks: { Check }?,
+	source: string?,
 }
 
 export type RequestMarker<T = (...any) -> any> = {
 	__rogrid_endpoint: boolean,
 	kind: "request",
 	handler: T,
-	options: RequestOptions?,
+	options: EndpointOptions?,
+	checks: { Check }?,
+	source: string?,
 }
 
 export type EndpointMarker = EventMarker<any> | UnreliableMarker<any> | RequestMarker<any>
@@ -38,8 +59,6 @@ export type ServerEndpointSchema = {
 	kind: EndpointKind,
 	validateArgs: TupleValidator?,
 	validateReturn: Validator?,
-	maxInFlight: number?,
-	timeout: number?,
 }
 
 export type ClientEndpointSchema = {
@@ -79,7 +98,6 @@ export type ClientStateProxy<T = any> = {
 
 export type RuntimeSchema = {
 	revision: string,
-	maxInFlightDefault: number?,
 	server: { [string]: { [string]: ServerEndpointSchema } },
 	client: { [string]: { [string]: ClientEndpointSchema } },
 	state: { [string]: { [string]: StateSchema } }?,
@@ -94,6 +112,7 @@ export type ServerEventProxy = {
 
 export type ServerRequestProxy = {
 	invoke: (...any) -> any,
+	invokeWithTimeout: (timeout: number, ...any) -> any,
 }
 
 export type ClientEventProxy = {

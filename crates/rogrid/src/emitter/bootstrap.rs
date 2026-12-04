@@ -29,21 +29,82 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     .unwrap();
 
     let server_tags = collect_unique_tag_classes(&ir.server_tag_modules());
-    if server_tags.is_empty() {
-        writeln!(sbuf, "RoGrid._internal.initServer(Schema)").unwrap();
-    } else {
+    let server_check_entries: Vec<_> = ir
+        .server_net_modules()
+        .into_iter()
+        .filter(|m| m.has_module_checks || m.endpoints.iter().any(|e| e.options.has_checks))
+        .collect();
+
+    if !server_tags.is_empty() {
         writeln!(sbuf, "local SERVER_TAGS = table.freeze({{").unwrap();
-        for (tag, cls) in server_tags {
+        for (tag, cls) in &server_tags {
             writeln!(
                 sbuf,
                 "\t[{}] = {},",
-                luau_string_literal(&tag),
-                luau_string_literal(&cls)
+                luau_string_literal(tag),
+                luau_string_literal(cls)
             )
             .unwrap();
         }
         writeln!(sbuf, "}})\n").unwrap();
-        writeln!(sbuf, "RoGrid._internal.initServer(Schema, SERVER_TAGS)").unwrap();
+    }
+
+    if !server_check_entries.is_empty() {
+        writeln!(sbuf, "local SERVER_CHECKS = table.freeze({{").unwrap();
+        for m in &server_check_entries {
+            writeln!(
+                sbuf,
+                "\t[{}] = table.freeze({{",
+                luau_string_literal(&m.module_path)
+            )
+            .unwrap();
+            if m.has_module_checks {
+                writeln!(sbuf, "\t\thasModuleChecks = true,").unwrap();
+                if let Some(count) = m.inline_module_check_count {
+                    writeln!(sbuf, "\t\tmoduleCheckCount = {count},").unwrap();
+                }
+            }
+            let checked_eps: Vec<_> = m
+                .endpoints
+                .iter()
+                .filter(|e| e.options.has_checks)
+                .collect();
+            if !checked_eps.is_empty() {
+                writeln!(sbuf, "\t\tendpoints = table.freeze({{").unwrap();
+                for ep in checked_eps {
+                    match ep.options.inline_check_count {
+                        Some(count) => {
+                            writeln!(sbuf, "\t\t\t[{}] = {count},", luau_string_literal(&ep.name))
+                                .unwrap();
+                        }
+                        None => {
+                            writeln!(sbuf, "\t\t\t[{}] = true,", luau_string_literal(&ep.name))
+                                .unwrap();
+                        }
+                    }
+                }
+                writeln!(sbuf, "\t\t}}),").unwrap();
+            }
+            writeln!(sbuf, "\t}}),").unwrap();
+        }
+        writeln!(sbuf, "}})\n").unwrap();
+    }
+
+    match (server_tags.is_empty(), server_check_entries.is_empty()) {
+        (true, true) => writeln!(sbuf, "RoGrid._internal.initServer(Schema)").unwrap(),
+        (false, true) => {
+            writeln!(sbuf, "RoGrid._internal.initServer(Schema, SERVER_TAGS)").unwrap()
+        }
+        (true, false) => writeln!(
+            sbuf,
+            "RoGrid._internal.initServer(Schema, nil, SERVER_CHECKS)"
+        )
+        .unwrap(),
+        (false, false) => writeln!(
+            sbuf,
+            "RoGrid._internal.initServer(Schema, SERVER_TAGS, SERVER_CHECKS)"
+        )
+        .unwrap(),
     }
     let mut required_server: HashSet<&str> = HashSet::new();
     for m in ir.server_net_modules() {

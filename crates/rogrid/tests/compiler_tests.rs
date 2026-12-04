@@ -62,7 +62,7 @@ end)
 Lobby.getLoadout = RoGrid.request(function(player: Player, slot: number): Types.Loadout
     local _ = player
     return { id = slot, tag = nil, items = {}, scores = {}, icon = nil }
-end, { timeout = 5 })
+end)
 
 -- Private helper: must NEVER appear on @net/server/Lobby
 function Lobby.resetAll() end
@@ -152,6 +152,10 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     assert!(lobby_stub.contains("read setReady: {"));
     assert!(lobby_stub.contains("read fire: (ready: boolean) -> (),"));
     assert!(lobby_stub.contains("read invoke: (slot: number) -> Types.Loadout,"));
+    assert!(
+        lobby_stub
+            .contains("read invokeWithTimeout: (timeout: number, slot: number) -> Types.Loadout,")
+    );
     assert!(!lobby_stub.contains("resetAll"));
 
     // 3. Read-only `@net/client/ui/Notifications` stub
@@ -165,7 +169,7 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     assert!(notif_stub.contains("read fireExcept: (excluded: Player, message: string) -> (),"));
     assert!(notif_stub.contains("read fireList: (players: { Player }, message: string) -> (),"));
 
-    // 4. Schema.luau validators include buffer, Content, Enum, record, array, map, timeout
+    // 4. Schema.luau validators include buffer, Content, Enum, record, array, map
     let schema = fs::read_to_string(
         dir.path()
             .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
@@ -176,7 +180,8 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     assert!(schema.contains("Validators.enum(\"KeyCode\")"));
     assert!(schema.contains("Validators.buffer"));
     assert!(schema.contains("Validators.datatype(\"Content\")"));
-    assert!(schema.contains("timeout = 5"));
+    assert!(!schema.contains("maxInFlight"));
+    assert!(!schema.contains("defaultTimeout"));
 
     // 5. Single root `.luaurc` (and NO nested `.luaurc`)
     let luaurc: serde_json::Value =
@@ -224,7 +229,6 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
         .unwrap();
     assert_eq!(lobby_ir.endpoints.len(), 3);
     assert_eq!(lobby_ir.endpoints[2].kind, EndpointKind::Request);
-    assert_eq!(lobby_ir.endpoints[2].options.timeout, Some(5.0));
 }
 
 #[test]
@@ -571,7 +575,7 @@ Lobby.checkStatus = RoGrid.request(function(player: Player, loadout: Types.Loado
     local _ = player
     local _ = loadout
     return { ok = true, mode = "fast" }
-end, { timeout = 3 })
+end)
 
 return Lobby
 "#,

@@ -11,7 +11,6 @@ use crate::fs_util;
 pub struct RoGridConfig {
     pub project: ProjectConfig,
     pub paths: PathsConfig,
-    pub network: NetworkConfig,
     pub sync: SyncBackendKind,
     pub package_manager: PackageManagerKind,
     /// Optional Rojo tree escape hatch merged into `.rogrid/default.project.json` under `tree`.
@@ -40,13 +39,6 @@ pub struct PathsConfig {
     pub packages: Option<String>,
     /// Optional override for server-only packages folder (defaults based on `package_manager`).
     pub server_packages: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NetworkConfig {
-    pub default_timeout: f64,
-    pub max_in_flight: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -110,15 +102,6 @@ impl Default for PathsConfig {
     }
 }
 
-impl Default for NetworkConfig {
-    fn default() -> Self {
-        Self {
-            default_timeout: 10.0,
-            max_in_flight: 16,
-        }
-    }
-}
-
 impl RoGridConfig {
     pub fn load_from_dir(project_root: &Path) -> Result<Self, Diagnostic> {
         let config_path = project_root.join("rogrid.toml");
@@ -144,20 +127,6 @@ impl RoGridConfig {
         })?;
 
         validate_project_name(&cfg.project.name, &config_path)?;
-        if !cfg.network.default_timeout.is_finite() || cfg.network.default_timeout <= 0.0 {
-            return Err(Diagnostic::error(
-                codes::CONFIG_INVALID,
-                "`network.default_timeout` must be a positive finite number",
-            )
-            .with_file(config_path));
-        }
-        if cfg.network.max_in_flight == 0 {
-            return Err(Diagnostic::error(
-                codes::CONFIG_INVALID,
-                "`network.max_in_flight` must be at least 1",
-            )
-            .with_file(config_path));
-        }
 
         // Validate all configured paths stay strictly inside `project_root` (no absolute paths or `..`)
         validate_relative_project_path(

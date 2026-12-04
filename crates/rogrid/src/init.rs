@@ -255,10 +255,6 @@ package_manager = "{}"
 
 [project]
 name = "{project_name}"
-
-[network]
-default_timeout = 10.0
-max_in_flight = 16
 "#,
         sync.as_str(),
         pm.as_str()
@@ -304,7 +300,7 @@ Hello.getGreeting = RoGrid.request(function(player: Player, target: string): Typ
 		message = `Hello, {target}! (from {player.Name})`,
 		serverTime = os.time(),
 	}
-end, { timeout = 5 })
+end)
 
 return Hello
 "#,

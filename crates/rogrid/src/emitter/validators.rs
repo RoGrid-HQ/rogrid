@@ -98,12 +98,6 @@ fn render_endpoint_schema(buf: &mut String, ep: &EndpointDef) {
         luau_string_literal(ep.kind.as_str())
     )
     .unwrap();
-    if let Some(timeout) = ep.options.timeout {
-        writeln!(buf, "\t\t\t\ttimeout = {timeout},").unwrap();
-    }
-    if let Some(max_in_flight) = ep.options.max_in_flight {
-        writeln!(buf, "\t\t\t\tmaxInFlight = {max_in_flight},").unwrap();
-    }
     writeln!(
         buf,
         "\t\t\t\tvalidateArgs = Validators.tuple({{ {} }}),",
@@ -137,8 +131,6 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
 
     writeln!(buf, "return table.freeze({{").unwrap();
     writeln!(buf, "\trevision = {},", luau_string_literal(&ir.revision)).unwrap();
-    writeln!(buf, "\tmaxInFlightDefault = {},", ir.max_in_flight).unwrap();
-    writeln!(buf, "\tdefaultTimeout = {},", ir.default_timeout).unwrap();
 
     writeln!(buf, "\tserver = {{").unwrap();
     for m in ir.server_endpoint_modules() {

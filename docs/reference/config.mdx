@@ -25,10 +25,6 @@ shared = "src/shared"
 # packages = "Packages"
 # server_packages = "ServerPackages"
 
-[network]
-default_timeout = 10.0
-max_in_flight = 16
-
 [tree.ReplicatedStorage.Assets]
 "$path" = "assets/shared"
 ```
@@ -64,13 +60,6 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 :::note[Custom directories and `rogrid dev` watching]
 `rogrid dev`'s watcher checks top-level path segments against `src`, `rogrid.toml`, `wally.toml`, `pesde.toml`, standard package directories (`Packages`, `ServerPackages`, `roblox_packages`, `roblox_server_packages`, `luau_packages`), and `project.place`. Keeping `server`, `client`, and `shared` inside `src/` ensures automatic live rebuilds on save.
 :::
-
-## `[network]`
-
-| Key | Type | Default | Constraints / Description |
-| :--- | :--- | :--- | :--- |
-| `default_timeout` | `number` (seconds) | `10.0` | Must be a positive finite number (`> 0`). Default timeout for client `RoGrid.request` `.invoke()` calls when an endpoint does not specify `{ timeout = ... }`. |
-| `max_in_flight` | `integer` | `16` | Must be `>= 1`. Default per-player per-endpoint concurrent request cap when an endpoint does not specify `{ maxInFlight = ... }`. |
 
 ## `[tree]`
 

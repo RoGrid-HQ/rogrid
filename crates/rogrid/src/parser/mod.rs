@@ -1,17 +1,17 @@
 pub mod rewriter;
 pub mod types;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use full_moon::LuaVersion;
 use full_moon::ast::{
-    Ast, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, Index, LastStmt,
-    Parameter, Prefix, Stmt, Suffix, TableConstructor, Var, VarExpression,
+    Assignment, Ast, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, Index,
+    LastStmt, Parameter, Prefix, Stmt, Suffix, TableConstructor, Var, VarExpression,
 };
 use full_moon::node::Node;
-use full_moon::tokenizer::TokenType;
+use full_moon::tokenizer::{Symbol, TokenType};
 use full_moon::visitors::Visitor;
 
 use crate::config::RoGridConfig;
@@ -165,6 +165,8 @@ pub fn parse_project(
         }
 
         let mut endpoints: Vec<EndpointDef> = Vec::new();
+        let mut has_module_checks = false;
+        let mut inline_module_check_count: Option<usize> = None;
         let mut states: Vec<StateDef> = Vec::new();
         let mut tags: Vec<TagBindingDef> = Vec::new();
         let mut type_imports: BTreeMap<String, String> = BTreeMap::new();
@@ -172,6 +174,8 @@ pub fn parse_project(
         if let Some(rogrid_alias) = &pf.rogrid_alias {
             let decls = extract_module_declarations(&pf, rogrid_alias, &type_index);
             endpoints = decls.endpoints;
+            has_module_checks = decls.has_module_checks;
+            inline_module_check_count = decls.inline_module_check_count;
             states = decls.states;
             tags = decls.tags;
             type_imports = decls.type_imports;
@@ -186,10 +190,40 @@ pub fn parse_project(
             has_top_level_return: pf.has_top_level_return,
             rewritten_source: rw.rewritten_source,
             endpoints,
+            has_module_checks,
+            inline_module_check_count,
             states,
             tags,
             type_imports,
         });
+    }
+
+    // Pass 2b: Detect dot-joined Roblox chunk path collisions (e.g. `a.b.luau` vs `a/b.luau`)
+    let mut seen_dot_paths: HashMap<(Realm, String), (String, PathBuf)> = HashMap::new();
+    for m in &modules {
+        let dot_path = m.module_path.replace('/', ".");
+        let key = (m.realm, dot_path.clone());
+        if let Some((prev_module_path, _)) = seen_dot_paths.get(&key) {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::API_DUPLICATE_NAME,
+                    format!(
+                        "{} module `{}` collides with `{}` (both resolve to `{}`)",
+                        m.realm.as_str(),
+                        m.module_path,
+                        prev_module_path,
+                        dot_path
+                    ),
+                )
+                .with_file(m.source_file.clone())
+                .with_span(SourceSpan::new(1, 1, 1))
+                .with_help(
+                    "rename one of the colliding files so every module has a unique Roblox path",
+                ),
+            );
+        } else {
+            seen_dot_paths.insert(key, (m.module_path.clone(), m.source_file.clone()));
+        }
     }
 
     // Pass 3: Verify every `@net/server/<M>` and `@net/client/<M>` import targets a module
@@ -239,8 +273,6 @@ pub fn parse_project(
     Ok(ProjectIR {
         project_name: config.project.name.clone(),
         project_root: project_root.to_path_buf(),
-        default_timeout: config.network.default_timeout,
-        max_in_flight: config.network.max_in_flight,
         modules,
         revision,
         world: world_data,
@@ -261,18 +293,155 @@ fn inspect_top_level_return(ast: &Ast) -> (bool, Option<String>, bool) {
     }
 }
 
-/// Finds every `RoGrid.*` call anywhere in the AST so dynamic or misplaced calls
-/// are ALWAYS caught with `api/malformed-call` instead of silently ignored.
+/// Finds every `RoGrid.*` call and indirect/aliased reference anywhere in the AST so dynamic,
+/// misplaced, or indirect calls are ALWAYS caught with `api/malformed-call` instead of silently ignored.
 struct RoGridCallCollector<'a> {
     alias: &'a str,
     calls: Vec<(usize, SourceSpan, String)>,
+    indirect_uses: Vec<(SourceSpan, String, &'static str)>,
 }
+
+const ROGRID_DECLARATION_METHODS: &[&str] = &[
+    "event",
+    "unreliable",
+    "request",
+    "checks",
+    "state",
+    "playerState",
+    "tag",
+];
 
 impl<'a> Visitor for RoGridCallCollector<'a> {
     fn visit_function_call(&mut self, call: &FunctionCall) {
         if let Some((method_name, span)) = match_rogrid_call_head(call, self.alias) {
             let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
             self.calls.push((start_byte, span, method_name));
+            return;
+        }
+        if let Prefix::Name(prefix_tok) = call.prefix()
+            && extract_ident(prefix_tok) == self.alias
+        {
+            let span = node_span(call).unwrap_or_else(|| token_span(prefix_tok));
+            match call.suffixes().next() {
+                Some(Suffix::Index(Index::Brackets { .. })) => {
+                    self.indirect_uses.push((
+                        span,
+                        format!("bracket-indexing `{}[...]` is not supported", self.alias),
+                        "call `RoGrid.<method>(...)` directly with dot syntax at module top level",
+                    ));
+                }
+                Some(Suffix::Call(_)) => {
+                    self.indirect_uses.push((
+                        span,
+                        format!("cannot call `{}(...)` directly", self.alias),
+                        "call a specific method such as `RoGrid.event(...)` or `RoGrid.checks({ ... })`",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_var_expression(&mut self, var: &VarExpression) {
+        let Prefix::Name(prefix_tok) = var.prefix() else {
+            return;
+        };
+        if extract_ident(prefix_tok) != self.alias {
+            return;
+        }
+        let span = node_span(var).unwrap_or_else(|| token_span(prefix_tok));
+        match var.suffixes().next() {
+            Some(Suffix::Index(Index::Brackets { .. })) => {
+                self.indirect_uses.push((
+                    span,
+                    format!("bracket-indexing `{}[...]` is not supported", self.alias),
+                    "call `RoGrid.<method>(...)` directly with dot syntax at module top level",
+                ));
+            }
+            Some(Suffix::Index(Index::Dot { name, .. })) => {
+                let field = extract_ident(name);
+                if ROGRID_DECLARATION_METHODS.contains(&field.as_str()) {
+                    self.indirect_uses.push((
+                        span,
+                        format!(
+                            "cannot reference `{}.{field}` as a value or pass it indirectly",
+                            self.alias
+                        ),
+                        "call `RoGrid.<method>(...)` directly at module top level instead of aliasing or wrapping it",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_expression(&mut self, expr: &Expression) {
+        if let Expression::Var(Var::Name(tok)) = expr
+            && extract_ident(tok) == self.alias
+        {
+            self.indirect_uses.push((
+                token_span(tok),
+                format!("cannot alias or pass `{}` as a value", self.alias),
+                "call `RoGrid.<method>(...)` directly on the imported `@rogrid` binding",
+            ));
+        }
+    }
+}
+
+/// Tracks any identifier that is reassigned or passed to a non-RoGrid function call so we only
+/// resolve static check counts for provably unmutated same-file local table literals.
+struct LocalTableMutationScanner<'a> {
+    rogrid_alias: &'a str,
+    candidate_names: &'a HashSet<String>,
+    mutated: HashSet<String>,
+}
+
+impl<'a> Visitor for LocalTableMutationScanner<'a> {
+    fn visit_assignment(&mut self, assign: &Assignment) {
+        for var in assign.variables().iter() {
+            match var {
+                Var::Name(tok) => {
+                    let name = extract_ident(tok);
+                    if self.candidate_names.contains(&name) {
+                        self.mutated.insert(name);
+                    }
+                }
+                Var::Expression(ve) => {
+                    if let Prefix::Name(tok) = ve.prefix() {
+                        let name = extract_ident(tok);
+                        if self.candidate_names.contains(&name) {
+                            self.mutated.insert(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        // Ignore recognized direct `RoGrid.*(...)` calls and read-only `unpack` / `table.unpack`;
+        // any other call receiving a candidate table as an argument (e.g. `table.insert(ADMIN, x)`)
+        // marks it potentially mutated.
+        if match_rogrid_call_head(call, self.rogrid_alias).is_some() || is_unpack_call(call) {
+            return;
+        }
+        for suffix in call.suffixes() {
+            let args_opt: Option<&FunctionArgs> = match suffix {
+                Suffix::Call(Call::AnonymousCall(args)) => Some(args),
+                Suffix::Call(Call::MethodCall(mc)) => Some(mc.args()),
+                _ => None,
+            };
+            if let Some(FunctionArgs::Parentheses { arguments, .. }) = args_opt {
+                for arg in arguments.iter() {
+                    if let Expression::Var(Var::Name(tok)) = arg {
+                        let name = extract_ident(tok);
+                        if self.candidate_names.contains(&name) {
+                            self.mutated.insert(name);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -321,6 +490,8 @@ fn extract_rogrid_call_args<'a>(
 
 struct ModuleDeclarations {
     endpoints: Vec<EndpointDef>,
+    has_module_checks: bool,
+    inline_module_check_count: Option<usize>,
     states: Vec<StateDef>,
     tags: Vec<TagBindingDef>,
     type_imports: BTreeMap<String, String>,
@@ -333,6 +504,8 @@ fn extract_module_declarations(
     type_index: &TypeIndex,
 ) -> ModuleDeclarations {
     let mut endpoints = Vec::new();
+    let mut has_module_checks = false;
+    let mut inline_module_check_count: Option<usize> = None;
     let mut states = Vec::new();
     let mut tags = Vec::new();
     let mut used_imports = BTreeMap::new();
@@ -344,6 +517,11 @@ fn extract_module_declarations(
     let mut candidates: Vec<(String, &FunctionCall)> = Vec::new();
     // Candidate top-level `RoGrid.tag(...)` calls
     let mut tag_candidates: Vec<&FunctionCall> = Vec::new();
+    // Candidate top-level `RoGrid.checks({ ... })` calls
+    let mut checks_candidates: Vec<&FunctionCall> = Vec::new();
+    // Candidate same-file top-level local table literals (for M2 check count resolution)
+    let mut local_table_candidates: HashMap<String, &TableConstructor> = HashMap::new();
+    let mut poisoned_local_tables: HashSet<String> = HashSet::new();
 
     // Form 1: `<ReturnedTable>.<endpointName> = RoGrid.<kind>(...)`
     for stmt in pf.ast.nodes().stmts() {
@@ -397,18 +575,36 @@ fn extract_module_declarations(
                             &mut recognized_call_bytes,
                             &mut candidates,
                         );
+                    } else if let Some(tbl) = extract_static_table_literal(exprs[0]) {
+                        if local_table_candidates
+                            .insert(local_name.clone(), tbl)
+                            .is_some()
+                        {
+                            poisoned_local_tables.insert(local_name);
+                        }
+                    } else {
+                        poisoned_local_tables.insert(local_name);
+                    }
+                } else {
+                    for n in names {
+                        poisoned_local_tables.insert(extract_ident(n));
                     }
                 }
             }
-            // Form 4: Top-level `RoGrid.tag("TagName", function(inst: Model) ... end)`
+            // Form 4: Top-level `RoGrid.tag("TagName", ...)` and `RoGrid.checks({ ... })`
             Stmt::FunctionCall(call) => {
-                if let Some((method_name, _)) = extract_rogrid_call_args(call, rogrid_alias)
-                    && method_name == "tag"
-                {
-                    if let Some((start, _)) = call.range() {
-                        recognized_call_bytes.insert(start.bytes());
+                if let Some((method_name, _)) = extract_rogrid_call_args(call, rogrid_alias) {
+                    if method_name == "tag" {
+                        if let Some((start, _)) = call.range() {
+                            recognized_call_bytes.insert(start.bytes());
+                        }
+                        tag_candidates.push(call);
+                    } else if method_name == "checks" {
+                        if let Some((start, _)) = call.range() {
+                            recognized_call_bytes.insert(start.bytes());
+                        }
+                        checks_candidates.push(call);
                     }
-                    tag_candidates.push(call);
                 }
             }
             _ => {}
@@ -428,12 +624,44 @@ fn extract_module_declarations(
         );
     }
 
-    // Walk the ENTIRE AST to catch ANY unrecognized/dynamic/nested `RoGrid.*(...)` call!
+    // Walk the ENTIRE AST to catch ANY unrecognized/dynamic/nested/indirect `RoGrid` use!
     let mut collector = RoGridCallCollector {
         alias: rogrid_alias,
         calls: Vec::new(),
+        indirect_uses: Vec::new(),
     };
     collector.visit_ast(&pf.ast);
+
+    // Filter out any local table literal that is shadowed, reassigned, or passed to a non-RoGrid call
+    let candidate_names: HashSet<String> = local_table_candidates
+        .keys()
+        .filter(|k| !poisoned_local_tables.contains(*k))
+        .cloned()
+        .collect();
+    let mut mutation_scanner = LocalTableMutationScanner {
+        rogrid_alias,
+        candidate_names: &candidate_names,
+        mutated: HashSet::new(),
+    };
+    if !candidate_names.is_empty() {
+        mutation_scanner.visit_ast(&pf.ast);
+    }
+    let immutable_local_tables: HashMap<String, &TableConstructor> = local_table_candidates
+        .into_iter()
+        .filter(|(k, _)| {
+            !poisoned_local_tables.contains(k) && !mutation_scanner.mutated.contains(k)
+        })
+        .collect();
+
+    for (span, msg, help) in collector.indirect_uses {
+        diagnostics.push(
+            Diagnostic::error(codes::API_MALFORMED_CALL, msg)
+                .with_file(pf.source_file.clone())
+                .with_span(span)
+                .with_help(help),
+        );
+    }
+
     for (start_byte, span, method_name) in collector.calls {
         if recognized_call_bytes.contains(&start_byte) {
             continue;
@@ -448,13 +676,17 @@ fn extract_module_declarations(
                     .to_string(),
                 "declare per-player state statically at module top level as `<Module>.data = RoGrid.playerState(function(player: Player): MyPlayerData ... end)`",
             ),
+            "checks" => (
+                "dynamic or non-top-level `RoGrid.checks(...)` call is not allowed".to_string(),
+                "declare module-wide server checks once at module top level as `RoGrid.checks({ myCheck })`, or pass `{ checks = { myCheck } }` on an individual endpoint",
+            ),
             "event" | "unreliable" | "request" | "tag" => (
                 format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed"),
-                "declare endpoints/state statically at module top level on the returned module table, or tags at top level as `RoGrid.tag(\"Tag\", function(inst: Model) ... end)`",
+                "declare endpoints/state statically at module top level on the returned module table, or tags/checks at top level as `RoGrid.tag(...)` / `RoGrid.checks({ ... })`",
             ),
             other => (
                 format!("unknown `RoGrid.{other}(...)` call"),
-                "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.tag`",
+                "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.tag`",
             ),
         };
         diagnostics.push(
@@ -463,6 +695,84 @@ fn extract_module_declarations(
                 .with_span(span)
                 .with_help(help),
         );
+    }
+
+    // Validate top-level `RoGrid.checks({ ... })` declarations
+    let mut first_module_checks_span: Option<SourceSpan> = None;
+    for (idx, call) in checks_candidates.iter().enumerate() {
+        let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+        if pf.realm != Realm::Server {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::API_DISALLOWED_REALM,
+                    format!(
+                        "`RoGrid.checks(...)` is only allowed in `src/server/`, not `src/{}/`",
+                        pf.realm.as_str()
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span)
+                .with_help("server checks protect client-to-server handlers inside `src/server/`"),
+            );
+            continue;
+        }
+        if idx > 0 {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::API_MALFORMED_CALL,
+                    "duplicate `RoGrid.checks(...)` call in the same module",
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span)
+                .with_help("combine module-wide checks into a single `RoGrid.checks({ checkA, checkB })` call"),
+            );
+            continue;
+        }
+        let Some((_, func_args)) = extract_rogrid_call_args(call, rogrid_alias) else {
+            continue;
+        };
+        let list_result = match func_args {
+            FunctionArgs::Parentheses { arguments, .. } => {
+                let arg_list: Vec<&Expression> = arguments.iter().collect();
+                if arg_list.len() != 1 {
+                    Err(Diagnostic::error(
+                        codes::API_MALFORMED_CALL,
+                        format!(
+                            "`RoGrid.checks` expects 1 argument (a list of check functions), found {}",
+                            arg_list.len()
+                        ),
+                    )
+                    .with_file(pf.source_file.clone())
+                    .with_span(call_span)
+                    .with_help("call `RoGrid.checks({ checkA, checkB })`"))
+                } else {
+                    validate_checks_expr(
+                        arg_list[0],
+                        &immutable_local_tables,
+                        &pf.source_file,
+                        call_span,
+                    )
+                }
+            }
+            FunctionArgs::TableConstructor(tbl) => {
+                validate_checks_table_constructor(tbl, &pf.source_file, call_span)
+            }
+            _ => Err(Diagnostic::error(
+                codes::API_MALFORMED_CALL,
+                "`RoGrid.checks` must be called with a list of check functions: `RoGrid.checks({ myCheck })`",
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span)),
+        };
+
+        match list_result {
+            Ok(inline_count) => {
+                has_module_checks = true;
+                inline_module_check_count = inline_count;
+                first_module_checks_span = Some(call_span);
+            }
+            Err(diag) => diagnostics.push(diag),
+        }
     }
 
     // Validate top-level `RoGrid.tag(...)` declarations
@@ -602,6 +912,7 @@ fn extract_module_declarations(
     }
 
     // Validate each recognized static endpoint candidate
+    let mut saw_endpoint_declaration = false;
     for (ep_name, call) in candidates {
         let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
 
@@ -659,6 +970,7 @@ fn extract_module_declarations(
                 continue;
             }
         };
+        saw_endpoint_declaration = true;
 
         // Realm restrictions
         if pf.realm == Realm::Shared {
@@ -724,7 +1036,7 @@ fn extract_module_declarations(
                 Diagnostic::error(
                     codes::API_MALFORMED_CALL,
                     format!(
-                        "`RoGrid.{method_name}` expects a handler function (and optional options table for `request`), found {} arguments",
+                        "`RoGrid.{method_name}` expects a handler function (and optional server options table), found {} arguments",
                         arg_list.len()
                     ),
                 )
@@ -754,18 +1066,27 @@ fn extract_module_declarations(
 
         let mut options = EndpointOptions::default();
         if let Some(opt_expr) = arg_list.get(1) {
-            if kind != EndpointKind::Request {
+            if pf.realm != Realm::Server {
                 diagnostics.push(
                     Diagnostic::error(
                         codes::API_INVALID_OPTIONS,
-                        format!("options table is only supported on `RoGrid.request`, not `RoGrid.{method_name}`"),
+                        format!(
+                            "options table is only supported on server endpoints in `src/server/`, not `RoGrid.{method_name}` in `src/{}/`",
+                            pf.realm.as_str()
+                        ),
                     )
                     .with_file(pf.source_file.clone())
                     .with_span(node_span(*opt_expr).unwrap_or(call_span)),
                 );
                 continue;
             }
-            match parse_options_table(opt_expr, &pf.source_file, call_span) {
+            match parse_options_table(
+                opt_expr,
+                kind,
+                &immutable_local_tables,
+                &pf.source_file,
+                call_span,
+            ) {
                 Ok(parsed_opts) => options = parsed_opts,
                 Err(diag) => {
                     diagnostics.push(diag);
@@ -958,8 +1279,22 @@ fn extract_module_declarations(
         });
     }
 
+    if has_module_checks && endpoints.is_empty() && !saw_endpoint_declaration {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_MALFORMED_CALL,
+                "`RoGrid.checks(...)` has no effect in a module with no server endpoints",
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(first_module_checks_span.unwrap_or_else(|| SourceSpan::new(1, 1, 1)))
+            .with_help("declare at least one `RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request` in this module, or remove `RoGrid.checks(...)`"),
+        );
+    }
+
     ModuleDeclarations {
         endpoints,
+        has_module_checks,
+        inline_module_check_count,
         states,
         tags,
         type_imports: used_imports,
@@ -1354,14 +1689,19 @@ fn collect_table_constructor_endpoints<'a>(
 
 fn parse_options_table(
     expr: &Expression,
+    kind: EndpointKind,
+    local_tables: &HashMap<String, &TableConstructor>,
     source_file: &Path,
     fallback_span: SourceSpan,
 ) -> Result<EndpointOptions, Diagnostic> {
     let span = node_span(expr).unwrap_or(fallback_span);
+    let kind_name = kind.as_str();
+    let allowed_keys_help = "supported option: `checks`";
+
     let Expression::TableConstructor(tbl) = expr else {
         return Err(Diagnostic::error(
             codes::API_INVALID_OPTIONS,
-            "`RoGrid.request` options must be a static table literal (e.g. `{ timeout = 5 }`)",
+            format!("`RoGrid.{kind_name}` options must be a static table literal (e.g. `{{ checks = {{ isAlive }} }}`)"),
         )
         .with_file(source_file.to_path_buf())
         .with_span(span));
@@ -1372,7 +1712,7 @@ fn parse_options_table(
         let Field::NameKey { key, value, .. } = field else {
             return Err(Diagnostic::error(
                 codes::API_INVALID_OPTIONS,
-                "options table only supports named keys (`timeout`, `maxInFlight`)",
+                format!("options table only supports named keys ({allowed_keys_help})"),
             )
             .with_file(source_file.to_path_buf())
             .with_span(span));
@@ -1380,52 +1720,42 @@ fn parse_options_table(
         let key_name = extract_ident(key);
         let key_span = token_span(key);
         match key_name.as_str() {
+            "checks" => {
+                let inline_count =
+                    validate_checks_expr(value, local_tables, source_file, key_span)?;
+                opts.has_checks = true;
+                opts.inline_check_count = inline_count;
+            }
             "timeout" => {
-                let val = extract_number_literal(value).ok_or_else(|| {
-                    Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
-                        "`timeout` option must be a positive numeric literal",
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(key_span)
-                })?;
-                if !val.is_finite() || val <= 0.0 {
-                    return Err(Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
-                        "`timeout` must be greater than 0",
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(key_span));
-                }
-                opts.timeout = Some(val);
+                return Err(Diagnostic::error(
+                    codes::API_INVALID_OPTIONS,
+                    format!("`timeout` is not a server option on `RoGrid.{kind_name}`"),
+                )
+                .with_file(source_file.to_path_buf())
+                .with_span(key_span)
+                .with_help(
+                    "pass a per-call timeout on the client with `.invokeWithTimeout(seconds, ...)` instead",
+                ));
             }
             "maxInFlight" => {
-                let val = extract_number_literal(value).ok_or_else(|| {
-                    Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
-                        "`maxInFlight` option must be a positive integer literal",
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(key_span)
-                })?;
-                if !val.is_finite() || val < 1.0 || val.fract() != 0.0 {
-                    return Err(Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
-                        "`maxInFlight` must be a positive integer >= 1",
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(key_span));
-                }
-                opts.max_in_flight = Some(val as u32);
+                return Err(Diagnostic::error(
+                    codes::API_INVALID_OPTIONS,
+                    format!("`maxInFlight` is not an option on `RoGrid.{kind_name}`"),
+                )
+                .with_file(source_file.to_path_buf())
+                .with_span(key_span)
+                .with_help(
+                    "enforce rate limits with `checks` or per-key concurrency locks inside your handler",
+                ));
             }
             other => {
                 return Err(Diagnostic::error(
                     codes::API_INVALID_OPTIONS,
-                    format!("unknown option `{other}` in `RoGrid.request` options table"),
+                    format!("unknown option `{other}` in `RoGrid.{kind_name}` options table"),
                 )
                 .with_file(source_file.to_path_buf())
                 .with_span(key_span)
-                .with_help("supported options: `timeout`, `maxInFlight`"));
+                .with_help(allowed_keys_help));
             }
         }
     }
@@ -1433,13 +1763,177 @@ fn parse_options_table(
     Ok(opts)
 }
 
-fn extract_number_literal(expr: &Expression) -> Option<f64> {
+fn extract_static_table_literal(expr: &Expression) -> Option<&TableConstructor> {
     match expr {
-        Expression::Number(tok) => match tok.token_type() {
-            TokenType::Number { text } => text.replace('_', "").parse::<f64>().ok(),
-            _ => None,
-        },
+        Expression::TableConstructor(tbl) => Some(tbl),
+        Expression::FunctionCall(call) => {
+            let Prefix::Name(prefix_tok) = call.prefix() else {
+                return None;
+            };
+            if extract_ident(prefix_tok) != "table" {
+                return None;
+            }
+            let mut suffixes = call.suffixes();
+            let Some(Suffix::Index(Index::Dot { name, .. })) = suffixes.next() else {
+                return None;
+            };
+            if extract_ident(name) != "freeze" {
+                return None;
+            }
+            let Some(Suffix::Call(Call::AnonymousCall(args))) = suffixes.next() else {
+                return None;
+            };
+            if suffixes.next().is_some() {
+                return None;
+            }
+            match &**args {
+                FunctionArgs::TableConstructor(tbl) => Some(tbl),
+                FunctionArgs::Parentheses { arguments, .. } => {
+                    let mut iter = arguments.iter();
+                    let first = iter.next()?;
+                    if iter.next().is_some() {
+                        return None;
+                    }
+                    match first {
+                        Expression::TableConstructor(tbl) => Some(tbl),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
         _ => None,
+    }
+}
+
+fn is_unpack_call(call: &FunctionCall) -> bool {
+    let Prefix::Name(prefix_tok) = call.prefix() else {
+        return false;
+    };
+    let head = extract_ident(prefix_tok);
+    let mut suffixes = call.suffixes();
+    if head == "unpack" {
+        return matches!(suffixes.next(), Some(Suffix::Call(Call::AnonymousCall(_))))
+            && suffixes.next().is_none();
+    }
+    if head == "table" {
+        let Some(Suffix::Index(Index::Dot { name, .. })) = suffixes.next() else {
+            return false;
+        };
+        return extract_ident(name) == "unpack"
+            && matches!(suffixes.next(), Some(Suffix::Call(Call::AnonymousCall(_))))
+            && suffixes.next().is_none();
+    }
+    false
+}
+
+fn is_multi_return_tail(expr: &Expression) -> bool {
+    match expr {
+        Expression::Symbol(tok) => matches!(
+            tok.token_type(),
+            TokenType::Symbol {
+                symbol: Symbol::Ellipsis
+            }
+        ),
+        Expression::FunctionCall(call) => is_unpack_call(call),
+        _ => false,
+    }
+}
+
+fn validate_checks_expr(
+    expr: &Expression,
+    local_tables: &HashMap<String, &TableConstructor>,
+    source_file: &Path,
+    fallback_span: SourceSpan,
+) -> Result<Option<usize>, Diagnostic> {
+    let span = node_span(expr).unwrap_or(fallback_span);
+    if let Some(tbl) = extract_static_table_literal(expr) {
+        return validate_checks_table_constructor(tbl, source_file, span);
+    }
+    match expr {
+        Expression::Var(Var::Name(tok)) => {
+            let name = extract_ident(tok);
+            if let Some(tbl) = local_tables.get(&name) {
+                validate_checks_table_constructor(tbl, source_file, span)
+            } else {
+                Ok(None)
+            }
+        }
+        Expression::Function(_) => Err(Diagnostic::error(
+            codes::API_INVALID_OPTIONS,
+            "`checks` must be a list of check functions, not a bare function",
+        )
+        .with_file(source_file.to_path_buf())
+        .with_span(span)
+        .with_help("wrap the check in a table list: `{ myCheck }`")),
+        Expression::Number(_)
+        | Expression::String(_)
+        | Expression::Symbol(_)
+        | Expression::InterpolatedString(_) => Err(Diagnostic::error(
+            codes::API_INVALID_OPTIONS,
+            "`checks` must be a non-empty list of check functions",
+        )
+        .with_file(source_file.to_path_buf())
+        .with_span(span)
+        .with_help("pass a list of check functions, e.g. `{ isAlive, isAdmin }`")),
+        // Allow external/dynamic expressions (e.g. `checks = Checks.standard`), validated at boot.
+        _ => Ok(None),
+    }
+}
+
+fn validate_checks_table_constructor(
+    tbl: &TableConstructor,
+    source_file: &Path,
+    span: SourceSpan,
+) -> Result<Option<usize>, Diagnostic> {
+    let fields: Vec<&Field> = tbl.fields().iter().collect();
+    let total = fields.len();
+    let mut has_multi_return_tail = false;
+
+    for (idx, field) in fields.into_iter().enumerate() {
+        let Field::NoKey(elem) = field else {
+            return Err(Diagnostic::error(
+                codes::API_INVALID_OPTIONS,
+                "`checks` list must be a positional array of check functions without named or bracketed keys",
+            )
+            .with_file(source_file.to_path_buf())
+            .with_span(span)
+            .with_help("write `{ isAlive, isAdmin }` instead of `{ alive = isAlive }`"));
+        };
+        let is_last = idx + 1 == total;
+        if is_last && is_multi_return_tail(elem) {
+            has_multi_return_tail = true;
+            continue;
+        }
+        if matches!(
+            elem,
+            Expression::Number(_)
+                | Expression::String(_)
+                | Expression::Symbol(_)
+                | Expression::InterpolatedString(_)
+                | Expression::TableConstructor(_)
+        ) {
+            return Err(Diagnostic::error(
+                codes::API_INVALID_OPTIONS,
+                "every entry in `checks` must be a check function",
+            )
+            .with_file(source_file.to_path_buf())
+            .with_span(node_span(elem).unwrap_or(span))
+            .with_help("pass check functions such as `isAlive` or `minRank(200)`"));
+        }
+    }
+    if total == 0 {
+        return Err(
+            Diagnostic::error(codes::API_INVALID_OPTIONS, "`checks` list cannot be empty")
+                .with_file(source_file.to_path_buf())
+                .with_span(span)
+                .with_help("add at least one check function or remove the empty `checks` option"),
+        );
+    }
+    if has_multi_return_tail {
+        Ok(None)
+    } else {
+        Ok(Some(total))
     }
 }
 

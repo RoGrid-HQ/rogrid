@@ -207,10 +207,13 @@ pub struct ParamDef {
     pub display_type: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointOptions {
-    pub timeout: Option<f64>,
-    pub max_in_flight: Option<u32>,
+    /// Whether this server endpoint declares per-endpoint `checks = { ... }`.
+    pub has_checks: bool,
+    /// Number of check expressions when `checks = { ... }` was written as an inline table literal,
+    /// used at server boot to fail closed if any check expression evaluates to `nil`.
+    pub inline_check_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,6 +260,10 @@ pub struct ModuleIR {
     pub rewritten_source: String,
     /// Public RoGrid endpoints discovered in this module.
     pub endpoints: Vec<EndpointDef>,
+    /// Whether this server module declares top-level `RoGrid.checks({ ... })`.
+    pub has_module_checks: bool,
+    /// Number of check expressions when `RoGrid.checks({ ... })` was written as an inline table literal.
+    pub inline_module_check_count: Option<usize>,
     /// Replicated state declarations (`RoGrid.state` / `RoGrid.playerState`) discovered in this module.
     pub states: Vec<StateDef>,
     /// `RoGrid.tag(...)` world behavior bindings discovered in this module.
@@ -269,8 +276,6 @@ pub struct ModuleIR {
 pub struct ProjectIR {
     pub project_name: String,
     pub project_root: PathBuf,
-    pub default_timeout: f64,
-    pub max_in_flight: u32,
     pub modules: Vec<ModuleIR>,
     /// Deterministic schema revision hash shared by server and client.
     pub revision: String,

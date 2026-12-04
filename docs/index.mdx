@@ -16,7 +16,7 @@ local Shop = {}
 -- Exposed to clients with automatic runtime validation on every argument.
 Shop.buyItem = RoGrid.request(function(player: Player, itemId: string, quantity: number): boolean
 	return tryPurchase(player, itemId, quantity)
-end, { timeout = 5 })
+end)
 
 -- Plain functions stay strictly on the server.
 function Shop.restockDailyDeals()
