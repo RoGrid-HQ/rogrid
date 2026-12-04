@@ -5,7 +5,7 @@ A minimal Roblox project demonstrating RoGrid's typed networking, runtime payloa
 ## What's Inside
 
 - `src/shared/Types.luau` — Shared strict Luau types (`Loadout`, `Rarity`, `MatchState`, `PlayerData`, `Content`, `read`-only fields)
-- `src/server/Lobby.luau` — Server endpoints (`RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request` with `{ timeout = 5 }`, `buffer`, `Content`, `Enum.KeyCode`) plus a private server-only helper (`Lobby.resetAll`)
+- `src/server/Lobby.luau` — Server endpoints (`RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `buffer`, `Content`, `Enum.KeyCode`) plus a private server-only helper (`Lobby.resetAll`)
 - `src/server/Match.luau` — Global replicated state (`RoGrid.state`) replicated to all players
 - `src/server/Profile.luau` — Private per-player replicated state (`RoGrid.playerState`) replicated only to its owner, showing the `if not data.loaded then return end` save guard pattern
 - `src/server/world/Coin.luau` — Studio world tag behavior (`RoGrid.tag("Coin", function(coin: BasePart) ... end)`) auto-loaded by `RoGridBoot` with automatic cleanup

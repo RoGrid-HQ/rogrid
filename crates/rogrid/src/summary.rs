@@ -25,10 +25,16 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut sig = format!("({params})");
+            let mut tags: Vec<String> = Vec::new();
             if ep.kind == EndpointKind::Request {
                 let ret = ep.return_display_type.as_deref().unwrap_or("()");
-                let timeout = ep.options.timeout.unwrap_or(ir.default_timeout);
-                sig.push_str(&format!(" -> {ret} [timeout={timeout}s]"));
+                sig.push_str(&format!(" -> {ret}"));
+            }
+            if m.realm == Realm::Server && (m.has_module_checks || ep.options.has_checks) {
+                tags.push("checks".to_string());
+            }
+            if !tags.is_empty() {
+                sig.push_str(&format!(" [{}]", tags.join(", ")));
             }
             rows.push((
                 direction.to_string(),

@@ -15,7 +15,6 @@ RoGrid emits structured `error[category/name]` diagnostics with source spans, no
 Common causes:
 - `rogrid.toml` is missing, unreadable, or contains invalid TOML syntax.
 - `project.name` is empty, longer than 128 characters, or contains `/`, `\`, `..`, or control characters.
-- `network.default_timeout` is `<= 0` or non-finite, or `network.max_in_flight` is `0`.
 - Any path in `[paths]`, `project.out`, `project.place`, or `[tree]` `$path` is empty, absolute, contains `..`, or uses an unsupported key inside a `$path` object (only `optional` is allowed).
 - `paths.server`, `paths.client`, and `paths.shared` overlap or nest inside each other.
 - `rogrid init` was run in a directory that already has `rogrid.toml`, received an invalid backend/package manager choice, or failed to create/write starter files.
@@ -110,16 +109,17 @@ Common causes:
 Common causes:
 - Declaring `RoGrid.request(...)` inside `src/client/`. Invoking a client from the server (`InvokeClient`) is disallowed because it can hang server threads indefinitely.
 - Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, or `RoGrid.tag` inside `src/shared/`.
-- Declaring `RoGrid.state` or `RoGrid.playerState` outside `src/server/` (in `src/client/` or `src/shared/`).
+- Declaring `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.checks` outside `src/server/` (in `src/client/` or `src/shared/`).
 
-**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move `RoGrid.state` and `RoGrid.playerState` into `src/server/` and read/watch them from the client through `@net/server/*`.
+**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move `RoGrid.state`, `RoGrid.playerState`, and `RoGrid.checks` into `src/server/`.
 
 ### `api/malformed-call`
 
 **Malformed, unknown, dynamic, or non-top-level `RoGrid.*` call.**
 
 Common causes:
-- Calling `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.tag` inside a function, loop, or conditional block instead of statically at module top level.
+- Calling `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.tag` inside a function, loop, or conditional block instead of statically at module top level.
+- Calling `RoGrid.checks(...)` more than once in the same server module, or in a server module that declares no endpoints.
 - Passing a variable reference instead of an inline `function(...) ... end` literal.
 - Calling `RoGrid.*` without parentheses, with the wrong number of arguments, or chaining calls on the result.
 - Passing a non-literal or empty tag name to `RoGrid.tag`.
@@ -148,15 +148,15 @@ Common causes:
 
 ### `api/invalid-options`
 
-**Invalid `RoGrid.request` options table.**
+**Invalid endpoint options table or `checks` list.**
 
 Common causes:
-- Passing an options table to `RoGrid.event` or `RoGrid.unreliable` (only `RoGrid.request` accepts options).
-- Passing a non-literal variable instead of a static table literal `{ ... }`.
-- Using non-named keys or unknown option names (only `timeout` and `maxInFlight` are supported).
-- Setting `timeout` to a non-number or value `<= 0`, or setting `maxInFlight` to a non-integer or value `< 1`.
+- Passing an options table to a client-side `RoGrid.event` or `RoGrid.unreliable` (endpoint options are server-only).
+- Passing a non-literal variable instead of a static table literal `{ ... }` for the options table.
+- Using non-named keys or unknown option names (only `checks` is supported; use client-side `.invokeWithTimeout(seconds, ...)` for per-call timeouts, and `checks` or in-handler locks for rate/concurrency rules).
+- Passing an empty `{}` list, named keys, primitive literals, or a bare function instead of a list of check functions to `checks` or `RoGrid.checks(...)`.
 
-**Fix:** Pass a static literal with valid values, for example `{ timeout = 5, maxInFlight = 8 }`, only on `RoGrid.request`.
+**Fix:** Pass a static options table literal `{ checks = { ... } }` on server endpoints.
 
 ### `api/missing-player`
 

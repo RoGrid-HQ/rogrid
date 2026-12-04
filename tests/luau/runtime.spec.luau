@@ -1,5 +1,7 @@
 --!strict
 
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
 local process = require("@lune/process")
 local roblox = require("@lune/roblox")
 local task = require("@lune/task")
@@ -952,7 +954,7 @@ test("RoGrid.request: successful RPC & invalid arguments rejection", function()
 	RoGrid._internal.markServerReady()
 	RoGrid._internal.initClient(schema)
 
-	local proxy = RoGrid._internal.createServerRequestProxy("Shop/Api", "buyItem", 2)
+	local proxy = RoGrid._internal.createServerRequestProxy("Shop/Api", "buyItem")
 	assertTrue(table.isfrozen(proxy))
 
 	-- Valid call
@@ -995,10 +997,19 @@ test("RoGrid.request: successful RPC & invalid arguments rejection", function()
 	RoGrid._internal.resetEnv()
 end)
 
-test("RoGrid.request: timeout rejects and cleans up pending entry", function()
+test("RoGrid.request: invoke is untimed by default; invokeWithTimeout rejects and cleans up pending entry", function()
 	local env = createMockEnv()
 	local alice = env.addPlayer("Alice")
 	env.setLocalPlayer(alice)
+
+	local delayCalls = 0
+	local origTask = env.task
+	local wrappedTask = table.clone(origTask)
+	wrappedTask.delay = function(duration: number, fn: any, ...: any)
+		delayCalls += 1
+		return origTask.delay(duration, fn, ...)
+	end
+	env.task = wrappedTask
 	RoGrid._internal.setEnv(env)
 
 	local schema = {
@@ -1031,30 +1042,55 @@ test("RoGrid.request: timeout rejects and cleans up pending entry", function()
 	RoGrid._internal.markServerReady()
 	RoGrid._internal.initClient(schema)
 
-	local proxy = RoGrid._internal.createServerRequestProxy("Slow/Api", "hang", 0.05)
+	local proxy = RoGrid._internal.createServerRequestProxy("Slow/Api", "hang")
 
-	local ok, err = pcall(proxy.invoke, true)
-	assertFalse(ok, "hanging request must time out")
+	-- Plain .invoke() schedules ZERO task.delay timers and waits until server finishes
+	local okUntimed = false
+	local resUntimed: any = nil
+	task.spawn(function()
+		okUntimed, resUntimed = pcall(proxy.invoke, true)
+	end)
+	task.wait(0.06)
+	assertEqual(delayCalls, 0, "plain .invoke() must not schedule a timeout timer")
+	assertEqual(#stuckThreads, 1)
+	task.spawn(stuckThreads[1])
+	table.clear(stuckThreads)
+	task.wait()
+	assertTrue(okUntimed, "untimed invoke should wait for reply: " .. tostring(resUntimed))
+	assertEqual(resUntimed, "late-reply")
+
+	-- Invalid timeout arguments fail immediately before sending
+	assertFalse(pcall(proxy.invokeWithTimeout, 0, false))
+	assertFalse(pcall(proxy.invokeWithTimeout, -1, false))
+	assertFalse(pcall(proxy.invokeWithTimeout, 0 / 0, false))
+	assertFalse(pcall(proxy.invokeWithTimeout, math.huge, false))
+	assertFalse(pcall(proxy.invokeWithTimeout, ("5" :: any), false))
+
+	-- Opt-in invokeWithTimeout rejects on hang and cleans up pending entry
+	local ok, err = pcall(proxy.invokeWithTimeout, 0.05, true)
+	assertFalse(ok, "hanging request with invokeWithTimeout must time out")
 	assertTrue(
 		string.find(tostring(err), "RoGrid request timed out", 1, true) ~= nil,
 		"expected timeout message, got: " .. tostring(err)
 	)
+	assertEqual(delayCalls, 1)
 
 	-- Resume stuck handler to simulate a late reply after timeout; should not crash
 	for _, th in ipairs(stuckThreads) do
 		task.spawn(th)
 	end
+	table.clear(stuckThreads)
 	task.wait()
 
-	-- Subsequent fast request still works cleanly
-	local ok2, res2 = pcall(proxy.invoke, false)
+	-- invokeWithTimeout succeeds when server responds before deadline
+	local ok2, res2 = pcall(proxy.invokeWithTimeout, 2, false)
 	assertTrue(ok2, "request after timeout should succeed: " .. tostring(res2))
 	assertEqual(res2, "fast-reply")
 
 	RoGrid._internal.resetEnv()
 end)
 
-test("RoGrid.request: per-player concurrent in-flight cap (default 16 & custom cap)", function()
+test("RoGrid.request: handles concurrent yielding requests without artificial framework cap", function()
 	local env = createMockEnv()
 	local alice = env.addPlayer("Alice")
 	local bob = env.addPlayer("Bob")
@@ -1062,17 +1098,11 @@ test("RoGrid.request: per-player concurrent in-flight cap (default 16 & custom c
 	RoGrid._internal.setEnv(env)
 
 	local schema = {
-		revision = "rev-cap-1",
+		revision = "rev-concurrent-1",
 		server = {
 			["Work/Api"] = {
-				defaultCap = {
+				compute = {
 					kind = "request" :: "request",
-					validateArgs = Validators.tuple({ Validators.number }),
-					validateReturn = Validators.number,
-				},
-				customCap = {
-					kind = "request" :: "request",
-					maxInFlight = 2,
 					validateArgs = Validators.tuple({ Validators.number }),
 					validateReturn = Validators.number,
 				},
@@ -1083,128 +1113,51 @@ test("RoGrid.request: per-player concurrent in-flight cap (default 16 & custom c
 
 	RoGrid._internal.initServer(schema)
 
-	local heldDefault: { thread } = {}
-	local heldCustom: { thread } = {}
-
+	local held: { thread } = {}
 	RoGrid._internal.registerServerModule("Work/Api", {
-		defaultCap = RoGrid.request(function(_player: any, n: number)
-			table.insert(heldDefault, coroutine.running())
+		compute = RoGrid.request(function(_player: any, n: number)
+			table.insert(held, coroutine.running())
 			coroutine.yield()
 			return n * 10
-		end),
-		customCap = RoGrid.request(function(_player: any, n: number)
-			table.insert(heldCustom, coroutine.running())
-			coroutine.yield()
-			return n * 100
 		end),
 	}, schema)
 	RoGrid._internal.markServerReady()
 	RoGrid._internal.initClient(schema)
 
-	local defaultProxy = RoGrid._internal.createServerRequestProxy("Work/Api", "defaultCap", 2)
+	local proxy = RoGrid._internal.createServerRequestProxy("Work/Api", "compute")
 
-	-- Launch 16 concurrent yielding requests for Alice
+	-- Launch 25 concurrent yielding requests for Alice (well above old hardcoded 16)
 	local results: { [number]: { ok: boolean, value: any } } = {}
-	for i = 1, 16 do
+	for i = 1, 25 do
 		task.spawn(function()
-			local ok, val = pcall(defaultProxy.invoke, i)
+			local ok, val = pcall(proxy.invoke, i)
 			results[i] = { ok = ok, value = val }
 		end)
 	end
 	task.wait()
-	assertEqual(#heldDefault, 16, "all 16 concurrent requests should be in flight")
+	assertEqual(#held, 25, "all 25 concurrent requests should run without hitting a framework cap")
 
-	-- 17th concurrent request for Alice MUST immediately reject WITHOUT running handler
-	local ok17, err17 = pcall(defaultProxy.invoke, 17)
-	assertFalse(ok17, "17th concurrent request must be rejected")
-	assertTrue(
-		string.find(tostring(err17), "Too many concurrent requests", 1, true) ~= nil,
-		"expected cap rejection error, got: " .. tostring(err17)
-	)
-	assertEqual(#heldDefault, 16, "17th request must NOT invoke handler")
-
-	-- Release all 16 held requests
-	local toResume = table.clone(heldDefault)
-	table.clear(heldDefault)
+	local toResume = table.clone(held)
+	table.clear(held)
 	for _, th in ipairs(toResume) do
 		task.spawn(th)
 	end
 	task.wait()
 
-	for i = 1, 16 do
+	for i = 1, 25 do
 		assertTrue(results[i] ~= nil and results[i].ok, "request #" .. tostring(i) .. " must succeed")
 		assertEqual(results[i].value, i * 10)
 	end
 
-	-- After earlier requests finish, new requests for Alice succeed again
-	local okAfter = false
-	local valAfter: any = nil
-	task.spawn(function()
-		okAfter, valAfter = pcall(defaultProxy.invoke, 99)
-	end)
-	task.wait()
-	assertEqual(#heldDefault, 1)
-	task.spawn(heldDefault[1])
-	table.clear(heldDefault)
-	task.wait()
-	assertTrue(okAfter)
-	assertEqual(valAfter, 990)
-
-	-- Custom cap = 2 test
-	local customProxy = RoGrid._internal.createServerRequestProxy("Work/Api", "customCap", 2)
-	local customDone: { [number]: { ok: boolean, val: any } } = {}
-	for i = 1, 2 do
-		task.spawn(function()
-			local ok, val = pcall(customProxy.invoke, i)
-			customDone[i] = { ok = ok, val = val }
-		end)
-	end
-	task.wait()
-	assertEqual(#heldCustom, 2)
-
-	local ok3, err3 = pcall(customProxy.invoke, 3)
-	assertFalse(ok3, "3rd concurrent request under custom cap=2 must fail")
-	assertTrue(string.find(tostring(err3), "Too many concurrent requests", 1, true) ~= nil)
-	assertEqual(#heldCustom, 2)
-
-	-- Verify a different player (Bob) is NOT blocked by Alice's cap
-	env.setLocalPlayer(bob)
-	local bobOk = false
-	local bobVal: any = nil
-	task.spawn(function()
-		bobOk, bobVal = pcall(customProxy.invoke, 7)
-	end)
-	task.wait()
-	assertEqual(#heldCustom, 3, "Bob should not be blocked by Alice's in-flight cap")
-
-	-- Resume Bob while Bob is the active mock local client
-	local bobThread = heldCustom[3]
-	local aliceThreads = { heldCustom[1], heldCustom[2] }
-	table.clear(heldCustom)
-	task.spawn(bobThread)
-	task.wait()
-	assertTrue(bobOk)
-	assertEqual(bobVal, 700)
-
-	-- Switch back to Alice and resume Alice's 2 held requests
-	env.setLocalPlayer(alice)
-	for _, th in ipairs(aliceThreads) do
-		task.spawn(th)
-	end
-	task.wait()
-	assertTrue(customDone[1] ~= nil and customDone[1].ok and customDone[1].val == 100)
-	assertTrue(customDone[2] ~= nil and customDone[2].ok and customDone[2].val == 200)
-
-	-- PlayerRemoving clears inFlight[player]
+	-- PlayerRemoving while a request is yielding finishes safely without error
 	env.setLocalPlayer(bob)
 	task.spawn(function()
-		pcall(customProxy.invoke, 8)
+		pcall(proxy.invoke, 8)
 	end)
 	task.wait()
-	assertEqual(#heldCustom, 1)
+	assertEqual(#held, 1)
 	env.removePlayer(bob)
-	-- Resuming handler after player left should safely finish without error
-	task.spawn(heldCustom[1])
+	task.spawn(held[1])
 	task.wait()
 
 	RoGrid._internal.resetEnv()
@@ -1255,9 +1208,9 @@ test("RoGrid.request: no stack-trace leakage & return validation failure", funct
 	RoGrid._internal.markServerReady()
 	RoGrid._internal.initClient(schema)
 
-	local crashProxy = RoGrid._internal.createServerRequestProxy("Secure/Api", "crash", 2)
-	local badRetProxy = RoGrid._internal.createServerRequestProxy("Secure/Api", "badReturn", 2)
-	local healthyProxy = RoGrid._internal.createServerRequestProxy("Secure/Api", "healthy", 2)
+	local crashProxy = RoGrid._internal.createServerRequestProxy("Secure/Api", "crash")
+	local badRetProxy = RoGrid._internal.createServerRequestProxy("Secure/Api", "badReturn")
+	local healthyProxy = RoGrid._internal.createServerRequestProxy("Secure/Api", "healthy")
 
 	-- Handler throws sensitive error
 	local okCrash, errCrash = pcall(crashProxy.invoke)
@@ -1388,7 +1341,7 @@ test("Endpoint markers are directly callable via __call on the same realm", func
 
 	local getLoadout = RoGrid.request(function(player: any, slot: number)
 		return { owner = player, slot = slot * 10 }
-	end, { timeout = 5 })
+	end)
 
 	assertTrue(table.isfrozen(setReady), "event marker must remain frozen")
 	assertTrue(table.isfrozen(aim), "unreliable marker must remain frozen")
@@ -1811,7 +1764,7 @@ test("Replicated state ordering: flushes BEFORE reliable client events and reque
 
 	-- 2. Request reply ordering (WITHOUT firing Heartbeat!)
 	local ShopNet = {
-		buy = RoGrid._internal.createServerRequestProxy("Shop", "buy", 2),
+		buy = RoGrid._internal.createServerRequestProxy("Shop", "buy"),
 	}
 	local ok, bought = pcall(ShopNet.buy.invoke, 35)
 	assertTrue(ok and bought == true)
@@ -2243,7 +2196,7 @@ test("PlayerRemoving: rejects post-leave state handshake and clears player track
 	RoGrid._internal.resetEnv()
 end)
 
-test("RoGrid.request: isolates in-flight cap per endpoint and never leaks slots on invalid args", function()
+test("RoGrid.request: invalid args reject cleanly and never break subsequent requests", function()
 	local env = createMockEnv()
 	local alice = env.addPlayer("Alice")
 	env.setLocalPlayer(alice)
@@ -2253,15 +2206,8 @@ test("RoGrid.request: isolates in-flight cap per endpoint and never leaks slots 
 		revision = "rev-iso-1",
 		server = {
 			Work = {
-				slowA = {
-					kind = "request" :: "request",
-					maxInFlight = 1,
-					validateArgs = Validators.tuple({ Validators.number }),
-					validateReturn = Validators.number,
-				},
 				fastB = {
 					kind = "request" :: "request",
-					maxInFlight = 1,
 					validateArgs = Validators.tuple({ Validators.number }),
 					validateReturn = Validators.number,
 				},
@@ -2271,13 +2217,7 @@ test("RoGrid.request: isolates in-flight cap per endpoint and never leaks slots 
 	}
 
 	RoGrid._internal.initServer(schema)
-	local heldA: { thread } = {}
 	RoGrid._internal.registerServerModule("Work", {
-		slowA = RoGrid.request(function(_player: any, n: number)
-			table.insert(heldA, coroutine.running())
-			coroutine.yield()
-			return n * 2
-		end),
 		fastB = RoGrid.request(function(_player: any, n: number)
 			return n + 1
 		end),
@@ -2285,10 +2225,8 @@ test("RoGrid.request: isolates in-flight cap per endpoint and never leaks slots 
 	RoGrid._internal.markServerReady()
 	RoGrid._internal.initClient(schema)
 
-	local proxyA = RoGrid._internal.createServerRequestProxy("Work", "slowA", 2)
-	local proxyB = RoGrid._internal.createServerRequestProxy("Work", "fastB", 2)
+	local proxyB = RoGrid._internal.createServerRequestProxy("Work", "fastB")
 
-	-- Repeated invalid args must never consume or leak the single in-flight slot
 	for _ = 1, 5 do
 		local okBad = pcall(proxyB.invoke, "not-a-number")
 		assertFalse(okBad)
@@ -2297,31 +2235,6 @@ test("RoGrid.request: isolates in-flight cap per endpoint and never leaks slots 
 	assertTrue(okValidB, "valid call must succeed after invalid args")
 	assertEqual(resValidB, 42)
 
-	-- Saturate slowA (maxInFlight = 1)
-	local okA1 = false
-	local resA1: any = nil
-	task.spawn(function()
-		okA1, resA1 = pcall(proxyA.invoke, 5)
-	end)
-	task.wait()
-	assertEqual(#heldA, 1)
-
-	-- Second concurrent call on slowA is rejected
-	local okA2, errA2 = pcall(proxyA.invoke, 6)
-	assertFalse(okA2)
-	assertTrue(string.find(tostring(errA2), "Too many concurrent requests", 1, true) ~= nil)
-
-	-- Meanwhile fastB for the SAME player is completely unaffected
-	local okIsoB, resIsoB = pcall(proxyB.invoke, 9)
-	assertTrue(okIsoB, "saturating endpoint A must not block endpoint B: " .. tostring(resIsoB))
-	assertEqual(resIsoB, 10)
-
-	-- Release slowA and confirm it finishes cleanly
-	task.spawn(heldA[1])
-	task.wait()
-	assertTrue(okA1)
-	assertEqual(resA1, 10)
-
 	RoGrid._internal.resetEnv()
 end)
 
@@ -2329,6 +2242,707 @@ test("RoGrid.Validators: hides internal typeof test hook from public surface", f
 	assertTrue(table.isfrozen(RoGrid.Validators), "public RoGrid.Validators must be frozen")
 	assertEqual((RoGrid.Validators :: any).setTypeof, nil, "setTypeof must not be publicly exposed")
 	assertEqual((RoGrid.Validators :: any)._setTypeof, nil, "_setTypeof must not be publicly exposed")
+end)
+
+--------------------------------------------------------------------------------
+-- Server Checks Tests
+--------------------------------------------------------------------------------
+
+test("Server checks: validation runs first, module checks precede endpoint checks, short-circuit & same-realm bypass", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-checks-1",
+		server = {
+			Admin = {
+				kick = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+			},
+		},
+		client = {},
+	}
+	local serverChecks = {
+		Admin = {
+			hasModuleChecks = true,
+			moduleCheckCount = 1,
+			endpoints = {
+				kick = 2,
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema, nil, serverChecks)
+
+	local trace: { string } = {}
+	local allowModule = true
+	local allowFirst = true
+	local capturedEndpoint: any = nil
+
+	RoGrid.checks({
+		function(player: any, endpoint: any, targetName: string): boolean
+			assertEqual(player, alice)
+			capturedEndpoint = endpoint
+			table.insert(trace, "mod:" .. targetName)
+			return allowModule
+		end,
+	})
+
+	local Admin = {
+		kick = RoGrid.event(function(_player: any, targetName: string)
+			table.insert(trace, "handler:" .. targetName)
+		end, {
+			checks = {
+				function(_player: any, _endpoint: any, targetName: string): boolean
+					table.insert(trace, "ep1:" .. targetName)
+					return allowFirst
+				end,
+				function(_player: any, _endpoint: any, targetName: string): boolean
+					table.insert(trace, "ep2:" .. targetName)
+					return true
+				end,
+			},
+		}),
+	}
+
+	-- Verify caller source points to the caller file, not runtime/init.luau
+	assertTrue(
+		type(Admin.kick.source) == "string" and string.find(Admin.kick.source, "runtime.spec", 1, true) ~= nil,
+		"marker.source must resolve to caller module, got: " .. tostring(Admin.kick.source)
+	)
+
+	RoGrid._internal.registerServerModule("Admin", Admin, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local proxy = RoGrid._internal.createServerEventProxy("Admin", "kick", "event")
+
+	-- 1. Invalid args fail validation BEFORE any check runs
+	proxy.fire(12345 :: any)
+	task.wait()
+	assertEqual(#trace, 0, "invalid args must not invoke checks")
+
+	-- 2. All checks pass in order: module -> ep1 -> ep2 -> handler
+	proxy.fire("Bob")
+	task.wait()
+	assertEqual(table.concat(trace, ","), "mod:Bob,ep1:Bob,ep2:Bob,handler:Bob")
+	assertTrue(capturedEndpoint ~= nil and table.isfrozen(capturedEndpoint), "endpoint metadata must be frozen")
+	assertEqual(capturedEndpoint.module, "Admin")
+	assertEqual(capturedEndpoint.name, "kick")
+	assertEqual(capturedEndpoint.kind, "event")
+
+	-- 3. Short-circuit on ep1 failure (ep2 and handler must not run)
+	table.clear(trace)
+	allowFirst = false
+	proxy.fire("Charlie")
+	task.wait()
+	assertEqual(table.concat(trace, ","), "mod:Charlie,ep1:Charlie")
+
+	-- 4. Short-circuit on module check failure
+	table.clear(trace)
+	allowModule = false
+	allowFirst = true
+	proxy.fire("Dave")
+	task.wait()
+	assertEqual(table.concat(trace, ","), "mod:Dave")
+
+	-- 5. Direct same-realm call bypasses checks completely
+	table.clear(trace)
+	Admin.kick(alice, "DirectCall")
+	assertEqual(table.concat(trace, ","), "handler:DirectCall")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Server checks: yielding event checks work and abort if player leaves mid-yield", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-checks-yield-1",
+		server = {
+			Guild = {
+				claim = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+			},
+		},
+		client = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local suspended: { thread } = {}
+	local handled: { string } = {}
+
+	local Guild = {
+		claim = RoGrid.event(function(_player: any, rewardId: string)
+			table.insert(handled, rewardId)
+		end, {
+			checks = {
+				function(_player: any): boolean
+					table.insert(suspended, coroutine.running())
+					coroutine.yield()
+					return true
+				end,
+			},
+		}),
+	}
+
+	RoGrid._internal.registerServerModule("Guild", Guild, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local proxy = RoGrid._internal.createServerEventProxy("Guild", "claim", "event")
+
+	-- Case 1: player stays connected while check yields -> handler runs after resume
+	proxy.fire("daily-1")
+	task.wait()
+	assertEqual(#suspended, 1)
+	assertEqual(#handled, 0)
+	task.spawn(suspended[1])
+	task.wait()
+	assertEqual(#handled, 1)
+	assertEqual(handled[1], "daily-1")
+
+	-- Case 2: player leaves mid-yield -> handler MUST NOT run
+	proxy.fire("daily-2")
+	task.wait()
+	assertEqual(#suspended, 2)
+	env.removePlayer(alice)
+	task.spawn(suspended[2])
+	task.wait()
+	assertEqual(#handled, 1, "handler must not run if player left during yielding check")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Server checks: request rejection reasons, sanitization, fail-closed errors/nil, and async checks", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-checks-req-1",
+		server = {
+			Shop = {
+				buy = {
+					kind = "request" :: "request",
+					validateArgs = Validators.tuple({ Validators.string }),
+					validateReturn = Validators.boolean,
+				},
+			},
+		},
+		client = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local mode = "pass"
+	local held: { thread } = {}
+	local handlerCalls = 0
+
+	local Shop = {
+		buy = RoGrid.request(function(_player: any, _itemId: string): boolean
+			handlerCalls += 1
+			return true
+		end, {
+			checks = {
+				function(_player: any): (boolean, ...string?)
+					if mode == "reject-reason" then
+						return false, "NotEnoughGold"
+					elseif mode == "reject-default" then
+						return false
+					elseif mode == "reject-dirty" then
+						return false, "Bad\nReason\t\194\133\226\128\174\226\128\168" .. string.rep("é", 90)
+					elseif mode == "throw" then
+						error("secret-db-password-leak")
+					elseif mode == "nil-return" then
+						return (nil :: any)
+					elseif mode == "yield" then
+						table.insert(held, coroutine.running())
+						coroutine.yield()
+						return true
+					end
+					return true
+				end,
+			},
+		}),
+	}
+
+	RoGrid._internal.registerServerModule("Shop", Shop, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local proxy = RoGrid._internal.createServerRequestProxy("Shop", "buy")
+
+	-- 1. Custom rejection reason
+	mode = "reject-reason"
+	local ok1, err1 = pcall(proxy.invoke, "Sword")
+	assertFalse(ok1)
+	assertTrue(string.find(tostring(err1), "NotEnoughGold", 1, true) ~= nil, "got: " .. tostring(err1))
+
+	-- 2. Default rejection reason
+	mode = "reject-default"
+	local ok2, err2 = pcall(proxy.invoke, "Sword")
+	assertFalse(ok2)
+	assertTrue(string.find(tostring(err2), "Request rejected", 1, true) ~= nil, "got: " .. tostring(err2))
+
+	-- 3. Sanitizes ASCII/C1/bidi/line-separator controls without artificially truncating valid UTF-8
+	mode = "reject-dirty"
+	local ok3, err3 = pcall(proxy.invoke, "Sword")
+	assertFalse(ok3)
+	local err3Str = tostring(err3)
+	assertTrue(string.find(err3Str, "\n", 1, true) == nil, "ASCII control chars must be sanitized")
+	assertTrue(string.find(err3Str, "\194\133", 1, true) == nil, "C1 NEL must be sanitized")
+	assertTrue(string.find(err3Str, "\226\128\174", 1, true) == nil, "bidi override U+202E must be stripped")
+	assertTrue(string.find(err3Str, "\226\128\168", 1, true) == nil, "line separator U+2028 must be stripped")
+	assertTrue(string.find(err3Str, "Bad Reason", 1, true) ~= nil)
+	assertTrue(
+		string.find(err3Str, string.rep("é", 90), 1, true) ~= nil,
+		"long UTF-8 rejection reason must not be truncated"
+	)
+
+	-- 4. Throwing check fails closed without leaking internal message
+	mode = "throw"
+	local warnsBefore = #env.warnings
+	local ok4, err4 = pcall(proxy.invoke, "Sword")
+	assertFalse(ok4)
+	assertTrue(string.find(tostring(err4), "Internal server error", 1, true) ~= nil)
+	assertTrue(string.find(tostring(err4), "secret-db-password-leak", 1, true) == nil)
+	assertEqual(#env.warnings, warnsBefore + 1)
+
+	-- 5. Missing/non-boolean return fails closed with warning
+	mode = "nil-return"
+	local ok5, err5 = pcall(proxy.invoke, "Sword")
+	assertFalse(ok5)
+	assertTrue(string.find(tostring(err5), "Internal server error", 1, true) ~= nil)
+	assertEqual(#env.warnings, warnsBefore + 2)
+	assertEqual(handlerCalls, 0, "handler must never run on rejected or errored checks")
+
+	-- 6. Yielding check resolves and invokes handler cleanly
+	mode = "yield"
+	local okAsync = false
+	local resAsync: any = nil
+	task.spawn(function()
+		okAsync, resAsync = pcall(proxy.invoke, "Shield")
+	end)
+	task.wait()
+	assertEqual(#held, 1)
+
+	task.spawn(held[1])
+	task.wait()
+	assertTrue(okAsync)
+	assertEqual(resAsync, true)
+	assertEqual(handlerCalls, 1)
+
+	-- Next call succeeds
+	mode = "pass"
+	local okAfter, resAfter = pcall(proxy.invoke, "Boots")
+	assertTrue(okAfter)
+	assertEqual(resAfter, true)
+	assertEqual(handlerCalls, 2)
+
+	-- 7. Player disconnecting mid-yield aborts without running handler or sending FireClient
+	mode = "yield"
+	local remote = env.ReplicatedStorage
+		:FindFirstChild("__RoGridNet")
+		:FindFirstChild("Server")
+		:FindFirstChild("Shop::buy")
+	local deliveriesBefore = #remote._deliveries
+	task.spawn(function()
+		pcall(proxy.invoke, "Ring")
+	end)
+	task.wait()
+	assertEqual(#held, 2)
+	env.removePlayer(alice)
+	task.spawn(held[2])
+	task.wait()
+	assertEqual(handlerCalls, 2, "handler must not run after player leaves mid-check")
+	assertEqual(#remote._deliveries, deliveriesBefore, "must not FireClient to departed player")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Server checks: unreliable endpoints run sync checks and reject yielding/erroring checks", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-checks-unrel-1",
+		server = {
+			Movement = {
+				aim = {
+					kind = "unreliable" :: "unreliable",
+					validateArgs = Validators.tuple({ Validators.number }),
+				},
+			},
+		},
+		client = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local mode = "pass"
+	local received: { number } = {}
+
+	local Movement = {
+		aim = RoGrid.unreliable(function(_player: any, yaw: number)
+			table.insert(received, yaw)
+		end, {
+			checks = {
+				function(_player: any, endpoint: any, _yaw: number): boolean
+					assertEqual(endpoint.kind, "unreliable")
+					if mode == "reject" then
+						return false
+					elseif mode == "yield" then
+						coroutine.yield()
+						return true
+					elseif mode == "error" then
+						error("boom")
+					elseif mode == "non-bool" then
+						return ("yes" :: any)
+					end
+					return true
+				end,
+			},
+		}),
+	}
+
+	RoGrid._internal.registerServerModule("Movement", Movement, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local proxy = RoGrid._internal.createServerEventProxy("Movement", "aim", "unreliable")
+
+	proxy.fire(45)
+	task.wait()
+	assertEqual(#received, 1)
+	assertEqual(received[1], 45)
+
+	mode = "reject"
+	proxy.fire(90)
+	task.wait()
+	assertEqual(#received, 1)
+
+	local warnsBefore = #env.warnings
+	mode = "yield"
+	proxy.fire(180)
+	task.wait()
+	assertEqual(#received, 1, "yielding check on unreliable must fail closed")
+	assertEqual(#env.warnings, warnsBefore + 1)
+	assertTrue(string.find(env.warnings[#env.warnings], "must not yield", 1, true) ~= nil)
+
+	mode = "error"
+	proxy.fire(270)
+	task.wait()
+	assertEqual(#received, 1)
+	assertEqual(#env.warnings, warnsBefore + 2)
+
+	mode = "non-bool"
+	proxy.fire(360)
+	task.wait()
+	assertEqual(#received, 1)
+	assertEqual(#env.warnings, warnsBefore + 3)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Server checks: fail-closed boot validation catches nil check typos", function()
+	local env = createMockEnv()
+	RoGrid._internal.setEnv(env)
+
+	local isAlive = function(_p: any): boolean
+		return true
+	end
+
+	-- Leading nil or empty list throws immediately
+	assertFalse(pcall(function()
+		RoGrid.event(function(_p: any) end, { checks = { (nil :: any), isAlive } })
+	end), "leading nil in checks list must throw")
+
+	assertFalse(pcall(function()
+		RoGrid.checks({})
+	end), "empty RoGrid.checks list must throw")
+
+	-- Trailing nil typo caught at registerServerModule via SERVER_CHECKS expected count
+	local schema = {
+		revision = "rev-checks-boot-1",
+		server = {
+			Vault = {
+				open = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({}),
+				},
+			},
+		},
+		client = {},
+	}
+	local serverChecks = {
+		Vault = {
+			endpoints = {
+				open = 2,
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema, nil, serverChecks)
+
+	-- Simulates `{ isAlive, Perms.isAdmn }` where Perms.isAdmn evaluated to nil
+	local Vault = {
+		open = RoGrid.event(function(_p: any) end, { checks = { isAlive, (nil :: any) } }),
+	}
+
+	local okBoot, errBoot = pcall(RoGrid._internal.registerServerModule, "Vault", Vault, schema)
+	assertFalse(okBoot, "registerServerModule must fail closed when check count mismatches SERVER_CHECKS")
+	assertTrue(
+		string.find(tostring(errBoot), "expected 2 checks, got 1", 1, true) ~= nil,
+		"unexpected error: " .. tostring(errBoot)
+	)
+
+	-- Module-level count mismatch also fails closed at boot
+	RoGrid._internal.initServer(schema, nil, {
+		Vault = {
+			hasModuleChecks = true,
+			moduleCheckCount = 2,
+		},
+	})
+	RoGrid.checks({ isAlive, (nil :: any) })
+	local Vault2 = {
+		open = RoGrid.event(function(_p: any) end),
+	}
+	local okModBoot, errModBoot = pcall(RoGrid._internal.registerServerModule, "Vault", Vault2, schema)
+	assertFalse(okModBoot, "registerServerModule must fail closed on moduleCheckCount mismatch")
+	assertTrue(
+		string.find(tostring(errModBoot), "expected 2 checks in RoGrid.checks", 1, true) ~= nil,
+		"unexpected error: " .. tostring(errModBoot)
+	)
+
+	-- L1: calling RoGrid.checks twice in the same module throws instead of silently overwriting
+	RoGrid._internal.initServer(schema)
+	RoGrid.checks({ isAlive })
+	assertFalse(pcall(function()
+		RoGrid.checks({ isAlive })
+	end), "duplicate RoGrid.checks in same module must throw")
+
+	-- L7: registerClientModule rejects markers with server checks attached
+	local clientSchema = {
+		revision = "rev-client-checks-reject",
+		server = {},
+		client = {
+			Ui = {
+				notify = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({}),
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(clientSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(clientSchema)
+	local okClientReg = pcall(RoGrid._internal.registerClientModule, "Ui", {
+		notify = RoGrid.event(function() end, { checks = { isAlive } }),
+	}, clientSchema)
+	assertFalse(okClientReg, "registerClientModule must reject endpoint markers with checks")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Server checks hardening: --!optimize 2 caller source, unreliable yield cancellation, rate-limited check warns, throwing __tostring, and post-leave drops", function()
+	-- H1: Compile the real runtime at optimizationLevel = 2 and verify RoGrid.checks + RoGrid.event resolve caller source
+	local runtimeSrc = fs.readFile("crates/rogrid/luau/runtime/init.luau")
+	local typesMod = require("../../crates/rogrid/luau/runtime/Types")
+	local validatorsMod = require("../../crates/rogrid/luau/runtime/Validators")
+	local stateMod = require("../../crates/rogrid/luau/runtime/State")
+	local bytecode = luau.compile(runtimeSrc, { optimizationLevel = 2, debugLevel = 1 })
+	local o2Env = setmetatable({
+		require = function(path: string): any
+			if path == "@self/Types" then
+				return typesMod
+			elseif path == "@self/Validators" then
+				return validatorsMod
+			elseif path == "@self/State" then
+				return stateMod
+			end
+			error("unexpected require in O2 test: " .. tostring(path))
+		end,
+	}, { __index = _G })
+	local loadedChunk = luau.load(bytecode, { debugName = "RoGridRuntimeO2", environment = o2Env })
+	local RoGridO2: any = loadedChunk()
+
+	local o2MockEnv = createMockEnv()
+	local o2Alice = o2MockEnv.addPlayer("Alice")
+	o2MockEnv.setLocalPlayer(o2Alice)
+	RoGridO2._internal.setEnv(o2MockEnv)
+
+	local o2Schema = {
+		revision = "rev-o2-1",
+		server = {
+			Admin = {
+				kick = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({}),
+				},
+			},
+		},
+		client = {},
+	}
+	RoGridO2._internal.initServer(o2Schema, nil, {
+		Admin = { hasModuleChecks = true, moduleCheckCount = 1 },
+	})
+	local o2Checked = 0
+	RoGridO2.checks({
+		function(_p: any): boolean
+			o2Checked += 1
+			return true
+		end,
+	})
+	local o2Handled = 0
+	local AdminO2 = {
+		kick = RoGridO2.event(function(_p: any)
+			o2Handled += 1
+		end),
+	}
+	assertTrue(
+		type(AdminO2.kick.source) == "string" and string.find(AdminO2.kick.source, "runtime.spec", 1, true) ~= nil,
+		"O2 marker.source must resolve caller module, got: " .. tostring(AdminO2.kick.source)
+	)
+	RoGridO2._internal.registerServerModule("Admin", AdminO2, o2Schema)
+	RoGridO2._internal.markServerReady()
+	RoGridO2._internal.initClient(o2Schema)
+	RoGridO2._internal.createServerEventProxy("Admin", "kick", "event").fire()
+	task.wait()
+	assertEqual(o2Checked, 1, "O2 module check must run")
+	assertEqual(o2Handled, 1, "O2 handler must run")
+	RoGridO2._internal.resetEnv()
+
+	-- M4 + L2 + L3 on standard runtime
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-hardening-1",
+		server = {
+			Hard = {
+				unrel = {
+					kind = "unreliable" :: "unreliable",
+					validateArgs = Validators.tuple({}),
+				},
+				spam = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({}),
+				},
+				badErr = {
+					kind = "request" :: "request",
+					validateArgs = Validators.tuple({}),
+					validateReturn = Validators.boolean,
+				},
+			},
+		},
+		client = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local afterYieldRan = false
+	local spamChecks = 0
+	local spamHandled = 0
+	local throwBadObj = true
+	local badErrObj = setmetatable({}, {
+		__tostring = function(): string
+			error("tostring blew up")
+		end,
+	})
+
+	local Hard = {
+		unrel = RoGrid.unreliable(function(_p: any) end, {
+			checks = {
+				function(_p: any): boolean
+					task.wait(0.03)
+					afterYieldRan = true
+					return true
+				end,
+			},
+		}),
+		spam = RoGrid.event(function(_p: any)
+			spamHandled += 1
+		end, {
+			checks = {
+				function(_p: any): boolean
+					spamChecks += 1
+					error("bad\nline\tmsg")
+				end,
+			},
+		}),
+		badErr = RoGrid.request(function(_p: any): boolean
+			return true
+		end, {
+			checks = {
+				function(_p: any): boolean
+					if throwBadObj then
+						error(badErrObj)
+					end
+					return true
+				end,
+			},
+		}),
+	}
+
+	RoGrid._internal.registerServerModule("Hard", Hard, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local unrelProxy = RoGrid._internal.createServerEventProxy("Hard", "unrel", "unreliable")
+	local spamProxy = RoGrid._internal.createServerEventProxy("Hard", "spam", "event")
+	local badErrProxy = RoGrid._internal.createServerRequestProxy("Hard", "badErr")
+
+	-- M4a: suspended coroutine on unreliable is cancelled so code after task.wait never runs
+	unrelProxy.fire()
+	task.wait(0.08)
+	assertFalse(afterYieldRan, "yielding unreliable check coroutine must be cancelled")
+
+	-- M4b: check error warnings are rate-limited per player and strip newlines
+	env.advanceClock(20)
+	local warnsBefore = #env.warnings
+	for _ = 1, 12 do
+		spamProxy.fire()
+	end
+	task.wait()
+	assertEqual(#env.warnings - warnsBefore, 5, "check error warnings must be rate-limited per player")
+	assertTrue(string.find(env.warnings[#env.warnings], "\n", 1, true) == nil, "check error warning must strip newlines")
+
+	-- L3: error object with throwing __tostring still replies cleanly and leaves future calls healthy
+	local okBad, errBad = pcall(badErrProxy.invoke)
+	assertFalse(okBad)
+	assertTrue(string.find(tostring(errBad), "Internal server error", 1, true) ~= nil)
+	throwBadObj = false
+	local okNext, resNext = pcall(badErrProxy.invoke)
+	assertTrue(okNext, "subsequent request must succeed after throwing __tostring: " .. tostring(resNext))
+	assertEqual(resNext, true)
+
+	-- L2: departed player firing AFTER PlayerRemoving cleanup completes is dropped
+	env.removePlayer(alice)
+	task.wait()
+	local checksBeforeDeparted = spamChecks
+	spamProxy.fire()
+	task.wait()
+	assertEqual(spamChecks, checksBeforeDeparted, "departed player must be dropped before checks run")
+	assertEqual(spamHandled, 0)
+
+	RoGrid._internal.resetEnv()
 end)
 
 --------------------------------------------------------------------------------

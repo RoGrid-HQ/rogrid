@@ -32,7 +32,7 @@ Lobby.getLoadout = RoGrid.request(function(player: Player, slot: number): Types.
 		tags = { "default" },
 		stats = { damage = 10, speed = 16 },
 	}
-end, { timeout = 5 })
+end)
 
 Lobby.uploadBadge = RoGrid.event(function(
 	player: Player,

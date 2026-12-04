@@ -8,7 +8,10 @@ export type Validator = Types.Validator
 export type TupleValidator = Types.TupleValidator
 export type EndpointKind = Types.EndpointKind
 export type EventKind = Types.EventKind
-export type RequestOptions = Types.RequestOptions
+export type Endpoint = Types.Endpoint
+export type Check = Types.Check
+export type EndpointOptions = Types.EndpointOptions
+export type ServerModuleCheckMeta = Types.ServerModuleCheckMeta
 export type EventMarker<T = (...any) -> ()> = Types.EventMarker<T>
 export type UnreliableMarker<T = (...any) -> ()> = Types.UnreliableMarker<T>
 export type RequestMarker<T = (...any) -> any> = Types.RequestMarker<T>
@@ -30,8 +33,6 @@ local ROOT_FOLDER_NAME = "__RoGridNet"
 local SERVER_FOLDER_NAME = "Server"
 local CLIENT_FOLDER_NAME = "Client"
 local STATE_REMOTE_NAME = "__RoGridState"
-local DEFAULT_MAX_IN_FLIGHT = 16
-local DEFAULT_REQUEST_TIMEOUT = 10
 local HELLO_RATE_WINDOW = 10
 local HELLO_RATE_MAX = 3
 local WARN_RATE_WINDOW = 10
@@ -47,7 +48,6 @@ type RequestRemoteState = {
 }
 
 local injectedEnv: RuntimeEnv? = nil
-local inFlight: { [any]: { [any]: number } } = setmetatable({}, { __mode = "k" }) :: any
 local playerRemovingConnection: any = nil
 local heartbeatConnection: any = nil
 local stateServerConnection: any = nil
@@ -55,6 +55,8 @@ local stateClientConnection: any = nil
 local requestRemoteStates: { [any]: RequestRemoteState } = {}
 local tagConnections: { any } = {}
 local activeTagClasses: { [string]: string }? = nil
+local activeServerChecks: { [string]: ServerModuleCheckMeta }? = nil
+local moduleChecksBySource: { [string]: { Check } } = {}
 local nextRequestId = 0
 
 -- Server replicated state registries
@@ -74,7 +76,6 @@ local clientPlayerStore: { [string]: any } = {}
 local clientWatchers: { [string]: { (value: any, previous: any?) -> () } } = {}
 
 local function clearRuntimeState()
-	table.clear(inFlight)
 	if playerRemovingConnection ~= nil then
 		pcall(function()
 			playerRemovingConnection:Disconnect()
@@ -114,6 +115,8 @@ local function clearRuntimeState()
 	end
 	table.clear(tagConnections)
 	activeTagClasses = nil
+	activeServerChecks = nil
+	table.clear(moduleChecksBySource)
 	nextRequestId = 0
 
 	serverStateRemote = nil
@@ -219,39 +222,6 @@ local function logWarnForPlayer(player: any, message: string)
 	logWarn(message)
 end
 
-local function getInFlightCount(player: any, remote: any): number
-	local perPlayer = inFlight[player]
-	if perPlayer == nil then
-		return 0
-	end
-	return perPlayer[remote] or 0
-end
-
-local function incrementInFlight(player: any, remote: any)
-	local perPlayer = inFlight[player]
-	if perPlayer == nil then
-		perPlayer = {}
-		inFlight[player] = perPlayer
-	end
-	perPlayer[remote] = (perPlayer[remote] or 0) + 1
-end
-
-local function decrementInFlight(player: any, remote: any)
-	local perPlayer = inFlight[player]
-	if perPlayer == nil then
-		return
-	end
-	local current = perPlayer[remote]
-	if current == nil or current <= 1 then
-		perPlayer[remote] = nil
-	else
-		perPlayer[remote] = current - 1
-	end
-	if next(perPlayer) == nil then
-		inFlight[player] = nil
-	end
-end
-
 local function makeRemoteName(modulePath: string, endpointName: string): string
 	return modulePath .. "::" .. endpointName
 end
@@ -306,37 +276,172 @@ local PUBLIC_VALIDATORS = table.freeze({
 	tuple = Validators.tuple,
 })
 
+local RUNTIME_SOURCE: string? = if type(debug) == "table" and type((debug :: any).info) == "function"
+	then (debug :: any).info(1, "s")
+	else nil
+
+local function getCallerSource(): string?
+	if type(debug) ~= "table" or type((debug :: any).info) ~= "function" then
+		return nil
+	end
+	local level = 1
+	while true do
+		local src = (debug :: any).info(level, "s")
+		if src == nil then
+			return nil
+		end
+		if type(src) == "string" and #src > 0 and src ~= RUNTIME_SOURCE and src ~= "[C]" then
+			return src
+		end
+		level += 1
+	end
+end
+
+local function safeToString(value: any): string
+	local ok, str = pcall(tostring, value)
+	if ok and type(str) == "string" then
+		return str
+	end
+	return "<unprintable error>"
+end
+
+local function sanitizeControlText(raw: string): string
+	-- Strip ASCII controls, C1 controls (U+0080-U+009F), Unicode line/paragraph
+	-- separators (U+2028-U+2029), and bidi control characters without truncating.
+	local cleaned = string.gsub(raw, "[%z\1-\31\127]", " ")
+	cleaned = string.gsub(cleaned, "\194[\128-\159]", " ")
+	cleaned = string.gsub(cleaned, "\216\156", "")
+	cleaned = string.gsub(cleaned, "\226\128[\142-\143]", "")
+	cleaned = string.gsub(cleaned, "\226\128[\168-\174]", "")
+	cleaned = string.gsub(cleaned, "\226\129[\166-\169]", "")
+	return cleaned
+end
+
+local function validateCheckList(rawList: any, callerLabel: string): { Check }
+	assert(
+		type(rawList) == "table",
+		string.format("%s expects a non-empty list of check functions", callerLabel)
+	)
+
+	local count = #rawList
+	local totalKeys = 0
+	for k, v in pairs(rawList) do
+		totalKeys += 1
+		assert(
+			type(k) == "number" and k >= 1 and k <= count and k % 1 == 0,
+			string.format(
+				"%s expects a dense positional list of check functions (unexpected key '%s')",
+				callerLabel,
+				tostring(k)
+			)
+		)
+		assert(
+			type(v) == "function",
+			string.format("%s check #%d must be a function (got %s)", callerLabel, k, typeof(v))
+		)
+	end
+
+	assert(
+		count >= 1 and totalKeys == count,
+		string.format(
+			"%s expects a non-empty list of check functions (did a check expression evaluate to nil?)",
+			callerLabel
+		)
+	)
+
+	local frozen: { Check } = table.create(count)
+	for i = 1, count do
+		frozen[i] = rawList[i]
+	end
+	return table.freeze(frozen)
+end
+
+local function sanitizeRejectReason(raw: any): string
+	if type(raw) ~= "string" or #raw == 0 then
+		return "Request rejected"
+	end
+	local cleaned = sanitizeControlText(raw)
+	cleaned = string.match(cleaned, "^%s*(.-)%s*$") or ""
+	if #cleaned == 0 then
+		return "Request rejected"
+	end
+	return cleaned
+end
+
 local RoGrid = {}
 RoGrid.Validators = PUBLIC_VALIDATORS
 
-function RoGrid.event<T>(handler: T): EventMarker<T>
+function RoGrid.checks(list: { Check })
+	local validated = validateCheckList(list, "RoGrid.checks")
+	local src = getCallerSource()
+	assert(src ~= nil, "RoGrid.checks could not resolve caller module source")
+	assert(
+		moduleChecksBySource[src] == nil,
+		"RoGrid.checks(...) can only be called once per module"
+	)
+	moduleChecksBySource[src] = validated
+end
+
+function RoGrid.event<T>(handler: T, options: EndpointOptions?): EventMarker<T>
 	assert(type(handler) == "function", "RoGrid.event expects a handler function")
+	local checks: { Check }? = nil
+	local frozenOptions: EndpointOptions? = nil
+	if options ~= nil then
+		assert(type(options) == "table", "RoGrid.event options must be a table")
+		if options.checks ~= nil then
+			checks = validateCheckList(options.checks, "RoGrid.event checks")
+		end
+		frozenOptions = table.freeze(table.clone(options))
+	end
 	return (table.freeze(setmetatable({
 		__rogrid_endpoint = true,
 		kind = "event" :: "event",
 		handler = handler,
+		options = frozenOptions,
+		checks = checks,
+		source = getCallerSource(),
 	}, ENDPOINT_METATABLE)) :: any) :: EventMarker<T>
 end
 
-function RoGrid.unreliable<T>(handler: T): UnreliableMarker<T>
+function RoGrid.unreliable<T>(handler: T, options: EndpointOptions?): UnreliableMarker<T>
 	assert(type(handler) == "function", "RoGrid.unreliable expects a handler function")
+	local checks: { Check }? = nil
+	local frozenOptions: EndpointOptions? = nil
+	if options ~= nil then
+		assert(type(options) == "table", "RoGrid.unreliable options must be a table")
+		if options.checks ~= nil then
+			checks = validateCheckList(options.checks, "RoGrid.unreliable checks")
+		end
+		frozenOptions = table.freeze(table.clone(options))
+	end
 	return (table.freeze(setmetatable({
 		__rogrid_endpoint = true,
 		kind = "unreliable" :: "unreliable",
 		handler = handler,
+		options = frozenOptions,
+		checks = checks,
+		source = getCallerSource(),
 	}, ENDPOINT_METATABLE)) :: any) :: UnreliableMarker<T>
 end
 
-function RoGrid.request<T>(handler: T, options: RequestOptions?): RequestMarker<T>
+function RoGrid.request<T>(handler: T, options: EndpointOptions?): RequestMarker<T>
 	assert(type(handler) == "function", "RoGrid.request expects a handler function")
-	local frozenOptions: RequestOptions? = if options ~= nil
-		then table.freeze(table.clone(options))
-		else nil
+	local checks: { Check }? = nil
+	local frozenOptions: EndpointOptions? = nil
+	if options ~= nil then
+		assert(type(options) == "table", "RoGrid.request options must be a table")
+		if options.checks ~= nil then
+			checks = validateCheckList(options.checks, "RoGrid.request checks")
+		end
+		frozenOptions = table.freeze(table.clone(options))
+	end
 	return (table.freeze(setmetatable({
 		__rogrid_endpoint = true,
 		kind = "request" :: "request",
 		handler = handler,
 		options = frozenOptions,
+		checks = checks,
+		source = getCallerSource(),
 	}, ENDPOINT_METATABLE)) :: any) :: RequestMarker<T>
 end
 
@@ -460,7 +565,7 @@ function RoGrid.tag(
 end
 
 local function isPlayerCurrentlyInGame(player: any): boolean
-	if playerLifecycle[player] == "leaving" or playerLifecycle[player] == "left" then
+	if playerLifecycle[player] == "leaving" then
 		return false
 	end
 	if playerLifecycle[player] == "active" then
@@ -472,6 +577,7 @@ local function isPlayerCurrentlyInGame(player: any): boolean
 	if ok and type(playersList) == "table" then
 		for _, p in ipairs(playersList) do
 			if p == player then
+				playerLifecycle[player] = "active"
 				return true
 			end
 		end
@@ -927,12 +1033,17 @@ function internal.resetEnv()
 	Validators._setTypeof(nil)
 end
 
-function internal.initServer(schema: RuntimeSchema, serverTags: { [string]: string }?)
+function internal.initServer(
+	schema: RuntimeSchema,
+	serverTags: { [string]: string }?,
+	serverChecks: { [string]: ServerModuleCheckMeta }?
+)
 	assert(type(schema) == "table", "RoGrid.initServer expects a schema table")
 	assert(type(schema.revision) == "string", "RoGrid schema must include a string revision")
 
 	clearRuntimeState()
 	activeTagClasses = serverTags or schema.serverTags
+	activeServerChecks = serverChecks
 
 	local replicatedStorage = getReplicatedStorage()
 	local existing = replicatedStorage:FindFirstChild(ROOT_FOLDER_NAME)
@@ -1049,7 +1160,6 @@ function internal.initServer(schema: RuntimeSchema, serverTags: { [string]: stri
 
 	local players = getPlayers()
 	playerRemovingConnection = players.PlayerRemoving:Connect(function(player: any)
-		inFlight[player] = nil
 		hydratedPlayers[player] = nil
 		helloRateState[player] = nil
 		warnRateState[player] = nil
@@ -1136,6 +1246,147 @@ function internal.registerServerModule(
 	assert(serverFolder ~= nil, "RoGrid server folder missing")
 
 	local t = getTask()
+	local moduleCheckMeta = if activeServerChecks ~= nil then activeServerChecks[modulePath] else nil
+
+	local function runChecksSync(
+		checks: { Check },
+		remoteName: string,
+		endpointInfo: Endpoint,
+		player: any,
+		...: any
+	): boolean
+		local failedIndex = 0
+		local failedKind: "reject" | "error" | "non-bool" = "reject"
+		local failedDetail = ""
+
+		local co = coroutine.create(function(...: any)
+			for i, checkFn in ipairs(checks) do
+				failedIndex = i
+				local ok, allowed = pcall(checkFn, player, endpointInfo, ...)
+				if not ok then
+					failedKind = "error"
+					failedDetail = sanitizeControlText(safeToString(allowed))
+					return false
+				end
+				if type(allowed) ~= "boolean" then
+					failedKind = "non-bool"
+					failedDetail = typeof(allowed)
+					return false
+				end
+				if not allowed then
+					failedKind = "reject"
+					return false
+				end
+			end
+			return true
+		end)
+
+		local resumeOk, result = coroutine.resume(co, ...)
+		if coroutine.status(co) ~= "dead" then
+			local cancelFn = (t :: any).cancel
+			if type(cancelFn) == "function" then
+				pcall(cancelFn, co)
+			end
+			logWarnForPlayer(
+				player,
+				string.format(
+					"[RoGrid] Check #%d on unreliable endpoint '%s' must not yield; cache async checks in memory or use RoGrid.event",
+					failedIndex,
+					remoteName
+				)
+			)
+			return false
+		end
+		if not resumeOk then
+			logWarnForPlayer(
+				player,
+				string.format(
+					"[RoGrid] Error in check #%d on unreliable endpoint '%s': %s",
+					failedIndex,
+					remoteName,
+					sanitizeControlText(safeToString(result))
+				)
+			)
+			return false
+		end
+		if result == true then
+			return true
+		end
+		if failedKind == "error" then
+			logWarnForPlayer(
+				player,
+				string.format(
+					"[RoGrid] Error in check #%d on unreliable endpoint '%s': %s",
+					failedIndex,
+					remoteName,
+					failedDetail
+				)
+			)
+		elseif failedKind == "non-bool" then
+			logWarnForPlayer(
+				player,
+				string.format(
+					"[RoGrid] Check #%d on unreliable endpoint '%s' must return a boolean (got %s)",
+					failedIndex,
+					remoteName,
+					failedDetail
+				)
+			)
+		end
+		return false
+	end
+
+	local function runChecksAsync(
+		checks: { Check },
+		kind: string,
+		remoteName: string,
+		endpointInfo: Endpoint,
+		player: any,
+		...: any
+	): ("pass" | "reject" | "error" | "left", string?)
+		for i, checkFn in ipairs(checks) do
+			if not isPlayerCurrentlyInGame(player) then
+				return "left", nil
+			end
+			local ok, allowed, reason = pcall(checkFn, player, endpointInfo, ...)
+			if not isPlayerCurrentlyInGame(player) then
+				return "left", nil
+			end
+			if not ok then
+				logWarnForPlayer(
+					player,
+					string.format(
+						"[RoGrid] Error in check #%d on %s '%s': %s",
+						i,
+						kind,
+						remoteName,
+						sanitizeControlText(safeToString(allowed))
+					)
+				)
+				return "error", nil
+			end
+			if type(allowed) ~= "boolean" then
+				logWarnForPlayer(
+					player,
+					string.format(
+						"[RoGrid] Check #%d on %s '%s' must return a boolean (got %s)",
+						i,
+						kind,
+						remoteName,
+						typeof(allowed)
+					)
+				)
+				return "error", nil
+			end
+			if not allowed then
+				return "reject", if type(reason) == "string" then reason else nil
+			end
+		end
+		if not isPlayerCurrentlyInGame(player) then
+			return "left", nil
+		end
+		return "pass", nil
+	end
 
 	for endpointName, epSchema in pairs(moduleEndpoints) do
 		local marker = moduleTable[endpointName]
@@ -1164,10 +1415,86 @@ function internal.registerServerModule(
 		local remote = serverFolder:FindFirstChild(remoteName)
 		assert(remote ~= nil, "RoGrid server remote not found: " .. remoteName)
 
+		local moduleChecks: { Check }? = if marker.source ~= nil
+			then moduleChecksBySource[marker.source]
+			else nil
+		local endpointChecks: { Check }? = marker.checks
+
+		-- Fail closed at server boot if an inline check expression evaluated to nil
+		if moduleCheckMeta ~= nil then
+			if moduleCheckMeta.hasModuleChecks == true then
+				assert(
+					moduleChecks ~= nil and #moduleChecks >= 1,
+					string.format(
+						"RoGrid server module '%s' declared RoGrid.checks(...) but no checks were registered for endpoint '%s'",
+						modulePath,
+						endpointName
+					)
+				)
+				if moduleCheckMeta.moduleCheckCount ~= nil then
+					assert(
+						#moduleChecks == moduleCheckMeta.moduleCheckCount,
+						string.format(
+							"RoGrid server module '%s' expected %d checks in RoGrid.checks(...), got %d (did a check expression evaluate to nil?)",
+							modulePath,
+							moduleCheckMeta.moduleCheckCount,
+							#moduleChecks
+						)
+					)
+				end
+			end
+
+			local expectedEndpointChecks = if moduleCheckMeta.endpoints ~= nil
+				then moduleCheckMeta.endpoints[endpointName]
+				else nil
+			if expectedEndpointChecks ~= nil then
+				assert(
+					endpointChecks ~= nil and #endpointChecks >= 1,
+					string.format(
+						"RoGrid server endpoint '%s' declared checks but none were registered at runtime (did a check expression evaluate to nil?)",
+						remoteName
+					)
+				)
+				if type(expectedEndpointChecks) == "number" then
+					assert(
+						#endpointChecks == expectedEndpointChecks,
+						string.format(
+							"RoGrid server endpoint '%s' expected %d checks, got %d (did a check expression evaluate to nil?)",
+							remoteName,
+							expectedEndpointChecks,
+							#endpointChecks
+						)
+					)
+				end
+			end
+		end
+
+		local combinedChecks: { Check }? = nil
+		if moduleChecks ~= nil or endpointChecks ~= nil then
+			local list: { Check } = {}
+			if moduleChecks ~= nil then
+				for _, fn in ipairs(moduleChecks) do
+					table.insert(list, fn)
+				end
+			end
+			if endpointChecks ~= nil then
+				for _, fn in ipairs(endpointChecks) do
+					table.insert(list, fn)
+				end
+			end
+			combinedChecks = table.freeze(list)
+		end
+
+		local endpointInfo: Endpoint = table.freeze({
+			module = modulePath,
+			name = endpointName,
+			kind = epSchema.kind,
+		})
+
 		local handler: (...any) -> any = marker.handler
 		local validateArgs = epSchema.validateArgs
 
-		if epSchema.kind == "event" or epSchema.kind == "unreliable" then
+		if epSchema.kind == "event" then
 			remote.OnServerEvent:Connect(function(player: any, ...: any)
 				if validateArgs ~= nil then
 					local callOk, argsOk, argsErr = pcall(validateArgs, ...)
@@ -1186,6 +1513,81 @@ function internal.registerServerModule(
 					end
 				end
 
+				if combinedChecks == nil then
+					local ok, err = pcall(handler, player, ...)
+					if not ok then
+						logWarn(
+							string.format(
+								"[RoGrid] Error in %s handler '%s': %s",
+								epSchema.kind,
+								remoteName,
+								tostring(err)
+							)
+						)
+					end
+					return
+				end
+
+				if not isPlayerCurrentlyInGame(player) then
+					return
+				end
+
+				local packedArgs = table.pack(...)
+				t.spawn(function()
+					local status = runChecksAsync(
+						combinedChecks,
+						"event",
+						remoteName,
+						endpointInfo,
+						player,
+						table.unpack(packedArgs, 1, packedArgs.n)
+					)
+					if status ~= "pass" then
+						return
+					end
+
+					local ok, err =
+						pcall(handler, player, table.unpack(packedArgs, 1, packedArgs.n))
+					if not ok then
+						logWarn(
+							string.format(
+								"[RoGrid] Error in %s handler '%s': %s",
+								epSchema.kind,
+								remoteName,
+								sanitizeControlText(safeToString(err))
+							)
+						)
+					end
+				end)
+			end)
+		elseif epSchema.kind == "unreliable" then
+			remote.OnServerEvent:Connect(function(player: any, ...: any)
+				if validateArgs ~= nil then
+					local callOk, argsOk, argsErr = pcall(validateArgs, ...)
+					if not callOk or not argsOk then
+						logWarnForPlayer(
+							player,
+							string.format(
+								"[RoGrid] Dropped invalid %s '%s' from %s: %s",
+								epSchema.kind,
+								remoteName,
+								tostring(player),
+								if callOk then tostring(argsErr) else "validator error"
+							)
+						)
+						return
+					end
+				end
+
+				if combinedChecks ~= nil then
+					if not isPlayerCurrentlyInGame(player) then
+						return
+					end
+					if not runChecksSync(combinedChecks, remoteName, endpointInfo, player, ...) then
+						return
+					end
+				end
+
 				local ok, err = pcall(handler, player, ...)
 				if not ok then
 					logWarn(
@@ -1193,17 +1595,12 @@ function internal.registerServerModule(
 							"[RoGrid] Error in %s handler '%s': %s",
 							epSchema.kind,
 							remoteName,
-							tostring(err)
+							sanitizeControlText(safeToString(err))
 						)
 					)
 				end
 			end)
 		elseif epSchema.kind == "request" then
-			local markerOptions: RequestOptions? = marker.options
-			local maxInFlight = epSchema.maxInFlight
-				or (if markerOptions ~= nil then markerOptions.maxInFlight else nil)
-				or schema.maxInFlightDefault
-				or DEFAULT_MAX_IN_FLIGHT
 			local validateReturn = epSchema.validateReturn
 
 			remote.OnServerEvent:Connect(function(player: any, ...: any)
@@ -1240,12 +1637,6 @@ function internal.registerServerModule(
 					return
 				end
 
-				-- Check per-endpoint in-flight cap and validate args BEFORE reserving a slot
-				if getInFlightCount(player, remote) >= maxInFlight then
-					remote:FireClient(player, requestId, false, "Too many concurrent requests")
-					return
-				end
-
 				if validateArgs ~= nil then
 					local callOk, argsOk, argsErr = pcall(validateArgs, select(2, ...))
 					if not callOk or not argsOk then
@@ -1263,20 +1654,49 @@ function internal.registerServerModule(
 					end
 				end
 
-				incrementInFlight(player, remote)
+				if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
+					return
+				end
 
 				local packedArgs = table.pack(select(2, ...))
 				t.spawn(function()
+					if combinedChecks ~= nil then
+						local status, rejectReason = runChecksAsync(
+							combinedChecks,
+							"request",
+							remoteName,
+							endpointInfo,
+							player,
+							table.unpack(packedArgs, 1, packedArgs.n)
+						)
+						if status ~= "pass" then
+							if status == "reject" then
+								remote:FireClient(
+									player,
+									requestId,
+									false,
+									sanitizeRejectReason(rejectReason)
+								)
+							elseif status == "error" then
+								remote:FireClient(player, requestId, false, "Internal server error")
+							end
+							return
+						end
+					end
+
 					local ok, result =
 						pcall(handler, player, table.unpack(packedArgs, 1, packedArgs.n))
-					decrementInFlight(player, remote)
+
+					if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
+						return
+					end
 
 					if not ok then
 						logWarn(
 							string.format(
 								"[RoGrid] Error in request handler '%s': %s",
 								remoteName,
-								tostring(result)
+								sanitizeControlText(safeToString(result))
 							)
 						)
 						remote:FireClient(player, requestId, false, "Internal server error")
@@ -1530,6 +1950,14 @@ function internal.registerClientModule(
 				tostring(marker.kind)
 			)
 		)
+		assert(
+			marker.checks == nil,
+			string.format(
+				"RoGrid client endpoint '%s::%s' cannot declare server checks",
+				modulePath,
+				endpointName
+			)
+		)
 
 		local remoteName = makeRemoteName(modulePath, endpointName)
 		local remote = clientFolder:WaitForChild(remoteName)
@@ -1598,11 +2026,9 @@ end
 
 function internal.createServerRequestProxy(
 	modulePath: string,
-	endpointName: string,
-	timeout: number?
+	endpointName: string
 ): ServerRequestProxy
 	local remoteName = makeRemoteName(modulePath, endpointName)
-	local effectiveTimeout = timeout or DEFAULT_REQUEST_TIMEOUT
 	local cachedRemote: any = nil
 
 	local function resolveRemote(): any
@@ -1615,65 +2041,81 @@ function internal.createServerRequestProxy(
 		return cachedRemote
 	end
 
-	return table.freeze({
-		invoke = function(...: any): any
-			local remote = resolveRemote()
-			local state = getOrCreateRequestState(remote)
-			local t = getTask()
+	local function invokeInternal(timeoutSeconds: number?, ...: any): any
+		local remote = resolveRemote()
+		local state = getOrCreateRequestState(remote)
+		local t = getTask()
 
-			nextRequestId += 1
-			local requestId = nextRequestId
-			local running = coroutine.running()
+		nextRequestId += 1
+		local requestId = nextRequestId
+		local running = coroutine.running()
 
-			local settled = false
-			local doneOk = false
-			local donePayload: any = nil
-			local timeoutThread: thread? = nil
+		local settled = false
+		local doneOk = false
+		local donePayload: any = nil
+		local timeoutThread: thread? = nil
 
-			state.pending[requestId] = function(ok: boolean, payload: any)
-				if settled then
-					return
-				end
-				settled = true
-				state.pending[requestId] = nil
+		state.pending[requestId] = function(ok: boolean, payload: any)
+			if settled then
+				return
+			end
+			settled = true
+			state.pending[requestId] = nil
 
-				if timeoutThread ~= nil then
-					local threadToCancel = timeoutThread
-					timeoutThread = nil
-					pcall(t.cancel, threadToCancel)
-				end
-
-				if coroutine.status(running) == "suspended" then
-					t.spawn(running, ok, payload)
-				else
-					doneOk = ok
-					donePayload = payload
-				end
+			if timeoutThread ~= nil then
+				local threadToCancel = timeoutThread
+				timeoutThread = nil
+				pcall(t.cancel, threadToCancel)
 			end
 
-			timeoutThread = t.delay(effectiveTimeout, function()
+			if coroutine.status(running) == "suspended" then
+				t.spawn(running, ok, payload)
+			else
+				doneOk = ok
+				donePayload = payload
+			end
+		end
+
+		if timeoutSeconds ~= nil then
+			timeoutThread = t.delay(timeoutSeconds, function()
 				timeoutThread = nil
 				local resolver = state.pending[requestId]
 				if resolver ~= nil then
 					resolver(false, "RoGrid request timed out")
 				end
 			end)
+		end
 
-			remote:FireServer(requestId, ...)
+		remote:FireServer(requestId, ...)
 
-			local ok: boolean
-			local payload: any
-			if settled then
-				ok = doneOk
-				payload = donePayload
-			else
-				ok, payload = coroutine.yield()
-			end
+		local ok: boolean
+		local payload: any
+		if settled then
+			ok = doneOk
+			payload = donePayload
+		else
+			ok, payload = coroutine.yield()
+		end
 
-			if not ok then
-				error(payload, 2)
-			end
-			return payload
+		if not ok then
+			error(payload, 2)
+		end
+		return payload
+	end
+
+	return table.freeze({
+		invoke = function(...: any): any
+			return invokeInternal(nil, ...)
+		end,
+		invokeWithTimeout = function(timeout: number, ...: any): any
+			assert(
+				type(timeout) == "number"
+					and timeout == timeout
+					and timeout ~= math.huge
+					and timeout > 0,
+				"invokeWithTimeout expects a positive finite timeout in seconds"
+			)
+			return invokeInternal(timeout, ...)
 		end,
 	})
 end
