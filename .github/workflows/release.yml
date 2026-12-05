@@ -65,11 +65,21 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Format, Clippy, and Rust tests
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Setup Rokit (Rojo & Lune)
+        uses: paradoxum-games/setup-rokit@29e6ee09651a3711e3a287a1037671d7b74db6d0 # v3
+        with:
+          cache: true
+          token: ${{ github.token }}
+
+      - name: Format, Clippy, Rust & Luau tests
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
+          lune run tests/luau/runtime.spec.luau
 
   build:
     name: Build (${{ matrix.asset_suffix }})
