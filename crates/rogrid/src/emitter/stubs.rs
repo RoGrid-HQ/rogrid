@@ -95,9 +95,33 @@ export type StateConnection = {{
 	read Disconnect: (self: StateConnection) -> (),
 }}
 
+export type Validator = (value: any) -> (boolean, string?)
+
+export type TupleValidator = (...any) -> (boolean, string?)
+
+export type ValidatorsApi = {{
+	read boolean: Validator,
+	read number: Validator,
+	read string: Validator,
+	read buffer: Validator,
+	read nilType: Validator,
+	read literal: (expected: any) -> Validator,
+	read datatype: (typeName: string) -> Validator,
+	read instance: (className: string) -> Validator,
+	read enum: (enumName: string) -> Validator,
+	read enumItem: (enumName: string, itemName: string) -> Validator,
+	read optional: (inner: Validator) -> Validator,
+	read array: (elemValidator: Validator) -> Validator,
+	read map: (keyValidator: Validator, valueValidator: Validator) -> Validator,
+	read record: (fields: {{ [string]: Validator }}) -> Validator,
+	read union: (variants: {{ Validator }}) -> Validator,
+	read tuple: (validators: {{ Validator }}) -> TupleValidator,
+}}
+
 export type WorldTag = {world_tag_type}
 
 export type RoGridApi = {{
+	read Validators: ValidatorsApi,
 	read event: <F>(handler: F, options: EndpointOptions?) -> F,
 	read unreliable: <F>(handler: F, options: EndpointOptions?) -> F,
 	read request: <F>(handler: F, options: EndpointOptions?) -> F,

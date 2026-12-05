@@ -23,6 +23,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify tagged commit is on main and matches Cargo.toml version
         id: version
@@ -49,9 +50,30 @@ jobs:
           echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
           echo "Verified release version ${CARGO_VERSION} (${TAG}) on origin/main"
 
+  test:
+    name: Verify Format, Clippy & Tests
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format, Clippy, and Rust tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
   build:
     name: Build (${{ matrix.asset_suffix }})
-    needs: verify
+    needs: [verify, test]
     strategy:
       fail-fast: false
       matrix:

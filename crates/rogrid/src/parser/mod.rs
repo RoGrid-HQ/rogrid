@@ -95,16 +95,58 @@ pub fn parse_project(
             let ast = parse_result.into_ast();
             let top_requires = rewriter::extract_top_level_requires(&ast);
 
-            let mut rogrid_alias = None;
+            let mut rogrid_alias: Option<String> = None;
+            let mut canonical_rogrid_byte: Option<usize> = None;
             let mut imports = BTreeMap::new();
-            for (local_name, req_path) in top_requires {
+            for (local_name, req_path, req_byte, req_span) in top_requires {
                 if req_path == "@rogrid" {
-                    rogrid_alias = Some(local_name.clone());
+                    if rogrid_alias.is_some() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::API_MALFORMED_CALL,
+                                "duplicate `require(\"@rogrid\")` binding in the same module",
+                            )
+                            .with_file(file.clone())
+                            .with_span(req_span)
+                            .with_help(
+                                "import `@rogrid` once at module top level as `local RoGrid = require(\"@rogrid\")`",
+                            ),
+                        );
+                    } else {
+                        rogrid_alias = Some(local_name);
+                        canonical_rogrid_byte = Some(req_byte);
+                    }
                 } else if let Some((target_realm, target_mod)) =
                     rewriter::resolve_alias_to_key(&req_path)
                 {
                     imports.insert(local_name, (target_realm, target_mod, req_path));
                 }
+            }
+
+            // Flag any non-canonical `require("@rogrid")` (type cast `:: any`, inline `.event(...)`,
+            // or nested inside a block/function) so endpoints are never silently dropped.
+            for (req_byte, req_span) in rewriter::find_rogrid_requires(&ast) {
+                if canonical_rogrid_byte == Some(req_byte) {
+                    continue;
+                }
+                // Avoid double-reporting a duplicate canonical top-level binding already diagnosed above.
+                let is_dup_canonical = rewriter::extract_top_level_requires(&ast)
+                    .iter()
+                    .any(|(_, p, b, _)| p == "@rogrid" && *b == req_byte);
+                if is_dup_canonical {
+                    continue;
+                }
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::API_MALFORMED_CALL,
+                        "non-canonical `require(\"@rogrid\")` expression is not allowed",
+                    )
+                    .with_file(file.clone())
+                    .with_span(req_span)
+                    .with_help(
+                        "bind `@rogrid` directly at module top level without casts or chained calls: `local RoGrid = require(\"@rogrid\")`",
+                    ),
+                );
             }
 
             let mut mod_types = ModuleTypeTable {
@@ -388,11 +430,12 @@ impl<'a> Visitor for RoGridCallCollector<'a> {
     }
 }
 
-/// Tracks any identifier that is reassigned or passed to a non-RoGrid function call so we only
-/// resolve static check counts for provably unmutated same-file local table literals.
+/// Tracks any reference to a candidate local table outside direct `RoGrid` check positions
+/// (or read-only `unpack` / `table.unpack` calls) so aliased, parenthesized, or mutated locals
+/// safely fall back to runtime validation instead of emitting a stale static check count.
 struct LocalTableMutationScanner<'a> {
-    rogrid_alias: &'a str,
     candidate_names: &'a HashSet<String>,
+    allowed_var_bytes: HashSet<usize>,
     mutated: HashSet<String>,
 }
 
@@ -419,28 +462,38 @@ impl<'a> Visitor for LocalTableMutationScanner<'a> {
         }
     }
 
-    fn visit_function_call(&mut self, call: &FunctionCall) {
-        // Ignore recognized direct `RoGrid.*(...)` calls and read-only `unpack` / `table.unpack`;
-        // any other call receiving a candidate table as an argument (e.g. `table.insert(ADMIN, x)`)
-        // marks it potentially mutated.
-        if match_rogrid_call_head(call, self.rogrid_alias).is_some() || is_unpack_call(call) {
-            return;
+    fn visit_var_expression(&mut self, ve: &VarExpression) {
+        if let Prefix::Name(tok) = ve.prefix() {
+            let name = extract_ident(tok);
+            if self.candidate_names.contains(&name) {
+                self.mutated.insert(name);
+            }
         }
-        for suffix in call.suffixes() {
-            let args_opt: Option<&FunctionArgs> = match suffix {
-                Suffix::Call(Call::AnonymousCall(args)) => Some(args),
-                Suffix::Call(Call::MethodCall(mc)) => Some(mc.args()),
-                _ => None,
-            };
-            if let Some(FunctionArgs::Parentheses { arguments, .. }) = args_opt {
-                for arg in arguments.iter() {
-                    if let Expression::Var(Var::Name(tok)) = arg {
-                        let name = extract_ident(tok);
-                        if self.candidate_names.contains(&name) {
-                            self.mutated.insert(name);
-                        }
-                    }
+    }
+
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        if is_unpack_call(call) {
+            for suffix in call.suffixes() {
+                if let Suffix::Call(Call::AnonymousCall(args)) = suffix
+                    && let FunctionArgs::Parentheses { arguments, .. } = &**args
+                    && let Some(Expression::Var(Var::Name(tok))) = arguments.iter().next()
+                {
+                    self.allowed_var_bytes
+                        .insert(tok.token().start_position().bytes());
                 }
+            }
+        }
+    }
+
+    fn visit_expression(&mut self, expr: &Expression) {
+        if let Expression::Var(Var::Name(tok)) = expr {
+            let name = extract_ident(tok);
+            if self.candidate_names.contains(&name)
+                && !self
+                    .allowed_var_bytes
+                    .contains(&tok.token().start_position().bytes())
+            {
+                self.mutated.insert(name);
             }
         }
     }
@@ -632,15 +685,41 @@ fn extract_module_declarations(
     };
     collector.visit_ast(&pf.ast);
 
-    // Filter out any local table literal that is shadowed, reassigned, or passed to a non-RoGrid call
+    // Filter out any local table literal that is shadowed, reassigned, aliased, or referenced
+    // anywhere outside direct `RoGrid.checks(X)` / `{ checks = X }` positions (or `table.unpack`).
     let candidate_names: HashSet<String> = local_table_candidates
         .keys()
         .filter(|k| !poisoned_local_tables.contains(*k))
         .cloned()
         .collect();
+    let mut allowed_var_bytes: HashSet<usize> = HashSet::new();
+    for call in &checks_candidates {
+        if let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
+            extract_rogrid_call_args(call, rogrid_alias)
+            && arguments.len() == 1
+            && let Some(Expression::Var(Var::Name(tok))) = arguments.iter().next()
+        {
+            allowed_var_bytes.insert(tok.token().start_position().bytes());
+        }
+    }
+    for (_, call) in &candidates {
+        if let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
+            extract_rogrid_call_args(call, rogrid_alias)
+            && let Some(Expression::TableConstructor(opts_tbl)) = arguments.iter().nth(1)
+        {
+            for field in opts_tbl.fields().iter() {
+                if let Field::NameKey { key, value, .. } = field
+                    && extract_ident(key) == "checks"
+                    && let Expression::Var(Var::Name(tok)) = value.as_ref()
+                {
+                    allowed_var_bytes.insert(tok.token().start_position().bytes());
+                }
+            }
+        }
+    }
     let mut mutation_scanner = LocalTableMutationScanner {
-        rogrid_alias,
         candidate_names: &candidate_names,
+        allowed_var_bytes,
         mutated: HashSet::new(),
     };
     if !candidate_names.is_empty() {
@@ -1835,7 +1914,9 @@ fn is_multi_return_tail(expr: &Expression) -> bool {
                 symbol: Symbol::Ellipsis
             }
         ),
-        Expression::FunctionCall(call) => is_unpack_call(call),
+        // In Luau, ANY function call in the final slot of a table constructor expands to all
+        // returned values (0, 1, 2, ...), so its runtime element count is not statically known.
+        Expression::FunctionCall(_) => true,
         _ => false,
     }
 }

@@ -524,9 +524,10 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                 }
 
                 if rebuild_project {
-                    let live_world = shared_state.lock().ok().and_then(|s| s.live_world.clone());
                     let outcome = {
                         let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let live_world =
+                            shared_state.lock().ok().and_then(|s| s.live_world.clone());
                         run_build_cycle_with_live_world(project_root, live_world.as_ref())
                     };
                     if let BuildCycleOutcome::Ok { ref check, .. } = outcome

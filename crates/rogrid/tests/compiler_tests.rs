@@ -617,3 +617,84 @@ local _ = Lobby
     assert!(stub.contains("local Types = require(\"@shared/Types\")"));
     assert!(stub.contains("loadout: Types.Loadout"));
 }
+
+#[test]
+fn init_module_relative_requires_resolve_from_parent_and_datatypes_align() {
+    // M1: Inside `foo/init.luau`, `./Sibling` resolves `src/server/Sibling.luau` (not `foo/Sibling`)
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"init-rel\"\n",
+    );
+    write_file(dir.path(), "src/server/Sibling.luau", "return {}\n");
+    write_file(dir.path(), "src/server/foo/Helper.luau", "return {}\n");
+    write_file(
+        dir.path(),
+        "src/server/foo/init.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Sibling = require("./Sibling")
+local _ = Sibling
+local Foo = {}
+Foo.kp = RoGrid.event(function(
+    player: Player,
+    a: NumberSequenceKeypoint,
+    b: ColorSequenceKeypoint,
+    c: Vector2int16
+)
+    local _ = player
+    local _ = a
+    local _ = b
+    local _ = c
+end)
+return Foo
+"#,
+    );
+    check_project(dir.path()).expect(
+        "init.luau sibling relative require and keypoint/Vector2int16 datatypes should pass",
+    );
+
+    // `./Helper` inside `foo/init.luau` must fail with `import/not-found` and hint `@self/Helper`
+    write_file(
+        dir.path(),
+        "src/server/foo/init.luau",
+        "local H = require(\"./Helper\")\nreturn H\n",
+    );
+    let err = check_project(dir.path()).err().unwrap();
+    let d = expect_error_code(&err, codes::IMPORT_NOT_FOUND);
+    assert!(
+        d.help
+            .as_deref()
+            .is_some_and(|h| h.contains("@self/Helper")),
+        "expected @self/Helper hint, got: {d:#?}"
+    );
+
+    // L4: unreplicable datatypes return `type/unsupported`, non-datatypes return `type/unresolved`
+    for unrep in ["PathWaypoint", "Random", "PluginDrag", "RaycastResult"] {
+        let d_unrep = TempDir::new().unwrap();
+        write_file(d_unrep.path(), "rogrid.toml", "[project]\nname = \"dt\"\n");
+        write_file(
+            d_unrep.path(),
+            "src/server/Bad.luau",
+            &format!(
+                "--!strict\nlocal RoGrid = require(\"@rogrid\")\nlocal B = {{}}\nB.f = RoGrid.event(function(player: Player, x: {unrep}) local _ = player local _ = x end)\nreturn B\n"
+            ),
+        );
+        let err = check_project(d_unrep.path()).err().unwrap();
+        expect_error_code(&err, codes::TYPE_UNSUPPORTED);
+    }
+    for pseudo in ["User", "ContentId", "QDir", "Instances"] {
+        let d_pseudo = TempDir::new().unwrap();
+        write_file(d_pseudo.path(), "rogrid.toml", "[project]\nname = \"dt\"\n");
+        write_file(
+            d_pseudo.path(),
+            "src/server/Bad.luau",
+            &format!(
+                "--!strict\nlocal RoGrid = require(\"@rogrid\")\nlocal B = {{}}\nB.f = RoGrid.event(function(player: Player, x: {pseudo}) local _ = player local _ = x end)\nreturn B\n"
+            ),
+        );
+        let err = check_project(d_pseudo.path()).err().unwrap();
+        expect_error_code(&err, codes::TYPE_UNRESOLVED);
+    }
+}

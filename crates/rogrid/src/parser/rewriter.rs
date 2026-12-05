@@ -133,6 +133,13 @@ fn compute_client_relative_path(
         common += 1;
     }
 
+    // If `target_parts` is a prefix of `base_dir` (e.g. `a/b/c.luau` requiring ancestor init module
+    // `a/b`), step one extra level above `target_parts` so the path ends with the module's name
+    // (`../b` or `../../b`) instead of bare `.` or `..` which Luau require-by-string rejects.
+    if common == target_parts.len() && common > 0 {
+        common -= 1;
+    }
+
     let ups = base_dir.len() - common;
     let mut segs: Vec<String> = Vec::new();
     if ups == 0 {
@@ -607,18 +614,53 @@ pub fn rewrite_module(
             }
         } else if req.starts_with("./") || req.starts_with("../") {
             // Verify relative requires stay within the realm and match exact casing on disk.
+            // Inside an `init.luau` module (`foo/init.luau`), Roblox's `script` IS `foo`, so `./`
+            // resolves siblings in `foo`'s parent directory while `@self/` resolves children in `foo/`.
             let realm_root = match realm {
                 Realm::Server => &server_root,
                 Realm::Client => &client_root,
                 Realm::Shared => &shared_root,
             };
-            let current_dir = source_file.parent().unwrap_or(realm_root);
-            let target_rel = fs_util::normalize_lexical(&current_dir.join(req));
+            let own_dir = source_file.parent().unwrap_or(realm_root);
+            let base_dir = if is_init {
+                own_dir.parent().unwrap_or(own_dir)
+            } else {
+                own_dir
+            };
+            let target_rel = fs_util::normalize_lexical(&base_dir.join(req));
             let realm_norm = fs_util::normalize_lexical(realm_root);
 
             if let Ok(inside_realm) = target_rel.strip_prefix(&realm_norm) {
                 let posix = fs_util::to_posix(inside_realm);
-                check_module_exists(realm_root, &posix, req, source_file, span, &mut diagnostics);
+                let before_len = diagnostics.len();
+                let found = check_module_exists(
+                    realm_root,
+                    &posix,
+                    req,
+                    source_file,
+                    span,
+                    &mut diagnostics,
+                );
+                if !found
+                    && is_init
+                    && let Some(sub) = req.strip_prefix("./")
+                {
+                    let child_candidate = fs_util::normalize_lexical(&own_dir.join(sub));
+                    if let Ok(child_rel) = child_candidate.strip_prefix(&realm_norm)
+                        && !matches!(
+                            fs_util::resolve_luau_module(realm_root, &fs_util::to_posix(child_rel)),
+                            PathResolution::NotFound
+                        )
+                        && let Some(diag) = diagnostics.get_mut(before_len)
+                    {
+                        diag.help = Some(
+                            format!(
+                                "inside an `init.luau` module, `./` resolves sibling modules; use `@self/{sub}` to require a child module"
+                            )
+                            .into(),
+                        );
+                    }
+                }
             } else {
                 diagnostics.push(
                     Diagnostic::error(
@@ -703,8 +745,11 @@ fn check_module_exists(
     }
 }
 
-/// Extracts `(local_var_name, raw_require_string)` for top-level `local X = require("...")`.
-pub fn extract_top_level_requires(ast: &Ast) -> Vec<(String, String)> {
+/// Extracts `(local_var_name, raw_require_string, string_start_byte, span)` for canonical
+/// top-level `local X = require("...")` bindings (with no chained suffix or cast).
+pub fn extract_top_level_requires(
+    ast: &Ast,
+) -> Vec<(String, String, usize, crate::diagnostics::SourceSpan)> {
     let mut out = Vec::new();
     for stmt in ast.nodes().stmts() {
         if let full_moon::ast::Stmt::LocalAssignment(assign) = stmt {
@@ -719,14 +764,18 @@ pub fn extract_top_level_requires(ast: &Ast) -> Vec<(String, String)> {
                     if !is_require {
                         continue;
                     }
+                    let mut suffixes = call.suffixes();
                     if let Some(Suffix::Call(full_moon::ast::Call::AnonymousCall(args))) =
-                        call.suffixes().next()
+                        suffixes.next()
+                        && suffixes.next().is_none()
                         && let Some(str_tok) = extract_single_string_arg(args)
                         && let TokenType::StringLiteral { literal, .. } = str_tok.token_type()
                     {
                         out.push((
                             name_tok.token().to_string().trim().to_string(),
                             literal.to_string(),
+                            str_tok.token().start_position().bytes(),
+                            token_span(str_tok),
                         ));
                     }
                 }
@@ -734,6 +783,20 @@ pub fn extract_top_level_requires(ast: &Ast) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Finds every `require("@rogrid")` occurrence anywhere in the AST so non-canonical or duplicate
+/// bindings (`require("@rogrid") :: any`, inline `require("@rogrid").event(...)`, nested requires)
+/// are diagnosed instead of silently dropping endpoints.
+pub fn find_rogrid_requires(ast: &Ast) -> Vec<(usize, crate::diagnostics::SourceSpan)> {
+    let mut finder = RequireFinder { found: Vec::new() };
+    finder.visit_ast(ast);
+    finder
+        .found
+        .into_iter()
+        .filter(|occ| occ.raw_literal == "@rogrid")
+        .map(|occ| (occ.start_byte, token_span(&occ.token)))
+        .collect()
 }
 
 pub fn resolve_alias_to_key(raw: &str) -> Option<(Realm, String)> {
@@ -770,5 +833,10 @@ mod tests {
             "@self/Notifications"
         );
         assert_eq!(compute_client_relative_path("ui", true, "main"), "./main");
+        assert_eq!(compute_client_relative_path("a/b/c", false, "a/b"), "../b");
+        assert_eq!(
+            compute_client_relative_path("a/b/d/c", false, "a/b"),
+            "../../b"
+        );
     }
 }

@@ -230,27 +230,34 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
 }
 
 /// Collects `(tag, expected_class)` pairs for runtime `IsA` checks.
-/// If multiple handlers on the same realm bind the same tag with different classes,
-/// falls back to `"Instance"` so neither handler is falsely blocked.
+/// If multiple handlers on the same realm bind the same tag with different classes
+/// (or if any handler leaves the parameter unannotated), falls back to `"Instance"`
+/// so no handler is falsely blocked.
 pub fn collect_unique_tag_classes(
     modules: &[&crate::ir::ModuleIR],
 ) -> std::collections::BTreeMap<String, String> {
-    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut raw: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
     for m in modules {
         for tb in &m.tags {
-            let Some(cls) = &tb.expected_class else {
-                continue;
-            };
-            match map.get(&tb.tag) {
+            match raw.get(&tb.tag) {
                 None => {
-                    map.insert(tb.tag.clone(), cls.clone());
+                    raw.insert(tb.tag.clone(), tb.expected_class.clone());
                 }
-                Some(existing) if existing != cls => {
-                    map.insert(tb.tag.clone(), "Instance".to_string());
+                Some(Some(existing)) => {
+                    if tb.expected_class.as_deref() != Some(existing.as_str()) {
+                        raw.insert(tb.tag.clone(), Some("Instance".to_string()));
+                    }
                 }
-                Some(_) => {}
+                Some(None) => {
+                    if tb.expected_class.is_some() {
+                        raw.insert(tb.tag.clone(), Some("Instance".to_string()));
+                    }
+                }
             }
         }
     }
-    map
+    raw.into_iter()
+        .filter_map(|(tag, cls)| cls.map(|c| (tag, c)))
+        .collect()
 }

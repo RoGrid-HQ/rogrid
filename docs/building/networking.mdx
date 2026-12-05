@@ -187,6 +187,17 @@ function Checks.isAlive(player: Player): boolean
 	return humanoid ~= nil and humanoid.Health > 0
 end
 
+local ADMIN_IDS: { [number]: boolean } = {
+	[12345678] = true,
+}
+
+function Checks.isAdmin(player: Player): (boolean, string?)
+	if ADMIN_IDS[player.UserId] then
+		return true
+	end
+	return false, "AdminOnly"
+end
+
 function Checks.cooldown(seconds: number): RoGrid.Check
 	local lastUsed: { [Player]: number } = {}
 	Players.PlayerRemoving:Connect(function(player)
@@ -259,6 +270,8 @@ return Admin
 ```
 
 Module checks always run before any per-endpoint `checks`.
+
+When you write a check list inline (`{ Checks.isAlive, Checks.isAdmin }`) or in an immutable local variable in the same file, RoGrid verifies the exact check count at server boot so a typo that evaluates to `nil` fails loudly on startup. If you pass a list imported from another module (such as `checks = Checks.standard`), RoGrid still verifies the list is non-empty and contains only functions, though a trailing `nil` in that external table cannot be counted statically.
 
 :::note[Yielding inside checks]
 Checks on `RoGrid.event` and `RoGrid.request` may yield (for example to call `GetRankInGroup` or check a game pass). If the player leaves while a check is yielding, RoGrid cancels the call and never runs your handler. Because yielding checks run asynchronously, concurrent `RoGrid.event` calls from the same player can finish out of order if an earlier check yields longer, and a check that passed before a yield can go stale while a later check yields. Put cheap synchronous checks (or cache group/game pass results on join) ahead of slow async checks, and place stateful checks like cooldowns last if any earlier check yields. Checks on `RoGrid.unreliable` must stay synchronous; if an unreliable check yields, RoGrid cancels the check, logs a warning, and drops the packet.

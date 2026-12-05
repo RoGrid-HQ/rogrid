@@ -363,3 +363,44 @@ RoGrid.tag(tag, function(m: Model) end)
         "{err3:#?}"
     );
 }
+
+#[test]
+fn unannotated_tag_handler_relaxes_class_guard_to_instance() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"tag-relax\"\nextra_tags = [\"Door\"]\n",
+    );
+    write_file(
+        dir.path(),
+        "src/server/DoorA.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+RoGrid.tag("Door", function(door: Model)
+    local _ = door
+end)
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/server/DoorB.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+RoGrid.tag("Door", function(anyDoor)
+    local _ = anyDoor
+end)
+"#,
+    );
+
+    check_project(dir.path()).expect("mixed annotated + unannotated tag handlers should compile");
+    let boot = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"),
+    )
+    .unwrap();
+    assert!(
+        boot.contains("[\"Door\"] = \"Instance\","),
+        "unannotated handler must relax Door guard to Instance, boot was:\n{boot}"
+    );
+}

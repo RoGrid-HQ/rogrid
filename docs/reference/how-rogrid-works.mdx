@@ -76,7 +76,7 @@ ReplicatedStorage/
     Attributes:
       Revision: string   # 64-bit FNV-1a hex hash (16 lowercase hex chars)
       Ready: boolean     # Set to true once all server modules finish registering
-    __RoGridState (RemoteEvent)        # Created when project declares state or playerState
+    __RoGridState (RemoteEvent)        # Created during initServer for replicated state sync
     Server (Folder)
       <ModulePath>::<EndpointName>     # RemoteEvent or UnreliableRemoteEvent (client -> server)
     Client (Folder)
@@ -125,11 +125,11 @@ In addition to checking `typeof(v) == typeName`, `Validators.datatype` rejects n
 - `NumberSequence`, `ColorSequence`, `NumberSequenceKeypoint`, `ColorSequenceKeypoint`
 - `PhysicalProperties`, `Path2DControlPoint`, `ValueCurveKey`
 
-### The 16 unreplicable Roblox DataTypes
+### The 17 unreplicable Roblox DataTypes
 
-These 16 Roblox DataTypes cannot cross `RemoteEvent` / `RemoteFunction` boundaries and are rejected at compile time with [`type/unsupported`](/docs/reference/error-codes/#type-unsupported):
+These 17 Roblox DataTypes cannot cross `RemoteEvent` / `RemoteFunction` boundaries and are rejected at compile time with [`type/unsupported`](/docs/reference/error-codes/#type-unsupported):
 
-`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`.
+`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `RaycastResult`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`.
 
 ## `RoGrid.request` (`requestId` and `invokeWithTimeout`) mechanics
 
@@ -161,7 +161,7 @@ Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__c
 - **Synchronous draft checks:** Both state factories and `.update(fn)` run inside `State.runSyncNoYield`. Yielding, returning a non-nil value from `.update`, nested `.set`/`.update`, colon syntax (`:`), or cyclic tables throw runtime errors. Every committed snapshot is deep-cloned and deep-frozen.
 - **Heartbeat delta batching:** Dirty state computes minimal `{ replace, set, remove }` patches on `RunService.Heartbeat`. Record and map tables diff recursively into field-level `set`/`remove` operations; dense arrays, primitives, buffers, and Roblox DataTypes replace atomically at their path.
 - **Causal ordering:** Calling `.fire`, `.fireAll`, `.fireExcept`, or `.fireList` on a reliable `RoGrid.event`, or sending a `RoGrid.request` reply, synchronously flushes dirty state over `__RoGridState` first so Roblox's `RemoteEvent` FIFO order delivers state ahead of the event or reply. `RoGrid.unreliable` does not trigger a flush.
-- **Late-joiner hydration:** During `initClient(Schema)`, if the project declares any state, the client sends `"hello"` on `__RoGridState` and blocks `RoGridBoot.client.luau` until `"snapshot"` arrives (retrying `"hello"` every 3 seconds, warning after 5 seconds). The server flushes pending global deltas to existing players, deep-clones all global states and that player's `playerState`s, marks the player hydrated, and sends `"snapshot"`. Any delta received before hydration is ignored.
+- **Late-joiner hydration:** During `initClient(Schema)`, if the project declares any state, the client sends `"hello"` on `__RoGridState` and blocks `RoGridBoot.client.luau` until `"snapshot"` arrives (retrying `"hello"` every 4 seconds, warning after 5 seconds). The server flushes pending global deltas to existing players, deep-clones all global states and that player's `playerState`s, marks the player hydrated, and sends `"snapshot"`. Any delta received before hydration is ignored.
 - **Client watchers:** `.watch(fn)` fires immediately with `(currentValue, nil)`, then on subsequent changes only when `not State.deepEqual(prevVal, nextVal)`. Each callback runs via `task.spawn` + `pcall`.
 - **`PlayerRemoving` lifecycle:** On `Players.PlayerRemoving`, the player is immediately marked `"leaving"` and removed from hydrated delta recipients. Late async `.set`/`.update` calls warn and no-op. Removing the player's state entry is deferred via `task.defer` so synchronous `PlayerRemoving` / `BindToClose` save handlers can still call `.get(player)`.
 
