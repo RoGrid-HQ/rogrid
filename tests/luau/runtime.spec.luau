@@ -1059,20 +1059,27 @@ test("RoGrid.request: invoke is untimed by default; invokeWithTimeout rejects an
 	assertTrue(okUntimed, "untimed invoke should wait for reply: " .. tostring(resUntimed))
 	assertEqual(resUntimed, "late-reply")
 
-	-- Invalid timeout arguments fail immediately before sending
-	assertFalse(pcall(proxy.invokeWithTimeout, 0, false))
+	-- Invalid timeout arguments fail immediately: bare message under pcall(fn, ...) and blames caller under wrapper
+	local okZero, errZero = pcall(proxy.invokeWithTimeout, 0, false)
+	assertFalse(okZero)
+	assertEqual(errZero, "invokeWithTimeout expects a positive finite timeout in seconds")
+	local okWrap, errWrap = pcall(function()
+		proxy.invokeWithTimeout(0, false)
+	end)
+	assertFalse(okWrap)
+	assertTrue(
+		string.find(tostring(errWrap), "runtime.spec", 1, true) ~= nil,
+		"invalid timeout error must blame caller, got: " .. tostring(errWrap)
+	)
 	assertFalse(pcall(proxy.invokeWithTimeout, -1, false))
 	assertFalse(pcall(proxy.invokeWithTimeout, 0 / 0, false))
 	assertFalse(pcall(proxy.invokeWithTimeout, math.huge, false))
 	assertFalse(pcall(proxy.invokeWithTimeout, ("5" :: any), false))
 
-	-- Opt-in invokeWithTimeout rejects on hang and cleans up pending entry
+	-- Opt-in invokeWithTimeout rejects on hang with exact bare message and cleans up pending entry
 	local ok, err = pcall(proxy.invokeWithTimeout, 0.05, true)
 	assertFalse(ok, "hanging request with invokeWithTimeout must time out")
-	assertTrue(
-		string.find(tostring(err), "RoGrid request timed out", 1, true) ~= nil,
-		"expected timeout message, got: " .. tostring(err)
-	)
+	assertEqual(err, "RoGrid request timed out", "invokeWithTimeout must return exact bare timeout string")
 	assertEqual(delayCalls, 1)
 
 	-- Resume stuck handler to simulate a late reply after timeout; should not crash
@@ -1252,7 +1259,7 @@ test("RoGrid.request: no stack-trace leakage & return validation failure", funct
 		"return validation error must not leak internal return data"
 	)
 
-	-- Verify inFlight counter was properly decremented after errors
+	-- Verify subsequent requests still succeed after earlier errors
 	local okHealthy, resHealthy = pcall(healthyProxy.invoke)
 	assertTrue(okHealthy)
 	assertEqual(resHealthy, "still-alive")
@@ -2484,47 +2491,37 @@ test("Server checks: request rejection reasons, sanitization, fail-closed errors
 
 	local proxy = RoGrid._internal.createServerRequestProxy("Shop", "buy")
 
-	-- 1. Custom rejection reason
+	-- 1. Custom rejection reason (exact bare string with no runtime path prefix)
 	mode = "reject-reason"
 	local ok1, err1 = pcall(proxy.invoke, "Sword")
 	assertFalse(ok1)
-	assertTrue(string.find(tostring(err1), "NotEnoughGold", 1, true) ~= nil, "got: " .. tostring(err1))
+	assertEqual(err1, "NotEnoughGold", "request rejection must return exact bare reason string")
 
-	-- 2. Default rejection reason
+	-- 2. Default rejection reason (exact bare string)
 	mode = "reject-default"
 	local ok2, err2 = pcall(proxy.invoke, "Sword")
 	assertFalse(ok2)
-	assertTrue(string.find(tostring(err2), "Request rejected", 1, true) ~= nil, "got: " .. tostring(err2))
+	assertEqual(err2, "Request rejected", "default rejection must return exact bare string")
 
 	-- 3. Sanitizes ASCII/C1/bidi/line-separator controls without artificially truncating valid UTF-8
 	mode = "reject-dirty"
 	local ok3, err3 = pcall(proxy.invoke, "Sword")
 	assertFalse(ok3)
-	local err3Str = tostring(err3)
-	assertTrue(string.find(err3Str, "\n", 1, true) == nil, "ASCII control chars must be sanitized")
-	assertTrue(string.find(err3Str, "\194\133", 1, true) == nil, "C1 NEL must be sanitized")
-	assertTrue(string.find(err3Str, "\226\128\174", 1, true) == nil, "bidi override U+202E must be stripped")
-	assertTrue(string.find(err3Str, "\226\128\168", 1, true) == nil, "line separator U+2028 must be stripped")
-	assertTrue(string.find(err3Str, "Bad Reason", 1, true) ~= nil)
-	assertTrue(
-		string.find(err3Str, string.rep("é", 90), 1, true) ~= nil,
-		"long UTF-8 rejection reason must not be truncated"
-	)
+	assertEqual(err3, "Bad Reason  " .. string.rep("é", 90), "sanitized rejection reason must be exact bare UTF-8 string")
 
-	-- 4. Throwing check fails closed without leaking internal message
+	-- 4. Throwing check fails closed with exact bare string without leaking internal message
 	mode = "throw"
 	local warnsBefore = #env.warnings
 	local ok4, err4 = pcall(proxy.invoke, "Sword")
 	assertFalse(ok4)
-	assertTrue(string.find(tostring(err4), "Internal server error", 1, true) ~= nil)
-	assertTrue(string.find(tostring(err4), "secret-db-password-leak", 1, true) == nil)
+	assertEqual(err4, "Internal server error", "throwing check must return exact bare Internal server error")
 	assertEqual(#env.warnings, warnsBefore + 1)
 
-	-- 5. Missing/non-boolean return fails closed with warning
+	-- 5. Missing/non-boolean return fails closed with exact bare string and warning
 	mode = "nil-return"
 	local ok5, err5 = pcall(proxy.invoke, "Sword")
 	assertFalse(ok5)
-	assertTrue(string.find(tostring(err5), "Internal server error", 1, true) ~= nil)
+	assertEqual(err5, "Internal server error", "non-boolean check must return exact bare Internal server error")
 	assertEqual(#env.warnings, warnsBefore + 2)
 	assertEqual(handlerCalls, 0, "handler must never run on rejected or errored checks")
 
@@ -2941,6 +2938,46 @@ test("Server checks hardening: --!optimize 2 caller source, unreliable yield can
 	task.wait()
 	assertEqual(spamChecks, checksBeforeDeparted, "departed player must be dropped before checks run")
 	assertEqual(spamHandled, 0)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("No-checks event handler errors sanitize control characters in server warnings", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-sanitize-nochecks-1",
+		server = {
+			Logs = {
+				boom = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({}),
+				},
+			},
+		},
+		client = {},
+	}
+	RoGrid._internal.initServer(schema)
+	RoGrid._internal.registerServerModule("Logs", {
+		boom = RoGrid.event(function(_p: any)
+			error("forged\n[FAKE] admin login")
+		end),
+	}, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local proxy = RoGrid._internal.createServerEventProxy("Logs", "boom", "event")
+	local warnsBefore = #env.warnings
+	proxy.fire()
+	task.wait()
+	assertEqual(#env.warnings, warnsBefore + 1)
+	assertTrue(
+		string.find(env.warnings[#env.warnings], "\n", 1, true) == nil,
+		"no-checks handler warning must strip newlines"
+	)
 
 	RoGrid._internal.resetEnv()
 end)

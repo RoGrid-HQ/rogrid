@@ -177,7 +177,7 @@ Common causes:
 Common causes:
 - Missing type annotation on an endpoint parameter, or missing explicit return type annotation on `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`.
 - Using disallowed types: `any`, `unknown`, `never`, `thread`, `userdata`, generic functions/types, recursive type aliases, function/callback types, intersections (`&`), `typeof(...)`, variadic/generic packs, or multi-value tuple returns.
-- Using one of the 16 unreplicable Roblox DataTypes (`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`).
+- Using one of the 17 unreplicable Roblox DataTypes (`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `RaycastResult`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`).
 - Mixing named record fields and `[key]: value` indexers in one table type, or declaring multiple index signatures.
 - Annotating a `RoGrid.tag` handler parameter with a non-Instance type.
 

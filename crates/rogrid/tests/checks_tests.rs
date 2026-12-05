@@ -150,6 +150,7 @@ return Mod
     assert!(rogrid_stub.contains(
         "export type Check = (player: Player, endpoint: Endpoint, ...any) -> (boolean, ...string?)"
     ));
+    assert!(rogrid_stub.contains("read Validators: ValidatorsApi,"));
     assert!(rogrid_stub.contains("export type EndpointOptions = {"));
     assert!(!rogrid_stub.contains("maxInFlight"));
     assert!(!rogrid_stub.contains("timeout"));
@@ -567,6 +568,40 @@ return Admin
 "#,
             codes::API_MALFORMED_CALL,
         ),
+        (
+            "type-cast require(@rogrid) :: any",
+            "src/server/Admin.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid") :: any
+local Admin = {}
+Admin.kick = RoGrid.event(function(player: Player) local _ = player end)
+return Admin
+"#,
+            codes::API_MALFORMED_CALL,
+        ),
+        (
+            "duplicate require(@rogrid) bindings",
+            "src/server/Admin.luau",
+            r#"--!strict
+local A = require("@rogrid")
+local B = require("@rogrid")
+local Admin = {}
+Admin.a = A.event(function(player: Player) local _ = player end)
+Admin.b = B.event(function(player: Player) local _ = player end)
+return Admin
+"#,
+            codes::API_MALFORMED_CALL,
+        ),
+        (
+            "inline require(@rogrid).event(...)",
+            "src/server/Admin.luau",
+            r#"--!strict
+local Admin = {}
+Admin.kick = require("@rogrid").event(function(player: Player) local _ = player end)
+return Admin
+"#,
+            codes::API_MALFORMED_CALL,
+        ),
     ];
 
     for (label, rel_path, source, expected_code) in cases {
@@ -607,11 +642,22 @@ local function isAdmin(_p: Player): boolean return true end
 local function cooldown(_sec: number): RoGrid.Check
     return function(_p: Player): boolean return true end
 end
+local function makeTwo(): (RoGrid.Check, RoGrid.Check)
+    return isAlive, isAdmin
+end
+local function grow(list: { RoGrid.Check })
+    table.insert(list, isAdmin)
+end
 
 local ADMIN = { isAlive, isAdmin }
-local FROZEN = table.freeze({ isAlive, cooldown(0.5) })
+local FROZEN = table.freeze({ cooldown(0.5), isAlive })
 local MUTATED = { isAlive }
 table.insert(MUTATED, isAdmin)
+local ALIASED = { isAlive }
+local ALIAS = ALIASED
+table.insert(ALIAS, isAdmin)
+local PAREN_MUTATED = { isAlive }
+grow((PAREN_MUTATED))
 
 RoGrid.checks(ADMIN)
 
@@ -625,13 +671,25 @@ Shop.sell = RoGrid.event(function(player: Player)
     local _ = player
 end, { checks = MUTATED })
 
+Shop.aliased = RoGrid.event(function(player: Player)
+    local _ = player
+end, { checks = ALIASED })
+
+Shop.parenMut = RoGrid.event(function(player: Player)
+    local _ = player
+end, { checks = PAREN_MUTATED })
+
 Shop.trade = RoGrid.event(function(player: Player)
     local _ = player
 end, { checks = { isAlive, table.unpack(ADMIN) } })
 
+Shop.multiTail = RoGrid.event(function(player: Player)
+    local _ = player
+end, { checks = { isAlive, makeTwo() } })
+
 Shop.swing = RoGrid.event(function(player: Player)
     local _ = player
-end, { checks = { isAlive, cooldown(0.25) } })
+end, { checks = { cooldown(0.25), isAlive } })
 
 return Shop
 "#,
@@ -644,13 +702,19 @@ return Shop
     let boot =
         fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
             .unwrap();
-    // M2: immutable same-file local lists (plain and table.freeze) resolve exact count = 2
+    // M2: immutable same-file local lists (plain and table.freeze with non-tail call) resolve count = 2
     assert!(boot.contains("moduleCheckCount = 2,"), "boot was:\n{boot}");
     assert!(boot.contains("[\"buy\"] = 2,"), "boot was:\n{boot}");
-    // Mutated local list falls back safely to `= true`
+    // Mutated, aliased, and parenthesized-mutated local lists all fall back safely to `= true`
     assert!(boot.contains("[\"sell\"] = true,"), "boot was:\n{boot}");
-    // L4: trailing table.unpack falls back to `= true`, while 1-return factory keeps count = 2
+    assert!(boot.contains("[\"aliased\"] = true,"), "boot was:\n{boot}");
+    assert!(boot.contains("[\"parenMut\"] = true,"), "boot was:\n{boot}");
+    // Any trailing function call falls back to `= true`, while non-tail call + trailing ref keeps count = 2
     assert!(boot.contains("[\"trade\"] = true,"), "boot was:\n{boot}");
+    assert!(
+        boot.contains("[\"multiTail\"] = true,"),
+        "boot was:\n{boot}"
+    );
     assert!(boot.contains("[\"swing\"] = 2,"), "boot was:\n{boot}");
 
     // L1: adding a colliding `src/server/Shop/v2.luau` fails with api/duplicate-name

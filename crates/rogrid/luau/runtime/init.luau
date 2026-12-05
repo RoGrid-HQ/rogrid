@@ -37,7 +37,7 @@ local HELLO_RATE_WINDOW = 10
 local HELLO_RATE_MAX = 3
 local WARN_RATE_WINDOW = 10
 local WARN_RATE_MAX = 5
-local HYDRATION_RETRY_INTERVAL = 3
+local HYDRATION_RETRY_INTERVAL = 4
 local HYDRATION_WARN_TIMEOUT = 5
 
 type PendingResolver = (ok: boolean, payload: any) -> ()
@@ -613,7 +613,7 @@ local function flushStates()
 
 	if #globalBatch > 0 then
 		for player in pairs(hydratedPlayers) do
-			if playerLifecycle[player] ~= "left" then
+			if playerLifecycle[player] ~= "leaving" then
 				remote:FireClient(player, "delta", globalBatch)
 			end
 		end
@@ -626,7 +626,7 @@ local function flushStates()
 	end
 
 	for player, batch in pairs(perPlayerBatches) do
-		if #batch > 0 and hydratedPlayers[player] and playerLifecycle[player] ~= "left" then
+		if #batch > 0 and hydratedPlayers[player] and playerLifecycle[player] ~= "leaving" then
 			remote:FireClient(player, "delta", batch)
 		end
 	end
@@ -856,7 +856,6 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		assertDotAndPlayer(player, "set")
 		if
 			playerLifecycle[player] == "leaving"
-			or playerLifecycle[player] == "left"
 			or (entries[player] == nil and not isPlayerCurrentlyInGame(player))
 		then
 			logWarn(
@@ -905,7 +904,6 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		assert(type(mutator) == "function", "RoGrid: playerState.update expects a function")
 		if
 			playerLifecycle[player] == "leaving"
-			or playerLifecycle[player] == "left"
 			or (entries[player] == nil and not isPlayerCurrentlyInGame(player))
 		then
 			logWarn(
@@ -987,7 +985,7 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		outBatches: { [any]: { any } }
 	)
 		for player, entry in pairs(entries) do
-			if entry.dirty and hydrated[player] and playerLifecycle[player] ~= "left" then
+			if entry.dirty and hydrated[player] and playerLifecycle[player] ~= "leaving" then
 				entry.dirty = false
 				local patch = if entry.lastSent == nil
 					then { replace = true, value = State.deepClone(entry.current) }
@@ -1521,7 +1519,7 @@ function internal.registerServerModule(
 								"[RoGrid] Error in %s handler '%s': %s",
 								epSchema.kind,
 								remoteName,
-								tostring(err)
+								sanitizeControlText(safeToString(err))
 							)
 						)
 					end
@@ -2098,7 +2096,7 @@ function internal.createServerRequestProxy(
 		end
 
 		if not ok then
-			error(payload, 2)
+			error(payload, 3)
 		end
 		return payload
 	end
@@ -2108,13 +2106,14 @@ function internal.createServerRequestProxy(
 			return invokeInternal(nil, ...)
 		end,
 		invokeWithTimeout = function(timeout: number, ...: any): any
-			assert(
-				type(timeout) == "number"
-					and timeout == timeout
-					and timeout ~= math.huge
-					and timeout > 0,
-				"invokeWithTimeout expects a positive finite timeout in seconds"
-			)
+			if
+				type(timeout) ~= "number"
+				or timeout ~= timeout
+				or timeout == math.huge
+				or timeout <= 0
+			then
+				error("invokeWithTimeout expects a positive finite timeout in seconds", 2)
+			end
 			return invokeInternal(timeout, ...)
 		end,
 	})

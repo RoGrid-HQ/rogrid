@@ -189,16 +189,16 @@ fn resolve_inner(
                     }
 
                     // 2. Roblox DataType (Vector3, CFrame, Color3, Content, UDim2, etc.)
+                    if is_unreplicable_datatype(&name) {
+                        return Err(make_err(
+                            codes::TYPE_UNSUPPORTED,
+                            format!(
+                                "Roblox datatype `{name}` cannot be replicated across Roblox remotes"
+                            ),
+                            Some("replace it with a serializable Luau or Roblox datatype"),
+                        ));
+                    }
                     if roblox_api::is_datatype(&name) {
-                        if is_unreplicable_datatype(&name) {
-                            return Err(make_err(
-                                codes::TYPE_UNSUPPORTED,
-                                format!(
-                                    "Roblox datatype `{name}` cannot be replicated across Roblox remotes"
-                                ),
-                                Some("replace it with a serializable Luau or Roblox datatype"),
-                            ));
-                        }
                         return Ok(TypeIR::RobloxDataType(name));
                     }
 
@@ -592,6 +592,7 @@ pub fn is_unreplicable_datatype(name: &str) -> bool {
             | "Secret"
             | "OverlapParams"
             | "RaycastParams"
+            | "RaycastResult"
             | "PathWaypoint"
             | "Random"
             | "TweenInfo"

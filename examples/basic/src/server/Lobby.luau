@@ -1,4 +1,5 @@
 --!strict
+local Players = game:GetService("Players")
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 
@@ -6,6 +7,11 @@ local Lobby = {}
 
 local readyPlayers: { [Player]: boolean } = {}
 local loadouts: { [Player]: { [number]: Types.Loadout } } = {}
+
+Players.PlayerRemoving:Connect(function(player: Player)
+	readyPlayers[player] = nil
+	loadouts[player] = nil
+end)
 
 Lobby.setReady = RoGrid.event(function(player: Player, ready: boolean)
 	-- `ready` is validated at runtime before this runs

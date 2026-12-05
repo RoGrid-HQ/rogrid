@@ -10,7 +10,7 @@ Write strictly typed Roblox games in VS Code (or any editor) with zero `default.
 
 - **Zero forced folders or filenames:** Organize modules freely under `src/server/`, `src/client/`, and `src/shared/`.
 - **Strict runtime validation from Luau types:** Automatically validates incoming payloads (`number` rejecting `NaN`/`inf`, strict record tables rejecting extra keys, `Instance:IsA(...)`, `Enum.*`, `buffer`, `Content`, unions, optionals, arrays, and maps), supports composable server `checks`, opt-in per-call client request timeouts (`.invokeWithTimeout`), sanitized errors, and client/server schema revision checks.
-- **Line-preserving compilation:** Only rewrites `@alias` strings inside `require("...")` so Roblox Studio stack traces match your `src/` files 1:1.
+- **In-place alias rewriting:** Only rewrites `@alias` strings inside `require("...")`, keeping your formatting and comments intact and mapping Studio stack traces back to `src/`.
 - **First-class Luau-LSP DX:** Manages a single root `.luaurc`, `read`-only `@net/*` network stubs, and a `.rogrid/sourcemap.json` mapped directly to `src/`.
 - **Ecosystem-native:** Works with **Rojo**, **Argon**, and **Native Roblox Studio Script Sync**, plus **Pesde**, **Wally**, or zero package managers — and includes `rogrid eject` as a clean exit ramp.
 
