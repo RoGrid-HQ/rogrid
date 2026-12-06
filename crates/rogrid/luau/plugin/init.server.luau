@@ -18,6 +18,7 @@ local MAX_NAME_WATCHERS = 4000
 local WORLD_DEBOUNCE_SECONDS = 0.25
 local LOG_FLUSH_INTERVAL_SECONDS = 0.10
 local TELEMETRY_FLUSH_INTERVAL_SECONDS = 0.25
+local TELEMETRY_HEARTBEAT_SECONDS = 5
 local INSPECTOR_BINDABLE_NAME = "__RoGridInspector"
 local MAX_LOG_QUEUE = 200
 local MAX_LOG_BATCH = 50
@@ -217,7 +218,7 @@ local function createLogQueue()
 	return { connect = connect, disconnect = disconnect, takeBatch = takeBatch }
 end
 
-local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean)
+local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean, dm: string)
 	local logQueue = createLogQueue()
 	local flushing = false
 	local running = false
@@ -232,8 +233,13 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 			return
 		end
 		flushing = true
-		postJson(`{getBaseUrl()}/v1/logs`, { entries = batch })
+		postJson(`{getBaseUrl()}/v1/logs`, { dm = dm, entries = batch })
 		flushing = false
+	end
+
+	-- Begin buffering LogService output immediately (before HTTP connectivity is ready).
+	local function capture()
+		logQueue.connect()
 	end
 
 	local function start()
@@ -245,6 +251,8 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 		local gen = generation
 		logQueue.connect()
 		task.spawn(function()
+			-- Flush any early buffered logs right away before waiting the first interval.
+			flushNow()
 			while running and gen == generation do
 				task.wait(LOG_FLUSH_INTERVAL_SECONDS)
 				if running and gen == generation then
@@ -259,7 +267,7 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 		logQueue.disconnect()
 	end
 
-	return { start = start, stop = stop }
+	return { capture = capture, start = start, stop = stop }
 end
 
 -- Play Solo / Run mode:
@@ -281,12 +289,14 @@ if RunService:IsRunning() then
 	local running = true
 
 	if not isServerDm then
-		-- Client DataModel: retry ping briefly, then stream client output logs only.
+		-- Client DataModel: buffer client output immediately so startup print()s are never lost
+		-- while pingServer() runs, then flush once connected.
 		local streamer = createLogStreamer(function()
 			return url
 		end, function()
 			return running
-		end)
+		end, "client")
+		streamer.capture()
 		plugin.Unloading:Connect(function()
 			running = false
 			streamer.stop()
@@ -314,6 +324,7 @@ if RunService:IsRunning() then
 	local lastProjectName: string? = nil
 	local lastBuildId: number? = nil
 	local lastRevision: string? = nil
+	local lastPostClock = 0
 	local flushing = false
 	local connected = false
 
@@ -375,7 +386,11 @@ if RunService:IsRunning() then
 		local hasStates = drained ~= nil and drained.states ~= nil
 		local hasLogs = logs ~= nil and #logs > 0
 
-		if hasEvents or hasMutations or hasStates or hasLogs or sessionEnd or (drained ~= nil and lastAckSeq == 0) then
+		local nowClock = os.clock()
+		local needsHeartbeat = lastSessionId ~= nil
+			and (lastPostClock == 0 or (nowClock - lastPostClock) >= TELEMETRY_HEARTBEAT_SECONDS)
+
+		if hasEvents or hasMutations or hasStates or hasLogs or sessionEnd or needsHeartbeat or (drained ~= nil and lastAckSeq == 0) then
 			local payload: { [string]: any } = {
 				dm = "server",
 				sessionId = if drained ~= nil then drained.sessionId else lastSessionId,
@@ -394,11 +409,14 @@ if RunService:IsRunning() then
 				payload.logs = logs
 			end
 			local okPost = postJson(`{url}/v1/telemetry`, payload)
-			if okPost and drained ~= nil and type(drained.latestSeq) == "number" then
-				if drained.latestSeq > lastAckSeq then
-					lastAckSeq = drained.latestSeq
-				elseif lastAckSeq == 0 then
-					lastAckSeq = 0.5 -- mark initial empty session handshake acknowledged
+			if okPost then
+				lastPostClock = os.clock()
+				if drained ~= nil and type(drained.latestSeq) == "number" then
+					if drained.latestSeq > lastAckSeq then
+						lastAckSeq = drained.latestSeq
+					elseif lastAckSeq == 0 then
+						lastAckSeq = 0.5 -- mark initial empty session handshake acknowledged
+					end
 				end
 			end
 		end
@@ -475,7 +493,7 @@ local logStreamer = createLogStreamer(function()
 	return baseUrl(activeHost, activePort)
 end, function()
 	return connectionState == "connected" and streamOutput
-end)
+end, "edit")
 
 --------------------------------------------------------------------------------
 -- Studio-native theme & fonts

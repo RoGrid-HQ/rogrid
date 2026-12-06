@@ -358,8 +358,13 @@ local function computeDiffs(
 	for k, nv in pairs(newVal) do
 		local ov = oldVal[k]
 		if ov ~= nv then
-			local seg = if type(k) == "string" then k else string.format("[%s]", tostring(k))
-			local nextPath = if prefix == "" then seg else (prefix .. "." .. seg)
+			local nextPath: string
+			if type(k) == "string" then
+				nextPath = if prefix == "" then k else (prefix .. "." .. k)
+			else
+				local seg = string.format("[%s]", tostring(k))
+				nextPath = if prefix == "" then seg else (prefix .. seg)
+			end
 			computeDiffs(encode, ov, nv, nextPath, out, depth + 1)
 			if #out >= MAX_DIFFS_PER_MUTATION then
 				return
@@ -368,8 +373,13 @@ local function computeDiffs(
 	end
 	for k, ov in pairs(oldVal) do
 		if newVal[k] == nil then
-			local seg = if type(k) == "string" then k else string.format("[%s]", tostring(k))
-			local nextPath = if prefix == "" then seg else (prefix .. "." .. seg)
+			local nextPath: string
+			if type(k) == "string" then
+				nextPath = if prefix == "" then k else (prefix .. "." .. k)
+			else
+				local seg = string.format("[%s]", tostring(k))
+				nextPath = if prefix == "" then seg else (prefix .. seg)
+			end
 			computeDiffs(encode, ov, nil, nextPath, out, depth + 1)
 			if #out >= MAX_DIFFS_PER_MUTATION then
 				return

@@ -692,17 +692,24 @@
 
     clearNode(dom.mutationsRows);
     const muts = data.mutations || [];
-    dom.mutationsCount.textContent = muts.length + " recorded";
     if (muts.length === 0) {
+      dom.mutationsCount.textContent = "0 recorded";
       dom.mutationsRows.appendChild(el("div", "empty-state", "No state mutations recorded yet."));
       return;
     }
 
+    let totalDiffs = 0;
     const mutFrag = document.createDocumentFragment();
     muts.slice(0, 40).forEach(function (m) {
-      (m.diffs || []).forEach(function (d) {
+      const diffs = m.diffs || [];
+      totalDiffs += diffs.length;
+      diffs.forEach(function (d) {
         const row = el("div", "mut-row mut-grid");
-        const fieldName = displayEndpoint(m.key) + (m.player ? "[" + m.player.name + "]" : "") + "." + d.path;
+        const baseName = displayEndpoint(m.key) + (m.player ? "[" + m.player.name + "]" : "");
+        const fieldPath = d.path || "";
+        const fieldName = !fieldPath || fieldPath === "(root)"
+          ? baseName
+          : (fieldPath.charAt(0) === "[" ? baseName + fieldPath : baseName + "." + fieldPath);
         row.appendChild(el("span", "cell-endpoint", fieldName));
         const diffCell = el("span");
         diffCell.appendChild(el("span", "diff-old", formatPreviewInline(d.old)));
@@ -715,6 +722,9 @@
         mutFrag.appendChild(row);
       });
     });
+    dom.mutationsCount.textContent =
+      totalDiffs + (totalDiffs === 1 ? " diff" : " diffs") +
+      " (" + muts.length + (muts.length === 1 ? " write)" : " writes)");
     dom.mutationsRows.appendChild(mutFrag);
   }
 
@@ -731,7 +741,9 @@
 
     keys.forEach(function (k, idx) {
       const itemVal = isArr ? val[idx] : val[k];
-      const fullPath = prefix ? prefix + "." + k : k;
+      const fullPath = isArr
+        ? (prefix ? prefix + "[" + k + "]" : "[" + k + "]")
+        : (prefix ? prefix + "." + k : k);
       const isNested = itemVal !== null && typeof itemVal === "object" && !(itemVal.t && Object.keys(itemVal).length <= 4);
 
       const row = el("div", "tree-row" + (recentPaths[fullPath] ? " changed" : ""));

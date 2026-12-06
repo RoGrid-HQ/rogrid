@@ -448,3 +448,84 @@ test("app.js shows auth gate on HTTP 401", async () => {
   assert.ok(h.byId.get("workspace").classList.contains("hidden"));
   assert.ok(h.byId.get("auth-error").textContent.includes("Invalid or expired"));
 });
+
+test("app.js State tab counts rendered diffs accurately and highlights array paths without extra dots", async () => {
+  const token = "c".repeat(64);
+  const now = Date.now();
+  const h = createHarness({
+    hash: `#t=${token}`,
+    fetchImpl: async (url) => {
+      let payload;
+      if (url.includes("/v1/inspect/state")) {
+        payload = {
+          ok: true,
+          epoch: 10,
+          projectName: "Basic",
+          latestBuildId: 1,
+          sessionBuildId: 1,
+          sessionId: "s-st-1",
+          live: true,
+          staleBuild: false,
+          sessions: [{ sessionId: "s-st-1", live: true, eventCount: 0, failureCount: 0 }],
+          declaredStates: [],
+          global: {},
+          player: {
+            "Profile::data": {
+              key: "Profile::data",
+              src: "src/server/Profile.luau:9",
+              players: {
+                Alice: {
+                  value: { coins: 125, inventory: ["StarterSword"] },
+                  updatedAt: now,
+                },
+              },
+            },
+          },
+          hydrated: [{ name: "Alice", userId: 1 }],
+          mutations: [
+            {
+              key: "Profile::data",
+              player: { name: "Alice", userId: 1 },
+              source: "src/server/main.luau:12",
+              receivedAt: now,
+              diffs: [
+                { path: "coins", old: 0, new: 125 },
+                { path: "inventory[1]", old: { t: "nil" }, new: "StarterSword" },
+              ],
+            },
+          ],
+        };
+      } else {
+        payload = {
+          ok: true,
+          epoch: 10,
+          projectName: "Basic",
+          latestBuildId: 1,
+          sessionBuildId: 1,
+          sessionId: "s-st-1",
+          live: true,
+          staleBuild: false,
+          sessions: [{ sessionId: "s-st-1", live: true, eventCount: 0, failureCount: 0 }],
+          events: [],
+        };
+      }
+      const txt = JSON.stringify(payload);
+      return { ok: true, status: 200, text: async () => txt, json: async () => payload };
+    },
+  });
+
+  await h.settle();
+  // Click the State tab
+  h.navTabs[1].dispatch("click", { target: h.navTabs[1] });
+  await h.settle();
+
+  assert.equal(h.byId.get("mutations-count").textContent, "2 diffs (1 write)");
+  const mutText = h.byId.get("mutations-rows").textContent;
+  assert.ok(mutText.includes("Profile.data[Alice].inventory[1]"), mutText);
+  assert.ok(!mutText.includes("inventory.[1]"), mutText);
+
+  // Verify the array element row in the State tree received the `changed` highlight
+  const treeRows = h.byId.get("state-snapshot-body").children;
+  const changedRows = treeRows.filter((r) => r.classList.contains("changed"));
+  assert.equal(changedRows.length, 2, "both coins and inventory[1] rows must highlight as changed");
+});

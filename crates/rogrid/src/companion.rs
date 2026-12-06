@@ -62,6 +62,8 @@ fn default_log_level() -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StudioLogsPayload {
+    #[serde(default)]
+    pub dm: Option<String>,
     pub entries: Vec<StudioLogEntry>,
 }
 
@@ -1155,18 +1157,21 @@ fn handle_connection(
                 })
                 .collect();
 
-            for (level, msg) in &mapped_entries {
+            let accepted_entries = if let Ok(mut store) = inspector.lock() {
+                store.record_standalone_logs_with_dm(&mapped_entries, payload.dm.as_deref())
+            } else {
+                mapped_entries
+            };
+
+            for (level, msg) in &accepted_entries {
                 log_emitter(level, msg);
-            }
-            if let Ok(mut store) = inspector.lock() {
-                store.record_standalone_logs(&mapped_entries);
             }
 
             write_json_response(
                 &mut stream,
                 200,
                 "OK",
-                &json!({ "ok": true, "received": mapped_entries.len() }),
+                &json!({ "ok": true, "received": accepted_entries.len() }),
             );
         }
 

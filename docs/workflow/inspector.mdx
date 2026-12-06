@@ -32,7 +32,7 @@ rogrid dev
 3. Press **Play** in Roblox Studio. Events, state snapshots, and mutation diffs begin streaming immediately. You can also print the live URL at any time with `rogrid inspect url`.
 
 :::tip[Inspect after stopping Play]
-When you stop Play Solo, the companion server marks the session as **Ended** and retains up to 16 recent sessions in memory so you can still inspect crash traces, rejections, and final state values after a playtest ends.
+When you stop Play Solo, the companion server marks the session as **Ended** and retains up to 16 recent sessions in memory so you can still inspect crash traces, rejections, and final state values after a playtest ends. If Studio closes unexpectedly mid-play, a 20-second heartbeat timeout automatically marks the session as **Ended** as well.
 :::
 
 ## Browser UI
@@ -78,7 +78,7 @@ rogrid inspect endpoints --unused
 # Compact numeric summary (prompt-injection safe: IR identifiers and counters only)
 rogrid inspect summary --json
 
-# Recent Studio Output logs captured during the session
+# Recent Studio Output logs (Play Solo session or pre-session Edit-mode logs)
 rogrid inspect logs --level error
 
 # Print the tokenized browser URL

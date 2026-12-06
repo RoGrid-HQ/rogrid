@@ -246,6 +246,92 @@ pub fn format_events_table(data: &Value) -> String {
     out
 }
 
+/// Formats a JSON value produced by RoGrid's runtime inspector encoder into concise human text
+/// (e.g., `{"t":"nil"}` -> `nil`, `{"t":"Vector3","v":[0,0,-1]}` -> `Vector3(0, 0, -1)`).
+pub fn format_inspector_value(val: &Value) -> String {
+    match val {
+        Value::Null => "nil".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr.iter().map(format_inspector_value).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(map) => {
+            if let Some(tag) = map.get("t").and_then(Value::as_str)
+                && map.len() <= 4
+            {
+                match tag {
+                    "nil" => return "nil".to_string(),
+                    "cycle" => return "[cycle]".to_string(),
+                    "truncated" => return "[truncated]".to_string(),
+                    "number" => {
+                        if let Some(v) = map.get("v").and_then(Value::as_str) {
+                            return v.to_string();
+                        }
+                    }
+                    "EnumItem" => {
+                        if let Some(v) = map.get("v").and_then(Value::as_str) {
+                            return v.to_string();
+                        }
+                    }
+                    "Instance" => {
+                        let cls = map
+                            .get("class")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Instance");
+                        let path = map.get("path").and_then(Value::as_str).unwrap_or("");
+                        return if path.is_empty() {
+                            format!("Instance<{cls}>")
+                        } else {
+                            format!("Instance<{cls}>({path})")
+                        };
+                    }
+                    "buffer" => {
+                        let len = map.get("len").and_then(Value::as_u64).unwrap_or(0);
+                        return format!("<buffer {len}B>");
+                    }
+                    "bytes" => {
+                        let len = map.get("len").and_then(Value::as_u64).unwrap_or(0);
+                        return format!("<bytes {len}B>");
+                    }
+                    "array" => {
+                        if let Some(items) = map.get("items").and_then(Value::as_array) {
+                            let rendered: Vec<String> =
+                                items.iter().map(format_inspector_value).collect();
+                            let total = map
+                                .get("len")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(items.len() as u64);
+                            return if map.get("truncated").and_then(Value::as_bool) == Some(true) {
+                                format!("[{}, ... ({total} total)]", rendered.join(", "))
+                            } else {
+                                format!("[{}]", rendered.join(", "))
+                            };
+                        }
+                    }
+                    other => {
+                        if let Some(arr) = map.get("v").and_then(Value::as_array) {
+                            let comps: Vec<String> =
+                                arr.iter().map(format_inspector_value).collect();
+                            return format!("{other}({})", comps.join(", "));
+                        }
+                        if let Some(s) = map.get("v").and_then(Value::as_str) {
+                            return format!("{other}({s})");
+                        }
+                    }
+                }
+            }
+            let pairs: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_inspector_value(v)))
+                .collect();
+            format!("{{{}}}", pairs.join(", "))
+        }
+    }
+}
+
 pub fn format_state_human(data: &Value) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -259,8 +345,7 @@ pub fn format_state_human(data: &Value) -> String {
     {
         let _ = writeln!(out, "\nGlobal states (RoGrid.state):");
         for (k, entry) in global {
-            let val_str = serde_json::to_string(entry.get("value").unwrap_or(&Value::Null))
-                .unwrap_or_default();
+            let val_str = format_inspector_value(entry.get("value").unwrap_or(&Value::Null));
             let _ = writeln!(
                 out,
                 "  {} = {}",
@@ -278,8 +363,7 @@ pub fn format_state_human(data: &Value) -> String {
             if let Some(players) = store.get("players").and_then(Value::as_object) {
                 for (p_name, p_entry) in players {
                     let val_str =
-                        serde_json::to_string(p_entry.get("value").unwrap_or(&Value::Null))
-                            .unwrap_or_default();
+                        format_inspector_value(p_entry.get("value").unwrap_or(&Value::Null));
                     let _ = writeln!(
                         out,
                         "  {}[{}] = {}",
@@ -310,13 +394,18 @@ pub fn format_state_human(data: &Value) -> String {
             if let Some(diffs) = m.get("diffs").and_then(Value::as_array) {
                 for d in diffs {
                     let path = jstr(d, "path", "");
-                    let old_s = serde_json::to_string(d.get("old").unwrap_or(&Value::Null))
-                        .unwrap_or_default();
-                    let new_s = serde_json::to_string(d.get("new").unwrap_or(&Value::Null))
-                        .unwrap_or_default();
-                    let target = match player {
-                        Some(p) => format!("{key}[{p}].{path}"),
-                        None => format!("{key}.{path}"),
+                    let old_s = format_inspector_value(d.get("old").unwrap_or(&Value::Null));
+                    let new_s = format_inspector_value(d.get("new").unwrap_or(&Value::Null));
+                    let base = match player {
+                        Some(p) => format!("{key}[{p}]"),
+                        None => key.clone(),
+                    };
+                    let target = if path.is_empty() || path == "(root)" {
+                        base
+                    } else if path.starts_with('[') {
+                        format!("{base}{path}")
+                    } else {
+                        format!("{base}.{path}")
                     };
                     let _ = writeln!(
                         out,

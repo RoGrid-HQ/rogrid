@@ -759,3 +759,140 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
         .expect("run rogrid inspect summary on uninitialized dir");
     assert!(!fail_out.status.success());
 }
+
+#[test]
+fn inspector_log_dedup_pre_session_stale_heartbeat_and_state_formatting() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_sample_project(root);
+
+    let check = check_project(root).expect("check ok");
+    let config = RoGridConfig::load_from_dir(root).unwrap();
+    let index = Arc::new(EndpointIndex::from_ir(&check.ir, &config, 1));
+    let mut store = InspectorStore::new(index);
+
+    // 1. Pre-session Edit-mode logs are queryable via inspect logs before any Play session exists
+    let edit_kept = store.record_standalone_logs_with_dm(
+        &[("warning".to_string(), "asset warning".to_string())],
+        Some("edit"),
+    );
+    assert_eq!(edit_kept.len(), 1);
+    let pre_logs = store.query_logs(None, None, 50);
+    assert_eq!(pre_logs["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(pre_logs["logs"][0]["message"], "asset warning");
+
+    // Same warning broadcast from a different DM within 2s is deduplicated
+    let dup_from_client = store.record_standalone_logs_with_dm(
+        &[("warning".to_string(), "asset warning".to_string())],
+        Some("client"),
+    );
+    assert!(dup_from_client.is_empty());
+
+    // Early Client Play startup prints arriving before Server session handshake are carried over
+    // into the newly created session, and intentional repeated prints from the SAME DM are kept!
+    let client_kept = store.record_standalone_logs_with_dm(
+        &[
+            ("output".to_string(), "[Client] Coins: 125".to_string()),
+            ("output".to_string(), "[Client] Coins: 125".to_string()),
+        ],
+        Some("client"),
+    );
+    assert_eq!(client_kept.len(), 2);
+
+    // Server Play session starts and also sends the same Studio warning (deduped) + its own log
+    let ingest = store
+        .ingest_telemetry(
+            json!({
+                "dm": "server",
+                "projectName": "InspectorDemo",
+                "sessionId": "s-polish-1",
+                "buildId": 1,
+                "states": {
+                    "player": {
+                        "Shop::profile": {
+                            "Alice": {
+                                "player": { "name": "Alice", "userId": 1 },
+                                "value": {
+                                    "gold": 125,
+                                    "inventory": ["StarterSword"],
+                                    "aim": { "t": "Vector3", "v": [0, 0, -1] }
+                                }
+                            }
+                        }
+                    }
+                },
+                "mutations": [
+                    {
+                        "t": 1.0,
+                        "scope": "player",
+                        "key": "Shop::profile",
+                        "player": { "name": "Alice", "userId": 1 },
+                        "source": "ServerScriptService.Server.Shop:12",
+                        "diffs": [
+                            { "path": "inventory[1]", "old": { "t": "nil" }, "new": "StarterSword" }
+                        ]
+                    }
+                ],
+                "logs": [
+                    { "level": "warning", "message": "asset warning" },
+                    { "level": "output", "message": "[Server] Ready" }
+                ]
+            }),
+            &config,
+            Some(root),
+        )
+        .expect("ingest ok");
+    assert_eq!(
+        ingest.accepted_logs, 1,
+        "cross-DM Studio warning duplicate must be suppressed"
+    );
+
+    let sess_logs = store.query_logs(Some("s-polish-1"), None, 50);
+    let msgs: Vec<&str> = sess_logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["message"].as_str())
+        .collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "[Client] Coins: 125",
+            "[Client] Coins: 125",
+            "[Server] Ready"
+        ],
+        "early Client startup prints must carry over into the new session without cross-DM duplicates"
+    );
+
+    // 2. CLI human state formatting renders `nil`, `Vector3(...)`, and clean `inventory[1]` path
+    let state_json = store.query_state(&StateQuery::default());
+    let human_state = format_state_human(&state_json);
+    assert!(
+        human_state.contains("Vector3(0, 0, -1)"),
+        "expected formatted Vector3 in state:\n{human_state}"
+    );
+    assert!(
+        human_state.contains("Shop.profile[Alice].inventory[1] : nil -> \"StarterSword\""),
+        "expected clean array diff path and `nil` formatting:\n{human_state}"
+    );
+    assert!(
+        !human_state.contains("{\"t\":\"nil\"}"),
+        "raw tagged nil JSON must not leak into CLI state text:\n{human_state}"
+    );
+
+    // 3. Stale heartbeat timeout marks crashed/silent sessions as live=false
+    assert_eq!(store.query_summary(Some("s-polish-1"))["live"], true);
+    store.set_session_last_seen_for_test("s-polish-1", 1);
+    assert_eq!(store.query_summary(Some("s-polish-1"))["live"], false);
+    assert_eq!(
+        store.query_events(&EventQuery {
+            session_id: Some("s-polish-1".to_string()),
+            ..Default::default()
+        })["live"],
+        false
+    );
+    assert_eq!(
+        store.query_endpoints(Some("s-polish-1"), false)["live"],
+        false
+    );
+}

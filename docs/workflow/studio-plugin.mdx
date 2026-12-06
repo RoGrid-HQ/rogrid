@@ -80,7 +80,7 @@ When a live snapshot arrives:
 
 ## Clickable Studio Output logs
 
-With **Stream Output to terminal** enabled (default: on), the plugin streams Studio Output to your terminal in both **Edit mode** and **Play Solo / Run mode**. When Play Solo starts, the plugin detects an active Edit-mode connection and continues streaming Play Solo output straight to `rogrid dev`.
+With **Stream Output to terminal** enabled (default: on), the plugin streams Studio Output to your terminal in both **Edit mode** and **Play Solo / Run mode**. When Play Solo starts, the plugin detects an active Edit-mode connection and continues streaming Play Solo output straight to `rogrid dev`, automatically deduplicating cross-DataModel Studio broadcasts (such as warnings or Command Bar lines) while keeping repeated prints from the same DataModel intact.
 
 Before printing each line, `rogrid dev` strips ANSI escape sequences and rewrites compiled Roblox script paths back to your source files:
 
@@ -95,7 +95,7 @@ Folder modules (`init.luau`) resolve to `<path>/init.luau:<line>`. Clicking the 
 
 ## Play Solo telemetry bridge
 
-When you press **Play** in Roblox Studio while connected, the server DataModel instance of the plugin automatically discovers the dev-only `ServerStorage.__RoGridInspector` `BindableFunction` and streams batched network traces, state snapshots, mutation diffs, and Studio Output logs to `POST /v1/telemetry` (at up to 4 Hz, single in-flight request). When Play stops, `plugin.Unloading` flushes a final `sessionEnd` payload so the session stays available for post-hoc inspection in the [Live Inspector](/docs/workflow/inspector/).
+When you press **Play** in Roblox Studio while connected, the server DataModel instance of the plugin automatically discovers the dev-only `ServerStorage.__RoGridInspector` `BindableFunction` and streams batched network traces, state snapshots, mutation diffs, and Studio Output logs to `POST /v1/telemetry` (at up to 4 Hz, single in-flight request, with a 5-second idle heartbeat). When Play stops, `plugin.Unloading` flushes a final `sessionEnd` payload (and unexpected Studio exits time out after 20 seconds) so the session stays available as **Ended** for post-hoc inspection in the [Live Inspector](/docs/workflow/inspector/).
 
 ## Localhost-only security
 
