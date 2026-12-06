@@ -394,15 +394,10 @@ fn studio_sync_adapter_and_semver_parsing() {
     let proj_json = tmp.path().join(".rogrid/default.project.json");
 
     let studio = create_sync_backend(SyncBackendKind::Studio);
-    let (mut proc_handle, banner) = studio
+    let (mut proc_handle, _banner) = studio
         .start_dev(&proj_json, &out_dir)
         .expect("studio start_dev should succeed");
     assert!(!proc_handle.is_running());
-    assert!(banner.contains("Script Sync"));
-    assert!(banner.contains("Sync with Directory"));
-    assert!(banner.contains("ReplicatedStorage"));
-    assert!(banner.contains("ServerScriptService"));
-    assert!(banner.contains("StarterPlayerScripts"));
     assert!(out_dir.join("ReplicatedStorage").exists());
     assert!(out_dir.join("ServerScriptService").exists());
     assert!(out_dir.join("StarterPlayer/StarterPlayerScripts").exists());

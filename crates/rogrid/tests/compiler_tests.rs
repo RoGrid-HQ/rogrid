@@ -220,6 +220,11 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     assert!(server_boot.contains("registerServerModule(\"Lobby\""));
     assert!(server_boot.contains("require(\"@game/ServerScriptService/Server/main\")"));
 
+    // Without a place file or extra_tags, WorldTag defaults to `string`
+    let rogrid_stub =
+        fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    assert!(rogrid_stub.contains("export type WorldTag = string"));
+
     // Verify IR fields
     let lobby_ir = res
         .ir
@@ -303,7 +308,8 @@ local _ = Types
 }
 
 #[test]
-fn rejects_client_request_as_disallowed_realm() {
+fn rejects_disallowed_realm_endpoints() {
+    // 1. Client RoGrid.request -> api/disallowed-realm
     let dir = create_minimal_project();
     write_file(
         dir.path(),
@@ -317,18 +323,15 @@ end)
 return Notifications
 "#,
     );
-
     let diags = check_project(dir.path())
         .err()
         .expect("should fail api/disallowed-realm");
     expect_error_code(&diags, codes::API_DISALLOWED_REALM);
-}
 
-#[test]
-fn rejects_shared_endpoint_as_disallowed_realm() {
-    let dir = create_minimal_project();
+    // 2. Shared RoGrid.event -> api/disallowed-realm
+    let dir2 = create_minimal_project();
     write_file(
-        dir.path(),
+        dir2.path(),
         "src/shared/Bad.luau",
         r#"--!strict
 local RoGrid = require("@rogrid")
@@ -337,11 +340,10 @@ Bad.ping = RoGrid.event(function(x: number) end)
 return Bad
 "#,
     );
-
-    let diags = check_project(dir.path())
+    let diags2 = check_project(dir2.path())
         .err()
         .expect("should fail api/disallowed-realm");
-    expect_error_code(&diags, codes::API_DISALLOWED_REALM);
+    expect_error_code(&diags2, codes::API_DISALLOWED_REALM);
 }
 
 #[test]
@@ -697,4 +699,89 @@ return Foo
         let err = check_project(d_pseudo.path()).err().unwrap();
         expect_error_code(&err, codes::TYPE_UNRESOLVED);
     }
+}
+
+#[test]
+fn rejects_cyclic_type_aliases_malformed_config_and_supports_custom_paths() {
+    // 1. Recursive / cyclic type alias fails cleanly with a diagnostic (no stack overflow)
+    let cyc = create_minimal_project();
+    write_file(
+        cyc.path(),
+        "src/server/Cyc.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+type Node = { next: Node? }
+local Cyc = {}
+Cyc.send = RoGrid.event(function(player: Player, n: Node)
+    local _ = player
+    local _ = n
+end)
+return Cyc
+"#,
+    );
+    let cyc_err = check_project(cyc.path())
+        .err()
+        .expect("cyclic type alias must fail cleanly");
+    expect_error_code(&cyc_err, codes::TYPE_UNSUPPORTED);
+
+    // 2. Malformed TOML and invalid enum values fail cleanly with config/invalid
+    for bad_toml in [
+        "[project\nname = \"broken\"\n",
+        "sync = \"invalid_backend\"\n[project]\nname = \"bad\"\n",
+        "package_manager = \"npm\"\n[project]\nname = \"bad\"\n",
+    ] {
+        let d = TempDir::new().unwrap();
+        write_file(d.path(), "rogrid.toml", bad_toml);
+        let err = rogrid::config::RoGridConfig::load_from_dir(d.path())
+            .expect_err("invalid rogrid.toml must fail");
+        assert_eq!(err.code, codes::CONFIG_INVALID);
+    }
+
+    // 3. Custom [paths] work end-to-end through compile + Studio log mapping
+    let custom = TempDir::new().unwrap();
+    write_file(
+        custom.path(),
+        "rogrid.toml",
+        r#"[project]
+name = "custom-paths"
+
+[paths]
+server = "app/srv"
+client = "app/cli"
+shared = "app/sh"
+"#,
+    );
+    write_file(
+        custom.path(),
+        "app/sh/Defs.luau",
+        "--!strict\nexport type Id = string\nreturn {}\n",
+    );
+    write_file(
+        custom.path(),
+        "app/srv/Shop.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Defs = require("@shared/Defs")
+local Shop = {}
+Shop.buy = RoGrid.event(function(player: Player, id: Defs.Id)
+    local _ = player
+    local _ = id
+end)
+return Shop
+"#,
+    );
+    write_file(
+        custom.path(),
+        "app/cli/main.luau",
+        "--!strict\nlocal _Shop = require(\"@net/server/Shop\")\n",
+    );
+
+    let res = check_project(custom.path()).expect("custom [paths] project should compile");
+    let mapped = rogrid::companion::map_studio_log_message(
+        "ServerScriptService.Server.Shop:5 error",
+        &res.config,
+        Some(&res.ir),
+        Some(custom.path()),
+    );
+    assert_eq!(mapped, "app/srv/Shop.luau:5 error");
 }

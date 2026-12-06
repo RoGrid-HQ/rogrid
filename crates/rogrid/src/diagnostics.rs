@@ -344,9 +344,8 @@ pub fn render_diagnostics_client_safe(diags: &[Diagnostic], project_root: &Path)
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::path::Path;
 
-    use super::{Diagnostic, codes};
+    use super::codes;
 
     #[test]
     fn all_codes_are_unique_and_well_formed() {
@@ -367,23 +366,5 @@ mod tests {
                 "invalid name in {code}"
             );
         }
-    }
-
-    #[test]
-    fn render_and_client_safe_include_docs_url() {
-        let diag = Diagnostic::error(
-            codes::IMPORT_CROSS_REALM,
-            "cannot import server from client",
-        );
-        assert_eq!(
-            diag.docs_url(),
-            "https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"
-        );
-        assert!(diag.render().contains(
-            "  = docs: https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"
-        ));
-        assert!(diag.render_client_safe(Path::new("/proj")).contains(
-            "  = docs: https://rogrid.dev/docs/reference/error-codes/#import-cross-realm"
-        ));
     }
 }

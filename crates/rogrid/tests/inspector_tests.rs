@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,10 +10,10 @@ use rogrid::config::RoGridConfig;
 use rogrid::eject::{EjectOptions, eject_project};
 use rogrid::emitter::EmitMode;
 use rogrid::inspect::{
-    InspectClient, format_endpoints_human, format_events_table, format_state_human,
-    format_summary_human,
+    InspectClient, format_endpoints_human, format_events_table, format_logs_human,
+    format_state_human, format_summary_human,
 };
-use rogrid::inspector::{CompanionLockfile, EndpointIndex, InspectorStore};
+use rogrid::inspector::{CompanionLockfile, EndpointIndex, EventQuery, InspectorStore, StateQuery};
 use rogrid::{check_project, check_project_with_options};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -393,4 +394,368 @@ fn companion_inspector_security_ingest_cli_and_lockfile_lifecycle() {
         CompanionLockfile::read(root).is_none(),
         "companion.json must be removed on server shutdown"
     );
+}
+
+#[test]
+fn inspector_store_query_filters_sessions_eviction_and_logs() {
+    let cfg = RoGridConfig::default();
+    let idx = Arc::new(EndpointIndex::empty("FilterDemo".to_string(), 1));
+    let mut store = InspectorStore::new(idx);
+
+    // 1. Ingest mixed events, states, and ANSI-polluted logs into session s-1
+    store
+        .ingest_telemetry(
+            json!({
+                "dm": "server",
+                "projectName": "FilterDemo",
+                "sessionId": "s-1",
+                "buildId": 1,
+                "events": [
+                    { "t": 1.0, "endpoint": "Shop::buyItem", "kind": "request", "player": { "name": "Alice", "userId": 1 }, "outcome": "ok", "durationMs": 1.2, "args": ["sword"] },
+                    { "t": 2.0, "endpoint": "Shop::buyItem", "kind": "request", "player": { "name": "Bob", "userId": 2 }, "outcome": "rejected", "detail": "NoGold", "durationMs": 0.4, "args": ["shield"] },
+                    { "t": 3.0, "endpoint": "Move::tick", "kind": "unreliable", "player": { "name": "Alice", "userId": 1 }, "outcome": "ok", "approxBytes": 860, "sizeWarn": true, "args": ["big"] },
+                    { "t": 4.0, "endpoint": "Combat::hit", "kind": "event", "player": { "name": "Charlie", "userId": 3 }, "outcome": "error", "detail": "boom", "args": [] }
+                ],
+                "states": {
+                    "full": true,
+                    "global": { "Match::state": { "round": 2 } },
+                    "player": {
+                        "Shop::profile": {
+                            "Alice": { "player": { "name": "Alice", "userId": 1 }, "value": { "gold": 100 } },
+                            "Bob": { "player": { "name": "Bob", "userId": 2 }, "value": { "gold": 5 } }
+                        }
+                    }
+                },
+                "logs": [
+                    { "level": "output", "message": "normal info" },
+                    { "level": "error", "message": "\u{001b}[31mboom error\u{001b}[0m" }
+                ]
+            }),
+            &cfg,
+            None,
+        )
+        .unwrap();
+
+    // Endpoint filter supports both `::` and `.` case-insensitively + player + kind + since + limit
+    let q_dot = store.query_events(&EventQuery {
+        endpoint: Some("shop.buyitem".to_string()),
+        player: Some("bob".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(q_dot["events"].as_array().unwrap().len(), 1);
+    assert_eq!(q_dot["events"][0]["outcome"], "rejected");
+
+    let q_colon = store.query_events(&EventQuery {
+        endpoint: Some("Shop::buy".to_string()),
+        kind: Some("request".to_string()),
+        limit: 1,
+        ..Default::default()
+    });
+    assert_eq!(q_colon["events"].as_array().unwrap().len(), 1);
+    let newest_req_seq = q_colon["events"][0]["seq"].as_u64().unwrap();
+    assert_eq!(newest_req_seq, 2);
+
+    // `?since=` returns strictly newer events
+    let q_since = store.query_events(&EventQuery {
+        since: newest_req_seq,
+        ..Default::default()
+    });
+    assert_eq!(q_since["events"].as_array().unwrap().len(), 2);
+
+    // `?outcome=errors` matches rejected + error + sizeWarn
+    let q_errs = store.query_events(&EventQuery {
+        outcome: Some("errors".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(q_errs["events"].as_array().unwrap().len(), 3);
+
+    // Impossible outcome/kind short-circuits cleanly to 0 results
+    let q_imp = store.query_events(&EventQuery {
+        outcome: Some("nonexistent_outcome".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(q_imp["events"].as_array().unwrap().len(), 0);
+
+    // Player state removal (`removed: true`) cleans up departed player
+    store
+        .ingest_telemetry(
+            json!({
+                "dm": "server",
+                "projectName": "FilterDemo",
+                "sessionId": "s-1",
+                "states": {
+                    "full": false,
+                    "player": {
+                        "Shop::profile": {
+                            "Bob": { "removed": true }
+                        }
+                    }
+                }
+            }),
+            &cfg,
+            None,
+        )
+        .unwrap();
+    let st = store.query_state(&StateQuery::default());
+    let players_obj = st["player"]["Shop::profile"]["players"]
+        .as_object()
+        .unwrap();
+    assert!(players_obj.contains_key("Alice"));
+    assert!(!players_obj.contains_key("Bob"));
+
+    // `/v1/inspect/logs` level filter + ANSI sanitization in `format_logs_human`
+    let logs_err = store.query_logs(Some("s-1"), Some("error"), 50);
+    assert_eq!(logs_err["logs"].as_array().unwrap().len(), 1);
+    let human_logs = format_logs_human(&logs_err);
+    assert!(human_logs.contains("[error] boom error"));
+    assert!(!human_logs.contains('\x1b'));
+
+    // 2. Starting a new session on the same DM auto-ends s-1; querying `?session=s-1` still works
+    store
+        .ingest_telemetry(
+            json!({
+                "dm": "server",
+                "projectName": "FilterDemo",
+                "sessionId": "s-2",
+                "events": [{ "t": 10.0, "endpoint": "Shop::buyItem", "kind": "event", "outcome": "ok", "args": [] }]
+            }),
+            &cfg,
+            None,
+        )
+        .unwrap();
+    let s1_after = store.query_events(&EventQuery {
+        session_id: Some("s-1".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(s1_after["live"], false);
+    assert_eq!(s1_after["events"].as_array().unwrap().len(), 4);
+
+    // 3. Failure-ring overflow fallback: push >1,024 failures so `dropped_failures > 0`,
+    //    then query `?since=0&outcome=rejected` and verify older failures in `events` still return.
+    for batch_i in 0..12 {
+        let evs: Vec<Value> = (0..100)
+            .map(|j| {
+                json!({
+                    "t": (batch_i * 100 + j) as f64,
+                    "endpoint": "Shop::buyItem",
+                    "kind": "request",
+                    "outcome": "rejected",
+                    "detail": "fail",
+                    "args": []
+                })
+            })
+            .collect();
+        store
+            .ingest_telemetry(
+                json!({
+                    "dm": "server",
+                    "projectName": "FilterDemo",
+                    "sessionId": "s-2",
+                    "events": evs
+                }),
+                &cfg,
+                None,
+            )
+            .unwrap();
+    }
+    let q_all_rej = store.query_events(&EventQuery {
+        session_id: Some("s-2".to_string()),
+        since: 0,
+        limit: 1000,
+        outcome: Some("rejected".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(q_all_rej["events"].as_array().unwrap().len(), 1000);
+
+    // 4. Retained session cap (16): pushing 18 sessions evicts the oldest (`s-1`)
+    for n in 3..=20 {
+        store
+            .ingest_telemetry(
+                json!({
+                    "dm": "server",
+                    "projectName": "FilterDemo",
+                    "sessionId": format!("s-{n}"),
+                    "events": []
+                }),
+                &cfg,
+                None,
+            )
+            .unwrap();
+    }
+    let latest_list = store.query_events(&EventQuery::default());
+    assert_eq!(latest_list["sessions"].as_array().unwrap().len(), 16);
+    assert!(
+        !latest_list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == "s-1"),
+        "oldest session must be evicted past MAX_RETAINED_SESSIONS"
+    );
+}
+
+#[test]
+fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_sample_project(root);
+
+    let check = check_project(root).expect("check ok");
+    let config = RoGridConfig::load_from_dir(root).unwrap();
+    let index = Arc::new(EndpointIndex::from_ir(&check.ir, &config, 1));
+    let store = Arc::new(Mutex::new(InspectorStore::new(index)));
+    let shared = Arc::new(Mutex::new(CompanionSharedState::new(
+        root.to_path_buf(),
+        config,
+        Some(check.ir),
+    )));
+    let emit_lock = Arc::new(Mutex::new(()));
+    let emitter: LogEmitter = Arc::new(|_, _| {});
+
+    let mut server =
+        CompanionServer::start_with_inspector(0, shared, store, emit_lock, emitter, true).unwrap();
+    let port = server.port();
+    let token = server.token().to_string();
+
+    // 1. Sec-Fetch-Site: cross-site -> 403
+    let (st_sfs, _, _) = send_raw_http(
+        port,
+        &format!(
+            "GET /v1/inspect/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\n\r\n"
+        ),
+    );
+    assert_eq!(st_sfs, 403);
+
+    // 2. 405 Method Not Allowed & 404 Not Found
+    let (st_405_a, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    );
+    assert_eq!(st_405_a, 405);
+    let (st_405_b, _, _) = send_raw_http(
+        port,
+        &format!("GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert_eq!(st_405_b, 405);
+    let (st_404, _, _) = send_raw_http(
+        port,
+        &format!("GET /v1/nope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    assert_eq!(st_404, 404);
+
+    // 3. HTTP request smuggling defenses -> 400
+    let (st_chunked, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ),
+    );
+    assert_eq!(st_chunked, 400);
+
+    let (st_dup_cl, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{{}}"
+        ),
+    );
+    assert_eq!(st_dup_cl, 400);
+
+    let (st_dup_host, _, _) = send_raw_http(
+        port,
+        &format!(
+            "GET /v1/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        ),
+    );
+    assert_eq!(st_dup_host, 400);
+
+    // 4. Actual `rogrid` CLI binary end-to-end tests (`inspect url`, `inspect events --json/--ndjson`, `inspect logs`)
+    let bin = env!("CARGO_BIN_EXE_rogrid");
+    let ingest_body = json!({
+        "dm": "server",
+        "projectName": "InspectorDemo",
+        "sessionId": "s-cli-1",
+        "events": [{ "t": 1.0, "endpoint": "Shop::buyItem", "kind": "request", "outcome": "ok", "args": ["axe", 2] }],
+        "logs": [{ "level": "output", "message": "hello from studio" }]
+    })
+    .to_string();
+    let (st_in, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            ingest_body.len(),
+            ingest_body
+        ),
+    );
+    assert_eq!(st_in, 200);
+
+    let url_out = Command::new(bin)
+        .args(["inspect", "url"])
+        .arg(root)
+        .output()
+        .expect("run rogrid inspect url");
+    assert!(
+        url_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&url_out.stderr)
+    );
+    let url_str = String::from_utf8(url_out.stdout).unwrap();
+    assert_eq!(url_str.trim(), server.inspector_url());
+
+    let ndjson_out = Command::new(bin)
+        .args(["inspect", "events"])
+        .arg(root)
+        .arg("--ndjson")
+        .output()
+        .expect("run rogrid inspect events --ndjson");
+    assert!(
+        ndjson_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ndjson_out.stderr)
+    );
+    let ndjson_line = String::from_utf8(ndjson_out.stdout).unwrap();
+    let parsed_ev: Value = serde_json::from_str(ndjson_line.trim()).unwrap();
+    assert_eq!(parsed_ev["endpoint"], "Shop::buyItem");
+
+    let logs_out = Command::new(bin)
+        .args(["inspect", "logs"])
+        .arg(root)
+        .output()
+        .expect("run rogrid inspect logs");
+    assert!(
+        logs_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&logs_out.stderr)
+    );
+    assert!(
+        String::from_utf8(logs_out.stdout)
+            .unwrap()
+            .contains("hello from studio")
+    );
+
+    // 5. Lockfile ownership guard: if a newer instance overwrites companion.json with a new token,
+    //    shutting down the older server MUST NOT delete the newer instance's lockfile!
+    let newer_lock = CompanionLockfile {
+        pid: std::process::id(),
+        port: 39999,
+        token: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
+        project_name: "InspectorDemo".to_string(),
+        started_at: 999,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    newer_lock.write(root).unwrap();
+    server.shutdown();
+    let surviving = CompanionLockfile::read(root)
+        .expect("shutdown of older server must not delete lockfile owned by newer token");
+    assert_eq!(surviving.token, newer_lock.token);
+
+    // 6. CLI returns non-zero exit when no companion server is reachable
+    let empty_dir = TempDir::new().unwrap();
+    let fail_out = Command::new(bin)
+        .args(["inspect", "summary"])
+        .arg(empty_dir.path())
+        .output()
+        .expect("run rogrid inspect summary on uninitialized dir");
+    assert!(!fail_out.status.success());
 }

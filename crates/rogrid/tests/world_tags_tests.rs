@@ -280,35 +280,6 @@ place = "world.rbxlx"
 }
 
 #[test]
-fn without_place_or_extra_tags_world_tag_defaults_to_string() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-
-    write_file(
-        root,
-        "rogrid.toml",
-        r#"
-[project]
-name = "plain-game"
-"#,
-    );
-    write_file(
-        root,
-        "src/server/Door.luau",
-        r#"--!strict
-local RoGrid = require("@rogrid")
-RoGrid.tag("AnyDoor", function(door: Model)
-	local _ = door
-end)
-"#,
-    );
-
-    check_project(root).expect("should compile without place file");
-    let stub = fs::read_to_string(root.join(".rogrid/stubs/rogrid/init.luau")).unwrap();
-    assert!(stub.contains("export type WorldTag = string"));
-}
-
-#[test]
 fn rejects_invalid_rogrid_tag_usages() {
     // 1. Disallowed in src/shared/ (api/disallowed-realm)
     let d1 = TempDir::new().unwrap();

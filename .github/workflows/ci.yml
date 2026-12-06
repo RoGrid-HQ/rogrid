@@ -86,3 +86,6 @@ jobs:
 
       - name: Run examples/basic E2E verification
         run: lune run tests/luau/e2e_example.spec.luau
+
+      - name: Run Inspector UI JS tests
+        run: node --test tests/web/inspector.spec.mjs

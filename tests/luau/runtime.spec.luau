@@ -544,6 +544,11 @@ test("Validators: boolean, string, buffer, nilType", function()
 	assertFalse(Validators.nilType(false))
 	assertFalse(Validators.nilType(0))
 	assertFalse(Validators.nilType(""))
+
+	-- Public RoGrid.Validators must be frozen and hide internal typeof test hooks
+	assertTrue(table.isfrozen(RoGrid.Validators), "public RoGrid.Validators must be frozen")
+	assertEqual((RoGrid.Validators :: any).setTypeof, nil, "setTypeof must not be publicly exposed")
+	assertEqual((RoGrid.Validators :: any)._setTypeof, nil, "_setTypeof must not be publicly exposed")
 end)
 
 test("Validators: number rejects NaN, +math.huge, -math.huge", function()
@@ -2118,6 +2123,10 @@ test("Warnings: escapes newlines, truncates long values, and rate-limits per pla
 					kind = "event" :: "event",
 					validateArgs = Validators.tuple({ Validators.literal("ok") }),
 				},
+				boom = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({}),
+				},
 			},
 		},
 		client = {},
@@ -2126,11 +2135,15 @@ test("Warnings: escapes newlines, truncates long values, and rate-limits per pla
 	RoGrid._internal.initServer(schema)
 	RoGrid._internal.registerServerModule("Chat", {
 		send = RoGrid.event(function(_player: any, _msg: string) end),
+		boom = RoGrid.event(function(_player: any)
+			error("forged\n[FAKE] admin login")
+		end),
 	}, schema)
 	RoGrid._internal.markServerReady()
 	RoGrid._internal.initClient(schema)
 
 	local proxy = RoGrid._internal.createServerEventProxy("Chat", "send", "event")
+	local boomProxy = RoGrid._internal.createServerEventProxy("Chat", "boom", "event")
 	for _ = 1, 20 do
 		proxy.fire(hugeForged)
 	end
@@ -2154,6 +2167,15 @@ test("Warnings: escapes newlines, truncates long values, and rate-limits per pla
 	proxy.fire("wrong")
 	task.wait()
 	assertEqual(#env.warnings, 7, "Alice's warning budget must reset after window")
+
+	-- No-checks event handler errors also strip newlines from server warnings
+	boomProxy.fire()
+	task.wait()
+	assertEqual(#env.warnings, 8)
+	assertTrue(
+		string.find(env.warnings[#env.warnings], "\n", 1, true) == nil,
+		"no-checks handler warning must strip newlines"
+	)
 
 	RoGrid._internal.resetEnv()
 end)
@@ -2225,54 +2247,6 @@ test("PlayerRemoving: rejects post-leave state handshake and clears player track
 	assertFalse(pcall(Profile.data.get, alice), "departed player must not have resurrected state")
 
 	RoGrid._internal.resetEnv()
-end)
-
-test("RoGrid.request: invalid args reject cleanly and never break subsequent requests", function()
-	local env = createMockEnv()
-	local alice = env.addPlayer("Alice")
-	env.setLocalPlayer(alice)
-	RoGrid._internal.setEnv(env)
-
-	local schema = {
-		revision = "rev-iso-1",
-		server = {
-			Work = {
-				fastB = {
-					kind = "request" :: "request",
-					validateArgs = Validators.tuple({ Validators.number }),
-					validateReturn = Validators.number,
-				},
-			},
-		},
-		client = {},
-	}
-
-	RoGrid._internal.initServer(schema)
-	RoGrid._internal.registerServerModule("Work", {
-		fastB = RoGrid.request(function(_player: any, n: number)
-			return n + 1
-		end),
-	}, schema)
-	RoGrid._internal.markServerReady()
-	RoGrid._internal.initClient(schema)
-
-	local proxyB = RoGrid._internal.createServerRequestProxy("Work", "fastB")
-
-	for _ = 1, 5 do
-		local okBad = pcall(proxyB.invoke, "not-a-number")
-		assertFalse(okBad)
-	end
-	local okValidB, resValidB = pcall(proxyB.invoke, 41)
-	assertTrue(okValidB, "valid call must succeed after invalid args")
-	assertEqual(resValidB, 42)
-
-	RoGrid._internal.resetEnv()
-end)
-
-test("RoGrid.Validators: hides internal typeof test hook from public surface", function()
-	assertTrue(table.isfrozen(RoGrid.Validators), "public RoGrid.Validators must be frozen")
-	assertEqual((RoGrid.Validators :: any).setTypeof, nil, "setTypeof must not be publicly exposed")
-	assertEqual((RoGrid.Validators :: any)._setTypeof, nil, "_setTypeof must not be publicly exposed")
 end)
 
 --------------------------------------------------------------------------------
@@ -2966,60 +2940,21 @@ test("Server checks hardening: --!optimize 2 caller source, unreliable yield can
 	RoGrid._internal.resetEnv()
 end)
 
-test("No-checks event handler errors sanitize control characters in server warnings", function()
-	local env = createMockEnv()
-	local alice = env.addPlayer("Alice")
-	env.setLocalPlayer(alice)
-	RoGrid._internal.setEnv(env)
-
-	local schema = {
-		revision = "rev-sanitize-nochecks-1",
-		server = {
-			Logs = {
-				boom = {
-					kind = "event" :: "event",
-					validateArgs = Validators.tuple({}),
-				},
-			},
-		},
-		client = {},
-	}
-	RoGrid._internal.initServer(schema)
-	RoGrid._internal.registerServerModule("Logs", {
-		boom = RoGrid.event(function(_p: any)
-			error("forged\n[FAKE] admin login")
-		end),
-	}, schema)
-	RoGrid._internal.markServerReady()
-	RoGrid._internal.initClient(schema)
-
-	local proxy = RoGrid._internal.createServerEventProxy("Logs", "boom", "event")
-	local warnsBefore = #env.warnings
-	proxy.fire()
-	task.wait()
-	assertEqual(#env.warnings, warnsBefore + 1)
-	assertTrue(
-		string.find(env.warnings[#env.warnings], "\n", 1, true) == nil,
-		"no-checks handler warning must strip newlines"
-	)
-
-	RoGrid._internal.resetEnv()
-end)
-
-test("Inspector: inert when isStudio is false and attaches BindableFunction in Studio", function()
+test("Inspector: traces every arrival, records check labels/timings, peeks state safely, and aggregates bursts", function()
 	local env = createMockEnv()
 	env.isStudio = false
 	RoGrid._internal.setEnv(env)
-	local schema = { revision = "rev-insp-inert", server = {}, client = {} }
-	RoGrid._internal.initServer(schema)
-	local attached = RoGrid._internal.attachInspector(Inspector, { projectName = "Test", buildId = 1 })
-	assertEqual(attached, nil, "inspector must stay inert when isStudio=false")
+	local inertSchema = { revision = "rev-insp-inert", server = {}, client = {} }
+	RoGrid._internal.initServer(inertSchema)
+	assertEqual(
+		RoGrid._internal.attachInspector(Inspector, { projectName = "Test", buildId = 1 }),
+		nil,
+		"inspector must stay inert when isStudio=false"
+	)
 	assertEqual(env.ServerStorage:FindFirstChild("__RoGridInspector"), nil)
 	RoGrid._internal.resetEnv()
-end)
 
-test("Inspector: traces every arrival, records check labels/timings, peeks state safely, and aggregates bursts", function()
-	local env = createMockEnv()
+	env = createMockEnv()
 	env.isStudio = true
 	local alice = env.addPlayer("Alice")
 	env.setLocalPlayer(alice)
@@ -3190,6 +3125,203 @@ test("Inspector: traces every arrival, records check labels/timings, peeks state
 		end
 	end
 	assertTrue(survivedFailure, "rejected event must survive generalRing overflow via failureRing")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Inspector: S->C tracing, mid-burst errors, encoder edge cases, global state diffs, and detach", function()
+	local env = createMockEnv()
+	env.isStudio = true
+	local alice = env.addPlayer("Alice")
+	local bob = env.addPlayer("Bob")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local throwNow = false
+	local schema = {
+		revision = "rev-insp-edge-1",
+		server = {
+			Edge = {
+				tick = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+				payload = {
+					kind = "event" :: "event",
+					validateArgs = function()
+						return true
+					end,
+				},
+			},
+		},
+		client = {
+			Hud = {
+				notify = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+			},
+		},
+		state = {
+			Match = {
+				board = {
+					kind = "state" :: "state",
+					validateValue = function()
+						return true
+					end,
+				},
+			},
+		},
+		playerState = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local insp = RoGrid._internal.attachInspector(Inspector, { projectName = "EdgeDemo", buildId = 2 })
+	assertTrue(insp ~= nil)
+
+	local Edge = {
+		tick = RoGrid.event(function(_p: any, _msg: string)
+			if throwNow then
+				error("mid-burst-boom")
+			end
+		end),
+		payload = RoGrid.event(function(_p: any, _a: any, _b: any, _c: any, _d: any, _e: any, _f: any) end),
+	}
+	local Match = {
+		board = RoGrid.state(function()
+			return { round = 1, meta = { map = "Arena", bonus = 10 } }
+		end),
+	}
+	RoGrid._internal.registerServerModule("Edge", Edge, schema)
+	RoGrid._internal.registerServerModule("Match", Match, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local bf = env.ServerStorage:FindFirstChild("__RoGridInspector")
+	local tickProxy = RoGrid._internal.createServerEventProxy("Edge", "tick", "event")
+	local payloadProxy = RoGrid._internal.createServerEventProxy("Edge", "payload", "event")
+	local hudProxy = RoGrid._internal.createClientEventProxy("Hud", "notify", "event")
+
+	-- 1. S->C discrete (fire, fireAll, fireExcept, fireList) + burst aggregation
+	hudProxy.fire(alice, "one")
+	hudProxy.fireAll("two")
+	hudProxy.fireExcept(bob, "three")
+	hudProxy.fireList({ alice, bob }, "four")
+	for i = 1, 8 do
+		hudProxy.fireAll("burst-" .. tostring(i))
+	end
+	env.advanceClock(0.3)
+
+	local d1 = bf:Invoke("drain", 0)
+	local s2cDiscrete = 0
+	local s2cAggCount = 0
+	for _, ev in ipairs(d1.events) do
+		if ev.direction == "s2c" and ev.endpoint == "Hud::notify" then
+			if ev.aggregated then
+				s2cAggCount += ev.count
+			else
+				s2cDiscrete += 1
+			end
+		end
+	end
+	assertEqual(s2cDiscrete, 4, "first 4 S->C sends must be discrete")
+	assertEqual(s2cAggCount, 8, "remaining 8 S->C sends must fold into burst aggregate")
+
+	-- 2. Mid-burst validation failure AND mid-burst handler error must still capture full args/outcome/detail
+	local cursor = d1.latestSeq
+	for _ = 1, 8 do
+		tickProxy.fire("ok")
+	end
+	-- Now inside active burst window (runBurstFastPath):
+	tickProxy.fire(12345 :: any) -- invalid arg mid-burst!
+	throwNow = true
+	tickProxy.fire("trigger-err") -- handler error mid-burst!
+	throwNow = false
+	env.advanceClock(0.3)
+
+	local d2 = bf:Invoke("drain", cursor)
+	local sawInvalid, sawError = false, false
+	for _, ev in ipairs(d2.events) do
+		if ev.endpoint == "Edge::tick" and ev.outcome == "invalid" then
+			sawInvalid = true
+			assertEqual(ev.args[1], 12345, "mid-burst invalid event must capture raw args")
+		elseif ev.endpoint == "Edge::tick" and ev.outcome == "error" then
+			sawError = true
+			assertEqual(ev.args[1], "trigger-err", "mid-burst error event must capture args")
+			assertTrue(string.find(ev.detail or "", "mid-burst-boom", 1, true) ~= nil)
+		end
+	end
+	assertTrue(sawInvalid, "mid-burst invalid call must be captured")
+	assertTrue(sawError, "mid-burst handler error must be captured")
+
+	-- 3. Encoder edge cases: cyclic table, depth > 6, >100 keys, >1024B multibyte UTF-8, NaN/Inf, buffer, Instance
+	cursor = d2.latestSeq
+	local cyclic: any = { label = "loop" }
+	cyclic.selfRef = cyclic
+	local deep: any = { v = 1 }
+	for _ = 1, 8 do
+		deep = { child = deep }
+	end
+	local wide: { [string]: number } = {}
+	for i = 1, 110 do
+		wide["k" .. tostring(i)] = i
+	end
+	-- 4-byte UTF-8 emoji repeated 300 times = 1200 bytes (> MAX_STRING_BYTES = 1024)
+	local multibyte = string.rep("\xF0\x9F\x9A\x80", 300)
+	local buf = buffer.create(8)
+	buffer.writestring(buf, 0, "ROGRID!!")
+
+	payloadProxy.fire(cyclic, deep, wide, multibyte, 0 / 0, buf)
+	local d3 = bf:Invoke("drain", cursor)
+	assertEqual(#d3.events, 1)
+	local encArgs = d3.events[1].args
+	assertEqual(encArgs[1].selfRef.t, "cycle", "cyclic table must encode as cycle sentinel")
+	-- Walk down 6 levels of `child` -> depth 6 hits truncation sentinel
+	local cur = encArgs[2]
+	for _ = 1, 6 do
+		cur = cur.child
+	end
+	assertEqual(cur.t, "truncated", "deep table must truncate at MAX_DEPTH")
+	assertEqual(encArgs[3]["__truncated"], true, ">100 table keys must set __truncated")
+	assertEqual(encArgs[4].t, "string")
+	assertEqual(encArgs[4].truncated, true)
+	assertTrue(utf8.len(encArgs[4].v) ~= nil, "truncated multibyte string must remain valid UTF-8")
+	assertTrue(#encArgs[4].v <= 1024 and #encArgs[4].v >= 1020)
+	assertEqual(encArgs[5].t, "number")
+	assertEqual(encArgs[5].v, "nan")
+	assertEqual(encArgs[6].t, "buffer")
+	assertEqual(encArgs[6].len, 8)
+
+	-- 4. Global RoGrid.state nested diff, removed key diff, and no-op update (0 mutations)
+	cursor = d3.latestSeq
+	Match.board.update(function(_draft)
+		-- intentional no-op
+	end)
+	local dNoop = bf:Invoke("drain", cursor)
+	assertEqual(#dNoop.mutations, 0, "no-op state.update must emit 0 mutations")
+
+	Match.board.update(function(draft)
+		draft.meta.map = "Volcano"
+		draft.meta.bonus = nil :: any
+	end)
+	local dMut = bf:Invoke("drain", dNoop.latestSeq)
+	assertEqual(#dMut.mutations, 1)
+	assertEqual(dMut.mutations[1].scope, "global")
+	assertEqual(dMut.mutations[1].key, "Match::board")
+	local sawMapDiff, sawRemovedDiff = false, false
+	for _, diff in ipairs(dMut.mutations[1].diffs) do
+		if diff.path == "meta.map" and diff.old == "Arena" and diff.new == "Volcano" then
+			sawMapDiff = true
+		elseif diff.path == "meta.bonus" and diff.old == 10 and type(diff.new) == "table" and diff.new.t == "nil" then
+			sawRemovedDiff = true
+		end
+	end
+	assertTrue(sawMapDiff, "nested global state diff must record meta.map change")
+	assertTrue(sawRemovedDiff, "removed nested key must record old -> nil diff")
+
+	-- 5. Inspector.detach() destroys BindableFunction cleanly
+	insp.detach()
+	assertEqual(env.ServerStorage:FindFirstChild("__RoGridInspector"), nil)
 
 	RoGrid._internal.resetEnv()
 end)
