@@ -1,13 +1,14 @@
 ---
 title: Roblox Studio Plugin
-description: Install the optional RoGrid Studio Companion Plugin for live Workspace autocomplete, live CollectionService tags, and clickable terminal logs.
+description: Install the optional RoGrid Studio Companion Plugin for live Workspace autocomplete, live CollectionService tags, clickable terminal logs, and Live Inspector telemetry.
 slug: workflow/studio-plugin
 ---
 
-The RoGrid Studio Companion Plugin (`RoGrid.rbxm`) connects an open Roblox Studio window to `rogrid dev` over localhost. It gives you two quality-of-life upgrades without saving `.rbxl` files to disk:
+The RoGrid Studio Companion Plugin (`RoGrid.rbxm`) connects an open Roblox Studio window to `rogrid dev` over localhost. It gives you three quality-of-life upgrades without saving `.rbxl` files to disk:
 
 1. **Live `Workspace` and tag autocomplete:** Streams Explorer changes and `CollectionService` tag edits straight into `.rogrid/sourcemap.json` and `WorldTag` autocomplete in your editor.
 2. **Clickable Studio Output in your terminal:** Streams `LogService.MessageOut` from Studio into your `rogrid dev` terminal and rewrites Roblox stack traces back to clickable `src/...luau:line` paths.
+3. **Live Network & State Inspector telemetry:** During Play Solo / Run mode, drains dev-only network traces, server check pipelines, and state mutation diffs from `ServerStorage.__RoGridInspector` into `rogrid dev` for the [Live Inspector](/docs/workflow/inspector/) UI and `rogrid inspect` CLI.
 
 The plugin is completely optional. If you prefer zero plugins, point `project.place` in [`rogrid.toml`](/docs/reference/config/#project) at a saved `.rbxl`/`.rbxlx` file, and pass `--no-plugin` to `rogrid dev` if you want to turn off the companion listener.
 
@@ -91,6 +92,10 @@ Before printing each line, `rogrid dev` strips ANSI escape sequences and rewrite
 | `ReplicatedStorage.Shared.<Path>:<line>` | `<paths.shared>/<path>.luau:<line>` |
 
 Folder modules (`init.luau`) resolve to `<path>/init.luau:<line>`. Clicking the rewritten path in VS Code, Cursor, or a modern terminal jumps straight to that file and line in `src/`.
+
+## Play Solo telemetry bridge
+
+When you press **Play** in Roblox Studio while connected, the server DataModel instance of the plugin automatically discovers the dev-only `ServerStorage.__RoGridInspector` `BindableFunction` and streams batched network traces, state snapshots, mutation diffs, and Studio Output logs to `POST /v1/telemetry` (at up to 4 Hz, single in-flight request). When Play stops, `plugin.Unloading` flushes a final `sessionEnd` payload so the session stays available for post-hoc inspection in the [Live Inspector](/docs/workflow/inspector/).
 
 ## Localhost-only security
 

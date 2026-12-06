@@ -37,6 +37,23 @@ pub fn emit_stubs_and_proxies(ir: &ProjectIR, stubs_dir: &Path, out_dir: &Path) 
     Ok(())
 }
 
+/// Emits only the runtime Net proxy modules into `out_dir/ReplicatedStorage/Net/{Server,Client}/`
+/// without touching editor `.rogrid/stubs/` (used by isolated Release builds).
+pub fn emit_proxies_only(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
+    let net_server_out = out_dir.join("ReplicatedStorage").join("Net").join("Server");
+    let net_client_out = out_dir.join("ReplicatedStorage").join("Net").join("Client");
+    fs::create_dir_all(&net_server_out)?;
+    fs::create_dir_all(&net_client_out)?;
+
+    for m in ir.server_net_modules() {
+        emit_server_net_proxy(m, &net_server_out)?;
+    }
+    for m in ir.client_endpoint_modules() {
+        emit_client_net_proxy(m, &net_client_out)?;
+    }
+    Ok(())
+}
+
 pub fn emit_rogrid_stub(
     ir: &ProjectIR,
     stubs_dir: &Path,

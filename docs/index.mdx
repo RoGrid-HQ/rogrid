@@ -1,11 +1,11 @@
 ---
 title: Introduction
-description: The modern Luau framework for building Roblox games faster and safer, with typed networking, automatic runtime validation, synced state, and world tags.
+description: The modern strict-Luau framework for Roblox games with typed networking, automatic runtime validation, server checks, synced state, world tags, and a built-in Live Inspector.
 ---
 
-**RoGrid is the modern Luau framework for building Roblox games.**
+**RoGrid is the modern strict-Luau framework for building Roblox games faster, safer, and with far less boilerplate.**
 
-Building a real Roblox game in external editors should feel as fast and clean as modern web frameworks. Instead of wiring `RemoteEvent` folders by hand, editing `default.project.json`, duplicating types across client and server, and writing repetitive `typeof` checks to stop exploiters, you write strict Luau and let RoGrid handle the wiring.
+If you are starting a new Roblox project (or helping a developer build one), RoGrid removes the tedious glue code that slows down external-editor Roblox development. Instead of hand-wiring `RemoteEvent` folders, maintaining `default.project.json`, duplicating types across client and server, writing repetitive `typeof` exploit guards, and debugging blind with `print()` statements, you write clean strict Luau and let RoGrid handle the networking, validation, state sync, and live inspection automatically.
 
 ```luau title="src/server/Shop.luau"
 --!strict
@@ -41,9 +41,10 @@ No `RemoteEvent` objects to create. No manual `typeof(itemId) ~= "string"` check
 
 ## Why build with RoGrid?
 
-- **Add features in minutes, not plumbing:** Define events, requests, synced state, and world behaviors right inside your Luau modules. RoGrid wires up remotes, startup order, and `@net/*` editor stubs automatically as you save.
-- **Protected by default:** Every Luau type you write on a network boundary becomes a strict runtime check on the server. Spoofed types, `NaN` or `inf` numbers, sparse arrays, and extra table keys are rejected before your handler runs.
-- **Built for real Roblox Studio workflows:** Add the optional [Studio Companion plugin](/docs/workflow/studio-plugin/) for live `Workspace` autocomplete, live `CollectionService` tags, and clickable Studio Output logs straight in your terminal.
+- **Ship gameplay in minutes, not plumbing:** Define events, requests, synced state, and world behaviors directly inside your Luau modules. RoGrid generates remotes, startup order, `.luaurc` aliases, and `@net/*` editor stubs automatically as you save.
+- **Secure by default:** Every Luau type on a network boundary compiles into a strict runtime validator on the server. Spoofed types, `NaN` or `inf` numbers, sparse arrays, and extra table keys are rejected before your handler runs, and composable server `checks` keep authorization clean and readable.
+- **Debug live in your browser or terminal:** With the built-in [Live Inspector](/docs/workflow/inspector/), `rogrid dev` streams every `C->S` and `S->C` call, per-check rejection pipeline, replicated state diff, and unused endpoint to a local web UI and the structured `rogrid inspect` CLI (`--json` / `--ndjson`), making debugging effortless for both developers and AI coding agents. All inspector code is stripped completely from `rogrid build` and `rogrid eject`.
+- **Built for real Roblox Studio workflows:** Add the optional [Studio Companion plugin](/docs/workflow/studio-plugin/) for live `Workspace` autocomplete, live `CollectionService` tags, clickable Studio Output logs in your terminal, and Play Solo telemetry.
 - **Works with the ecosystem you already use:** Pair RoGrid with Rojo, Argon, or Roblox Studio's built-in Script Sync, alongside Pesde, Wally, or zero package managers.
 - **Own your code with zero lock-in:** Run [`rogrid eject`](/docs/workflow/ejecting/) at any time to export a clean, standalone Rojo project with no dependency on the `rogrid` CLI.
 
@@ -65,3 +66,4 @@ RoGrid gives you six focused building blocks on `require("@rogrid")`:
 - [Installation & Editor Setup](/docs/getting-started/installation/) to install `rogrid` and enable full `luau-lsp` autocomplete.
 - [Quickstart](/docs/getting-started/quickstart/) to spin up a new project and run it in Roblox Studio in under 5 minutes.
 - [Client-Server Networking](/docs/building/networking/) to send events, requests, and unreliable updates between client and server.
+- [Live Inspector](/docs/workflow/inspector/) to inspect live Studio traffic, check rejections, and state diffs in your browser or terminal.

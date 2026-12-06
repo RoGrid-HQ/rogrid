@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -7,12 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
+use crate::assets;
 use crate::config::RoGridConfig;
 use crate::diagnostics::sanitize_terminal_text;
 use crate::emitter::{project as emit_project, stubs as emit_stubs};
+use crate::inspector::{
+    CompanionLockfile, EndpointIndex, EventQuery, InspectorStore, StateQuery, constant_time_eq,
+    generate_session_token, now_unix_ms,
+};
 use crate::ir::{ProjectIR, Realm};
 use crate::world::{MAX_UNIQUE_TAGS, MAX_WORLD_DEPTH, WorldData, WorldNode};
 
@@ -64,8 +69,8 @@ pub struct StudioLogsPayload {
 pub struct CompanionSharedState {
     pub project_root: PathBuf,
     pub project_name: String,
-    pub config: RoGridConfig,
-    pub latest_ir: Option<ProjectIR>,
+    pub config: Arc<RoGridConfig>,
+    pub latest_ir: Option<Arc<ProjectIR>>,
     pub live_world: Option<WorldData>,
 }
 
@@ -78,8 +83,8 @@ impl CompanionSharedState {
         Self {
             project_root,
             project_name,
-            config,
-            latest_ir,
+            config: Arc::new(config),
+            latest_ir: latest_ir.map(Arc::new),
             live_world: None,
         }
     }
@@ -104,31 +109,81 @@ pub fn default_log_emitter() -> LogEmitter {
 }
 
 /// Handle to a running localhost companion HTTP server.
-/// Stops cleanly on `shutdown()` or `Drop`.
+/// Stops cleanly on `shutdown()` or `Drop` (and removes `.rogrid/companion.json` if still owned).
 pub struct CompanionServer {
     local_addr: SocketAddr,
+    token: String,
+    inspector: Arc<Mutex<InspectorStore>>,
+    lockfile_root: Option<PathBuf>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl CompanionServer {
-    /// Starts the companion server strictly on `127.0.0.1:<port>`.
-    /// Pass `port = 0` to bind an OS-assigned ephemeral port (useful in tests).
+    /// Starts the companion server strictly on `127.0.0.1:<port>` with a fresh default
+    /// `InspectorStore` and no lockfile (convenient for unit tests).
     pub fn start(
         port: u16,
         shared: Arc<Mutex<CompanionSharedState>>,
         emit_lock: Arc<Mutex<()>>,
         log_emitter: LogEmitter,
     ) -> std::io::Result<Self> {
+        let index = shared
+            .lock()
+            .ok()
+            .map(|s| match s.latest_ir.as_ref() {
+                Some(ir) => Arc::new(EndpointIndex::from_ir(ir, &s.config, 1)),
+                None => Arc::new(EndpointIndex::empty(s.project_name.clone(), 1)),
+            })
+            .unwrap_or_else(|| Arc::new(EndpointIndex::empty("RoGrid".to_string(), 1)));
+        let inspector = Arc::new(Mutex::new(InspectorStore::new(index)));
+        Self::start_with_inspector(port, shared, inspector, emit_lock, log_emitter, false)
+    }
+
+    /// Starts the companion server strictly on `127.0.0.1:<port>` with an explicit
+    /// `InspectorStore`, generating a cryptographic per-run bearer token and optionally
+    /// writing `.rogrid/companion.json` after bind succeeds.
+    pub fn start_with_inspector(
+        port: u16,
+        shared: Arc<Mutex<CompanionSharedState>>,
+        inspector: Arc<Mutex<InspectorStore>>,
+        emit_lock: Arc<Mutex<()>>,
+        log_emitter: LogEmitter,
+        write_lockfile: bool,
+    ) -> std::io::Result<Self> {
+        let token = generate_session_token().map_err(std::io::Error::other)?;
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
+
+        let lockfile_root = if write_lockfile {
+            if let Ok(s) = shared.lock() {
+                let lock = CompanionLockfile {
+                    pid: std::process::id(),
+                    port: local_addr.port(),
+                    token: token.clone(),
+                    project_name: s.project_name.clone(),
+                    started_at: now_unix_ms(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                };
+                if lock.write(&s.project_root).is_ok() {
+                    Some(s.project_root.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let running = Arc::new(AtomicBool::new(true));
         let running_thread = Arc::clone(&running);
         let active_workers = Arc::new(AtomicUsize::new(0));
         let bound_port = local_addr.port();
+        let inspector_thread = Arc::clone(&inspector);
+        let token_arc = Arc::new(token.clone());
 
         let thread = thread::Builder::new()
             .name("rogrid-companion".to_string())
@@ -136,8 +191,13 @@ impl CompanionServer {
                 while running_thread.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _peer)) => {
+                            if !running_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             if try_acquire_worker(&active_workers) {
                                 let shared_ref = Arc::clone(&shared);
+                                let inspector_ref = Arc::clone(&inspector_thread);
+                                let token_ref = Arc::clone(&token_arc);
                                 let emit_ref = Arc::clone(&emit_lock);
                                 let log_ref = Arc::clone(&log_emitter);
                                 let workers_ref = Arc::clone(&active_workers);
@@ -154,7 +214,9 @@ impl CompanionServer {
                                         handle_connection(
                                             stream,
                                             bound_port,
+                                            &token_ref,
                                             &shared_ref,
+                                            &inspector_ref,
                                             &emit_ref,
                                             &log_ref,
                                         );
@@ -163,7 +225,6 @@ impl CompanionServer {
                                     active_workers.fetch_sub(1, Ordering::AcqRel);
                                 }
                             } else {
-                                let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                                 write_json_response(
                                     &mut stream,
@@ -173,10 +234,10 @@ impl CompanionServer {
                                 );
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
                         Err(_) => {
+                            if !running_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(50));
                         }
                     }
@@ -185,6 +246,9 @@ impl CompanionServer {
 
         Ok(Self {
             local_addr,
+            token,
+            inspector,
+            lockfile_root,
             running,
             thread: Some(thread),
         })
@@ -198,10 +262,31 @@ impl CompanionServer {
         self.local_addr.port()
     }
 
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn inspector_url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/inspector#t={}",
+            self.port(),
+            self.token
+        )
+    }
+
+    pub fn inspector(&self) -> Arc<Mutex<InspectorStore>> {
+        Arc::clone(&self.inspector)
+    }
+
     pub fn shutdown(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(handle) = self.thread.take() {
+            // Wake blocking `accept()` immediately via a brief loopback connect.
+            let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(200));
             let _ = handle.join();
+        }
+        if let Some(root) = self.lockfile_root.take() {
+            CompanionLockfile::remove_if_owned(&root, &self.token);
         }
     }
 }
@@ -313,6 +398,25 @@ pub fn map_studio_log_message(
     ir: Option<&ProjectIR>,
     project_root: Option<&Path>,
 ) -> String {
+    map_studio_log_message_inner(raw_message, config, ir, None, project_root)
+}
+
+pub(crate) fn map_studio_log_message_with_init_set(
+    raw_message: &str,
+    config: &RoGridConfig,
+    init_modules: Option<&HashSet<(Realm, String)>>,
+    project_root: Option<&Path>,
+) -> String {
+    map_studio_log_message_inner(raw_message, config, None, init_modules, project_root)
+}
+
+fn map_studio_log_message_inner(
+    raw_message: &str,
+    config: &RoGridConfig,
+    ir: Option<&ProjectIR>,
+    init_modules: Option<&HashSet<(Realm, String)>>,
+    project_root: Option<&Path>,
+) -> String {
     let clean = sanitize_terminal_text(raw_message);
     let mut out = String::with_capacity(clean.len());
     let mut i = 0usize;
@@ -326,7 +430,8 @@ pub fn map_studio_log_message(
             if strip_game_prefix && out.ends_with("game.") {
                 out.truncate(out.len() - "game.".len());
             }
-            let mapped = format_source_path(realm, &mod_path, config, ir, project_root);
+            let mapped =
+                format_source_path(realm, &mod_path, config, ir, init_modules, project_root);
             out.push_str(&mapped);
             out.push(':');
             out.push_str(&line_num);
@@ -391,7 +496,7 @@ fn try_acquire_worker(active: &AtomicUsize) -> bool {
     false
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -453,6 +558,7 @@ fn format_source_path(
     module_path: &str,
     config: &RoGridConfig,
     ir: Option<&ProjectIR>,
+    init_modules: Option<&HashSet<(Realm, String)>>,
     project_root: Option<&Path>,
 ) -> String {
     let base_rel = match realm {
@@ -461,7 +567,9 @@ fn format_source_path(
         Realm::Shared => config.paths.shared.trim_end_matches('/'),
     };
 
-    let is_init = if let Some(project_ir) = ir {
+    let is_init = if let Some(init_set) = init_modules {
+        init_set.contains(&(realm, module_path.to_string()))
+    } else if let Some(project_ir) = ir {
         project_ir
             .modules
             .iter()
@@ -497,6 +605,8 @@ enum HttpParseError {
 struct ParsedRequest {
     method: String,
     path: String,
+    query: String,
+    authorization: Option<String>,
     body: Vec<u8>,
 }
 
@@ -574,11 +684,9 @@ fn read_http_request(
     let raw_target = parts
         .next()
         .ok_or(HttpParseError::BadRequest("missing HTTP target"))?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
+    let (path_str, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let path = path_str.to_string();
+    let query = query_str.to_string();
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -586,6 +694,7 @@ fn read_http_request(
     let mut has_origin = false;
     let mut forbidden_fetch_site = false;
     let mut content_type: Option<String> = None;
+    let mut authorization: Option<String> = None;
 
     loop {
         if remaining_header_bytes == 0 {
@@ -640,6 +749,9 @@ fn read_http_request(
                 }
                 "content-type" => {
                     content_type = Some(val_trimmed.to_string());
+                }
+                "authorization" => {
+                    authorization = Some(val_trimmed.to_string());
                 }
                 _ => {}
             }
@@ -709,29 +821,136 @@ fn read_http_request(
         }
     }
 
-    Ok(ParsedRequest { method, path, body })
+    Ok(ParsedRequest {
+        method,
+        path,
+        query,
+        authorization,
+        body,
+    })
 }
 
-fn write_json_response(
+fn parse_query_params(raw_query: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decode(raw_k);
+        let v = percent_decode(raw_v);
+        if !k.is_empty() {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn has_valid_bearer_token(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let Some(header) = auth_header else {
+        return false;
+    };
+    let Some(provided) = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(provided.trim().as_bytes(), expected_token.as_bytes())
+}
+
+fn write_json_bytes_response(
     stream: &mut TcpStream,
     status_code: u16,
     reason: &str,
-    body: &serde_json::Value,
+    payload: &[u8],
 ) {
-    let payload = body.to_string();
-    let response = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        payload.len(),
-        payload
+    let headers = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
     );
-    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(headers.as_bytes());
+    let _ = stream.write_all(payload);
     let _ = stream.flush();
+}
+
+fn write_json_response<T: Serialize>(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    body: &T,
+) {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    write_json_bytes_response(stream, status_code, reason, &payload);
+}
+
+fn write_asset_response(
+    stream: &mut TcpStream,
+    content_type: &str,
+    extra_headers: &str,
+    body: &str,
+) {
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(headers.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_method_not_allowed(stream: &mut TcpStream) {
+    write_json_response(
+        stream,
+        405,
+        "Method Not Allowed",
+        &json!({ "ok": false, "error": "method not allowed" }),
+    );
 }
 
 fn handle_connection(
     mut stream: TcpStream,
     expected_port: u16,
+    session_token: &str,
     shared: &Arc<Mutex<CompanionSharedState>>,
+    inspector: &Arc<Mutex<InspectorStore>>,
     emit_lock: &Arc<Mutex<()>>,
     log_emitter: &LogEmitter,
 ) {
@@ -781,8 +1000,12 @@ fn handle_connection(
         Err(HttpParseError::Io) => return,
     };
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/ping") => {
+    match req.path.as_str() {
+        "/v1/ping" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let project_name = shared
                 .lock()
                 .map(|s| s.project_name.clone())
@@ -799,7 +1022,11 @@ fn handle_connection(
             );
         }
 
-        ("POST", "/v1/world") => {
+        "/v1/world" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let payload: LiveWorldPayload = match serde_json::from_slice(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
@@ -839,7 +1066,8 @@ fn handle_connection(
                 let rogrid_dir = state.project_root.join(".rogrid");
                 let stubs_dir = rogrid_dir.join("stubs");
 
-                if let Some(ir) = state.latest_ir.as_mut() {
+                if let Some(ir_arc) = state.latest_ir.as_mut() {
+                    let ir = Arc::make_mut(ir_arc);
                     merge_live_world(&mut ir.world, &live_world, &extra_tags);
                     emit_project::emit_sourcemap_json(ir, &rogrid_dir)
                         .and_then(|()| emit_stubs::emit_rogrid_stub(ir, &stubs_dir))
@@ -872,7 +1100,11 @@ fn handle_connection(
             }
         }
 
-        ("POST", "/v1/logs") => {
+        "/v1/logs" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let payload: StudioLogsPayload = match serde_json::from_slice(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
@@ -899,12 +1131,11 @@ fn handle_connection(
                 return;
             }
 
-            // Clone config/IR out of the shared lock before mapping log messages.
             let (config, latest_ir, project_root) = {
                 let state = shared.lock().unwrap_or_else(|e| e.into_inner());
                 (
-                    state.config.clone(),
-                    state.latest_ir.clone(),
+                    Arc::clone(&state.config),
+                    state.latest_ir.as_ref().map(Arc::clone),
                     state.project_root.clone(),
                 )
             };
@@ -917,7 +1148,7 @@ fn handle_connection(
                     let mapped = map_studio_log_message(
                         capped,
                         &config,
-                        latest_ir.as_ref(),
+                        latest_ir.as_deref(),
                         Some(&project_root),
                     );
                     (entry.level.to_ascii_lowercase(), mapped)
@@ -926,6 +1157,9 @@ fn handle_connection(
 
             for (level, msg) in &mapped_entries {
                 log_emitter(level, msg);
+            }
+            if let Ok(mut store) = inspector.lock() {
+                store.record_standalone_logs(&mapped_entries);
             }
 
             write_json_response(
@@ -936,13 +1170,188 @@ fn handle_connection(
             );
         }
 
-        (_, "/v1/ping" | "/v1/world" | "/v1/logs") => {
-            write_json_response(
+        "/v1/telemetry" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            let payload: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": format!("invalid telemetry JSON: {e}") }),
+                    );
+                    return;
+                }
+            };
+
+            let (config, project_root) = {
+                let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                (Arc::clone(&state.config), state.project_root.clone())
+            };
+
+            let ingest_res = {
+                let mut store = inspector.lock().unwrap_or_else(|e| e.into_inner());
+                store.ingest_telemetry(payload, &config, Some(&project_root))
+            };
+
+            match ingest_res {
+                Ok(outcome) => {
+                    for (level, msg) in &outcome.mapped_logs {
+                        log_emitter(level, msg);
+                    }
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "events": outcome.accepted_events,
+                            "rejectedEvents": outcome.rejected_events,
+                            "mutations": outcome.accepted_mutations,
+                            "logs": outcome.accepted_logs,
+                        }),
+                    );
+                }
+                Err(msg) => {
+                    let status = if msg.contains("project mismatch") {
+                        (409, "Conflict")
+                    } else {
+                        (400, "Bad Request")
+                    };
+                    write_json_response(
+                        &mut stream,
+                        status.0,
+                        status.1,
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                }
+            }
+        }
+
+        "/inspector" | "/inspector/" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            let html = assets::inspector_html();
+            write_asset_response(
                 &mut stream,
-                405,
-                "Method Not Allowed",
-                &json!({ "ok": false, "error": "method not allowed" }),
+                "text/html; charset=utf-8",
+                "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'\r\n",
+                html.as_ref(),
             );
+        }
+
+        "/inspector/app.css" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            let css = assets::inspector_css();
+            write_asset_response(&mut stream, "text/css; charset=utf-8", "", css.as_ref());
+        }
+
+        "/inspector/app.js" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            let js = assets::inspector_js();
+            write_asset_response(
+                &mut stream,
+                "application/javascript; charset=utf-8",
+                "",
+                js.as_ref(),
+            );
+        }
+
+        "/v1/inspect/ping"
+        | "/v1/inspect/events"
+        | "/v1/inspect/state"
+        | "/v1/inspect/endpoints"
+        | "/v1/inspect/summary"
+        | "/v1/inspect/logs" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
+                write_json_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({ "ok": false, "error": "missing or invalid bearer token" }),
+                );
+                return;
+            }
+            let params = parse_query_params(&req.query);
+            let session_id = params.get("session").cloned();
+
+            let body_bytes = {
+                let store = inspector.lock().unwrap_or_else(|e| e.into_inner());
+                match req.path.as_str() {
+                    "/v1/inspect/ping" => {
+                        let idx = store.index();
+                        serde_json::to_vec(&json!({
+                            "ok": true,
+                            "projectName": idx.project_name,
+                            "latestBuildId": idx.latest_build_id,
+                            "version": env!("CARGO_PKG_VERSION"),
+                        }))
+                        .unwrap_or_else(|_| b"{}".to_vec())
+                    }
+                    "/v1/inspect/events" => {
+                        let q = EventQuery {
+                            session_id,
+                            since: params
+                                .get("since")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0),
+                            limit: params
+                                .get("limit")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(0),
+                            endpoint: params.get("endpoint").cloned(),
+                            player: params.get("player").cloned(),
+                            outcome: params.get("outcome").cloned(),
+                            kind: params.get("kind").cloned(),
+                            failures_only: params
+                                .get("failures")
+                                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                        };
+                        store.query_events_json(&q)
+                    }
+                    "/v1/inspect/state" => {
+                        let q = StateQuery {
+                            session_id,
+                            store: params.get("store").or_else(|| params.get("key")).cloned(),
+                            player: params.get("player").cloned(),
+                        };
+                        store.query_state_json(&q)
+                    }
+                    "/v1/inspect/endpoints" => {
+                        let unused_only = params
+                            .get("unused")
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                        store.query_endpoints_json(session_id.as_deref(), unused_only)
+                    }
+                    "/v1/inspect/summary" => store.query_summary_json(session_id.as_deref()),
+                    "/v1/inspect/logs" => {
+                        let level = params.get("level").map(String::as_str);
+                        let limit = params
+                            .get("limit")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(100);
+                        store.query_logs_json(session_id.as_deref(), level, limit)
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            write_json_bytes_response(&mut stream, 200, "OK", &body_bytes);
         }
 
         _ => {

@@ -7,6 +7,7 @@ local CollectionService = game:GetService("CollectionService")
 local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
 local RunService = game:GetService("RunService")
+local ServerStorage = game:GetService("ServerStorage")
 local TweenService = game:GetService("TweenService")
 
 local DEFAULT_HOST = "localhost"
@@ -16,6 +17,8 @@ local MAX_WORLD_NODES = 25000
 local MAX_NAME_WATCHERS = 4000
 local WORLD_DEBOUNCE_SECONDS = 0.25
 local LOG_FLUSH_INTERVAL_SECONDS = 0.10
+local TELEMETRY_FLUSH_INTERVAL_SECONDS = 0.25
+local INSPECTOR_BINDABLE_NAME = "__RoGridInspector"
 local MAX_LOG_QUEUE = 200
 local MAX_LOG_BATCH = 50
 local SYNC_TICK_SECONDS = 1
@@ -149,31 +152,86 @@ local function pingServer(host: string, port: number): (boolean, string?)
 	return true, projectName
 end
 
-local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean)
-	local queue: { LogEntryPayload } = {}
+-- O(1) bounded FIFO log queue shared between Edit/Client log streamer and Server telemetry bridge.
+local function createLogQueue()
+	local buf: { LogEntryPayload } = table.create(MAX_LOG_QUEUE)
+	local head = 1
+	local count = 0
 	local messageConn: RBXScriptConnection? = nil
+	local active = false
+
+	local function push(message: string, messageType: Enum.MessageType)
+		if not active then
+			return
+		end
+		if count >= MAX_LOG_QUEUE then
+			buf[head] = { message = message, level = mapMessageType(messageType) }
+			head = if head >= MAX_LOG_QUEUE then 1 else head + 1
+		else
+			local tail = head + count
+			if tail > MAX_LOG_QUEUE then
+				tail -= MAX_LOG_QUEUE
+			end
+			buf[tail] = { message = message, level = mapMessageType(messageType) }
+			count += 1
+		end
+	end
+
+	local function takeBatch(): { LogEntryPayload }?
+		if count == 0 then
+			return nil
+		end
+		local n = math.min(count, MAX_LOG_BATCH)
+		local batch = table.create(n) :: { LogEntryPayload }
+		for i = 1, n do
+			batch[i] = buf[head]
+			buf[head] = nil :: any
+			head = if head >= MAX_LOG_QUEUE then 1 else head + 1
+		end
+		count -= n
+		if count == 0 then
+			head = 1
+		end
+		return batch
+	end
+
+	local function connect()
+		if active then
+			return
+		end
+		active = true
+		messageConn = LogService.MessageOut:Connect(push)
+	end
+
+	local function disconnect()
+		active = false
+		if messageConn then
+			messageConn:Disconnect()
+			messageConn = nil
+		end
+		table.clear(buf)
+		head = 1
+		count = 0
+	end
+
+	return { connect = connect, disconnect = disconnect, takeBatch = takeBatch }
+end
+
+local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean)
+	local logQueue = createLogQueue()
 	local flushing = false
 	local running = false
 	local generation = 0
 
 	local function flushNow()
-		if flushing or #queue == 0 or not isActive() then
+		if flushing or not isActive() then
+			return
+		end
+		local batch = logQueue.takeBatch()
+		if batch == nil then
 			return
 		end
 		flushing = true
-		local count = math.min(#queue, MAX_LOG_BATCH)
-		local batch = table.create(count) :: { LogEntryPayload }
-		for i = 1, count do
-			batch[i] = queue[i]
-		end
-		local remaining = #queue - count
-		for i = 1, remaining do
-			queue[i] = queue[i + count]
-		end
-		for i = remaining + 1, #queue do
-			queue[i] = nil
-		end
-
 		postJson(`{getBaseUrl()}/v1/logs`, { entries = batch })
 		flushing = false
 	end
@@ -185,15 +243,7 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 		running = true
 		generation += 1
 		local gen = generation
-		messageConn = LogService.MessageOut:Connect(function(message: string, messageType: Enum.MessageType)
-			if not running then
-				return
-			end
-			if #queue >= MAX_LOG_QUEUE then
-				table.remove(queue, 1)
-			end
-			table.insert(queue, { message = message, level = mapMessageType(messageType) })
-		end)
+		logQueue.connect()
 		task.spawn(function()
 			while running and gen == generation do
 				task.wait(LOG_FLUSH_INTERVAL_SECONDS)
@@ -206,34 +256,183 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 
 	local function stop()
 		running = false
-		if messageConn then
-			messageConn:Disconnect()
-			messageConn = nil
-		end
-		table.clear(queue)
+		logQueue.disconnect()
 	end
 
 	return { start = start, stop = stop }
 end
 
--- Play Solo / Run mode: only stream Studio logs when Edit mode is connected and streaming is enabled.
+-- Play Solo / Run mode:
+-- Server DataModel merges Studio logs + live RoGrid Inspector telemetry into batched `POST /v1/telemetry` (<=4 Hz).
+-- Client DataModel only streams client Studio logs when output streaming is enabled.
 if RunService:IsRunning() then
-	if plugin:GetSetting(SETTING_ACTIVE) ~= true or plugin:GetSetting(SETTING_STREAM_OUTPUT) == false then
+	if plugin:GetSetting(SETTING_ACTIVE) ~= true then
 		return
 	end
+	local streamLogs = plugin:GetSetting(SETTING_STREAM_OUTPUT) ~= false
+	local isServerDm = RunService:IsServer()
+	if not isServerDm and not streamLogs then
+		return
+	end
+
 	local host = sanitizeHost(plugin:GetSetting(SETTING_HOST))
 	local port = parsePort(plugin:GetSetting(SETTING_PORT))
-	if not pingServer(host, port) then
+	local url = baseUrl(host, port)
+	local running = true
+
+	if not isServerDm then
+		-- Client DataModel: retry ping briefly, then stream client output logs only.
+		local streamer = createLogStreamer(function()
+			return url
+		end, function()
+			return running
+		end)
+		plugin.Unloading:Connect(function()
+			running = false
+			streamer.stop()
+		end)
+		task.spawn(function()
+			while running do
+				if pingServer(host, port) then
+					if running then
+						streamer.start()
+					end
+					return
+				end
+				task.wait(1.5)
+			end
+		end)
 		return
 	end
-	local url = baseUrl(host, port)
-	local streamer = createLogStreamer(function()
-		return url
-	end, function()
-		return true
+
+	-- Server DataModel: unified batched telemetry + log bridge (<=4 Hz, single in-flight request)
+	local logQueue = createLogQueue()
+	local childAddedConn: RBXScriptConnection? = nil
+	local inspectorBindable: BindableFunction? = nil
+	local lastAckSeq = 0
+	local lastSessionId: string? = nil
+	local lastProjectName: string? = nil
+	local lastBuildId: number? = nil
+	local lastRevision: string? = nil
+	local flushing = false
+	local connected = false
+
+	local function attachBindable(inst: Instance?)
+		if inst ~= nil and inst.Name == INSPECTOR_BINDABLE_NAME and inst:IsA("BindableFunction") then
+			inspectorBindable = inst
+		end
+	end
+
+	attachBindable(ServerStorage:FindFirstChild(INSPECTOR_BINDABLE_NAME))
+	childAddedConn = ServerStorage.ChildAdded:Connect(function(child: Instance)
+		attachBindable(child)
 	end)
-	streamer.start()
-	plugin.Unloading:Connect(streamer.stop)
+
+	if streamLogs then
+		logQueue.connect()
+	end
+
+	local function flushTelemetry(sessionEnd: boolean)
+		if flushing or not connected then
+			return
+		end
+		flushing = true
+
+		local drained: any = nil
+		local bf = inspectorBindable
+		if bf ~= nil and bf.Parent == nil then
+			inspectorBindable = nil
+			bf = nil
+		end
+		if bf == nil then
+			attachBindable(ServerStorage:FindFirstChild(INSPECTOR_BINDABLE_NAME))
+			bf = inspectorBindable
+		end
+		if bf ~= nil then
+			local ok, res = pcall(function()
+				return bf:Invoke("drain", lastAckSeq)
+			end)
+			if ok and type(res) == "table" then
+				drained = res
+				if type(res.sessionId) == "string" then
+					lastSessionId = res.sessionId
+				end
+				if type(res.projectName) == "string" then
+					lastProjectName = res.projectName
+				end
+				if type(res.buildId) == "number" then
+					lastBuildId = res.buildId
+				end
+				if type(res.revision) == "string" then
+					lastRevision = res.revision
+				end
+			end
+		end
+
+		local logs = logQueue.takeBatch()
+		local hasEvents = drained ~= nil and type(drained.events) == "table" and #drained.events > 0
+		local hasMutations = drained ~= nil and type(drained.mutations) == "table" and #drained.mutations > 0
+		local hasStates = drained ~= nil and drained.states ~= nil
+		local hasLogs = logs ~= nil and #logs > 0
+
+		if hasEvents or hasMutations or hasStates or hasLogs or sessionEnd or (drained ~= nil and lastAckSeq == 0) then
+			local payload: { [string]: any } = {
+				dm = "server",
+				sessionId = if drained ~= nil then drained.sessionId else lastSessionId,
+				projectName = if drained ~= nil then drained.projectName else lastProjectName,
+				buildId = if drained ~= nil then drained.buildId else lastBuildId,
+				revision = if drained ~= nil then drained.revision else lastRevision,
+				sessionEnd = sessionEnd,
+			}
+			if drained ~= nil then
+				payload.dropped = drained.dropped
+				payload.events = drained.events
+				payload.mutations = drained.mutations
+				payload.states = drained.states
+			end
+			if logs ~= nil then
+				payload.logs = logs
+			end
+			local okPost = postJson(`{url}/v1/telemetry`, payload)
+			if okPost and drained ~= nil and type(drained.latestSeq) == "number" then
+				if drained.latestSeq > lastAckSeq then
+					lastAckSeq = drained.latestSeq
+				elseif lastAckSeq == 0 then
+					lastAckSeq = 0.5 -- mark initial empty session handshake acknowledged
+				end
+			end
+		end
+
+		flushing = false
+	end
+
+	plugin.Unloading:Connect(function()
+		running = false
+		logQueue.disconnect()
+		if childAddedConn then
+			childAddedConn:Disconnect()
+			childAddedConn = nil
+		end
+		if connected and lastSessionId ~= nil then
+			pcall(flushTelemetry, true)
+		end
+		table.clear(logQueue)
+	end)
+
+	task.spawn(function()
+		while running do
+			if not connected then
+				if pingServer(host, port) then
+					connected = true
+				else
+					task.wait(1.5)
+					continue
+				end
+			end
+			flushTelemetry(false)
+			task.wait(TELEMETRY_FLUSH_INTERVAL_SECONDS)
+		end
+	end)
 	return
 end
 

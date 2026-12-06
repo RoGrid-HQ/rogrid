@@ -209,6 +209,7 @@ pub fn parse_project(
         let mut endpoints: Vec<EndpointDef> = Vec::new();
         let mut has_module_checks = false;
         let mut inline_module_check_count: Option<usize> = None;
+        let mut inline_module_check_labels: Option<Vec<String>> = None;
         let mut states: Vec<StateDef> = Vec::new();
         let mut tags: Vec<TagBindingDef> = Vec::new();
         let mut type_imports: BTreeMap<String, String> = BTreeMap::new();
@@ -218,6 +219,7 @@ pub fn parse_project(
             endpoints = decls.endpoints;
             has_module_checks = decls.has_module_checks;
             inline_module_check_count = decls.inline_module_check_count;
+            inline_module_check_labels = decls.inline_module_check_labels;
             states = decls.states;
             tags = decls.tags;
             type_imports = decls.type_imports;
@@ -234,6 +236,7 @@ pub fn parse_project(
             endpoints,
             has_module_checks,
             inline_module_check_count,
+            inline_module_check_labels,
             states,
             tags,
             type_imports,
@@ -545,6 +548,7 @@ struct ModuleDeclarations {
     endpoints: Vec<EndpointDef>,
     has_module_checks: bool,
     inline_module_check_count: Option<usize>,
+    inline_module_check_labels: Option<Vec<String>>,
     states: Vec<StateDef>,
     tags: Vec<TagBindingDef>,
     type_imports: BTreeMap<String, String>,
@@ -559,6 +563,7 @@ fn extract_module_declarations(
     let mut endpoints = Vec::new();
     let mut has_module_checks = false;
     let mut inline_module_check_count: Option<usize> = None;
+    let mut inline_module_check_labels: Option<Vec<String>> = None;
     let mut states = Vec::new();
     let mut tags = Vec::new();
     let mut used_imports = BTreeMap::new();
@@ -845,9 +850,10 @@ fn extract_module_declarations(
         };
 
         match list_result {
-            Ok(inline_count) => {
+            Ok((inline_count, inline_labels)) => {
                 has_module_checks = true;
                 inline_module_check_count = inline_count;
+                inline_module_check_labels = inline_labels;
                 first_module_checks_span = Some(call_span);
             }
             Err(diag) => diagnostics.push(diag),
@@ -1374,6 +1380,7 @@ fn extract_module_declarations(
         endpoints,
         has_module_checks,
         inline_module_check_count,
+        inline_module_check_labels,
         states,
         tags,
         type_imports: used_imports,
@@ -1800,10 +1807,11 @@ fn parse_options_table(
         let key_span = token_span(key);
         match key_name.as_str() {
             "checks" => {
-                let inline_count =
+                let (inline_count, inline_labels) =
                     validate_checks_expr(value, local_tables, source_file, key_span)?;
                 opts.has_checks = true;
                 opts.inline_check_count = inline_count;
+                opts.inline_check_labels = inline_labels;
             }
             "timeout" => {
                 return Err(Diagnostic::error(
@@ -1921,12 +1929,37 @@ fn is_multi_return_tail(expr: &Expression) -> bool {
     }
 }
 
+fn format_check_expr_label(
+    expr: &Expression,
+    source_file: &Path,
+    fallback_span: SourceSpan,
+) -> String {
+    if matches!(expr, Expression::Function(_)) {
+        let line = node_span(expr).unwrap_or(fallback_span).line;
+        let file = source_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("module.luau");
+        return format!("<fn @ {file}:{line}>");
+    }
+    let compact = clean_type_display(&expr.to_string());
+    if compact.len() <= 48 {
+        compact
+    } else {
+        let mut end = 45;
+        while end > 0 && !compact.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &compact[..end])
+    }
+}
+
 fn validate_checks_expr(
     expr: &Expression,
     local_tables: &HashMap<String, &TableConstructor>,
     source_file: &Path,
     fallback_span: SourceSpan,
-) -> Result<Option<usize>, Diagnostic> {
+) -> Result<(Option<usize>, Option<Vec<String>>), Diagnostic> {
     let span = node_span(expr).unwrap_or(fallback_span);
     if let Some(tbl) = extract_static_table_literal(expr) {
         return validate_checks_table_constructor(tbl, source_file, span);
@@ -1937,7 +1970,7 @@ fn validate_checks_expr(
             if let Some(tbl) = local_tables.get(&name) {
                 validate_checks_table_constructor(tbl, source_file, span)
             } else {
-                Ok(None)
+                Ok((None, None))
             }
         }
         Expression::Function(_) => Err(Diagnostic::error(
@@ -1958,7 +1991,7 @@ fn validate_checks_expr(
         .with_span(span)
         .with_help("pass a list of check functions, e.g. `{ isAlive, isAdmin }`")),
         // Allow external/dynamic expressions (e.g. `checks = Checks.standard`), validated at boot.
-        _ => Ok(None),
+        _ => Ok((None, None)),
     }
 }
 
@@ -1966,10 +1999,11 @@ fn validate_checks_table_constructor(
     tbl: &TableConstructor,
     source_file: &Path,
     span: SourceSpan,
-) -> Result<Option<usize>, Diagnostic> {
+) -> Result<(Option<usize>, Option<Vec<String>>), Diagnostic> {
     let fields: Vec<&Field> = tbl.fields().iter().collect();
     let total = fields.len();
     let mut has_multi_return_tail = false;
+    let mut labels: Vec<String> = Vec::with_capacity(total);
 
     for (idx, field) in fields.into_iter().enumerate() {
         let Field::NoKey(elem) = field else {
@@ -1984,6 +2018,9 @@ fn validate_checks_table_constructor(
         let is_last = idx + 1 == total;
         if is_last && is_multi_return_tail(elem) {
             has_multi_return_tail = true;
+            if !matches!(elem, Expression::Symbol(_)) {
+                labels.push(format_check_expr_label(elem, source_file, span));
+            }
             continue;
         }
         if matches!(
@@ -2002,6 +2039,7 @@ fn validate_checks_table_constructor(
             .with_span(node_span(elem).unwrap_or(span))
             .with_help("pass check functions such as `isAlive` or `minRank(200)`"));
         }
+        labels.push(format_check_expr_label(elem, source_file, span));
     }
     if total == 0 {
         return Err(
@@ -2011,10 +2049,15 @@ fn validate_checks_table_constructor(
                 .with_help("add at least one check function or remove the empty `checks` option"),
         );
     }
-    if has_multi_return_tail {
-        Ok(None)
+    let maybe_labels = if labels.is_empty() {
+        None
     } else {
-        Ok(Some(total))
+        Some(labels)
+    };
+    if has_multi_return_tail {
+        Ok((None, maybe_labels))
+    } else {
+        Ok((Some(total), maybe_labels))
     }
 }
 
