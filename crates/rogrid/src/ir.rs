@@ -214,6 +214,9 @@ pub struct EndpointOptions {
     /// Number of check expressions when `checks = { ... }` was written as an inline table literal,
     /// used at server boot to fail closed if any check expression evaluates to `nil`.
     pub inline_check_count: Option<usize>,
+    /// Source-derived display labels for inline check expressions (used by the dev inspector).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_check_labels: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,6 +267,9 @@ pub struct ModuleIR {
     pub has_module_checks: bool,
     /// Number of check expressions when `RoGrid.checks({ ... })` was written as an inline table literal.
     pub inline_module_check_count: Option<usize>,
+    /// Source-derived display labels for inline module check expressions (used by the dev inspector).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_module_check_labels: Option<Vec<String>>,
     /// Replicated state declarations (`RoGrid.state` / `RoGrid.playerState`) discovered in this module.
     pub states: Vec<StateDef>,
     /// `RoGrid.tag(...)` world behavior bindings discovered in this module.

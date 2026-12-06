@@ -19,6 +19,7 @@ clap.workspace = true
 ctrlc.workspace = true
 dialoguer.workspace = true
 full_moon.workspace = true
+getrandom.workspace = true
 notify-debouncer-mini.workspace = true
 rbx_binary.workspace = true
 rbx_dom_weak.workspace = true

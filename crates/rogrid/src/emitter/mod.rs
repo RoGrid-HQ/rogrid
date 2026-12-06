@@ -11,6 +11,18 @@ use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 use crate::ir::{ProjectIR, Realm};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmitMode {
+    /// Development emit (`rogrid dev` / `rogrid check`): writes `.rogrid/out/`, `.rogrid/stubs/`,
+    /// `.rogrid/default.project.json`, `.rogrid/sourcemap.json`, and attaches the Studio-only
+    /// server inspector module (`ServerScriptService/RoGridInspector.luau`).
+    Dev,
+    /// Release emit (`rogrid build` / `rogrid eject`): writes isolated `.rogrid/release-out/` and
+    /// `.rogrid/release.project.json` with zero dev inspector code or metadata, never clobbering
+    /// an active `rogrid dev` session's `.rogrid/out/`.
+    Release,
+}
+
 pub struct EmitOutput {
     pub rogrid_dir: PathBuf,
     pub out_dir: PathBuf,
@@ -19,19 +31,35 @@ pub struct EmitOutput {
     pub sourcemap_json: PathBuf,
 }
 
-/// Emits `.rogrid/` (compiled line-preserved output, bundled runtime, validators/schema,
-/// `read`-only stubs, auto-boot scripts, root `.luaurc`, `default.project.json`, `sourcemap.json`).
-/// Refuses symlinks and Windows junctions across all target paths.
+/// Emits `.rogrid/` in `EmitMode::Dev` (compiled line-preserved output, bundled runtime,
+/// validators/schema, `read`-only stubs, auto-boot scripts, root `.luaurc`, `default.project.json`,
+/// `sourcemap.json`). Refuses symlinks and Windows junctions across all target paths.
 pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput, Diagnostic> {
+    emit_project_with_mode(ir, config, EmitMode::Dev, 1)
+}
+
+/// Emits compiled project artifacts in either `EmitMode::Dev` or isolated `EmitMode::Release`.
+pub fn emit_project_with_mode(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    mode: EmitMode,
+    dev_build_id: u64,
+) -> Result<EmitOutput, Diagnostic> {
     let project_root = &ir.project_root;
     let rogrid_dir = project_root.join(".rogrid");
-    let out_dir = rogrid_dir.join("out");
+    let (out_name, project_json_name) = match mode {
+        EmitMode::Dev => ("out", "default.project.json"),
+        EmitMode::Release => ("release-out", "release.project.json"),
+    };
+    let out_dir = rogrid_dir.join(out_name);
     let stubs_dir = rogrid_dir.join("stubs");
 
-    // Verify `.rogrid`, `.rogrid/out`, and `.rogrid/stubs` are not symlinks/junctions before touching them.
+    // Verify `.rogrid`, target out dir, and (in Dev) `.rogrid/stubs` are not symlinks/junctions.
     fs_util::ensure_no_symlink_or_escape(project_root, &rogrid_dir)?;
     fs_util::safe_remove_dir_all(project_root, &out_dir)?;
-    fs_util::safe_remove_dir_all(project_root, &stubs_dir)?;
+    if mode == EmitMode::Dev {
+        fs_util::safe_remove_dir_all(project_root, &stubs_dir)?;
+    }
 
     fs_util::safe_create_dir_all(
         project_root,
@@ -48,7 +76,9 @@ pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput,
             .join("StarterPlayerScripts")
             .join("Client"),
     )?;
-    fs_util::safe_create_dir_all(project_root, &stubs_dir)?;
+    if mode == EmitMode::Dev {
+        fs_util::safe_create_dir_all(project_root, &stubs_dir)?;
+    }
 
     // 1. Emit compiled user modules (exact line-preserving output)
     for m in &ir.modules {
@@ -81,8 +111,8 @@ pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput,
         fs_util::safe_write_file(project_root, &dest, content)?;
     }
 
-    // 2. Emit bundled runtime
-    runtime::emit_runtime(&out_dir).map_err(|e| {
+    // 2. Emit bundled runtime (Dev also emits server-only `ServerScriptService/RoGridInspector.luau`)
+    runtime::emit_runtime(&out_dir, mode).map_err(|e| {
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit runtime: {e}"))
     })?;
 
@@ -91,24 +121,49 @@ pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput,
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit schema: {e}"))
     })?;
 
-    // 4. Emit editor `read`-only stubs & runtime Net proxies
-    stubs::emit_stubs_and_proxies(ir, &stubs_dir, &out_dir).map_err(|e| {
-        Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit stubs: {e}"))
-    })?;
+    // 4. Emit editor `read`-only stubs (Dev) & runtime Net proxies
+    match mode {
+        EmitMode::Dev => {
+            stubs::emit_stubs_and_proxies(ir, &stubs_dir, &out_dir).map_err(|e| {
+                Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit stubs: {e}"))
+            })?;
+        }
+        EmitMode::Release => {
+            stubs::emit_proxies_only(ir, &out_dir).map_err(|e| {
+                Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!("failed to emit net proxies: {e}"),
+                )
+            })?;
+        }
+    }
 
-    // 5. Emit server & client auto-boot scripts (including server-only tag metadata)
-    bootstrap::emit_bootstrap_scripts(ir, &out_dir).map_err(|e| {
+    // 5. Emit server & client auto-boot scripts (including server-only tag metadata & dev inspector hook)
+    bootstrap::emit_bootstrap_scripts(ir, &out_dir, mode, dev_build_id).map_err(|e| {
         Diagnostic::error(
             codes::BUILD_FAILED,
             format!("failed to emit boot scripts: {e}"),
         )
     })?;
 
-    // 6. Emit root `.luaurc`, `.rogrid/default.project.json`, `.rogrid/sourcemap.json` safely
-    project::emit_project_files(ir, config, &rogrid_dir)?;
+    // 6. Emit project files (Release writes isolated `.rogrid/release.project.json` without clobbering dev files)
+    match mode {
+        EmitMode::Dev => {
+            project::emit_project_files(ir, config, &rogrid_dir)?;
+        }
+        EmitMode::Release => {
+            project::emit_rojo_project_json_to(
+                ir,
+                config,
+                &rogrid_dir,
+                out_name,
+                project_json_name,
+            )?;
+        }
+    }
 
     Ok(EmitOutput {
-        project_json: rogrid_dir.join("default.project.json"),
+        project_json: rogrid_dir.join(project_json_name),
         sourcemap_json: rogrid_dir.join("sourcemap.json"),
         rogrid_dir,
         out_dir,
