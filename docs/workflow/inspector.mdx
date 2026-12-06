@@ -1,0 +1,94 @@
+---
+title: Live Inspector
+description: Inspect live Roblox Studio network traffic, server checks, replicated state diffs, and unused endpoints in your browser or terminal.
+slug: workflow/inspector
+---
+
+RoGrid includes a built-in **Live Network & State Inspector** during `rogrid dev`. While you playtest in Roblox Studio, it streams every client-to-server and server-to-client call, per-check rejection pipeline, `RoGrid.state` and `RoGrid.playerState` mutation diff, and endpoint audit metric to a local browser UI and the `rogrid inspect` CLI.
+
+The Inspector is strictly **dev-only**: `rogrid build` and `rogrid eject` emit to an isolated release output directory with zero inspector code, zero metadata, and zero runtime overhead in published games.
+
+## Getting started
+
+1. Install the [Roblox Studio Companion Plugin](/docs/workflow/studio-plugin/) (one time):
+
+```sh
+rogrid plugin install
+```
+
+2. Start `rogrid dev` in your project:
+
+```sh
+rogrid dev
+```
+
+`rogrid dev` prints a tokenized local URL when the companion server binds:
+
+```text
+[rogrid] Studio companion listening on http://127.0.0.1:34873
+[rogrid] Inspector UI -> http://127.0.0.1:34873/inspector#t=<session-token>
+```
+
+3. Press **Play** in Roblox Studio. Events, state snapshots, and mutation diffs begin streaming immediately. You can also print the live URL at any time with `rogrid inspect url`.
+
+:::tip[Inspect after stopping Play]
+When you stop Play Solo, the companion server marks the session as **Ended** and retains up to 16 recent sessions in memory so you can still inspect crash traces, rejections, and final state values after a playtest ends.
+:::
+
+## Browser UI
+
+Open the URL printed by `rogrid dev` to launch the local Inspector UI. It has three views:
+
+### Network
+
+- **Live stream of every arrival:** Traces `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, and server-to-client sends (`C->S` and `S->C`), with `/` search across endpoints, players, errors, and decoded payloads, plus `All`, `Requests`, `Events`, and `Errors` filters.
+- **Checks pipeline:** Selecting any incoming call shows the full validation and `checks` chain (`Types -> isAlive -> rateLimit -> hasGold`) with per-check timings, pass/reject badges, and the exact rejection reason or validation error.
+- **Bounded Roblox previews:** Safely renders `Vector3`, `CFrame`, `Instance`, `EnumItem`, `buffer`, `NaN`/`inf`, cycles, and invalid UTF-8 without crashing serialization.
+- **Unreliable payload size warnings:** Highlights `RoGrid.unreliable` payloads at or above ~800 bytes so you catch traffic approaching Roblox's ~900-byte silent drop limit.
+- **Rate-based burst aggregation:** High-frequency endpoints (such as 60Hz aim or movement ticks) keep the first 4 calls discrete per 250ms window and fold remaining calls into a single aggregated row (`x48 batched`) with count, max duration, and worst-case byte warning. Failures are always pinned in a separate protected ring so burst traffic never evicts them.
+- **Stale build indicator:** If you edit and recompile `src/` while Studio is still running an older Play Solo build, the top bar flags `Build #old -> #new` so you never debug stale code by mistake.
+
+### State
+
+- **Live snapshots:** Browse every `RoGrid.state` and per-player `RoGrid.playerState` store in tree or JSON view, with hydration status per player. Reading state uses side-effect-free internal peeks that never interfere with dirty delta replication.
+- **Mutation timeline:** Tracks every `.set()` and `.update()` diff (`old -> new`), the `src/...luau:line` call site that wrote it, and which endpoint triggered the write (`via Shop.buyItem`).
+
+### Endpoints
+
+- **IR-joined audit table:** Joins live session counters against every endpoint declared in your compiled project, showing call counts, rejection/error totals, peak latency, source file and line, and `[Unused]` badges for declared endpoints that were never hit during playtesting.
+
+## Terminal & AI agent CLI (`rogrid inspect`)
+
+Every view in the browser UI is also available from the command line through `rogrid inspect`. This makes it fast to inspect live Studio sessions from your terminal or let an AI coding agent verify a gameplay flow directly:
+
+```sh
+# Recent network events (human table, JSON, or one event per line)
+rogrid inspect events
+rogrid inspect events --endpoint Shop.buyItem --outcome rejected
+rogrid inspect events --player JustSammyyy --failures --ndjson
+
+# Live replicated state snapshots and recent mutation diffs
+rogrid inspect state
+rogrid inspect state --store profile --player JustSammyyy --json
+
+# Declared vs. active endpoints (including dead/unused endpoints)
+rogrid inspect endpoints
+rogrid inspect endpoints --unused
+
+# Compact numeric summary (prompt-injection safe: IR identifiers and counters only)
+rogrid inspect summary --json
+
+# Recent Studio Output logs captured during the session
+rogrid inspect logs --level error
+
+# Print the tokenized browser URL
+rogrid inspect url
+```
+
+See [CLI Commands](/docs/reference/cli/#rogrid-inspect) for the full list of subcommands and flags.
+
+## Dev-only isolation and security
+
+- **Zero code in production builds:** `rogrid build` and `rogrid eject` emit in release mode to `.rogrid/release-out/` and never include `RoGridInspector.luau`, `SERVER_INSPECTOR_META`, or `attachInspector` calls. They also never overwrite an active `rogrid dev` workspace in `.rogrid/out/`.
+- **Studio-only and server-only:** In dev builds, `RoGridInspector.luau` is placed under `ServerScriptService/` (never `ReplicatedStorage/`) and attached only when `RunService:IsStudio()` is true. The drain bridge (`ServerStorage.__RoGridInspector`) is never replicated to clients.
+- **Authenticated localhost server:** The companion server binds strictly to `127.0.0.1`, generates a fresh 256-bit OS-random bearer token per `rogrid dev` run (stored in `.rogrid/companion.json` with `0600` permissions on Unix and removed on shutdown), rejects cross-origin browser requests (`Origin`, `Sec-Fetch-Site`, non-loopback `Host`), serves the UI with strict CSP and Trusted Types, and isolates multi-place Studio windows by `projectName`.

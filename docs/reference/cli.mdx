@@ -4,7 +4,7 @@ description: Reference for every rogrid subcommand, argument, flag, default valu
 slug: reference/cli
 ---
 
-The `rogrid` binary provides six top-level subcommands: `init`, `dev`, `plugin`, `check`, `build`, and `eject`.
+The `rogrid` binary provides seven top-level subcommands: `init`, `dev`, `inspect`, `plugin`, `check`, `build`, and `eject`.
 
 Global flags:
 
@@ -64,6 +64,105 @@ It ignores `.rogrid/`, `.git/`, `target/`, `.vscode/`, `ejected/`, `node_modules
 ### Studio error overlays
 
 When a compile fails during `rogrid dev`, RoGrid pauses `RoGridBoot.*` and writes `RoGridDevError.server.luau` and `RoGridDevError.client.luau` into `.rogrid/out/` so Studio Output prints the diagnostics immediately. On the next clean compile, both overlay scripts are removed and normal boot scripts are restored. See [How RoGrid Works](/docs/reference/how-rogrid-works/#dev-error-overlay-redaction) for redaction details.
+
+## `rogrid inspect`
+
+Queries the live or recently ended Roblox Studio Play session hosted by a running `rogrid dev` companion server. Authentication is handled automatically via `.rogrid/companion.json`. See [Live Inspector](/docs/workflow/inspector/) for the full browser and CLI workflow.
+
+### `rogrid inspect events`
+
+Prints recent network events (`C->S` and `S->C`) with validation/check outcomes, durations, and source locations.
+
+```sh
+rogrid inspect events [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--endpoint <NAME>` | None | Filter by endpoint name (case-insensitive substring, supports `Shop.buyItem` or `Shop::buyItem`). |
+| `--player <NAME>` | None | Filter by player name (case-insensitive substring). |
+| `--outcome <OUTCOME>` | None | Filter by outcome: `ok`, `rejected`, `invalid`, `error`, `left`, `errors`, or `failures`. |
+| `--kind <KIND>` | None | Filter by endpoint kind: `event`, `unreliable`, or `request`. |
+| `--since <SEQ>` | `0` | Return only events with sequence number greater than `<SEQ>`. |
+| `--limit <N>` | `50` | Maximum number of events to return (capped at `1000`). |
+| `--session <ID>` | Latest | Target a specific retained session ID. |
+| `--failures` | `false` | Read directly from the protected failure ring. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
+| `--ndjson` | `false` | Emit one JSON event object per line. |
+
+### `rogrid inspect state`
+
+Prints live replicated `RoGrid.state` and `RoGrid.playerState` snapshots along with recent mutation diffs.
+
+```sh
+rogrid inspect state [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--store <NAME>` | None | Filter to a specific state store (for example `Profile` or `Match.state`). |
+| `--player <NAME>` | None | Filter per-player snapshots and mutations to a specific player. |
+| `--session <ID>` | Latest | Target a specific retained session ID. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
+
+### `rogrid inspect endpoints`
+
+Prints the IR-joined endpoint audit table (calls, rejections, errors, peak latency, source file/line, and unused markers).
+
+```sh
+rogrid inspect endpoints [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--unused` | `false` | Show only declared endpoints with `0` calls in the session. |
+| `--session <ID>` | Latest | Target a specific retained session ID. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
+
+### `rogrid inspect summary`
+
+Prints a compact numeric and build-sync summary of the session using only IR identifiers and counters.
+
+```sh
+rogrid inspect summary [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--session <ID>` | Latest | Target a specific retained session ID. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
+
+### `rogrid inspect logs`
+
+Prints recent Studio Output logs captured during the session.
+
+```sh
+rogrid inspect logs [path] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--level <LEVEL>` | None | Filter by log level: `error`, `warning`, `info`, or `output`. |
+| `--limit <N>` | `50` | Maximum number of log entries to return (capped at `1000`). |
+| `--session <ID>` | Latest | Target a specific retained session ID. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
+
+### `rogrid inspect url`
+
+Prints the tokenized local browser URL (`http://127.0.0.1:<port>/inspector#t=<token>`) for the running Inspector UI.
+
+```sh
+rogrid inspect url [path]
+```
+
+| Argument | Default | Description |
+| :--- | :--- | :--- |
+| `[path]` | `.` | Path to the RoGrid project directory. |
 
 ## `rogrid plugin`
 

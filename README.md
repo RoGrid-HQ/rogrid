@@ -1,18 +1,21 @@
 # RoGrid
 
-**The Next.js for Luau Roblox games.**
+**The modern strict-Luau framework for Roblox games.**
 
-Write strictly typed Roblox games in VS Code (or any editor) with zero `default.project.json` surgery, zero RemoteEvent boilerplate, and automatic runtime payload validation generated directly from your Luau types.
+Build Roblox games in VS Code, Cursor, or any editor with zero `default.project.json` surgery, zero `RemoteEvent` boilerplate, automatic runtime payload validation generated directly from your Luau types, synced state, world tags, and a built-in Live Network & State Inspector.
+
+Docs: **[rogrid.dev/docs](https://rogrid.dev/docs/)** | Agent index: **[rogrid.dev/llms.txt](https://rogrid.dev/llms.txt)**
 
 ---
 
 ## Why RoGrid?
 
 - **Zero forced folders or filenames:** Organize modules freely under `src/server/`, `src/client/`, and `src/shared/`.
-- **Strict runtime validation from Luau types:** Automatically validates incoming payloads (`number` rejecting `NaN`/`inf`, strict record tables rejecting extra keys, `Instance:IsA(...)`, `Enum.*`, `buffer`, `Content`, unions, optionals, arrays, and maps), supports composable server `checks`, opt-in per-call client request timeouts (`.invokeWithTimeout`), sanitized errors, and client/server schema revision checks.
+- **Strict runtime validation & composable server `checks`:** Automatically validates incoming payloads (`number` rejecting `NaN`/`inf`, strict record tables rejecting extra keys, `Instance:IsA(...)`, `Enum.*`, `buffer`, `Content`, unions, optionals, arrays, and maps), supports composable server `checks`, opt-in per-call client request timeouts (`.invokeWithTimeout`), sanitized errors, and client/server schema revision checks.
+- **Built-in Live Network & State Inspector (dev-only):** Stream every `C->S` and `S->C` call, per-check rejection pipeline, `RoGrid.state` / `RoGrid.playerState` diff, and unused endpoint during `rogrid dev` to a local browser UI and structured `rogrid inspect` CLI (`--json` / `--ndjson`), with zero inspector code in `rogrid build` or `rogrid eject`.
 - **In-place alias rewriting:** Only rewrites `@alias` strings inside `require("...")`, keeping your formatting and comments intact and mapping Studio stack traces back to `src/`.
 - **First-class Luau-LSP DX:** Manages a single root `.luaurc`, `read`-only `@net/*` network stubs, and a `.rogrid/sourcemap.json` mapped directly to `src/`.
-- **Ecosystem-native:** Works with **Rojo**, **Argon**, and **Native Roblox Studio Script Sync**, plus **Pesde**, **Wally**, or zero package managers — and includes `rogrid eject` as a clean exit ramp.
+- **Ecosystem-native with zero lock-in:** Works with **Rojo**, **Argon**, and **Native Roblox Studio Script Sync**, plus **Pesde**, **Wally**, or zero package managers, and includes `rogrid eject` as a clean exit ramp.
 
 ---
 
@@ -45,11 +48,12 @@ rogrid dev
 | Command | Description |
 | :--- | :--- |
 | `rogrid init [dir]` | Scaffold a new project (`rogrid.toml`, `.gitignore`, `.vscode/settings.json`, starter modules) and emit initial stubs/sourcemap. Supports `--name`, `--sync rojo\|argon\|studio`, `--pm none\|pesde\|wally`, and `--yes`. |
-| `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--plugin-port`, `--no-plugin`). |
+| `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion & Live Inspector server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--plugin-port`, `--no-plugin`). |
+| `rogrid inspect <cmd>` | Query live or ended Studio sessions from your terminal (`events`, `state`, `endpoints`, `summary`, `logs`, `url`) with `--json` / `--ndjson` output and filters. |
 | `rogrid plugin <cmd>` | Manage the optional Roblox Studio live companion plugin (`install`, `uninstall`, `status`, `export`). |
 | `rogrid check [path]` | Type-check endpoints, verify cross-boundary imports and filename casing, print the public endpoint audit table, and update `.rogrid/`. |
-| `rogrid build [path]` | Compile and build a `.rbxl` place file via your configured sync backend (`-o <path>` to override output). |
-| `rogrid eject [path]` | Materialize a standalone Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency. |
+| `rogrid build [path]` | Compile and build a release `.rbxl` place file (with zero inspector code) via your configured sync backend (`-o <path>` to override output). |
+| `rogrid eject [path]` | Materialize a standalone release Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency. |
 
 ---
 
@@ -137,7 +141,7 @@ Profile.data.update(player, function(d)
 	d.coins += 50
 end)
 
--- Client (src/client/main.luau — read-only view, hydrated before client/main.luau runs)
+-- Client (src/client/main.luau: read-only view, hydrated before client/main.luau runs)
 local MatchNet = require("@net/server/Match")
 local ProfileNet = require("@net/server/Profile")
 
@@ -184,7 +188,7 @@ RoGrid.tag("Door", function(door: Model)
 end)
 ```
 
-Point `project.place` in `rogrid.toml` at your Studio `.rbxl` or `.rbxlx` file to sync `Workspace`, `StarterGui`, `ServerStorage`, and Studio `CollectionService` tags straight into `.rogrid/sourcemap.json` and typed `WorldTag` autocomplete — with zero Studio plugins:
+Point `project.place` in `rogrid.toml` at your Studio `.rbxl` or `.rbxlx` file to sync `Workspace`, `StarterGui`, `ServerStorage`, and Studio `CollectionService` tags straight into `.rogrid/sourcemap.json` and typed `WorldTag` autocomplete, with zero Studio plugins:
 
 ```toml
 [project]
@@ -203,7 +207,23 @@ rogrid plugin status    # Checks installed version against your CLI
 rogrid plugin uninstall # Removes RoGrid.rbxm
 ```
 
-When `rogrid dev` is running, the companion plugin connects over localhost (`127.0.0.1:34873` by default; configurable with `--plugin-port` or disabled with `--no-plugin`), streams DataModel and `CollectionService` tag edits into `.rogrid/sourcemap.json` and `WorldTag`, and rewrites Studio stack traces back to clickable `src/...luau:line` paths.
+When `rogrid dev` is running, the companion plugin connects over localhost (`127.0.0.1:34873` by default; configurable with `--plugin-port` or disabled with `--no-plugin`), streams DataModel and `CollectionService` tag edits into `.rogrid/sourcemap.json` and `WorldTag`, rewrites Studio stack traces back to clickable `src/...luau:line` paths, and streams Play Solo telemetry to the Live Inspector.
+
+### Live Network & State Inspector (Dev-Only)
+
+When `rogrid dev` runs with the Studio plugin installed, it prints a local tokenized Inspector URL (`http://127.0.0.1:34873/inspector#t=...`) and accepts authenticated `rogrid inspect` CLI queries:
+
+```sh
+rogrid inspect events --endpoint Shop.buyItem --outcome rejected
+rogrid inspect state --store profile --json
+rogrid inspect endpoints --unused
+rogrid inspect summary
+rogrid inspect logs --level error
+rogrid inspect url
+```
+
+- **Browser UI:** Inspect live `C->S` and `S->C` traffic, per-check pipelines (`Types -> isAlive -> hasGold`), bounded Roblox payload previews, ~800B unreliable size warnings, rate-based burst aggregation, `RoGrid.state` / `RoGrid.playerState` snapshots and diffs, and unused declared endpoints.
+- **Strictly dev-only:** `rogrid build` and `rogrid eject` emit to `.rogrid/release-out/` with zero inspector files or metadata, so nothing ships to published games.
 
 See the complete runnable reference project in [examples/basic](examples/basic/README.md).
 
@@ -224,7 +244,7 @@ name = "my-game"
 - **Sync backends:**
   - **Rojo** (`sync = "rojo"`): Runs `rojo serve` / `rojo build` against `.rogrid/default.project.json` (Rojo 7.7.1+ recommended when using Roblox `Content` types).
   - **Argon** (`sync = "argon"`): Runs `argon serve` / `argon build` in one-way sync mode against `.rogrid/default.project.json`.
-  - **Roblox Studio Script Sync** (`sync = "studio"`): Zero-plugin mode — syncs `.rogrid/out/{ReplicatedStorage,ServerScriptService,StarterPlayer/StarterPlayerScripts}` directly with Studio's built-in Script Sync.
+  - **Roblox Studio Script Sync** (`sync = "studio"`): Zero-plugin mode that syncs `.rogrid/out/{ReplicatedStorage,ServerScriptService,StarterPlayer/StarterPlayerScripts}` directly with Studio's built-in Script Sync.
 - **Package managers:**
   - **Pesde** (`package_manager = "pesde"`): Automatically wires `roblox_packages` (`@packages/*`) and `roblox_server_packages` (`@serverpackages/*`).
   - **Wally** (`package_manager = "wally"`): Automatically wires `Packages` (`@packages/*`), `ServerPackages` (`@serverpackages/*`), and invokes `wally-package-types` when installed.
@@ -234,7 +254,7 @@ name = "my-game"
 
 ## Editor Support
 
-RoGrid works in **any editor** that supports `luau-lsp` — including VS Code, Cursor, Windsurf, Zed, Neovim, and Helix — because it emits standard root `.luaurc` aliases and a Rojo-compatible `.rogrid/sourcemap.json`.
+RoGrid works in **any editor** that supports `luau-lsp` (including VS Code, Cursor, Windsurf, Zed, Neovim, and Helix) because it emits standard root `.luaurc` aliases and a Rojo-compatible `.rogrid/sourcemap.json`.
 
 - **VS Code & forks (Cursor, Windsurf, etc.):** `rogrid init` writes `.vscode/settings.json` automatically to point `luau-lsp` at `.rogrid/sourcemap.json` and hide `.rogrid/out/` from search and LSP indexing.
 - **Neovim, Zed, Helix & other LSP clients:** Point your `luau-lsp` configuration at `.rogrid/sourcemap.json` (and disable Rojo sourcemap autogeneration):

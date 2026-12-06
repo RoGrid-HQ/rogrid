@@ -146,6 +146,7 @@ export default defineConfig({
           label: 'Studio & Workflow',
           items: [
             { label: 'Roblox Studio Plugin', slug: 'workflow/studio-plugin' },
+            { label: 'Live Inspector', slug: 'workflow/inspector' },
             { label: 'Sync Tools & Packages', slug: 'workflow/sync-and-packages' },
             { label: 'Ejecting to Plain Luau', slug: 'workflow/ejecting' },
           ],
