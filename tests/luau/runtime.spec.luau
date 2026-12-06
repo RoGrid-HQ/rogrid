@@ -3303,6 +3303,7 @@ test("Inspector: S->C tracing, mid-burst errors, encoder edge cases, global stat
 	Match.board.update(function(draft)
 		draft.meta.map = "Volcano"
 		draft.meta.bonus = nil :: any
+		draft.items = { "StarterSword" }
 	end)
 	local dMut = bf:Invoke("drain", dNoop.latestSeq)
 	assertEqual(#dMut.mutations, 1)
@@ -3318,6 +3319,14 @@ test("Inspector: S->C tracing, mid-burst errors, encoder edge cases, global stat
 	end
 	assertTrue(sawMapDiff, "nested global state diff must record meta.map change")
 	assertTrue(sawRemovedDiff, "removed nested key must record old -> nil diff")
+
+	-- Verify array index diff path formats as `items[2]` (no dot before `[`)
+	Match.board.update(function(draft)
+		table.insert(draft.items, "Shield")
+	end)
+	local dArr = bf:Invoke("drain", dMut.latestSeq)
+	assertEqual(#dArr.mutations, 1)
+	assertEqual(dArr.mutations[1].diffs[1].path, "items[2]")
 
 	-- 5. Inspector.detach() destroys BindableFunction cleanly
 	insp.detach()

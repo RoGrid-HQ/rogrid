@@ -25,6 +25,10 @@ const MAX_EVENTS_PER_BATCH: usize = 1_000;
 const MAX_MUTATIONS_PER_BATCH: usize = 256;
 const DEFAULT_QUERY_LIMIT: usize = 200;
 const MAX_QUERY_LIMIT: usize = 1_000;
+const SESSION_STALE_TIMEOUT_MS: u64 = 20_000;
+const LOG_DEDUP_WINDOW_MS: u64 = 2_000;
+const MAX_LOG_DEDUP_ENTRIES: usize = 64;
+const PENDING_CLIENT_LOG_WINDOW_MS: u64 = 3_000;
 
 /// Generates a 256-bit cryptographic random hex token using OS entropy (`getrandom`).
 pub fn generate_session_token() -> Result<String, String> {
@@ -458,7 +462,12 @@ impl InspectorSession {
         self.build_id > 0 && index.latest_build_id > 0 && self.build_id < index.latest_build_id
     }
 
-    fn summary_meta(&self) -> SessionSummaryMeta<'_> {
+    fn is_live(&self, now_ms: u64) -> bool {
+        self.ended_at.is_none() && now_ms.saturating_sub(self.last_seen) <= SESSION_STALE_TIMEOUT_MS
+    }
+
+    fn summary_meta(&self, now_ms: u64) -> SessionSummaryMeta<'_> {
+        let live = self.is_live(now_ms);
         SessionSummaryMeta {
             session_id: &self.session_id,
             dm: &self.dm,
@@ -466,8 +475,8 @@ impl InspectorSession {
             revision: &self.revision,
             started_at: self.started_at,
             last_seen: self.last_seen,
-            ended_at: self.ended_at,
-            live: self.ended_at.is_none(),
+            ended_at: self.ended_at.or_else(|| (!live).then_some(self.last_seen)),
+            live,
             event_count: self.events.len(),
             failure_count: self.failure_events.len(),
         }
@@ -947,6 +956,10 @@ pub struct InspectorStore {
     epoch: u64,
     index: Arc<EndpointIndex>,
     sessions: Vec<InspectorSession>,
+    standalone_logs: VecDeque<InspectorLogEntry>,
+    standalone_log_seq: u64,
+    pending_client_logs: VecDeque<InspectorLogEntry>,
+    recent_log_dedup: VecDeque<(u64, String, String, String)>,
 }
 
 impl InspectorStore {
@@ -955,6 +968,10 @@ impl InspectorStore {
             epoch: now_unix_ms(),
             index,
             sessions: Vec::new(),
+            standalone_logs: VecDeque::new(),
+            standalone_log_seq: 0,
+            pending_client_logs: VecDeque::new(),
+            recent_log_dedup: VecDeque::new(),
         }
     }
 
@@ -966,16 +983,115 @@ impl InspectorStore {
         Arc::clone(&self.index)
     }
 
-    /// Appends standalone Studio logs (from legacy `/v1/logs` endpoint) to the active session, if any.
+    /// Suppresses cross-DataModel Studio broadcast duplicates (e.g. Edit + Server + Client all
+    /// forwarding the same Studio warning/CommandBar echo within `LOG_DEDUP_WINDOW_MS`), while
+    /// preserving intentional repeated prints from the same DataModel.
+    fn accept_log_dedup(&mut self, dm: &str, level: &str, msg: &str, now: u64) -> bool {
+        let cutoff = now.saturating_sub(LOG_DEDUP_WINDOW_MS);
+        while self
+            .recent_log_dedup
+            .front()
+            .is_some_and(|(ts, _, _, _)| *ts < cutoff)
+        {
+            self.recent_log_dedup.pop_front();
+        }
+        let is_cross_dm_dup =
+            self.recent_log_dedup
+                .iter()
+                .any(|(_, prev_dm, prev_level, prev_msg)| {
+                    prev_dm != dm && prev_level == level && prev_msg == msg
+                });
+        if is_cross_dm_dup {
+            return false;
+        }
+        if self.recent_log_dedup.len() >= MAX_LOG_DEDUP_ENTRIES {
+            self.recent_log_dedup.pop_front();
+        }
+        self.recent_log_dedup
+            .push_back((now, dm.to_string(), level.to_string(), msg.to_string()));
+        true
+    }
+
+    fn push_standalone_log(&mut self, level: String, message: String, received_at: u64) {
+        self.standalone_log_seq += 1;
+        if self.standalone_logs.len() >= MAX_LOGS {
+            self.standalone_logs.pop_front();
+        }
+        self.standalone_logs.push_back(InspectorLogEntry {
+            seq: self.standalone_log_seq,
+            received_at,
+            level,
+            message,
+        });
+    }
+
+    /// Appends standalone Studio logs (from `/v1/logs` endpoint) to the active live session or
+    /// standalone Edit-mode log buffer, deduplicating cross-DM Studio broadcasts.
     pub fn record_standalone_logs(&mut self, mapped_logs: &[(String, String)]) {
+        self.record_standalone_logs_with_dm(mapped_logs, None);
+    }
+
+    /// Appends standalone Studio logs tagged with their DataModel (`"edit"`, `"client"`, etc.)
+    /// and returns the deduplicated `(level, message)` pairs to emit to the terminal.
+    pub fn record_standalone_logs_with_dm(
+        &mut self,
+        mapped_logs: &[(String, String)],
+        dm: Option<&str>,
+    ) -> Vec<(String, String)> {
         if mapped_logs.is_empty() {
-            return;
+            return Vec::new();
         }
         let now = now_unix_ms();
-        if let Some(sess) = self.sessions.last_mut() {
-            for (level, msg) in mapped_logs {
-                sess.push_log(level.clone(), msg.clone(), now);
+        let dm_tag = dm
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("standalone");
+
+        let mut accepted = Vec::with_capacity(mapped_logs.len());
+        for (level, msg) in mapped_logs {
+            if self.accept_log_dedup(dm_tag, level, msg, now) {
+                accepted.push((level.clone(), msg.clone()));
             }
+        }
+        if accepted.is_empty() {
+            return accepted;
+        }
+
+        let has_live_session = self.sessions.last().is_some_and(|s| s.is_live(now));
+        if has_live_session {
+            if let Some(sess) = self.sessions.last_mut() {
+                for (level, msg) in &accepted {
+                    sess.push_log(level.clone(), msg.clone(), now);
+                }
+            }
+        } else {
+            for (level, msg) in &accepted {
+                self.push_standalone_log(level.clone(), msg.clone(), now);
+                if dm_tag.eq_ignore_ascii_case("client") {
+                    if self.pending_client_logs.len() >= MAX_LOGS {
+                        self.pending_client_logs.pop_front();
+                    }
+                    self.pending_client_logs.push_back(InspectorLogEntry {
+                        seq: 0,
+                        received_at: now,
+                        level: level.clone(),
+                        message: msg.clone(),
+                    });
+                }
+            }
+        }
+
+        accepted
+    }
+
+    /// Test/diagnostics helper to adjust `last_seen` on a session (e.g., to verify stale-heartbeat timeout).
+    pub fn set_session_last_seen_for_test(&mut self, session_id: &str, last_seen_ms: u64) {
+        if let Some(sess) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            sess.last_seen = last_seen_ms;
         }
     }
 
@@ -1151,7 +1267,6 @@ impl InspectorStore {
                 let capped = truncate_utf8(msg, 16 * 1024);
                 let mapped =
                     map_studio_log_message_with_init_set(capped, config, init_set, project_root);
-                sess.push_log(level.clone(), mapped.clone(), now);
                 mapped_logs.push((level, mapped));
             }
         }
@@ -1160,13 +1275,26 @@ impl InspectorStore {
             sess.ended_at = Some(now);
         }
 
-        let accepted_logs = mapped_logs.len();
+        let mut deduped_logs = Vec::with_capacity(mapped_logs.len());
+        for (level, mapped) in mapped_logs {
+            if self.accept_log_dedup(&dm, &level, &mapped, now) {
+                deduped_logs.push((level, mapped));
+            }
+        }
+        if !deduped_logs.is_empty() {
+            let sess = &mut self.sessions[sess_idx];
+            for (level, mapped) in &deduped_logs {
+                sess.push_log(level.clone(), mapped.clone(), now);
+            }
+        }
+
+        let accepted_logs = deduped_logs.len();
         Ok(IngestOutcome {
             accepted_events,
             rejected_events,
             accepted_mutations,
             accepted_logs,
-            mapped_logs,
+            mapped_logs: deduped_logs,
         })
     }
 
@@ -1194,13 +1322,21 @@ impl InspectorStore {
         while self.sessions.len() >= MAX_RETAINED_SESSIONS {
             self.sessions.remove(0);
         }
-        self.sessions.push(InspectorSession::new(
+        let mut new_sess = InspectorSession::new(
             session_id.to_string(),
             dm.to_string(),
             build_id,
             revision.to_string(),
             now,
-        ));
+        );
+        // Carry over any early Client startup logs that arrived just before the Server session handshake.
+        let client_cutoff = now.saturating_sub(PENDING_CLIENT_LOG_WINDOW_MS);
+        while let Some(entry) = self.pending_client_logs.pop_front() {
+            if entry.received_at >= client_cutoff {
+                new_sess.push_log(entry.level, entry.message, entry.received_at);
+            }
+        }
+        self.sessions.push(new_sess);
         self.sessions.len() - 1
     }
 
@@ -1211,26 +1347,27 @@ impl InspectorStore {
         self.sessions.last()
     }
 
-    fn session_metas(&self) -> Vec<SessionSummaryMeta<'_>> {
+    fn session_metas(&self, now_ms: u64) -> Vec<SessionSummaryMeta<'_>> {
         self.sessions
             .iter()
             .rev()
-            .map(InspectorSession::summary_meta)
+            .map(|s| s.summary_meta(now_ms))
             .collect()
     }
 
     fn build_events_response(&self, q: &EventQuery) -> EventsResponse<'_> {
+        let now = now_unix_ms();
         let limit = if q.limit == 0 {
             DEFAULT_QUERY_LIMIT
         } else {
             q.limit.min(MAX_QUERY_LIMIT)
         };
-        let sessions = self.session_metas();
+        let sessions = self.session_metas(now);
         let active_session_id = self
             .sessions
             .iter()
             .rev()
-            .find(|s| s.ended_at.is_none())
+            .find(|s| s.is_live(now))
             .map(|s| s.session_id.as_str());
 
         let Some(sess) = self.resolve_session(q.session_id.as_deref()) else {
@@ -1306,7 +1443,7 @@ impl InspectorStore {
             active_session_id,
             session_build_id: Some(sess.build_id),
             session_revision: Some(&sess.revision),
-            live: Some(sess.ended_at.is_none()),
+            live: Some(sess.is_live(now)),
             stale_build: sess.is_stale(&self.index),
             oldest_seq: sess.oldest_seq,
             latest_seq: sess.next_seq,
@@ -1320,7 +1457,8 @@ impl InspectorStore {
     }
 
     fn build_state_response(&self, q: &StateQuery) -> StateResponse<'_> {
-        let sessions = self.session_metas();
+        let now = now_unix_ms();
+        let sessions = self.session_metas(now);
         let declared_states: Vec<&DeclaredStateInfo> = self.index.states.values().collect();
 
         let Some(sess) = self.resolve_session(q.session_id.as_deref()) else {
@@ -1421,7 +1559,7 @@ impl InspectorStore {
             latest_build_id: self.index.latest_build_id,
             session_id: Some(&sess.session_id),
             session_build_id: Some(sess.build_id),
-            live: Some(sess.ended_at.is_none()),
+            live: Some(sess.is_live(now)),
             stale_build: sess.is_stale(&self.index),
             sessions,
             declared_states,
@@ -1437,6 +1575,7 @@ impl InspectorStore {
         session_id: Option<&str>,
         unused_only: bool,
     ) -> EndpointsResponse<'_> {
+        let now = now_unix_ms();
         let sess = self.resolve_session(session_id);
         let default_stats = EndpointRuntimeStats::default();
         let mut rows = Vec::with_capacity(self.index.endpoints.len());
@@ -1497,9 +1636,9 @@ impl InspectorStore {
             latest_build_id: self.index.latest_build_id,
             session_id: sess.map(|s| s.session_id.as_str()),
             session_build_id: sess.map(|s| s.build_id),
-            live: sess.is_some_and(|s| s.ended_at.is_none()),
+            live: sess.is_some_and(|s| s.is_live(now)),
             stale_build: sess.is_some_and(|s| s.is_stale(&self.index)),
-            sessions: self.session_metas(),
+            sessions: self.session_metas(now),
             totals: EndpointsTotals {
                 declared: self.index.endpoints.len(),
                 active: active_count,
@@ -1516,6 +1655,7 @@ impl InspectorStore {
 
     /// Summary composed strictly from IR identifiers and numeric counters (prompt-injection safe).
     fn build_summary_response(&self, session_id: Option<&str>) -> SummaryResponse<'_> {
+        let now = now_unix_ms();
         let sess = self.resolve_session(session_id);
         let default_stats = EndpointRuntimeStats::default();
         let mut total_calls = 0u64;
@@ -1563,7 +1703,7 @@ impl InspectorStore {
             latest_revision: &self.index.latest_revision,
             session_id: sess.map(|s| s.session_id.as_str()),
             session_build_id: sess.map(|s| s.build_id),
-            live: sess.is_some_and(|s| s.ended_at.is_none()),
+            live: sess.is_some_and(|s| s.is_live(now)),
             stale_build: sess.is_some_and(|s| s.is_stale(&self.index)),
             sessions_count: self.sessions.len(),
             declared_endpoints: self.index.endpoints.len(),
@@ -1591,16 +1731,32 @@ impl InspectorStore {
         } else {
             limit.min(MAX_QUERY_LIMIT)
         };
+        let level_filter = level.filter(|lv| !lv.is_empty());
         let Some(sess) = self.resolve_session(session_id) else {
+            if session_id.is_some_and(|s| !s.is_empty()) {
+                return LogsResponse {
+                    ok: true,
+                    epoch: self.epoch,
+                    session_id: None,
+                    logs: Vec::new(),
+                };
+            }
+            let mut logs: Vec<&InspectorLogEntry> = self
+                .standalone_logs
+                .iter()
+                .rev()
+                .filter(|l| level_filter.is_none_or(|lv| l.level.eq_ignore_ascii_case(lv)))
+                .take(cap)
+                .collect();
+            logs.reverse();
             return LogsResponse {
                 ok: true,
                 epoch: self.epoch,
                 session_id: None,
-                logs: Vec::new(),
+                logs,
             };
         };
 
-        let level_filter = level.filter(|lv| !lv.is_empty());
         let mut logs: Vec<&InspectorLogEntry> = sess
             .logs
             .iter()
