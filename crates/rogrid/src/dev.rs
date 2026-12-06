@@ -561,9 +561,9 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                     };
                     if let BuildCycleOutcome::Ok { ref check, .. } = outcome {
                         if let Ok(mut state) = shared_state.lock() {
-                            state.config = check.config.clone();
+                            state.config = Arc::new(check.config.clone());
                             state.project_name = check.ir.project_name.clone();
-                            state.latest_ir = Some(check.ir.clone());
+                            state.latest_ir = Some(Arc::new(check.ir.clone()));
                         }
                         let next_index = Arc::new(EndpointIndex::from_ir(
                             &check.ir,

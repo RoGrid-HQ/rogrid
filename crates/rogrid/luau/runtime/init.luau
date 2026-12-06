@@ -212,16 +212,28 @@ local function getTypeof(value: any): string
 	return typeof(value)
 end
 
-local RUNTIME_SOURCE_NAME = debug.info(1, "s")
+local RUNTIME_SOURCE: string? = if type(debug) == "table" and type((debug :: any).info) == "function"
+	then (debug :: any).info(1, "s")
+	else nil
 
 local function getMutationSourceSite(): string?
-	for level = 3, 8 do
-		local src, line = debug.info(level, "sl")
+	if RUNTIME_SOURCE == nil then
+		return nil
+	end
+	for level = 2, 10 do
+		local src, line = (debug :: any).info(level, "sl")
 		if src == nil then
 			break
 		end
-		if src ~= RUNTIME_SOURCE_NAME and src ~= "[C]" and type(line) == "number" and line > 0 then
-			return string.format("%s:%d", tostring(src), line)
+		if
+			type(src) == "string"
+			and src ~= RUNTIME_SOURCE
+			and src ~= "[C]"
+			and not string.find(src, "Inspector", 1, true)
+			and type(line) == "number"
+			and line > 0
+		then
+			return string.format("%s:%d", src, line)
 		end
 	end
 	return nil
@@ -339,10 +351,6 @@ local PUBLIC_VALIDATORS = table.freeze({
 	union = Validators.union,
 	tuple = Validators.tuple,
 })
-
-local RUNTIME_SOURCE: string? = if type(debug) == "table" and type((debug :: any).info) == "function"
-	then (debug :: any).info(1, "s")
-	else nil
 
 local function getCallerSource(): string?
 	if type(debug) ~= "table" or type((debug :: any).info) ~= "function" then
@@ -742,7 +750,7 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 		current = State.deepFreeze(State.deepClone(nextState))
 		dirty = true
 		if activeInspector ~= nil then
-			activeInspector.recordStateMutation("global", stateLabel, nil, prev, current, getMutationSourceSite())
+			activeInspector.recordStateMutation("global", stateLabel, nil, prev, current)
 		end
 	end
 
@@ -787,7 +795,7 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 		current = State.deepFreeze(draft)
 		dirty = true
 		if activeInspector ~= nil then
-			activeInspector.recordStateMutation("global", stateLabel, nil, prev, current, getMutationSourceSite())
+			activeInspector.recordStateMutation("global", stateLabel, nil, prev, current)
 		end
 	end
 
@@ -810,6 +818,9 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 		lastSent = current
 		dirty = false
 		globalStates[key] = handle
+		if activeInspector ~= nil then
+			activeInspector.markStateDirty()
+		end
 	end
 
 	function handle._getSnapshot(): any
@@ -905,6 +916,9 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		}
 		entries[player] = entry
 		playerLifecycle[player] = "active"
+		if activeInspector ~= nil then
+			activeInspector.markStateDirty()
+		end
 		return entry
 	end
 
@@ -975,7 +989,7 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		entry.current = State.deepFreeze(State.deepClone(nextState))
 		entry.dirty = true
 		if activeInspector ~= nil then
-			activeInspector.recordStateMutation("player", stateLabel, player, prev, entry.current, getMutationSourceSite())
+			activeInspector.recordStateMutation("player", stateLabel, player, prev, entry.current)
 		end
 	end
 
@@ -1043,7 +1057,7 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		entry.current = State.deepFreeze(draft)
 		entry.dirty = true
 		if activeInspector ~= nil then
-			activeInspector.recordStateMutation("player", stateLabel, player, prev, entry.current, getMutationSourceSite())
+			activeInspector.recordStateMutation("player", stateLabel, player, prev, entry.current)
 		end
 	end
 
@@ -1051,6 +1065,9 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		stateLabel = key
 		validator = validateValue
 		playerStates[key] = handle
+		if activeInspector ~= nil then
+			activeInspector.markStateDirty()
+		end
 	end
 
 	function handle._getSnapshotForPlayer(player: any): any
@@ -1183,6 +1200,7 @@ function internal.attachInspector(inspectorModule: any, meta: { [string]: any }?
 		isStudio = isStudioEnv,
 		peekStates = peekStates,
 		getHydratedPlayers = getHydratedPlayersList,
+		getMutationSourceSite = getMutationSourceSite,
 	})
 	activeInspector = created
 	return created
@@ -1299,6 +1317,9 @@ function internal.initServer(
 			end
 			hydratedPlayers[player] = true
 			hydratedAtByPlayer[player] = getClock()
+			if activeInspector ~= nil then
+				activeInspector.markStateDirty()
+			end
 			if playerLifecycle[player] == nil then
 				playerLifecycle[player] = "active"
 			end
@@ -1322,6 +1343,9 @@ function internal.initServer(
 	playerRemovingConnection = players.PlayerRemoving:Connect(function(player: any)
 		hydratedPlayers[player] = nil
 		hydratedAtByPlayer[player] = nil
+		if activeInspector ~= nil then
+			activeInspector.markStateDirty()
+		end
 		helloRateState[player] = nil
 		warnRateState[player] = nil
 		-- Mark leaving immediately so late async writes warn & no-op, while keeping `.get(player)`
@@ -1334,6 +1358,9 @@ function internal.initServer(
 				ps._dropPlayer(player)
 			end
 			playerLifecycle[player] = nil
+			if activeInspector ~= nil then
+				activeInspector.markStateDirty()
+			end
 		end)
 	end)
 end
@@ -1719,69 +1746,135 @@ function internal.registerServerModule(
 		local handler: (...any) -> any = marker.handler
 		local validateArgs = epSchema.validateArgs
 
+		local function validateEventArgs(inspector: any, trace: any, player: any, ...: any): boolean
+			if validateArgs == nil then
+				return true
+			end
+			local callOk, argsOk, argsErr = pcall(validateArgs, ...)
+			if callOk and argsOk then
+				return true
+			end
+			local errText = if callOk then tostring(argsErr) else "validator error"
+			logWarnForPlayer(
+				player,
+				string.format(
+					"[RoGrid] Dropped invalid %s '%s' from %s: %s",
+					epSchema.kind,
+					remoteName,
+					tostring(player),
+					errText
+				)
+			)
+			if trace ~= nil then
+				inspector.finishTrace(trace, "invalid", errText, nil, false)
+			end
+			return false
+		end
+
+		local function callEventHandler(inspector: any, trace: any, player: any, ...: any)
+			if inspector ~= nil then
+				inspector.enterHandler(remoteName)
+			end
+			local ok, err = pcall(handler, player, ...)
+			if inspector ~= nil then
+				inspector.leaveHandler()
+			end
+			if not ok then
+				local errStr = sanitizeControlText(safeToString(err))
+				logWarn(
+					string.format(
+						"[RoGrid] Error in %s handler '%s': %s",
+						epSchema.kind,
+						remoteName,
+						errStr
+					)
+				)
+				if trace ~= nil then
+					inspector.finishTrace(trace, "error", errStr, nil, false)
+				end
+			elseif trace ~= nil then
+				inspector.finishTrace(trace, "ok", nil, nil, false)
+			end
+		end
+
+		local function runBurstFastPath(inspector: any, kind: "event" | "unreliable", player: any, ...: any)
+			local startedAt = inspector.clock()
+			if validateArgs ~= nil then
+				local callOk, argsOk, argsErr = pcall(validateArgs, ...)
+				if not callOk or not argsOk then
+					local errText = if callOk then tostring(argsErr) else "validator error"
+					logWarnForPlayer(
+						player,
+						string.format(
+							"[RoGrid] Dropped invalid %s '%s' from %s: %s",
+							epSchema.kind,
+							remoteName,
+							tostring(player),
+							errText
+						)
+					)
+					local tFail = inspector.beginTrace("c2s", modulePath, endpointName, kind, player, table.pack(...), remoteName)
+					inspector.finishTrace(tFail, "invalid", errText, nil, false)
+					return
+				end
+			end
+			inspector.enterHandler(remoteName)
+			local ok, err = pcall(handler, player, ...)
+			inspector.leaveHandler()
+			if not ok then
+				local errStr = sanitizeControlText(safeToString(err))
+				logWarn(string.format("[RoGrid] Error in %s handler '%s': %s", epSchema.kind, remoteName, errStr))
+				local tErr = inspector.beginTrace("c2s", modulePath, endpointName, kind, player, table.pack(...), remoteName)
+				inspector.finishTrace(tErr, "error", errStr, nil, false)
+			elseif not inspector.recordBurstOk(remoteName, kind, startedAt, ...) then
+				local tNew = inspector.beginTrace("c2s", modulePath, endpointName, kind, player, table.pack(...), remoteName)
+				tNew.startedAt = startedAt
+				inspector.finishTrace(tNew, "ok", nil, nil, false)
+			end
+		end
+
 		if epSchema.kind == "event" then
 			remote.OnServerEvent:Connect(function(player: any, ...: any)
 				local inspector = activeInspector
-				local trace = if inspector ~= nil
-					then inspector.beginTrace("c2s", modulePath, endpointName, "event", player, table.pack(...))
-					else nil
+				if inspector ~= nil and combinedChecks == nil and inspector.isBurstAggregating(remoteName, "ok") then
+					runBurstFastPath(inspector, "event", player, ...)
+					return
+				end
 
-				if validateArgs ~= nil then
-					local callOk, argsOk, argsErr = pcall(validateArgs, ...)
-					if not callOk or not argsOk then
-						local errText = if callOk then tostring(argsErr) else "validator error"
-						logWarnForPlayer(
-							player,
-							string.format(
-								"[RoGrid] Dropped invalid %s '%s' from %s: %s",
-								epSchema.kind,
-								remoteName,
-								tostring(player),
-								errText
-							)
-						)
-						if trace ~= nil and inspector ~= nil then
-							inspector.finishTrace(trace, "invalid", errText, nil, false)
-						end
-						return
-					end
+				local packedArgs: any = nil
+				local trace: any = nil
+				if inspector ~= nil then
+					packedArgs = table.pack(...)
+					trace = inspector.beginTrace(
+						"c2s",
+						modulePath,
+						endpointName,
+						"event",
+						player,
+						packedArgs,
+						remoteName
+					)
+				end
+
+				if not validateEventArgs(inspector, trace, player, ...) then
+					return
 				end
 
 				if combinedChecks == nil then
-					if inspector ~= nil then
-						inspector.enterHandler(remoteName)
-					end
-					local ok, err = pcall(handler, player, ...)
-					if inspector ~= nil then
-						inspector.leaveHandler()
-					end
-					if not ok then
-						local errStr = sanitizeControlText(safeToString(err))
-						logWarn(
-							string.format(
-								"[RoGrid] Error in %s handler '%s': %s",
-								epSchema.kind,
-								remoteName,
-								errStr
-							)
-						)
-						if trace ~= nil and inspector ~= nil then
-							inspector.finishTrace(trace, "error", errStr, nil, false)
-						end
-					elseif trace ~= nil and inspector ~= nil then
-						inspector.finishTrace(trace, "ok", nil, nil, false)
-					end
+					callEventHandler(inspector, trace, player, ...)
 					return
 				end
 
 				if not isPlayerCurrentlyInGame(player) then
-					if trace ~= nil and inspector ~= nil then
+					if trace ~= nil then
 						inspector.finishTrace(trace, "left", "player left", nil, false)
 					end
 					return
 				end
 
-				local packedArgs = table.pack(...)
+				if packedArgs == nil then
+					packedArgs = table.pack(...)
+				end
 				t.spawn(function()
 					local status, detail = runChecksAsync(
 						combinedChecks,
@@ -1794,7 +1887,7 @@ function internal.registerServerModule(
 						table.unpack(packedArgs, 1, packedArgs.n)
 					)
 					if status ~= "pass" then
-						if trace ~= nil and inspector ~= nil then
+						if trace ~= nil then
 							local mappedOutcome: "rejected" | "error" | "left" = if status == "reject"
 								then "rejected"
 								elseif status == "left" then "left"
@@ -1803,64 +1896,36 @@ function internal.registerServerModule(
 						end
 						return
 					end
-
-					if inspector ~= nil then
-						inspector.enterHandler(remoteName)
-					end
-					local ok, err =
-						pcall(handler, player, table.unpack(packedArgs, 1, packedArgs.n))
-					if inspector ~= nil then
-						inspector.leaveHandler()
-					end
-					if not ok then
-						local errStr = sanitizeControlText(safeToString(err))
-						logWarn(
-							string.format(
-								"[RoGrid] Error in %s handler '%s': %s",
-								epSchema.kind,
-								remoteName,
-								errStr
-							)
-						)
-						if trace ~= nil and inspector ~= nil then
-							inspector.finishTrace(trace, "error", errStr, nil, false)
-						end
-					elseif trace ~= nil and inspector ~= nil then
-						inspector.finishTrace(trace, "ok", nil, nil, false)
-					end
+					callEventHandler(inspector, trace, player, table.unpack(packedArgs, 1, packedArgs.n))
 				end)
 			end)
 		elseif epSchema.kind == "unreliable" then
 			remote.OnServerEvent:Connect(function(player: any, ...: any)
 				local inspector = activeInspector
+				if inspector ~= nil and combinedChecks == nil and inspector.isBurstAggregating(remoteName, "ok") then
+					runBurstFastPath(inspector, "unreliable", player, ...)
+					return
+				end
+
 				local trace = if inspector ~= nil
-					then inspector.beginTrace("c2s", modulePath, endpointName, "unreliable", player, table.pack(...))
+					then inspector.beginTrace(
+						"c2s",
+						modulePath,
+						endpointName,
+						"unreliable",
+						player,
+						table.pack(...),
+						remoteName
+					)
 					else nil
 
-				if validateArgs ~= nil then
-					local callOk, argsOk, argsErr = pcall(validateArgs, ...)
-					if not callOk or not argsOk then
-						local errText = if callOk then tostring(argsErr) else "validator error"
-						logWarnForPlayer(
-							player,
-							string.format(
-								"[RoGrid] Dropped invalid %s '%s' from %s: %s",
-								epSchema.kind,
-								remoteName,
-								tostring(player),
-								errText
-							)
-						)
-						if trace ~= nil and inspector ~= nil then
-							inspector.finishTrace(trace, "invalid", errText, nil, false)
-						end
-						return
-					end
+				if not validateEventArgs(inspector, trace, player, ...) then
+					return
 				end
 
 				if combinedChecks ~= nil then
 					if not isPlayerCurrentlyInGame(player) then
-						if trace ~= nil and inspector ~= nil then
+						if trace ~= nil then
 							inspector.finishTrace(trace, "left", "player left", nil, false)
 						end
 						return
@@ -1868,7 +1933,7 @@ function internal.registerServerModule(
 					local allowed, checkOutcome, checkDetail =
 						runChecksSync(combinedChecks, remoteName, endpointInfo, player, trace, checkLabels, ...)
 					if not allowed then
-						if trace ~= nil and inspector ~= nil then
+						if trace ~= nil then
 							inspector.finishTrace(
 								trace,
 								if checkOutcome == "rejected" then "rejected" else "error",
@@ -1881,29 +1946,7 @@ function internal.registerServerModule(
 					end
 				end
 
-				if inspector ~= nil then
-					inspector.enterHandler(remoteName)
-				end
-				local ok, err = pcall(handler, player, ...)
-				if inspector ~= nil then
-					inspector.leaveHandler()
-				end
-				if not ok then
-					local errStr = sanitizeControlText(safeToString(err))
-					logWarn(
-						string.format(
-							"[RoGrid] Error in %s handler '%s': %s",
-							epSchema.kind,
-							remoteName,
-							errStr
-						)
-					)
-					if trace ~= nil and inspector ~= nil then
-						inspector.finishTrace(trace, "error", errStr, nil, false)
-					end
-				elseif trace ~= nil and inspector ~= nil then
-					inspector.finishTrace(trace, "ok", nil, nil, false)
-				end
+				callEventHandler(inspector, trace, player, ...)
 			end)
 		elseif epSchema.kind == "request" then
 			local validateReturn = epSchema.validateReturn
@@ -1921,7 +1964,15 @@ function internal.registerServerModule(
 						)
 					)
 					if inspector ~= nil then
-						local tDrop = inspector.beginTrace("c2s", modulePath, endpointName, "request", player, nil)
+						local tDrop = inspector.beginTrace(
+							"c2s",
+							modulePath,
+							endpointName,
+							"request",
+							player,
+							nil,
+							remoteName
+						)
 						inspector.finishTrace(tDrop, "invalid", "missing requestId", nil, false)
 					end
 					return
@@ -1945,7 +1996,15 @@ function internal.registerServerModule(
 						)
 					)
 					if inspector ~= nil then
-						local tDrop = inspector.beginTrace("c2s", modulePath, endpointName, "request", player, nil)
+						local tDrop = inspector.beginTrace(
+							"c2s",
+							modulePath,
+							endpointName,
+							"request",
+							player,
+							nil,
+							remoteName
+						)
 						inspector.finishTrace(tDrop, "invalid", "invalid requestId", nil, false)
 					end
 					return
@@ -1953,7 +2012,15 @@ function internal.registerServerModule(
 
 				local packedArgs = table.pack(select(2, ...))
 				local trace = if inspector ~= nil
-					then inspector.beginTrace("c2s", modulePath, endpointName, "request", player, packedArgs)
+					then inspector.beginTrace(
+						"c2s",
+						modulePath,
+						endpointName,
+						"request",
+						player,
+						packedArgs,
+						remoteName
+					)
 					else nil
 
 				if validateArgs ~= nil then
@@ -1971,7 +2038,7 @@ function internal.registerServerModule(
 							)
 						)
 						remote:FireClient(player, requestId, false, "Invalid request arguments")
-						if trace ~= nil and inspector ~= nil then
+						if trace ~= nil then
 							inspector.finishTrace(trace, "invalid", errText, "Invalid request arguments", true)
 						end
 						return
@@ -1979,7 +2046,7 @@ function internal.registerServerModule(
 				end
 
 				if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
-					if trace ~= nil and inspector ~= nil then
+					if trace ~= nil then
 						inspector.finishTrace(trace, "left", "player left", nil, false)
 					end
 					return
@@ -2001,15 +2068,15 @@ function internal.registerServerModule(
 							if status == "reject" then
 								local safeReason = sanitizeRejectReason(rejectReason)
 								remote:FireClient(player, requestId, false, safeReason)
-								if trace ~= nil and inspector ~= nil then
+								if trace ~= nil then
 									inspector.finishTrace(trace, "rejected", safeReason, safeReason, true)
 								end
 							elseif status == "error" then
 								remote:FireClient(player, requestId, false, "Internal server error")
-								if trace ~= nil and inspector ~= nil then
+								if trace ~= nil then
 									inspector.finishTrace(trace, "error", rejectReason or "check error", "Internal server error", true)
 								end
-							elseif trace ~= nil and inspector ~= nil then
+							elseif trace ~= nil then
 								inspector.finishTrace(trace, "left", "player left", nil, false)
 							end
 							return
@@ -2026,7 +2093,7 @@ function internal.registerServerModule(
 					end
 
 					if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
-						if trace ~= nil and inspector ~= nil then
+						if trace ~= nil then
 							inspector.finishTrace(trace, "left", "player left", nil, false)
 						end
 						return
@@ -2042,7 +2109,7 @@ function internal.registerServerModule(
 							)
 						)
 						remote:FireClient(player, requestId, false, "Internal server error")
-						if trace ~= nil and inspector ~= nil then
+						if trace ~= nil then
 							inspector.finishTrace(trace, "error", errStr, "Internal server error", true)
 						end
 						return
@@ -2060,7 +2127,7 @@ function internal.registerServerModule(
 								)
 							)
 							remote:FireClient(player, requestId, false, "Internal server error")
-							if trace ~= nil and inspector ~= nil then
+							if trace ~= nil then
 								inspector.finishTrace(
 									trace,
 									"error",
@@ -2075,7 +2142,7 @@ function internal.registerServerModule(
 
 					flushStates()
 					remote:FireClient(player, requestId, true, result)
-					if trace ~= nil and inspector ~= nil then
+					if trace ~= nil then
 						inspector.finishTrace(trace, "ok", nil, result, true)
 					end
 				end)
@@ -2505,8 +2572,11 @@ function internal.createClientEventProxy(
 			if kind == "event" then
 				flushStates()
 			end
-			if activeInspector ~= nil then
-				activeInspector.recordS2C(modulePath, endpointName, kind, "fire", player, table.pack(...))
+			local inspector = activeInspector
+			if inspector ~= nil then
+				if not inspector.recordBurstOk(remoteName, kind, nil, ...) then
+					inspector.recordS2C(modulePath, endpointName, kind, "fire", player, table.pack(...), remoteName)
+				end
 			end
 			resolveRemote():FireClient(player, ...)
 		end,
@@ -2514,19 +2584,23 @@ function internal.createClientEventProxy(
 			if kind == "event" then
 				flushStates()
 			end
-			if activeInspector ~= nil then
-				local count = 0
-				pcall(function()
-					count = #getPlayers():GetPlayers()
-				end)
-				activeInspector.recordS2C(
-					modulePath,
-					endpointName,
-					kind,
-					string.format("All (%d)", count),
-					nil,
-					table.pack(...)
-				)
+			local inspector = activeInspector
+			if inspector ~= nil then
+				if not inspector.recordBurstOk(remoteName, kind, nil, ...) then
+					local count = 0
+					pcall(function()
+						count = #getPlayers():GetPlayers()
+					end)
+					inspector.recordS2C(
+						modulePath,
+						endpointName,
+						kind,
+						string.format("All (%d)", count),
+						nil,
+						table.pack(...),
+						remoteName
+					)
+				end
 			end
 			resolveRemote():FireAllClients(...)
 		end,
@@ -2543,15 +2617,19 @@ function internal.createClientEventProxy(
 					remote:FireClient(player, ...)
 				end
 			end
-			if activeInspector ~= nil then
-				activeInspector.recordS2C(
-					modulePath,
-					endpointName,
-					kind,
-					string.format("Except (%d)", sentCount),
-					nil,
-					table.pack(...)
-				)
+			local inspector = activeInspector
+			if inspector ~= nil then
+				if not inspector.recordBurstOk(remoteName, kind, nil, ...) then
+					inspector.recordS2C(
+						modulePath,
+						endpointName,
+						kind,
+						string.format("Except (%d)", sentCount),
+						nil,
+						table.pack(...),
+						remoteName
+					)
+				end
 			end
 		end,
 		fireList = function(players: { any }, ...: any)
@@ -2562,15 +2640,19 @@ function internal.createClientEventProxy(
 			for _, player in ipairs(players) do
 				remote:FireClient(player, ...)
 			end
-			if activeInspector ~= nil then
-				activeInspector.recordS2C(
-					modulePath,
-					endpointName,
-					kind,
-					string.format("List (%d)", #players),
-					nil,
-					table.pack(...)
-				)
+			local inspector = activeInspector
+			if inspector ~= nil then
+				if not inspector.recordBurstOk(remoteName, kind, nil, ...) then
+					inspector.recordS2C(
+						modulePath,
+						endpointName,
+						kind,
+						string.format("List (%d)", #players),
+						nil,
+						table.pack(...),
+						remoteName
+					)
+				end
 			end
 		end,
 	})

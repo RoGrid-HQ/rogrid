@@ -152,31 +152,86 @@ local function pingServer(host: string, port: number): (boolean, string?)
 	return true, projectName
 end
 
-local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean)
-	local queue: { LogEntryPayload } = {}
+-- O(1) bounded FIFO log queue shared between Edit/Client log streamer and Server telemetry bridge.
+local function createLogQueue()
+	local buf: { LogEntryPayload } = table.create(MAX_LOG_QUEUE)
+	local head = 1
+	local count = 0
 	local messageConn: RBXScriptConnection? = nil
+	local active = false
+
+	local function push(message: string, messageType: Enum.MessageType)
+		if not active then
+			return
+		end
+		if count >= MAX_LOG_QUEUE then
+			buf[head] = { message = message, level = mapMessageType(messageType) }
+			head = if head >= MAX_LOG_QUEUE then 1 else head + 1
+		else
+			local tail = head + count
+			if tail > MAX_LOG_QUEUE then
+				tail -= MAX_LOG_QUEUE
+			end
+			buf[tail] = { message = message, level = mapMessageType(messageType) }
+			count += 1
+		end
+	end
+
+	local function takeBatch(): { LogEntryPayload }?
+		if count == 0 then
+			return nil
+		end
+		local n = math.min(count, MAX_LOG_BATCH)
+		local batch = table.create(n) :: { LogEntryPayload }
+		for i = 1, n do
+			batch[i] = buf[head]
+			buf[head] = nil :: any
+			head = if head >= MAX_LOG_QUEUE then 1 else head + 1
+		end
+		count -= n
+		if count == 0 then
+			head = 1
+		end
+		return batch
+	end
+
+	local function connect()
+		if active then
+			return
+		end
+		active = true
+		messageConn = LogService.MessageOut:Connect(push)
+	end
+
+	local function disconnect()
+		active = false
+		if messageConn then
+			messageConn:Disconnect()
+			messageConn = nil
+		end
+		table.clear(buf)
+		head = 1
+		count = 0
+	end
+
+	return { connect = connect, disconnect = disconnect, takeBatch = takeBatch }
+end
+
+local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean)
+	local logQueue = createLogQueue()
 	local flushing = false
 	local running = false
 	local generation = 0
 
 	local function flushNow()
-		if flushing or #queue == 0 or not isActive() then
+		if flushing or not isActive() then
+			return
+		end
+		local batch = logQueue.takeBatch()
+		if batch == nil then
 			return
 		end
 		flushing = true
-		local count = math.min(#queue, MAX_LOG_BATCH)
-		local batch = table.create(count) :: { LogEntryPayload }
-		for i = 1, count do
-			batch[i] = queue[i]
-		end
-		local remaining = #queue - count
-		for i = 1, remaining do
-			queue[i] = queue[i + count]
-		end
-		for i = remaining + 1, #queue do
-			queue[i] = nil
-		end
-
 		postJson(`{getBaseUrl()}/v1/logs`, { entries = batch })
 		flushing = false
 	end
@@ -188,15 +243,7 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 		running = true
 		generation += 1
 		local gen = generation
-		messageConn = LogService.MessageOut:Connect(function(message: string, messageType: Enum.MessageType)
-			if not running then
-				return
-			end
-			if #queue >= MAX_LOG_QUEUE then
-				table.remove(queue, 1)
-			end
-			table.insert(queue, { message = message, level = mapMessageType(messageType) })
-		end)
+		logQueue.connect()
 		task.spawn(function()
 			while running and gen == generation do
 				task.wait(LOG_FLUSH_INTERVAL_SECONDS)
@@ -209,11 +256,7 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 
 	local function stop()
 		running = false
-		if messageConn then
-			messageConn:Disconnect()
-			messageConn = nil
-		end
-		table.clear(queue)
+		logQueue.disconnect()
 	end
 
 	return { start = start, stop = stop }
@@ -263,8 +306,7 @@ if RunService:IsRunning() then
 	end
 
 	-- Server DataModel: unified batched telemetry + log bridge (<=4 Hz, single in-flight request)
-	local logQueue: { LogEntryPayload } = {}
-	local messageConn: RBXScriptConnection? = nil
+	local logQueue = createLogQueue()
 	local childAddedConn: RBXScriptConnection? = nil
 	local inspectorBindable: BindableFunction? = nil
 	local lastAckSeq = 0
@@ -287,34 +329,7 @@ if RunService:IsRunning() then
 	end)
 
 	if streamLogs then
-		messageConn = LogService.MessageOut:Connect(function(message: string, messageType: Enum.MessageType)
-			if not running then
-				return
-			end
-			if #logQueue >= MAX_LOG_QUEUE then
-				table.remove(logQueue, 1)
-			end
-			table.insert(logQueue, { message = message, level = mapMessageType(messageType) })
-		end)
-	end
-
-	local function takeLogBatch(): { LogEntryPayload }?
-		if #logQueue == 0 then
-			return nil
-		end
-		local count = math.min(#logQueue, MAX_LOG_BATCH)
-		local batch = table.create(count) :: { LogEntryPayload }
-		for i = 1, count do
-			batch[i] = logQueue[i]
-		end
-		local remaining = #logQueue - count
-		for i = 1, remaining do
-			logQueue[i] = logQueue[i + count]
-		end
-		for i = remaining + 1, #logQueue do
-			logQueue[i] = nil
-		end
-		return batch
+		logQueue.connect()
 	end
 
 	local function flushTelemetry(sessionEnd: boolean)
@@ -354,7 +369,7 @@ if RunService:IsRunning() then
 			end
 		end
 
-		local logs = takeLogBatch()
+		local logs = logQueue.takeBatch()
 		local hasEvents = drained ~= nil and type(drained.events) == "table" and #drained.events > 0
 		local hasMutations = drained ~= nil and type(drained.mutations) == "table" and #drained.mutations > 0
 		local hasStates = drained ~= nil and drained.states ~= nil
@@ -393,10 +408,7 @@ if RunService:IsRunning() then
 
 	plugin.Unloading:Connect(function()
 		running = false
-		if messageConn then
-			messageConn:Disconnect()
-			messageConn = nil
-		end
+		logQueue.disconnect()
 		if childAddedConn then
 			childAddedConn:Disconnect()
 			childAddedConn = nil

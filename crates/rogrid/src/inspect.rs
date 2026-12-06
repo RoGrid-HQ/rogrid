@@ -153,54 +153,54 @@ pub fn build_query_string(pairs: &[(&str, Option<String>)]) -> String {
     }
 }
 
+fn jstr<'a>(v: &'a Value, key: &str, default: &'a str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn ju64(v: &Value, key: &str, default: u64) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn jf64(v: &Value, key: &str) -> f64 {
+    v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+fn jbool(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
 /// Formats `/v1/inspect/events` JSON for human terminal display with ANSI/control sanitization.
 pub fn format_events_table(data: &Value) -> String {
     let mut out = String::new();
-    let session_id = data
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    let latest_seq = data.get("latestSeq").and_then(Value::as_u64).unwrap_or(0);
-    let stale = data
-        .get("staleBuild")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
     let _ = writeln!(
         out,
         "Session: {} (latestSeq={}{})",
-        sanitize_terminal_text(session_id),
-        latest_seq,
-        if stale { ", STALE BUILD" } else { "" }
+        sanitize_terminal_text(jstr(data, "sessionId", "none")),
+        ju64(data, "latestSeq", 0),
+        if jbool(data, "staleBuild") {
+            ", STALE BUILD"
+        } else {
+            ""
+        }
     );
 
     let events = data
         .get("events")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     if events.is_empty() {
         let _ = writeln!(out, "  (no matching events)");
         return out;
     }
 
-    for ev in &events {
-        let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
-        let dir = ev.get("direction").and_then(Value::as_str).unwrap_or("c2s");
-        let ep = ev
-            .get("endpoint")
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .replace("::", ".");
-        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("event");
+    for ev in events {
+        let ep = jstr(ev, "endpoint", "?").replace("::", ".");
         let player = ev
             .get("player")
-            .and_then(|p| p.get("name"))
-            .and_then(Value::as_str)
+            .map(|p| jstr(p, "name", "-"))
             .unwrap_or("-");
-        let outcome = ev.get("outcome").and_then(Value::as_str).unwrap_or("ok");
-        let dur = ev.get("durationMs").and_then(Value::as_f64).unwrap_or(0.0);
         let detail = ev
             .get("detail")
             .and_then(Value::as_str)
@@ -211,20 +211,13 @@ pub fn format_events_table(data: &Value) -> String {
             .and_then(Value::as_str)
             .map(sanitize_terminal_text)
             .unwrap_or_default();
-        let agg = if ev
-            .get("aggregated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            format!(" x{}", ev.get("count").and_then(Value::as_u64).unwrap_or(1))
+        let agg = if jbool(ev, "aggregated") {
+            format!(" x{}", ju64(ev, "count", 1))
         } else {
             String::new()
         };
-        let warn_tag = if ev.get("sizeWarn").and_then(Value::as_bool).unwrap_or(false) {
-            format!(
-                " [SIZE WARN {}B]",
-                ev.get("approxBytes").and_then(Value::as_u64).unwrap_or(0)
-            )
+        let warn_tag = if jbool(ev, "sizeWarn") {
+            format!(" [SIZE WARN {}B]", ju64(ev, "approxBytes", 0))
         } else {
             String::new()
         };
@@ -232,21 +225,21 @@ pub fn format_events_table(data: &Value) -> String {
         let _ = write!(
             out,
             "  #{:<5} {:<3} {:<10} {:<26} {:<14} {:<9} {:>6.1}ms{}{}",
-            seq,
-            dir,
-            kind,
+            ju64(ev, "seq", 0),
+            jstr(ev, "direction", "c2s"),
+            jstr(ev, "kind", "event"),
             sanitize_terminal_text(&ep),
             sanitize_terminal_text(player),
-            outcome,
-            dur,
+            jstr(ev, "outcome", "ok"),
+            jf64(ev, "durationMs"),
             agg,
             warn_tag
         );
         if !detail.is_empty() {
-            let _ = write!(out, "  \"{}\"", detail);
+            let _ = write!(out, "  \"{detail}\"");
         }
         if !src.is_empty() {
-            let _ = write!(out, "  ({})", src);
+            let _ = write!(out, "  ({src})");
         }
         out.push('\n');
     }
@@ -255,11 +248,11 @@ pub fn format_events_table(data: &Value) -> String {
 
 pub fn format_state_human(data: &Value) -> String {
     let mut out = String::new();
-    let session_id = data
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    let _ = writeln!(out, "Session: {}", sanitize_terminal_text(session_id));
+    let _ = writeln!(
+        out,
+        "Session: {}",
+        sanitize_terminal_text(jstr(data, "sessionId", "none"))
+    );
 
     if let Some(global) = data.get("global").and_then(Value::as_object)
         && !global.is_empty()
@@ -304,11 +297,7 @@ pub fn format_state_human(data: &Value) -> String {
     {
         let _ = writeln!(out, "\nRecent mutations:");
         for m in muts.iter().take(20) {
-            let key = m
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or("?")
-                .replace("::", ".");
+            let key = jstr(m, "key", "?").replace("::", ".");
             let player = m
                 .get("player")
                 .and_then(|p| p.get("name"))
@@ -320,7 +309,7 @@ pub fn format_state_human(data: &Value) -> String {
                 .unwrap_or_default();
             if let Some(diffs) = m.get("diffs").and_then(Value::as_array) {
                 for d in diffs {
-                    let path = d.get("path").and_then(Value::as_str).unwrap_or("");
+                    let path = jstr(d, "path", "");
                     let old_s = serde_json::to_string(d.get("old").unwrap_or(&Value::Null))
                         .unwrap_or_default();
                     let new_s = serde_json::to_string(d.get("new").unwrap_or(&Value::Null))
@@ -351,48 +340,31 @@ pub fn format_state_human(data: &Value) -> String {
 
 pub fn format_endpoints_human(data: &Value) -> String {
     let mut out = String::new();
-    let totals = data.get("totals");
-    let declared = totals
-        .and_then(|t| t.get("declared"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let active = totals
-        .and_then(|t| t.get("active"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let rej = totals
-        .and_then(|t| t.get("rejections"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let totals = data.get("totals").unwrap_or(&Value::Null);
     let _ = writeln!(
         out,
-        "Endpoints: {declared} declared, {active} active, {rej} rejections"
+        "Endpoints: {} declared, {} active, {} rejections",
+        ju64(totals, "declared", 0),
+        ju64(totals, "active", 0),
+        ju64(totals, "rejections", 0)
     );
 
     if let Some(eps) = data.get("endpoints").and_then(Value::as_array) {
         for ep in eps {
-            let key = ep
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap_or("?")
-                .replace("::", ".");
-            let kind = ep.get("kind").and_then(Value::as_str).unwrap_or("event");
-            let calls = ep.get("calls").and_then(Value::as_u64).unwrap_or(0);
-            let failures = ep.get("rejections").and_then(Value::as_u64).unwrap_or(0)
-                + ep.get("invalid").and_then(Value::as_u64).unwrap_or(0)
-                + ep.get("errors").and_then(Value::as_u64).unwrap_or(0);
-            let max_ms = ep.get("maxMs").and_then(Value::as_f64).unwrap_or(0.0);
-            let src = ep.get("src").and_then(Value::as_str).unwrap_or("");
+            let key = jstr(ep, "key", "?").replace("::", ".");
+            let calls = ju64(ep, "calls", 0);
+            let failures =
+                ju64(ep, "rejections", 0) + ju64(ep, "invalid", 0) + ju64(ep, "errors", 0);
             let tag = if calls == 0 { " [unused]" } else { "" };
             let _ = writeln!(
                 out,
                 "  {:<28} {:<10} calls={:<6} fail={:<5} max={:>5.1}ms  {}{}",
                 sanitize_terminal_text(&key),
-                kind,
+                jstr(ep, "kind", "event"),
                 calls,
                 failures,
-                max_ms,
-                sanitize_terminal_text(src),
+                jf64(ep, "maxMs"),
+                sanitize_terminal_text(jstr(ep, "src", "")),
                 tag
             );
         }
@@ -402,37 +374,18 @@ pub fn format_endpoints_human(data: &Value) -> String {
 
 pub fn format_summary_human(data: &Value) -> String {
     let mut out = String::new();
-    let proj = data
-        .get("projectName")
-        .and_then(Value::as_str)
-        .unwrap_or("RoGrid");
-    let sess = data
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    let latest_b = data
-        .get("latestBuildId")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let sess_b = data
-        .get("sessionBuildId")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let stale = data
-        .get("staleBuild")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
     let _ = writeln!(
         out,
         "RoGrid Inspector Summary ({}) — session {}",
-        sanitize_terminal_text(proj),
-        sanitize_terminal_text(sess)
+        sanitize_terminal_text(jstr(data, "projectName", "RoGrid")),
+        sanitize_terminal_text(jstr(data, "sessionId", "none"))
     );
-    if stale {
+    if jbool(data, "staleBuild") {
         let _ = writeln!(
             out,
-            "  WARNING: Studio is running build #{sess_b}, latest on disk is build #{latest_b}"
+            "  WARNING: Studio is running build #{}, latest on disk is build #{}",
+            ju64(data, "sessionBuildId", 0),
+            ju64(data, "latestBuildId", 0)
         );
     }
 
@@ -440,11 +393,11 @@ pub fn format_summary_human(data: &Value) -> String {
         let _ = writeln!(
             out,
             "  calls={}  rejections={}  invalid={}  errors={}  sizeWarnings={}",
-            t.get("calls").and_then(Value::as_u64).unwrap_or(0),
-            t.get("rejections").and_then(Value::as_u64).unwrap_or(0),
-            t.get("invalid").and_then(Value::as_u64).unwrap_or(0),
-            t.get("errors").and_then(Value::as_u64).unwrap_or(0),
-            t.get("sizeWarnings").and_then(Value::as_u64).unwrap_or(0),
+            ju64(t, "calls", 0),
+            ju64(t, "rejections", 0),
+            ju64(t, "invalid", 0),
+            ju64(t, "errors", 0),
+            ju64(t, "sizeWarnings", 0),
         );
     }
 
@@ -471,16 +424,19 @@ pub fn format_logs_human(data: &Value) -> String {
     let logs = data
         .get("logs")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if logs.is_empty() {
         let _ = writeln!(out, "(no logs recorded)");
         return out;
     }
-    for l in &logs {
-        let level = l.get("level").and_then(Value::as_str).unwrap_or("output");
-        let msg = l.get("message").and_then(Value::as_str).unwrap_or("");
-        let _ = writeln!(out, "[{level}] {}", sanitize_terminal_text(msg));
+    for l in logs {
+        let _ = writeln!(
+            out,
+            "[{}] {}",
+            jstr(l, "level", "output"),
+            sanitize_terminal_text(jstr(l, "message", ""))
+        );
     }
     out
 }

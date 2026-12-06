@@ -24,7 +24,76 @@ type InspectorEnv = {
 	isStudio: () -> boolean,
 	peekStates: () -> ({ [string]: any }, { [string]: { { player: any, value: any } } }),
 	getHydratedPlayers: () -> { { name: string, userId: number, hydratedAt: number } },
+	getMutationSourceSite: (() -> string?)?,
 }
+
+type RingBuffer = {
+	items: { any },
+	cap: number,
+	head: number,
+	count: number,
+}
+
+local function makeRing(cap: number): RingBuffer
+	return {
+		items = table.create(cap),
+		cap = cap,
+		head = 1,
+		count = 0,
+	}
+end
+
+local function ringPush(r: RingBuffer, item: any): boolean
+	local evicted = r.count >= r.cap
+	r.items[r.head] = item
+	r.head = if r.head >= r.cap then 1 else r.head + 1
+	if not evicted then
+		r.count += 1
+	end
+	return evicted
+end
+
+local function ringOldestSeq(r: RingBuffer): number
+	if r.count == 0 then
+		return math.huge
+	end
+	local oldestIdx = if r.count < r.cap then 1 else r.head
+	return r.items[oldestIdx].seq
+end
+
+local function ringCollectAfter(r: RingBuffer, cursor: number, maxSeqExclusive: number?, out: { any })
+	local count = r.count
+	if count == 0 then
+		return
+	end
+	local cap = r.cap
+	local items = r.items
+	local newestIdx = if r.head == 1 then cap else r.head - 1
+	if items[newestIdx].seq <= cursor then
+		return
+	end
+	local startIdx = if count < cap then 1 else r.head
+	for i = 0, count - 1 do
+		local idx = startIdx + i
+		if idx > cap then
+			idx -= cap
+		end
+		local item = items[idx]
+		local seq = item.seq
+		if seq > cursor then
+			if maxSeqExclusive ~= nil and seq >= maxSeqExclusive then
+				break
+			end
+			table.insert(out, item)
+		end
+	end
+end
+
+local function ringClear(r: RingBuffer)
+	table.clear(r.items)
+	r.head = 1
+	r.count = 0
+end
 
 local function toHex(str: string, maxBytes: number): string
 	local len = math.min(#str, maxBytes)
@@ -35,38 +104,22 @@ local function toHex(str: string, maxBytes: number): string
 	return table.concat(parts)
 end
 
-local function truncateUtf8(str: string, maxBytes: number): (string, boolean)
+-- O(1) UTF-8 boundary truncation for strings already verified valid via `utf8.len(str) ~= nil`.
+local function truncateValidUtf8(str: string, maxBytes: number): (string, boolean)
 	if #str <= maxBytes then
 		return str, false
 	end
-	-- Walk back from maxBytes to a valid UTF-8 leading byte boundary
+	local nextByte = string.byte(str, maxBytes + 1)
+	if nextByte < 0x80 or nextByte >= 0xC0 then
+		return string.sub(str, 1, maxBytes), true
+	end
 	local cut = maxBytes
 	while cut > 0 do
 		local b = string.byte(str, cut)
-		-- UTF-8 continuation bytes are 10xxxxxx (0x80..0xBF)
 		if b < 0x80 or b >= 0xC0 then
-			-- Check if the character starting at `cut` fits within maxBytes
-			local sub = string.sub(str, 1, cut - 1)
-			if utf8.len(sub) ~= nil then
-				return sub, true
-			end
-			break
+			return string.sub(str, 1, cut - 1), true
 		end
 		cut -= 1
-	end
-	-- Fallback: scan character boundaries forward via utf8.graphemes / utf8.codes
-	local lastGood = 0
-	for pos in utf8.codes(str) do
-		if pos > maxBytes + 1 then
-			break
-		end
-		lastGood = pos - 1
-	end
-	if lastGood > 0 and lastGood <= maxBytes then
-		local candidate = string.sub(str, 1, lastGood)
-		if utf8.len(candidate) ~= nil then
-			return candidate, true
-		end
 	end
 	return "", true
 end
@@ -81,7 +134,7 @@ local function formatSafeString(str: string): (any, number)
 			truncated = len > MAX_BUFFER_PREVIEW_BYTES,
 		}, len
 	end
-	local text, truncated = truncateUtf8(str, MAX_STRING_BYTES)
+	local text, truncated = truncateValidUtf8(str, MAX_STRING_BYTES)
 	if truncated then
 		return { t = "string", v = text, len = len, truncated = true }, len
 	end
@@ -89,7 +142,7 @@ local function formatSafeString(str: string): (any, number)
 end
 
 local function makeEncoder(typeofFn: (value: any) -> string)
-	local function encode(val: any, depth: number, seen: { [any]: boolean }): (any, number)
+	local function encode(val: any, depth: number, seen: { [any]: boolean }?): (any, number)
 		if val == nil then
 			return { t = "nil" }, 1
 		end
@@ -166,15 +219,18 @@ local function makeEncoder(typeofFn: (value: any) -> string)
 			}, 24
 		end
 
-		-- Table handling
-		if seen[val] then
+		-- Table handling (lazy `seen` allocation only when a table is actually encountered)
+		local seenMap = seen
+		if seenMap == nil then
+			seenMap = {}
+		elseif seenMap[val] then
 			return { t = "cycle" }, 4
 		end
 		if depth >= MAX_DEPTH then
 			return { t = "truncated", reason = "depth" }, 4
 		end
 
-		seen[val] = true
+		seenMap[val] = true
 		local count = 0
 		local isArray = true
 		local maxIdx = 0
@@ -195,11 +251,11 @@ local function makeEncoder(typeofFn: (value: any) -> string)
 			local limit = math.min(count, MAX_TABLE_KEYS)
 			local arr = table.create(limit)
 			for i = 1, limit do
-				local ev, eb = encode(val[i], depth + 1, seen)
+				local ev, eb = encode(val[i], depth + 1, seenMap)
 				arr[i] = ev
 				totalBytes += eb
 			end
-			seen[val] = nil
+			seenMap[val] = nil
 			if count > MAX_TABLE_KEYS then
 				return { t = "array", items = arr, len = count, truncated = true }, totalBytes
 			end
@@ -222,20 +278,59 @@ local function makeEncoder(typeofFn: (value: any) -> string)
 			else
 				keyStr = string.format("[%s]", tostring(k))
 			end
-			local ev, eb = encode(v, depth + 1, seen)
+			local ev, eb = encode(v, depth + 1, seenMap)
 			obj[keyStr] = ev
 			totalBytes += #keyStr + eb + 2
 		end
-		seen[val] = nil
+		seenMap[val] = nil
 		if truncated then
 			obj["__truncated"] = true
 		end
 		return obj, totalBytes
 	end
 
-	return function(val: any): (any, number)
-		return encode(val, 0, {})
+	-- Zero-allocation byte estimator used for burst-aggregated `unreliable` payloads.
+	local function estimateValueBytes(val: any, depth: number): number
+		if val == nil then
+			return 1
+		end
+		local luauType = type(val)
+		if luauType == "boolean" then
+			return 2
+		end
+		if luauType == "number" then
+			return 8
+		end
+		if luauType == "string" then
+			return #val
+		end
+		if luauType ~= "table" then
+			local rbxType = typeofFn(val)
+			if rbxType == "buffer" then
+				local okLen, blen = pcall((buffer :: any).len, val)
+				return (if okLen and type(blen) == "number" then blen else 0) + 4
+			end
+			return if rbxType == "Instance" then 16 else 24
+		end
+		if depth >= MAX_DEPTH then
+			return 4
+		end
+		local total = 4
+		local seenCount = 0
+		for k, v in pairs(val) do
+			seenCount += 1
+			if seenCount > MAX_TABLE_KEYS then
+				break
+			end
+			local kBytes = if type(k) == "string" then #k + 2 else 4
+			total += kBytes + estimateValueBytes(v, depth + 1)
+		end
+		return total
 	end
+
+	return function(val: any): (any, number)
+		return encode(val, 0, nil)
+	end, estimateValueBytes
 end
 
 local function computeDiffs(
@@ -246,10 +341,7 @@ local function computeDiffs(
 	out: { any },
 	depth: number
 )
-	if #out >= MAX_DIFFS_PER_MUTATION then
-		return
-	end
-	if oldVal == newVal then
+	if #out >= MAX_DIFFS_PER_MUTATION or oldVal == newVal then
 		return
 	end
 	if type(oldVal) ~= "table" or type(newVal) ~= "table" or depth >= 4 then
@@ -263,9 +355,7 @@ local function computeDiffs(
 		return
 	end
 
-	local visited: { [any]: boolean } = {}
 	for k, nv in pairs(newVal) do
-		visited[k] = true
 		local ov = oldVal[k]
 		if ov ~= nv then
 			local seg = if type(k) == "string" then k else string.format("[%s]", tostring(k))
@@ -277,7 +367,7 @@ local function computeDiffs(
 		end
 	end
 	for k, ov in pairs(oldVal) do
-		if not visited[k] then
+		if newVal[k] == nil then
 			local seg = if type(k) == "string" then k else string.format("[%s]", tostring(k))
 			local nextPath = if prefix == "" then seg else (prefix .. "." .. seg)
 			computeDiffs(encode, ov, nil, nextPath, out, depth + 1)
@@ -288,13 +378,22 @@ local function computeDiffs(
 	end
 end
 
+-- Weak-key cache avoids 2 `pcall` closures + table allocation per event for active players.
+local playerInfoCache: { [any]: { name: string, userId: number } } =
+	setmetatable({}, { __mode = "k" }) :: any
+
 local function extractPlayerInfo(player: any): { name: string, userId: number }?
 	if player == nil then
 		return nil
 	end
-	local name = "Player"
-	local userId = 0
-	if type(player) == "table" or type(player) == "userdata" then
+	local t = type(player)
+	if t == "table" or t == "userdata" then
+		local cached = playerInfoCache[player]
+		if cached ~= nil then
+			return cached
+		end
+		local name = "Player"
+		local userId = 0
 		local okN, n = pcall(function()
 			return player.Name
 		end)
@@ -308,10 +407,11 @@ local function extractPlayerInfo(player: any): { name: string, userId: number }?
 		if okId and type(id) == "number" then
 			userId = id
 		end
-	else
-		name = tostring(player)
+		local info = { name = name, userId = userId }
+		playerInfoCache[player] = info
+		return info
 	end
-	return { name = name, userId = userId }
+	return { name = tostring(player), userId = 0 }
 end
 
 local function formatDebugFallback(fn: any, idx: number): string
@@ -338,7 +438,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	end
 
 	local clock = env.clock
-	local encode = makeEncoder(env.typeof)
+	local encode, estimateValueBytes = makeEncoder(env.typeof)
 	local projectName = if meta ~= nil and type(meta.projectName) == "string"
 		then meta.projectName
 		else "RoGrid"
@@ -356,11 +456,13 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 
 	local nextSeq = 0
 	local droppedCount = 0
-	local generalRing: { any } = {}
-	local failureRing: { any } = {}
-	local mutationRing: { any } = {}
+	local generalRing = makeRing(MAX_GENERAL_EVENTS)
+	local failureRing = makeRing(MAX_FAILURE_EVENTS)
+	local mutationRing = makeRing(MAX_MUTATIONS)
 
-	-- Track frozen state snapshot refs sent to the plugin so unchanged stores aren't re-encoded.
+	-- Track state dirty version so unchanged `drain()` calls skip `peekStates()` entirely.
+	local stateVersion = 1
+	local lastDrainedStateVersion = 0
 	local lastSentGlobalRefs: { [string]: any } = {}
 	local lastSentPlayerRefs: { [string]: { [string]: any } } = {}
 
@@ -376,60 +478,69 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		sample: any,
 	}
 	local rateBuckets: { [string]: AggBucket } = {}
+	local activeBucketCount = 0
+	local earliestWindowEnd = math.huge
 
 	-- Active handler context per coroutine so synchronous state mutations know which endpoint caused them
 	local handlerContextByThread: { [thread]: string } = setmetatable({}, { __mode = "k" }) :: any
 
-	local function pushGeneral(record: any)
+	local function pushEventRecord(record: any)
 		nextSeq += 1
 		record.seq = nextSeq
-		if #generalRing >= MAX_GENERAL_EVENTS then
-			table.remove(generalRing, 1)
+		if ringPush(generalRing, record) then
 			droppedCount += 1
 		end
-		table.insert(generalRing, record)
+		if record.outcome ~= "ok" or record.sizeWarn == true then
+			ringPush(failureRing, record)
+		end
 	end
 
-	local function pushFailure(record: any)
-		if #failureRing >= MAX_FAILURE_EVENTS then
-			table.remove(failureRing, 1)
+	local function flushSingleBucket(bucketKey: string, bucket: AggBucket, now: number)
+		if bucket.aggCount > 0 and bucket.sample ~= nil then
+			local aggRecord: { [string]: any } = {}
+			for k, v in pairs(bucket.sample) do
+				aggRecord[k] = v
+			end
+			aggRecord.aggregated = true
+			aggRecord.count = bucket.aggCount
+			aggRecord.windowMs = math.max(1, math.floor((now - bucket.windowStart) * 1000 + 0.5))
+			aggRecord.maxMs = bucket.maxMs
+			aggRecord.sumMs = bucket.sumMs
+			aggRecord.approxBytes = bucket.maxBytes
+			aggRecord.sizeWarn = bucket.sizeWarn
+			aggRecord.t = now
+			pushEventRecord(aggRecord)
 		end
-		table.insert(failureRing, record)
+		rateBuckets[bucketKey] = nil
+		activeBucketCount -= 1
 	end
 
 	local function flushExpiredBuckets(now: number, forceAll: boolean)
+		if activeBucketCount == 0 then
+			return
+		end
+		if not forceAll and now < earliestWindowEnd then
+			return
+		end
+		local nextEarliest = math.huge
 		for bucketKey, bucket in pairs(rateBuckets) do
-			if forceAll or (now - bucket.windowStart) >= RATE_WINDOW_SECONDS then
-				if bucket.aggCount > 0 and bucket.sample ~= nil then
-					local aggRecord: { [string]: any } = {}
-					for k, v in pairs(bucket.sample) do
-						aggRecord[k] = v
-					end
-					aggRecord.aggregated = true
-					aggRecord.count = bucket.aggCount
-					aggRecord.windowMs = math.max(1, math.floor((now - bucket.windowStart) * 1000 + 0.5))
-					aggRecord.maxMs = bucket.maxMs
-					aggRecord.sumMs = bucket.sumMs
-					aggRecord.approxBytes = bucket.maxBytes
-					aggRecord.sizeWarn = bucket.sizeWarn
-					aggRecord.t = now
-					pushGeneral(aggRecord)
-					if aggRecord.outcome ~= "ok" then
-						pushFailure(aggRecord)
-					end
-				end
-				rateBuckets[bucketKey] = nil
+			local wEnd = bucket.windowStart + RATE_WINDOW_SECONDS
+			if forceAll or now >= wEnd then
+				flushSingleBucket(bucketKey, bucket, now)
+			elseif wEnd < nextEarliest then
+				nextEarliest = wEnd
 			end
 		end
+		earliestWindowEnd = nextEarliest
 	end
 
-	local function emitEventRecord(record: any)
-		local now = clock()
-		flushExpiredBuckets(now, false)
-
-		local bucketKey = tostring(record.endpoint) .. "|" .. tostring(record.outcome)
+	local function getOrCreateBucket(bucketKey: string, now: number): AggBucket
 		local bucket = rateBuckets[bucketKey]
-		if bucket == nil or (now - bucket.windowStart) >= RATE_WINDOW_SECONDS then
+		if bucket ~= nil and (now - bucket.windowStart) >= RATE_WINDOW_SECONDS then
+			flushSingleBucket(bucketKey, bucket, now)
+			bucket = nil
+		end
+		if bucket == nil then
 			bucket = {
 				windowStart = now,
 				discreteSent = 0,
@@ -441,32 +552,39 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 				sample = nil,
 			}
 			rateBuckets[bucketKey] = bucket
+			activeBucketCount += 1
+			local wEnd = now + RATE_WINDOW_SECONDS
+			if wEnd < earliestWindowEnd then
+				earliestWindowEnd = wEnd
+			end
 		end
+		return bucket
+	end
 
+	local function commitBucketRecord(
+		bucket: AggBucket,
+		record: any,
+		durationMs: number,
+		approxBytes: number,
+		sizeWarn: boolean
+	)
 		if bucket.discreteSent < RATE_DISCRETE_LIMIT then
 			bucket.discreteSent += 1
-			pushGeneral(record)
-			if record.outcome ~= "ok" then
-				pushFailure(record)
-			end
-		else
-			bucket.aggCount += 1
-			local dur = if type(record.durationMs) == "number" then record.durationMs else 0
-			bucket.sumMs += dur
-			if dur > bucket.maxMs then
-				bucket.maxMs = dur
-			end
-			local bytes = if type(record.approxBytes) == "number" then record.approxBytes else 0
-			if bytes > bucket.maxBytes then
-				bucket.maxBytes = bytes
-			end
-			if record.sizeWarn == true then
-				bucket.sizeWarn = true
-			end
-			if bucket.sample == nil then
-				bucket.sample = record
-			end
+			pushEventRecord(record)
+			return
 		end
+		bucket.aggCount += 1
+		bucket.sumMs += durationMs
+		if durationMs > bucket.maxMs then
+			bucket.maxMs = durationMs
+		end
+		if approxBytes > bucket.maxBytes then
+			bucket.maxBytes = approxBytes
+		end
+		if sizeWarn then
+			bucket.sizeWarn = true
+		end
+		bucket.sample = record
 	end
 
 	local function resolveCheckLabels(
@@ -516,6 +634,17 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		return list, totalBytes
 	end
 
+	local function estimateArgsBytes(packedArgs: any): number
+		local n = if type(packedArgs) == "table" and type(packedArgs.n) == "number"
+			then packedArgs.n
+			else 0
+		local total = 0
+		for i = 1, n do
+			total += estimateValueBytes(packedArgs[i], 0)
+		end
+		return total
+	end
+
 	local function buildStateDeltaPayload(forceAll: boolean): { [string]: any }?
 		local gStates, pStates = env.peekStates()
 		local changedGlobal: { [string]: any } = {}
@@ -525,8 +654,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		for key, snap in pairs(gStates) do
 			if forceAll or lastSentGlobalRefs[key] ~= snap then
 				lastSentGlobalRefs[key] = snap
-				local encoded = encode(snap)
-				changedGlobal[key] = encoded
+				changedGlobal[key] = encode(snap)
 				anyChanged = true
 			end
 		end
@@ -556,7 +684,6 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 					anyChanged = true
 				end
 			end
-			-- Clear removed players
 			for pKey in pairs(prevMap) do
 				if not activeNames[pKey] then
 					prevMap[pKey] = nil
@@ -588,20 +715,21 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		local cursor = if type(afterSeq) == "number" then afterSeq else 0
 
 		local outEvents: { any } = {}
-		for _, ev in ipairs(generalRing) do
-			if ev.seq > cursor then
-				table.insert(outEvents, ev)
-			end
+		-- Preserve failures evicted from generalRing during massive bursts within a single drain window.
+		local oldestGen = ringOldestSeq(generalRing)
+		if oldestGen > cursor + 1 then
+			ringCollectAfter(failureRing, cursor, oldestGen, outEvents)
 		end
+		ringCollectAfter(generalRing, cursor, nil, outEvents)
 
 		local outMutations: { any } = {}
-		for _, mut in ipairs(mutationRing) do
-			if mut.seq > cursor then
-				table.insert(outMutations, mut)
-			end
-		end
+		ringCollectAfter(mutationRing, cursor, nil, outMutations)
 
-		local statePayload = buildStateDeltaPayload(cursor == 0)
+		local statePayload: { [string]: any }? = nil
+		if cursor == 0 or stateVersion ~= lastDrainedStateVersion then
+			statePayload = buildStateDeltaPayload(cursor == 0)
+			lastDrainedStateVersion = stateVersion
+		end
 
 		return {
 			sessionId = sessionId,
@@ -649,8 +777,13 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	local instance = {}
 
 	instance.sessionId = sessionId
+	instance.clock = clock
 	instance.resolveCheckLabels = resolveCheckLabels
 	instance.drain = drain
+
+	function instance.markStateDirty()
+		stateVersion += 1
+	end
 
 	function instance.enterHandler(endpointKey: string)
 		handlerContextByThread[coroutine.running()] = endpointKey
@@ -660,30 +793,72 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		handlerContextByThread[coroutine.running()] = nil
 	end
 
+	function instance.isBurstAggregating(remoteName: string, outcome: string): boolean
+		local bucket = rateBuckets[remoteName .. "|" .. outcome]
+		if bucket == nil or bucket.discreteSent < RATE_DISCRETE_LIMIT or bucket.sample == nil then
+			return false
+		end
+		return (clock() - bucket.windowStart) < RATE_WINDOW_SECONDS
+	end
+
+	function instance.recordBurstOk(
+		remoteName: string,
+		kind: "event" | "unreliable" | "request",
+		startedAt: number?,
+		...: any
+	): boolean
+		local bucket = rateBuckets[remoteName .. "|ok"]
+		if bucket == nil or bucket.discreteSent < RATE_DISCRETE_LIMIT or bucket.sample == nil then
+			return false
+		end
+		local now = clock()
+		if (now - bucket.windowStart) >= RATE_WINDOW_SECONDS then
+			return false
+		end
+		bucket.aggCount += 1
+		if startedAt ~= nil then
+			local dur = math.max(0, (now - startedAt) * 1000)
+			bucket.sumMs += dur
+			if dur > bucket.maxMs then
+				bucket.maxMs = dur
+			end
+		end
+		if kind == "unreliable" then
+			local approxBytes = 0
+			local n = select("#", ...)
+			for i = 1, n do
+				approxBytes += estimateValueBytes((select(i, ...)), 0)
+			end
+			if approxBytes > bucket.maxBytes then
+				bucket.maxBytes = approxBytes
+			end
+			if approxBytes >= UNRELIABLE_SIZE_WARN_BYTES then
+				bucket.sizeWarn = true
+			end
+		end
+		return true
+	end
+
 	function instance.beginTrace(
 		direction: "c2s" | "s2c",
 		modulePath: string,
 		endpointName: string,
 		kind: "event" | "unreliable" | "request",
 		player: any,
-		packedArgs: any
+		packedArgs: any,
+		remoteName: string?
 	): { [string]: any }
-		local argsPreview, approxBytes = encodeArgsList(packedArgs)
-		local sizeWarn = kind == "unreliable" and approxBytes >= UNRELIABLE_SIZE_WARN_BYTES
 		return {
 			startedAt = clock(),
 			closed = false,
 			direction = direction,
 			module = modulePath,
 			name = endpointName,
-			endpoint = modulePath .. "::" .. endpointName,
+			endpoint = remoteName or (modulePath .. "::" .. endpointName),
 			kind = kind,
-			player = extractPlayerInfo(player),
-			args = argsPreview,
-			approxBytes = approxBytes,
-			sizeWarn = sizeWarn,
+			rawPlayer = player,
+			packedArgs = packedArgs,
 			checks = nil,
-			validationErr = nil,
 		}
 	end
 
@@ -728,34 +903,59 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 
 		local now = clock()
 		local durationMs = math.max(0, (now - trace.startedAt) * 1000)
+		flushExpiredBuckets(now, false)
+
+		local bucket = getOrCreateBucket(trace.endpoint .. "|" .. outcome, now)
+		if bucket.discreteSent >= RATE_DISCRETE_LIMIT and bucket.sample ~= nil then
+			-- Fast burst aggregation path: skip arg/player/reply encoding & record allocation!
+			bucket.aggCount += 1
+			bucket.sumMs += durationMs
+			if durationMs > bucket.maxMs then
+				bucket.maxMs = durationMs
+			end
+			if trace.kind == "unreliable" then
+				local approxBytes = estimateArgsBytes(trace.packedArgs)
+				if approxBytes > bucket.maxBytes then
+					bucket.maxBytes = approxBytes
+				end
+				if approxBytes >= UNRELIABLE_SIZE_WARN_BYTES then
+					bucket.sizeWarn = true
+				end
+			end
+			return
+		end
+
+		local argsPreview, approxBytes = encodeArgsList(trace.packedArgs)
+		local sizeWarn = trace.kind == "unreliable" and approxBytes >= UNRELIABLE_SIZE_WARN_BYTES
 		local safeDetail: string? = nil
 		if type(detail) == "string" then
 			local formatted = formatSafeString(detail)
 			safeDetail = if type(formatted) == "string" then formatted else "[binary]"
 		end
-
 		local replyPreview: any = nil
 		if hasReply == true then
 			replyPreview = encode(replyValue)
 		end
 
-		emitEventRecord({
+		local record = {
 			t = now,
 			direction = trace.direction,
 			module = trace.module,
 			name = trace.name,
 			endpoint = trace.endpoint,
 			kind = trace.kind,
-			player = trace.player,
+			player = extractPlayerInfo(trace.rawPlayer),
 			outcome = outcome,
 			detail = safeDetail,
 			durationMs = durationMs,
-			approxBytes = trace.approxBytes,
-			sizeWarn = trace.sizeWarn,
-			args = trace.args,
+			approxBytes = approxBytes,
+			sizeWarn = sizeWarn,
+			args = argsPreview,
 			reply = replyPreview,
 			checks = trace.checks,
-		})
+		}
+
+		commitBucketRecord(bucket, record, durationMs, approxBytes, sizeWarn)
 	end
 
 	function instance.recordS2C(
@@ -764,19 +964,39 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		kind: "event" | "unreliable",
 		targetLabel: string,
 		player: any,
-		packedArgs: any
+		packedArgs: any,
+		remoteName: string?
 	)
+		local now = clock()
+		flushExpiredBuckets(now, false)
+
+		local endpoint = remoteName or (modulePath .. "::" .. endpointName)
+		local bucket = getOrCreateBucket(endpoint .. "|ok", now)
+		if bucket.discreteSent >= RATE_DISCRETE_LIMIT and bucket.sample ~= nil then
+			bucket.aggCount += 1
+			if kind == "unreliable" then
+				local approxBytes = estimateArgsBytes(packedArgs)
+				if approxBytes > bucket.maxBytes then
+					bucket.maxBytes = approxBytes
+				end
+				if approxBytes >= UNRELIABLE_SIZE_WARN_BYTES then
+					bucket.sizeWarn = true
+				end
+			end
+			return
+		end
+
 		local argsPreview, approxBytes = encodeArgsList(packedArgs)
 		local sizeWarn = kind == "unreliable" and approxBytes >= UNRELIABLE_SIZE_WARN_BYTES
 		local pInfo = if player ~= nil
 			then extractPlayerInfo(player)
 			else { name = targetLabel, userId = 0 }
-		emitEventRecord({
-			t = clock(),
+		local record = {
+			t = now,
 			direction = "s2c",
 			module = modulePath,
 			name = endpointName,
-			endpoint = modulePath .. "::" .. endpointName,
+			endpoint = endpoint,
 			kind = kind,
 			player = pInfo,
 			outcome = "ok",
@@ -785,7 +1005,8 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			approxBytes = approxBytes,
 			sizeWarn = sizeWarn,
 			args = argsPreview,
-		})
+		}
+		commitBucketRecord(bucket, record, 0, approxBytes, sizeWarn)
 	end
 
 	function instance.recordStateMutation(
@@ -801,14 +1022,19 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		if #diffs == 0 then
 			return
 		end
+		stateVersion += 1
 		nextSeq += 1
 		local via = handlerContextByThread[coroutine.running()]
+		local rawSite = sourceSite
+		if rawSite == nil and env.getMutationSourceSite ~= nil then
+			rawSite = env.getMutationSourceSite()
+		end
 		local safeSource: string? = nil
-		if type(sourceSite) == "string" and sourceSite ~= "" then
-			local formatted = formatSafeString(sourceSite)
+		if type(rawSite) == "string" and rawSite ~= "" then
+			local formatted = formatSafeString(rawSite)
 			safeSource = if type(formatted) == "string" then formatted else nil
 		end
-		local record = {
+		ringPush(mutationRing, {
 			seq = nextSeq,
 			t = clock(),
 			scope = scope,
@@ -817,11 +1043,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			diffs = diffs,
 			source = safeSource,
 			via = via,
-		}
-		if #mutationRing >= MAX_MUTATIONS then
-			table.remove(mutationRing, 1)
-		end
-		table.insert(mutationRing, record)
+		})
 	end
 
 	function instance.detach()
@@ -831,10 +1053,12 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			end)
 			bindable = nil
 		end
-		table.clear(generalRing)
-		table.clear(failureRing)
-		table.clear(mutationRing)
+		ringClear(generalRing)
+		ringClear(failureRing)
+		ringClear(mutationRing)
 		table.clear(rateBuckets)
+		activeBucketCount = 0
+		earliestWindowEnd = math.huge
 		table.clear(lastSentGlobalRefs)
 		table.clear(lastSentPlayerRefs)
 	end

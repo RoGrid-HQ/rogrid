@@ -483,16 +483,10 @@ fn main() -> ExitCode {
                 failures,
                 json,
                 ndjson,
-            } => {
-                let root = rogrid::fs_util::canonicalize_clean(&path);
-                let client = match InspectClient::connect(&root) {
-                    Ok(c) => c,
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let qs = build_query_string(&[
+            } => run_inspect_query(
+                &path,
+                "/v1/inspect/events",
+                &[
                     ("since", (since > 0).then(|| since.to_string())),
                     ("limit", Some(limit.to_string())),
                     ("endpoint", endpoint),
@@ -501,180 +495,71 @@ fn main() -> ExitCode {
                     ("kind", kind),
                     ("session", session),
                     ("failures", failures.then(|| "1".to_string())),
-                ]);
-                match client.get_json(&format!("/v1/inspect/events{qs}")) {
-                    Ok(data) => {
-                        if ndjson {
-                            if let Some(arr) = data.get("events").and_then(|v| v.as_array()) {
-                                for item in arr {
-                                    println!("{item}");
-                                }
-                            }
-                        } else if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&data)
-                                    .unwrap_or_else(|_| data.to_string())
-                            );
-                        } else {
-                            print!("{}", format_events_table(&data));
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        ExitCode::FAILURE
-                    }
-                }
-            }
+                ],
+                json,
+                ndjson.then_some("events"),
+                format_events_table,
+            ),
             InspectCommand::State {
                 path,
                 store,
                 player,
                 session,
                 json,
-            } => {
-                let root = rogrid::fs_util::canonicalize_clean(&path);
-                let client = match InspectClient::connect(&root) {
-                    Ok(c) => c,
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let qs = build_query_string(&[
-                    ("store", store),
-                    ("player", player),
-                    ("session", session),
-                ]);
-                match client.get_json(&format!("/v1/inspect/state{qs}")) {
-                    Ok(data) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&data)
-                                    .unwrap_or_else(|_| data.to_string())
-                            );
-                        } else {
-                            print!("{}", format_state_human(&data));
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        ExitCode::FAILURE
-                    }
-                }
-            }
+            } => run_inspect_query(
+                &path,
+                "/v1/inspect/state",
+                &[("store", store), ("player", player), ("session", session)],
+                json,
+                None,
+                format_state_human,
+            ),
             InspectCommand::Endpoints {
                 path,
                 unused,
                 session,
                 json,
-            } => {
-                let root = rogrid::fs_util::canonicalize_clean(&path);
-                let client = match InspectClient::connect(&root) {
-                    Ok(c) => c,
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let qs = build_query_string(&[
+            } => run_inspect_query(
+                &path,
+                "/v1/inspect/endpoints",
+                &[
                     ("unused", unused.then(|| "1".to_string())),
                     ("session", session),
-                ]);
-                match client.get_json(&format!("/v1/inspect/endpoints{qs}")) {
-                    Ok(data) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&data)
-                                    .unwrap_or_else(|_| data.to_string())
-                            );
-                        } else {
-                            print!("{}", format_endpoints_human(&data));
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        ExitCode::FAILURE
-                    }
-                }
-            }
+                ],
+                json,
+                None,
+                format_endpoints_human,
+            ),
             InspectCommand::Summary {
                 path,
                 session,
                 json,
-            } => {
-                let root = rogrid::fs_util::canonicalize_clean(&path);
-                let client = match InspectClient::connect(&root) {
-                    Ok(c) => c,
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let qs = build_query_string(&[("session", session)]);
-                match client.get_json(&format!("/v1/inspect/summary{qs}")) {
-                    Ok(data) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&data)
-                                    .unwrap_or_else(|_| data.to_string())
-                            );
-                        } else {
-                            print!("{}", format_summary_human(&data));
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        ExitCode::FAILURE
-                    }
-                }
-            }
+            } => run_inspect_query(
+                &path,
+                "/v1/inspect/summary",
+                &[("session", session)],
+                json,
+                None,
+                format_summary_human,
+            ),
             InspectCommand::Logs {
                 path,
                 level,
                 limit,
                 session,
                 json,
-            } => {
-                let root = rogrid::fs_util::canonicalize_clean(&path);
-                let client = match InspectClient::connect(&root) {
-                    Ok(c) => c,
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let qs = build_query_string(&[
+            } => run_inspect_query(
+                &path,
+                "/v1/inspect/logs",
+                &[
                     ("level", level),
                     ("limit", Some(limit.to_string())),
                     ("session", session),
-                ]);
-                match client.get_json(&format!("/v1/inspect/logs{qs}")) {
-                    Ok(data) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&data)
-                                    .unwrap_or_else(|_| data.to_string())
-                            );
-                        } else {
-                            print!("{}", format_logs_human(&data));
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(d) => {
-                        eprint!("{}", d.render());
-                        ExitCode::FAILURE
-                    }
-                }
-            }
+                ],
+                json,
+                None,
+                format_logs_human,
+            ),
             InspectCommand::Url { path } => {
                 let root = rogrid::fs_util::canonicalize_clean(&path);
                 match InspectClient::connect(&root) {
@@ -715,6 +600,48 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+    }
+}
+
+fn run_inspect_query(
+    path: &std::path::Path,
+    route: &str,
+    params: &[(&str, Option<String>)],
+    json: bool,
+    ndjson_key: Option<&str>,
+    format_fn: fn(&serde_json::Value) -> String,
+) -> ExitCode {
+    let root = rogrid::fs_util::canonicalize_clean(path);
+    let client = match InspectClient::connect(&root) {
+        Ok(c) => c,
+        Err(d) => {
+            eprint!("{}", d.render());
+            return ExitCode::FAILURE;
+        }
+    };
+    let qs = build_query_string(params);
+    match client.get_json(&format!("{route}{qs}")) {
+        Ok(data) => {
+            if let Some(key) = ndjson_key {
+                if let Some(arr) = data.get(key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        println!("{item}");
+                    }
+                }
+            } else if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string())
+                );
+            } else {
+                print!("{}", format_fn(&data));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(d) => {
+            eprint!("{}", d.render());
+            ExitCode::FAILURE
         }
     }
 }

@@ -3170,6 +3170,27 @@ test("Inspector: traces every arrival, records check labels/timings, peeks state
 	assertTrue(foundAgg, "rate-based aggregation must fold burst calls")
 	assertTrue(foundSizeWarn, "860B unreliable payload must trigger sizeWarn")
 
+	-- 5. Unchanged state drains nil states; failures survive >1,000-event generalRing overflow via failureRing
+	local drainedIdle = bf:Invoke("drain", drained2.latestSeq)
+	assertEqual(drainedIdle.states, nil, "unchanged state must not re-encode on idle drain")
+
+	local seqBeforeOverflow = drainedIdle.latestSeq
+	allowGold = false
+	pcall(buyProxy.invoke, "void_blade", 1)
+	for i = 1, 1050 do
+		env.advanceClock(0.3)
+		pingProxy.fire("tick" .. tostring(i))
+	end
+	local drainedOverflow = bf:Invoke("drain", seqBeforeOverflow)
+	local survivedFailure = false
+	for _, ev in ipairs(drainedOverflow.events) do
+		if ev.endpoint == "Shop::buy" and ev.outcome == "rejected" then
+			survivedFailure = true
+			break
+		end
+	end
+	assertTrue(survivedFailure, "rejected event must survive generalRing overflow via failureRing")
+
 	RoGrid._internal.resetEnv()
 end)
 

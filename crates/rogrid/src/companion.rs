@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::assets;
@@ -69,8 +69,8 @@ pub struct StudioLogsPayload {
 pub struct CompanionSharedState {
     pub project_root: PathBuf,
     pub project_name: String,
-    pub config: RoGridConfig,
-    pub latest_ir: Option<ProjectIR>,
+    pub config: Arc<RoGridConfig>,
+    pub latest_ir: Option<Arc<ProjectIR>>,
     pub live_world: Option<WorldData>,
 }
 
@@ -83,8 +83,8 @@ impl CompanionSharedState {
         Self {
             project_root,
             project_name,
-            config,
-            latest_ir,
+            config: Arc::new(config),
+            latest_ir: latest_ir.map(Arc::new),
             live_world: None,
         }
     }
@@ -155,7 +155,6 @@ impl CompanionServer {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
 
         let lockfile_root = if write_lockfile {
             if let Ok(s) = shared.lock() {
@@ -192,6 +191,9 @@ impl CompanionServer {
                 while running_thread.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _peer)) => {
+                            if !running_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             if try_acquire_worker(&active_workers) {
                                 let shared_ref = Arc::clone(&shared);
                                 let inspector_ref = Arc::clone(&inspector_thread);
@@ -223,7 +225,6 @@ impl CompanionServer {
                                     active_workers.fetch_sub(1, Ordering::AcqRel);
                                 }
                             } else {
-                                let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                                 write_json_response(
                                     &mut stream,
@@ -233,10 +234,10 @@ impl CompanionServer {
                                 );
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
                         Err(_) => {
+                            if !running_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(50));
                         }
                     }
@@ -280,6 +281,8 @@ impl CompanionServer {
     pub fn shutdown(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(handle) = self.thread.take() {
+            // Wake blocking `accept()` immediately via a brief loopback connect.
+            let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(200));
             let _ = handle.join();
         }
         if let Some(root) = self.lockfile_root.take() {
@@ -395,6 +398,25 @@ pub fn map_studio_log_message(
     ir: Option<&ProjectIR>,
     project_root: Option<&Path>,
 ) -> String {
+    map_studio_log_message_inner(raw_message, config, ir, None, project_root)
+}
+
+pub(crate) fn map_studio_log_message_with_init_set(
+    raw_message: &str,
+    config: &RoGridConfig,
+    init_modules: Option<&HashSet<(Realm, String)>>,
+    project_root: Option<&Path>,
+) -> String {
+    map_studio_log_message_inner(raw_message, config, None, init_modules, project_root)
+}
+
+fn map_studio_log_message_inner(
+    raw_message: &str,
+    config: &RoGridConfig,
+    ir: Option<&ProjectIR>,
+    init_modules: Option<&HashSet<(Realm, String)>>,
+    project_root: Option<&Path>,
+) -> String {
     let clean = sanitize_terminal_text(raw_message);
     let mut out = String::with_capacity(clean.len());
     let mut i = 0usize;
@@ -408,7 +430,8 @@ pub fn map_studio_log_message(
             if strip_game_prefix && out.ends_with("game.") {
                 out.truncate(out.len() - "game.".len());
             }
-            let mapped = format_source_path(realm, &mod_path, config, ir, project_root);
+            let mapped =
+                format_source_path(realm, &mod_path, config, ir, init_modules, project_root);
             out.push_str(&mapped);
             out.push(':');
             out.push_str(&line_num);
@@ -473,7 +496,7 @@ fn try_acquire_worker(active: &AtomicUsize) -> bool {
     false
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -535,6 +558,7 @@ fn format_source_path(
     module_path: &str,
     config: &RoGridConfig,
     ir: Option<&ProjectIR>,
+    init_modules: Option<&HashSet<(Realm, String)>>,
     project_root: Option<&Path>,
 ) -> String {
     let base_rel = match realm {
@@ -543,7 +567,9 @@ fn format_source_path(
         Realm::Shared => config.paths.shared.trim_end_matches('/'),
     };
 
-    let is_init = if let Some(project_ir) = ir {
+    let is_init = if let Some(init_set) = init_modules {
+        init_set.contains(&(realm, module_path.to_string()))
+    } else if let Some(project_ir) = ir {
         project_ir
             .modules
             .iter()
@@ -870,20 +896,29 @@ fn has_valid_bearer_token(auth_header: Option<&str>, expected_token: &str) -> bo
     constant_time_eq(provided.trim().as_bytes(), expected_token.as_bytes())
 }
 
-fn write_json_response(
+fn write_json_bytes_response(
     stream: &mut TcpStream,
     status_code: u16,
     reason: &str,
-    body: &serde_json::Value,
+    payload: &[u8],
 ) {
-    let payload = body.to_string();
-    let response = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        payload.len(),
-        payload
+    let headers = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
     );
-    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(headers.as_bytes());
+    let _ = stream.write_all(payload);
     let _ = stream.flush();
+}
+
+fn write_json_response<T: Serialize>(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    body: &T,
+) {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    write_json_bytes_response(stream, status_code, reason, &payload);
 }
 
 fn write_asset_response(
@@ -892,13 +927,22 @@ fn write_asset_response(
     extra_headers: &str,
     body: &str,
 ) {
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     );
-    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(headers.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
     let _ = stream.flush();
+}
+
+fn write_method_not_allowed(stream: &mut TcpStream) {
+    write_json_response(
+        stream,
+        405,
+        "Method Not Allowed",
+        &json!({ "ok": false, "error": "method not allowed" }),
+    );
 }
 
 fn handle_connection(
@@ -956,8 +1000,12 @@ fn handle_connection(
         Err(HttpParseError::Io) => return,
     };
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/ping") => {
+    match req.path.as_str() {
+        "/v1/ping" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let project_name = shared
                 .lock()
                 .map(|s| s.project_name.clone())
@@ -974,7 +1022,11 @@ fn handle_connection(
             );
         }
 
-        ("POST", "/v1/world") => {
+        "/v1/world" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let payload: LiveWorldPayload = match serde_json::from_slice(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1014,7 +1066,8 @@ fn handle_connection(
                 let rogrid_dir = state.project_root.join(".rogrid");
                 let stubs_dir = rogrid_dir.join("stubs");
 
-                if let Some(ir) = state.latest_ir.as_mut() {
+                if let Some(ir_arc) = state.latest_ir.as_mut() {
+                    let ir = Arc::make_mut(ir_arc);
                     merge_live_world(&mut ir.world, &live_world, &extra_tags);
                     emit_project::emit_sourcemap_json(ir, &rogrid_dir)
                         .and_then(|()| emit_stubs::emit_rogrid_stub(ir, &stubs_dir))
@@ -1047,7 +1100,11 @@ fn handle_connection(
             }
         }
 
-        ("POST", "/v1/logs") => {
+        "/v1/logs" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let payload: StudioLogsPayload = match serde_json::from_slice(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1074,12 +1131,11 @@ fn handle_connection(
                 return;
             }
 
-            // Clone config/IR out of the shared lock before mapping log messages.
             let (config, latest_ir, project_root) = {
                 let state = shared.lock().unwrap_or_else(|e| e.into_inner());
                 (
-                    state.config.clone(),
-                    state.latest_ir.clone(),
+                    Arc::clone(&state.config),
+                    state.latest_ir.as_ref().map(Arc::clone),
                     state.project_root.clone(),
                 )
             };
@@ -1092,7 +1148,7 @@ fn handle_connection(
                     let mapped = map_studio_log_message(
                         capped,
                         &config,
-                        latest_ir.as_ref(),
+                        latest_ir.as_deref(),
                         Some(&project_root),
                     );
                     (entry.level.to_ascii_lowercase(), mapped)
@@ -1114,7 +1170,11 @@ fn handle_connection(
             );
         }
 
-        ("POST", "/v1/telemetry") => {
+        "/v1/telemetry" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1128,18 +1188,14 @@ fn handle_connection(
                 }
             };
 
-            let (config, latest_ir, project_root) = {
+            let (config, project_root) = {
                 let state = shared.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    state.config.clone(),
-                    state.latest_ir.clone(),
-                    state.project_root.clone(),
-                )
+                (Arc::clone(&state.config), state.project_root.clone())
             };
 
             let ingest_res = {
                 let mut store = inspector.lock().unwrap_or_else(|e| e.into_inner());
-                store.ingest_telemetry(&payload, &config, latest_ir.as_ref(), Some(&project_root))
+                store.ingest_telemetry(payload, &config, Some(&project_root))
             };
 
             match ingest_res {
@@ -1176,7 +1232,11 @@ fn handle_connection(
             }
         }
 
-        ("GET", "/inspector" | "/inspector/") => {
+        "/inspector" | "/inspector/" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let html = assets::inspector_html();
             write_asset_response(
                 &mut stream,
@@ -1186,12 +1246,20 @@ fn handle_connection(
             );
         }
 
-        ("GET", "/inspector/app.css") => {
+        "/inspector/app.css" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let css = assets::inspector_css();
             write_asset_response(&mut stream, "text/css; charset=utf-8", "", css.as_ref());
         }
 
-        ("GET", "/inspector/app.js") => {
+        "/inspector/app.js" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             let js = assets::inspector_js();
             write_asset_response(
                 &mut stream,
@@ -1201,15 +1269,16 @@ fn handle_connection(
             );
         }
 
-        (
-            "GET",
-            "/v1/inspect/ping"
-            | "/v1/inspect/events"
-            | "/v1/inspect/state"
-            | "/v1/inspect/endpoints"
-            | "/v1/inspect/summary"
-            | "/v1/inspect/logs",
-        ) => {
+        "/v1/inspect/ping"
+        | "/v1/inspect/events"
+        | "/v1/inspect/state"
+        | "/v1/inspect/endpoints"
+        | "/v1/inspect/summary"
+        | "/v1/inspect/logs" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
             if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
                 write_json_response(
                     &mut stream,
@@ -1222,17 +1291,18 @@ fn handle_connection(
             let params = parse_query_params(&req.query);
             let session_id = params.get("session").cloned();
 
-            let body = {
+            let body_bytes = {
                 let store = inspector.lock().unwrap_or_else(|e| e.into_inner());
                 match req.path.as_str() {
                     "/v1/inspect/ping" => {
                         let idx = store.index();
-                        json!({
+                        serde_json::to_vec(&json!({
                             "ok": true,
                             "projectName": idx.project_name,
                             "latestBuildId": idx.latest_build_id,
                             "version": env!("CARGO_PKG_VERSION"),
-                        })
+                        }))
+                        .unwrap_or_else(|_| b"{}".to_vec())
                     }
                     "/v1/inspect/events" => {
                         let q = EventQuery {
@@ -1253,7 +1323,7 @@ fn handle_connection(
                                 .get("failures")
                                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
                         };
-                        store.query_events(&q)
+                        store.query_events_json(&q)
                     }
                     "/v1/inspect/state" => {
                         let q = StateQuery {
@@ -1261,52 +1331,27 @@ fn handle_connection(
                             store: params.get("store").or_else(|| params.get("key")).cloned(),
                             player: params.get("player").cloned(),
                         };
-                        store.query_state(&q)
+                        store.query_state_json(&q)
                     }
                     "/v1/inspect/endpoints" => {
                         let unused_only = params
                             .get("unused")
                             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                        store.query_endpoints(session_id.as_deref(), unused_only)
+                        store.query_endpoints_json(session_id.as_deref(), unused_only)
                     }
-                    "/v1/inspect/summary" => store.query_summary(session_id.as_deref()),
+                    "/v1/inspect/summary" => store.query_summary_json(session_id.as_deref()),
                     "/v1/inspect/logs" => {
                         let level = params.get("level").map(String::as_str);
                         let limit = params
                             .get("limit")
                             .and_then(|s| s.parse::<usize>().ok())
                             .unwrap_or(100);
-                        store.query_logs(session_id.as_deref(), level, limit)
+                        store.query_logs_json(session_id.as_deref(), level, limit)
                     }
-                    _ => json!({ "ok": false, "error": "not found" }),
+                    _ => unreachable!(),
                 }
             };
-            write_json_response(&mut stream, 200, "OK", &body);
-        }
-
-        (
-            _,
-            "/v1/ping"
-            | "/v1/world"
-            | "/v1/logs"
-            | "/v1/telemetry"
-            | "/inspector"
-            | "/inspector/"
-            | "/inspector/app.css"
-            | "/inspector/app.js"
-            | "/v1/inspect/ping"
-            | "/v1/inspect/events"
-            | "/v1/inspect/state"
-            | "/v1/inspect/endpoints"
-            | "/v1/inspect/summary"
-            | "/v1/inspect/logs",
-        ) => {
-            write_json_response(
-                &mut stream,
-                405,
-                "Method Not Allowed",
-                &json!({ "ok": false, "error": "method not allowed" }),
-            );
+            write_json_bytes_response(&mut stream, 200, "OK", &body_bytes);
         }
 
         _ => {

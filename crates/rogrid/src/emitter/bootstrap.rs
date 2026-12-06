@@ -144,28 +144,14 @@ pub fn emit_bootstrap_scripts(
                 )
                 .unwrap();
                 if let Some(ref labels) = m.inline_module_check_labels {
-                    let rendered: Vec<String> =
-                        labels.iter().map(|l| luau_string_literal(l)).collect();
-                    writeln!(
-                        sbuf,
-                        "\t\t\tmodule = table.freeze({{ {} }}),",
-                        rendered.join(", ")
-                    )
-                    .unwrap();
+                    write_frozen_str_array(&mut sbuf, "\t\t\tmodule = ", labels);
                 }
                 if !ep_label_entries.is_empty() {
                     writeln!(sbuf, "\t\t\tendpoints = table.freeze({{").unwrap();
                     for ep in ep_label_entries {
                         if let Some(ref labels) = ep.options.inline_check_labels {
-                            let rendered: Vec<String> =
-                                labels.iter().map(|l| luau_string_literal(l)).collect();
-                            writeln!(
-                                sbuf,
-                                "\t\t\t\t[{}] = table.freeze({{ {} }}),",
-                                luau_string_literal(&ep.name),
-                                rendered.join(", ")
-                            )
-                            .unwrap();
+                            let prefix = format!("\t\t\t\t[{}] = ", luau_string_literal(&ep.name));
+                            write_frozen_str_array(&mut sbuf, &prefix, labels);
                         }
                     }
                     writeln!(sbuf, "\t\t\t}}),").unwrap();
@@ -276,4 +262,9 @@ pub fn emit_bootstrap_scripts(
     fs::write(client_dir.join("RoGridBoot.client.luau"), cbuf)?;
 
     Ok(())
+}
+
+fn write_frozen_str_array(buf: &mut String, prefix: &str, items: &[String]) {
+    let rendered: Vec<String> = items.iter().map(|s| luau_string_literal(s)).collect();
+    writeln!(buf, "{prefix}table.freeze({{ {} }}),", rendered.join(", ")).unwrap();
 }

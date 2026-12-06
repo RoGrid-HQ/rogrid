@@ -5,6 +5,47 @@
   const POLL_MS = 350;
   const MAX_CLIENT_EVENTS = 1500;
 
+  const $ = function (id) {
+    return document.getElementById(id);
+  };
+
+  const dom = {
+    authGate: $("auth-gate"),
+    authForm: $("auth-form"),
+    authInput: $("auth-input"),
+    authError: $("auth-error"),
+    workspace: $("workspace"),
+    projectName: $("project-name"),
+    liveDot: $("live-dot"),
+    sessionLabel: $("session-label"),
+    stalePill: $("stale-pill"),
+    sessionPicker: $("session-picker"),
+    sessionBtn: $("session-btn"),
+    sessionMenu: $("session-menu"),
+    pauseBtn: $("pause-btn"),
+    clearBtn: $("clear-btn"),
+    viewNetwork: $("view-network"),
+    viewState: $("view-state"),
+    viewEndpoints: $("view-endpoints"),
+    errCount: $("err-count"),
+    netSearch: $("net-search"),
+    netRows: $("net-rows"),
+    netFooterStatus: $("net-footer-status"),
+    netDetail: $("net-detail"),
+    stateRailList: $("state-rail-list"),
+    stateRailFooter: $("state-rail-footer"),
+    stateTitle: $("state-title"),
+    stateSrc: $("state-src"),
+    stateSnapshotBody: $("state-snapshot-body"),
+    mutationsCount: $("mutations-count"),
+    mutationsRows: $("mutations-rows"),
+    endpointsSummary: $("endpoints-summary"),
+    epSearch: $("ep-search"),
+    epSort: $("ep-sort"),
+    epRows: $("ep-rows"),
+    epCliCopy: $("ep-cli-copy"),
+  };
+
   const state = {
     token: "",
     tab: "network",
@@ -12,19 +53,26 @@
     epoch: 0,
     sessionId: null,
     sessions: [],
+    lastSessionsSig: "",
     latestSeq: 0,
     clearedBeforeSeq: 0,
     events: [],
+    eventsBySeq: new Map(),
     selectedSeq: null,
+    lastDetailSeq: undefined,
+    hasRenderedNetwork: false,
     netFilter: "all",
     netSearch: "",
     stateData: null,
-    selectedStore: null, // { scope: "global" | "player", key: string, player?: string }
+    lastStateRaw: "",
+    selectedStore: null,
     stateMode: "tree",
     endpointsData: null,
+    lastEndpointsRaw: "",
     epSearch: "",
     epSort: "rejections",
     pollTimer: null,
+    inFlight: false,
   };
 
   // --- Safe DOM helpers (textContent-only DOM construction — strict Trusted Types & CSP compliant) ---
@@ -43,8 +91,7 @@
 
   function formatClock(ms) {
     if (!ms) return "--:--:--";
-    const d = new Date(ms);
-    return d.toTimeString().slice(0, 8);
+    return new Date(ms).toTimeString().slice(0, 8);
   }
 
   function formatAgo(ms) {
@@ -58,26 +105,37 @@
   }
 
   function formatDuration(ev) {
-    if (ev.aggregated) {
-      return "×" + (ev.count || 1) + " batched";
-    }
-    if (ev.direction === "s2c") {
-      return "—";
-    }
+    if (ev.aggregated) return "×" + (ev.count || 1) + " batched";
+    if (ev.direction === "s2c") return "—";
     const ms = Number(ev.durationMs || 0);
-    if (ms < 0.1) return "<0.1 ms";
-    return ms.toFixed(1) + " ms";
+    return ms < 0.1 ? "<0.1 ms" : ms.toFixed(1) + " ms";
   }
 
   function displayEndpoint(key) {
     return String(key || "").replace(/::/g, ".");
   }
 
-  function splitEndpoint(key) {
-    const str = displayEndpoint(key);
+  function buildEndpointCell(endpointKey, direction, extraBadge) {
+    const cell = el("div", "cell-endpoint");
+    cell.appendChild(el("span", "dir-arrow" + (direction === "s2c" ? " s2c" : ""), direction === "s2c" ? "S\u2192C" : "C\u2192S"));
+    const epText = el("span", "");
+    const str = displayEndpoint(endpointKey);
     const idx = str.lastIndexOf(".");
-    if (idx === -1) return { ns: "", fn: str };
-    return { ns: str.slice(0, idx + 1), fn: str.slice(idx + 1) };
+    if (idx !== -1) epText.appendChild(el("span", "ep-ns", str.slice(0, idx + 1)));
+    epText.appendChild(el("span", "ep-fn", idx === -1 ? str : str.slice(idx + 1)));
+    cell.appendChild(epText);
+    if (extraBadge) cell.appendChild(extraBadge);
+    return cell;
+  }
+
+  function indexEvent(ev) {
+    ev._search = (
+      displayEndpoint(ev.endpoint) + "\n" +
+      (ev.player && ev.player.name ? ev.player.name : "") + "\n" +
+      (ev.detail || "") + "\n" +
+      (ev.args !== undefined ? JSON.stringify(ev.args) : "")
+    ).toLowerCase();
+    return ev;
   }
 
   function formatPreviewInline(val) {
@@ -123,8 +181,7 @@
       val.forEach(function (item, idx) {
         container.appendChild(document.createTextNode(pad + "  "));
         renderSyntaxValue(container, item, indent + 1);
-        if (idx + 1 < val.length) container.appendChild(document.createTextNode(","));
-        container.appendChild(document.createTextNode("\n"));
+        container.appendChild(document.createTextNode(idx + 1 < val.length ? ",\n" : "\n"));
       });
       container.appendChild(document.createTextNode(pad + "]"));
       return;
@@ -146,14 +203,14 @@
         }
         return;
       }
-      if (val.t && val.v !== undefined && Object.keys(val).length <= 4) {
+      const keys = Object.keys(val);
+      if (val.t && val.v !== undefined && keys.length <= 4) {
         container.appendChild(el("span", "tok-type", String(val.t)));
         container.appendChild(document.createTextNode("("));
         container.appendChild(el("span", "tok-num", String(val.v)));
         container.appendChild(document.createTextNode(")"));
         return;
       }
-      const keys = Object.keys(val);
       if (keys.length === 0) {
         container.appendChild(el("span", "tok-muted", "{}"));
         return;
@@ -164,8 +221,7 @@
         container.appendChild(el("span", "tok-key", k));
         container.appendChild(document.createTextNode(" = "));
         renderSyntaxValue(container, val[k], indent + 1);
-        if (idx + 1 < keys.length) container.appendChild(document.createTextNode(","));
-        container.appendChild(document.createTextNode("\n"));
+        container.appendChild(document.createTextNode(idx + 1 < keys.length ? ",\n" : "\n"));
       });
       container.appendChild(document.createTextNode(pad + "}"));
     }
@@ -185,16 +241,11 @@
 
   // --- Auth & Token Bootstrap ---
   function loadToken() {
-    const hash = window.location.hash || "";
-    const match = hash.match(/(?:^#|&)t=([a-fA-F0-9]{16,128})/);
+    const match = (window.location.hash || "").match(/(?:^#|&)t=([a-fA-F0-9]{16,128})/);
     if (match && match[1]) {
       state.token = match[1];
-      try {
-        sessionStorage.setItem(STORAGE_KEY, state.token);
-      } catch (_) {}
-      try {
-        history.replaceState(null, "", window.location.pathname + window.location.search);
-      } catch (_) {}
+      try { sessionStorage.setItem(STORAGE_KEY, state.token); } catch (_) {}
+      try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch (_) {}
       return true;
     }
     try {
@@ -207,46 +258,45 @@
     return false;
   }
 
-  function apiGet(path) {
+  function apiGetText(path) {
     return fetch(path, {
       method: "GET",
-      headers: {
-        Authorization: "Bearer " + state.token,
-      },
+      headers: { Authorization: "Bearer " + state.token },
       cache: "no-store",
     }).then(function (res) {
       if (res.status === 401) {
         showAuthGate("Invalid or expired session token. Paste the token from .rogrid/companion.json.");
         throw new Error("unauthorized");
       }
-      if (!res.ok) {
-        throw new Error("HTTP " + res.status);
-      }
-      return res.json();
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.text();
     });
   }
 
+  function apiGet(path) {
+    return apiGetText(path).then(JSON.parse);
+  }
+
   function showAuthGate(errMsg) {
-    document.getElementById("auth-gate").classList.remove("hidden");
-    document.getElementById("workspace").classList.add("hidden");
-    const errEl = document.getElementById("auth-error");
+    dom.authGate.classList.remove("hidden");
+    dom.workspace.classList.add("hidden");
     if (errMsg) {
-      errEl.textContent = errMsg;
-      errEl.classList.remove("hidden");
+      dom.authError.textContent = errMsg;
+      dom.authError.classList.remove("hidden");
     } else {
-      errEl.classList.add("hidden");
+      dom.authError.classList.add("hidden");
     }
   }
 
   function hideAuthGate() {
-    document.getElementById("auth-gate").classList.add("hidden");
-    document.getElementById("workspace").classList.remove("hidden");
+    dom.authGate.classList.add("hidden");
+    dom.workspace.classList.remove("hidden");
   }
 
   // --- Topbar & Session Chrome ---
   function updateChrome(meta) {
-    if (meta.projectName) {
-      document.getElementById("project-name").textContent = meta.projectName;
+    if (meta.projectName && dom.projectName.textContent !== meta.projectName) {
+      dom.projectName.textContent = meta.projectName;
     }
     if (Array.isArray(meta.sessions)) {
       state.sessions = meta.sessions;
@@ -255,62 +305,65 @@
       state.sessionId = meta.sessionId;
     }
 
-    const dot = document.getElementById("live-dot");
-    const label = document.getElementById("session-label");
-    dot.classList.remove("live", "ended");
-
-    const cur = state.sessions.find(function (s) {
-      return s.sessionId === (state.sessionId || meta.sessionId);
-    });
-    if (cur) {
-      if (cur.live) {
-        dot.classList.add("live");
-        label.textContent = "Play Solo · " + cur.sessionId;
-      } else {
-        dot.classList.add("ended");
-        label.textContent = "Ended · " + cur.sessionId;
-      }
-    } else {
-      label.textContent = "Waiting for Studio";
+    const targetId = state.sessionId || meta.sessionId;
+    const cur = state.sessions.find(function (s) { return s.sessionId === targetId; });
+    dom.liveDot.classList.toggle("live", Boolean(cur && cur.live));
+    dom.liveDot.classList.toggle("ended", Boolean(cur && !cur.live));
+    const nextLabel = cur
+      ? (cur.live ? "Play Solo · " : "Ended · ") + cur.sessionId
+      : "Waiting for Studio";
+    if (dom.sessionLabel.textContent !== nextLabel) {
+      dom.sessionLabel.textContent = nextLabel;
     }
 
-    const stale = document.getElementById("stale-pill");
     if (meta.staleBuild && meta.sessionBuildId && meta.latestBuildId) {
-      stale.textContent = "Build #" + meta.sessionBuildId + " → #" + meta.latestBuildId;
-      stale.classList.remove("hidden");
+      dom.stalePill.textContent = "Build #" + meta.sessionBuildId + " → #" + meta.latestBuildId;
+      dom.stalePill.classList.remove("hidden");
     } else {
-      stale.classList.add("hidden");
+      dom.stalePill.classList.add("hidden");
     }
 
-    renderSessionMenu();
+    if (!dom.sessionMenu.classList.contains("hidden")) {
+      renderSessionMenu();
+    }
   }
 
   function renderSessionMenu() {
-    const menu = document.getElementById("session-menu");
-    clearNode(menu);
+    const sig = state.sessionId + "|" + state.sessions.map(function (s) {
+      return s.sessionId + ":" + (s.live ? 1 : 0) + ":" + s.eventCount;
+    }).join(",");
+    if (sig === state.lastSessionsSig) return;
+    state.lastSessionsSig = sig;
+
+    clearNode(dom.sessionMenu);
     if (state.sessions.length === 0) {
-      menu.appendChild(el("div", "empty-state", "No Studio Play sessions yet"));
+      dom.sessionMenu.appendChild(el("div", "empty-state", "No Studio Play sessions yet"));
       return;
     }
+    const frag = document.createDocumentFragment();
     state.sessions.forEach(function (s) {
       const btn = el("button", "session-option" + (s.sessionId === state.sessionId ? " active" : ""));
       btn.type = "button";
-      const left = el("span", "", (s.live ? "● " : "○ ") + s.sessionId);
-      const right = el("span", "muted-meta", (s.live ? "live" : "ended") + " · " + s.eventCount + " ev");
-      btn.appendChild(left);
-      btn.appendChild(right);
+      btn.appendChild(el("span", "", (s.live ? "● " : "○ ") + s.sessionId));
+      btn.appendChild(el("span", "muted-meta", (s.live ? "live" : "ended") + " · " + s.eventCount + " ev"));
       btn.addEventListener("click", function () {
         state.sessionId = s.sessionId;
         state.latestSeq = 0;
         state.clearedBeforeSeq = 0;
         state.events = [];
+        state.eventsBySeq.clear();
         state.selectedSeq = null;
-        menu.classList.add("hidden");
-        document.getElementById("session-btn").setAttribute("aria-expanded", "false");
+        state.lastDetailSeq = undefined;
+        state.hasRenderedNetwork = false;
+        state.lastStateRaw = "";
+        state.lastEndpointsRaw = "";
+        dom.sessionMenu.classList.add("hidden");
+        dom.sessionBtn.setAttribute("aria-expanded", "false");
         pollNow();
       });
-      menu.appendChild(btn);
+      frag.appendChild(btn);
     });
+    dom.sessionMenu.appendChild(frag);
   }
 
   // --- Network Rendering ---
@@ -321,114 +374,109 @@
       if (state.netFilter === "request" && ev.kind !== "request") return false;
       if (state.netFilter === "event" && ev.kind !== "event" && ev.kind !== "unreliable") return false;
       if (state.netFilter === "errors" && ev.outcome === "ok" && !ev.sizeWarn) return false;
-      if (q) {
-        const ep = displayEndpoint(ev.endpoint).toLowerCase();
-        const player = (ev.player && ev.player.name ? ev.player.name : "").toLowerCase();
-        const detail = (ev.detail || "").toLowerCase();
-        const argsStr = JSON.stringify(ev.args || "").toLowerCase();
-        if (ep.indexOf(q) === -1 && player.indexOf(q) === -1 && detail.indexOf(q) === -1 && argsStr.indexOf(q) === -1) {
-          return false;
-        }
-      }
+      if (q && (ev._search || "").indexOf(q) === -1) return false;
       return true;
     });
   }
 
   function eventStatusBadge(ev) {
     if (ev.outcome === "rejected") {
-      const failedCheck = (ev.checks || []).find(function (c) {
-        return c.outcome === "reject";
-      });
+      const failedCheck = (ev.checks || []).find(function (c) { return c.outcome === "reject"; });
       return { cls: "pill pill-rejected", text: failedCheck ? failedCheck.label : "Rejected" };
     }
-    if (ev.outcome === "invalid") {
-      return { cls: "pill pill-invalid", text: "Invalid" };
-    }
-    if (ev.outcome === "error") {
-      return { cls: "pill pill-rejected", text: "Error" };
-    }
-    if (ev.outcome === "left") {
-      return { cls: "pill pill-muted", text: "Left" };
-    }
-    if (ev.sizeWarn) {
-      return { cls: "pill pill-warn", text: (ev.approxBytes || 0) + "B warn" };
-    }
+    if (ev.outcome === "invalid") return { cls: "pill pill-invalid", text: "Invalid" };
+    if (ev.outcome === "error") return { cls: "pill pill-rejected", text: "Error" };
+    if (ev.outcome === "left") return { cls: "pill pill-muted", text: "Left" };
+    if (ev.sizeWarn) return { cls: "pill pill-warn", text: (ev.approxBytes || 0) + "B warn" };
     return { cls: "pill pill-ok", text: ev.direction === "s2c" ? "Sent" : "OK" };
   }
 
+  function buildNetworkRow(ev) {
+    const row = el("div", "net-row net-grid" + (ev.seq === state.selectedSeq ? " selected" : ""));
+    row.dataset.seq = String(ev.seq);
+    row.appendChild(el("span", "cell-time", formatClock(ev.receivedAt)));
+    row.appendChild(buildEndpointCell(ev.endpoint, ev.direction));
+    row.appendChild(el("span", "cell-player", ev.player && ev.player.name ? ev.player.name : "—"));
+    const st = eventStatusBadge(ev);
+    const stWrap = el("div");
+    stWrap.appendChild(el("span", st.cls, st.text));
+    row.appendChild(stWrap);
+    row.appendChild(el("span", "cell-dur", formatDuration(ev)));
+    return row;
+  }
+
+  function selectNetworkSeq(nextSeq, scrollIntoView) {
+    if (state.selectedSeq === nextSeq) return;
+    const prevNode = dom.netRows.querySelector(".net-row.selected");
+    if (prevNode) prevNode.classList.remove("selected");
+    state.selectedSeq = nextSeq;
+    const nextNode = dom.netRows.querySelector('.net-row[data-seq="' + nextSeq + '"]');
+    if (nextNode) {
+      nextNode.classList.add("selected");
+      if (scrollIntoView && nextNode.scrollIntoView) {
+        nextNode.scrollIntoView({ block: "nearest" });
+      }
+    }
+    renderDetail(state.eventsBySeq.get(nextSeq) || null);
+  }
+
   function renderNetwork() {
-    const visibleAll = state.events.filter(function (e) {
-      return e.seq > state.clearedBeforeSeq;
-    });
-    const errorCount = visibleAll.filter(function (e) {
-      return e.outcome !== "ok" || e.sizeWarn;
-    }).length;
-    document.getElementById("err-count").textContent = String(errorCount);
+    state.hasRenderedNetwork = true;
+    let visibleCount = 0;
+    let errorCount = 0;
+    for (let i = 0; i < state.events.length; i++) {
+      const e = state.events[i];
+      if (e.seq > state.clearedBeforeSeq) {
+        visibleCount++;
+        if (e.outcome !== "ok" || e.sizeWarn) errorCount++;
+      }
+    }
+    dom.errCount.textContent = String(errorCount);
 
     const list = getFilteredEvents();
-    const body = document.getElementById("net-rows");
-    clearNode(body);
+    clearNode(dom.netRows);
 
     if (list.length === 0) {
-      body.appendChild(el("div", "empty-state", visibleAll.length === 0
+      dom.netRows.appendChild(el("div", "empty-state", visibleCount === 0
         ? "No network events yet. Press Play in Roblox Studio to start streaming."
         : "No events match the current filter."));
-      document.getElementById("net-footer-status").textContent = state.paused
-        ? "Paused · " + visibleAll.length + " messages"
-        : "Streaming · " + visibleAll.length + " messages";
+      dom.netFooterStatus.textContent =
+        (state.paused ? "Paused · " : "Streaming · ") + visibleCount + " messages";
       renderDetail(null);
       return;
     }
 
-    if (!list.some(function (e) { return e.seq === state.selectedSeq; })) {
-      state.selectedSeq = list[list.length - 1].seq;
+    let selected = null;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].seq === state.selectedSeq) {
+        selected = list[i];
+        break;
+      }
+    }
+    if (!selected) {
+      selected = list[list.length - 1];
+      state.selectedSeq = selected.seq;
     }
 
-    // Show newest first
+    const frag = document.createDocumentFragment();
     for (let i = list.length - 1; i >= 0; i--) {
-      const ev = list[i];
-      const row = el("div", "net-row net-grid" + (ev.seq === state.selectedSeq ? " selected" : ""));
-      row.appendChild(el("span", "cell-time", formatClock(ev.receivedAt)));
-
-      const epCell = el("div", "cell-endpoint");
-      epCell.appendChild(el("span", "dir-arrow" + (ev.direction === "s2c" ? " s2c" : ""), ev.direction === "s2c" ? "S\u2192C" : "C\u2192S"));
-      const epText = el("span", "");
-      const parts = splitEndpoint(ev.endpoint);
-      if (parts.ns) epText.appendChild(el("span", "ep-ns", parts.ns));
-      epText.appendChild(el("span", "ep-fn", parts.fn));
-      epCell.appendChild(epText);
-      row.appendChild(epCell);
-
-      row.appendChild(el("span", "cell-player", ev.player && ev.player.name ? ev.player.name : "—"));
-
-      const st = eventStatusBadge(ev);
-      const stWrap = el("div");
-      stWrap.appendChild(el("span", st.cls, st.text));
-      row.appendChild(stWrap);
-
-      row.appendChild(el("span", "cell-dur", formatDuration(ev)));
-
-      row.addEventListener("click", function () {
-        state.selectedSeq = ev.seq;
-        renderNetwork();
-      });
-      body.appendChild(row);
+      frag.appendChild(buildNetworkRow(list[i]));
     }
+    dom.netRows.appendChild(frag);
 
-    document.getElementById("net-footer-status").textContent =
-      (state.paused ? "Paused · " : "Streaming · ") + list.length + " shown (" + visibleAll.length + " total)";
-
-    const selected = list.find(function (e) {
-      return e.seq === state.selectedSeq;
-    }) || null;
+    dom.netFooterStatus.textContent =
+      (state.paused ? "Paused · " : "Streaming · ") + list.length + " shown (" + visibleCount + " total)";
     renderDetail(selected);
   }
 
   function renderDetail(ev) {
-    const card = document.getElementById("net-detail");
-    clearNode(card);
+    const seqKey = ev ? ev.seq : null;
+    if (seqKey === state.lastDetailSeq) return;
+    state.lastDetailSeq = seqKey;
+
+    clearNode(dom.netDetail);
     if (!ev) {
-      card.appendChild(el("div", "empty-state", "Select a network event to inspect its checks pipeline, decoded payload, and outcome."));
+      dom.netDetail.appendChild(el("div", "empty-state", "Select a network event to inspect its checks pipeline, decoded payload, and outcome."));
       return;
     }
 
@@ -440,9 +488,7 @@
     titleGroup.appendChild(epRow);
 
     const metaRow = el("div", "detail-ep-row");
-    if (ev.src) {
-      metaRow.appendChild(el("span", "source-tag", ev.src));
-    }
+    if (ev.src) metaRow.appendChild(el("span", "source-tag", ev.src));
     const pName = ev.player && ev.player.name ? ev.player.name : "Server";
     metaRow.appendChild(el("span", "muted-meta", pName + " · " + formatClock(ev.receivedAt) + " · " + formatDuration(ev)));
     titleGroup.appendChild(metaRow);
@@ -451,14 +497,15 @@
     const copyBtn = el("button", "top-btn", "Copy JSON");
     copyBtn.type = "button";
     copyBtn.addEventListener("click", function () {
-      copyText(JSON.stringify(ev, null, 2), copyBtn);
+      const clean = Object.assign({}, ev);
+      delete clean._search;
+      copyText(JSON.stringify(clean, null, 2), copyBtn);
     });
     head.appendChild(copyBtn);
-    card.appendChild(head);
+    dom.netDetail.appendChild(head);
 
     const body = el("div", "detail-body");
 
-    // Checks pipeline
     if (ev.direction === "c2s") {
       const pipeSec = el("div");
       pipeSec.appendChild(el("div", "section-label", "Server Validation & Checks"));
@@ -483,7 +530,6 @@
       body.appendChild(pipeSec);
     }
 
-    // Outcome / rejection / warning verdict
     if (ev.outcome === "rejected") {
       body.appendChild(el("div", "verdict-box", "Rejected: " + (ev.detail ? JSON.stringify(ev.detail) : "Request rejected")));
     } else if (ev.outcome === "invalid") {
@@ -494,7 +540,6 @@
       body.appendChild(el("div", "verdict-box warn", "Unreliable payload ~" + (ev.approxBytes || 0) + "B approaches Roblox's ~900B silent drop limit."));
     }
 
-    // Decoded Payload
     const argsSec = el("div");
     argsSec.appendChild(el("div", "section-label", "Payload (" + (ev.approxBytes || 0) + "B approx)"));
     const argsCode = el("pre", "code-card");
@@ -508,7 +553,6 @@
     argsSec.appendChild(argsCode);
     body.appendChild(argsSec);
 
-    // Reply (if request)
     if (ev.reply !== undefined && ev.reply !== null) {
       const repSec = el("div");
       repSec.appendChild(el("div", "section-label", "Reply" + (ev.returnType ? " (" + ev.returnType + ")" : "")));
@@ -518,40 +562,30 @@
       body.appendChild(repSec);
     }
 
-    card.appendChild(body);
+    dom.netDetail.appendChild(body);
 
-    // Quiet CLI hint bar
     const cliText = "rogrid inspect events --endpoint " + displayEndpoint(ev.endpoint) +
       (ev.outcome !== "ok" ? " --outcome " + ev.outcome : "");
     const cliBar = el("div", "cli-bar");
     cliBar.appendChild(el("span", "cli-cmd", cliText));
     const cliCopy = el("button", "cli-copy-inline", "Copy CLI");
     cliCopy.type = "button";
-    cliCopy.addEventListener("click", function () {
-      copyText(cliText, cliCopy);
-    });
+    cliCopy.addEventListener("click", function () { copyText(cliText, cliCopy); });
     cliBar.appendChild(cliCopy);
-    card.appendChild(cliBar);
+    dom.netDetail.appendChild(cliBar);
   }
 
   // --- State Rendering ---
   function renderState() {
     const data = state.stateData;
-    const rail = document.getElementById("state-rail-list");
-    clearNode(rail);
-
-    if (!data) {
-      return;
-    }
+    clearNode(dom.stateRailList);
+    if (!data) return;
 
     const globalKeys = Object.keys(data.global || {}).sort();
     const playerKeys = Object.keys(data.player || {}).sort();
     const hydratedSet = {};
-    (data.hydrated || []).forEach(function (h) {
-      hydratedSet[h.name] = true;
-    });
+    (data.hydrated || []).forEach(function (h) { hydratedSet[h.name] = true; });
 
-    // Pick default selected store if none selected
     if (!state.selectedStore) {
       if (playerKeys.length > 0) {
         const firstP = Object.keys((data.player[playerKeys[0]] && data.player[playerKeys[0]].players) || {})[0];
@@ -561,6 +595,7 @@
       }
     }
 
+    const railFrag = document.createDocumentFragment();
     if (globalKeys.length > 0) {
       const grp = el("div");
       grp.appendChild(el("div", "rail-group-title", "Global · RoGrid.state"));
@@ -574,15 +609,14 @@
         });
         grp.appendChild(btn);
       });
-      rail.appendChild(grp);
+      railFrag.appendChild(grp);
     }
 
     if (playerKeys.length > 0) {
       const grp = el("div");
       grp.appendChild(el("div", "rail-group-title", "Per-player · playerState"));
       playerKeys.forEach(function (k) {
-        const storeObj = data.player[k] || {};
-        const pNames = Object.keys(storeObj.players || {}).sort();
+        const pNames = Object.keys((data.player[k] && data.player[k].players) || {}).sort();
         const headerBtn = el("button", "rail-item", displayEndpoint(k));
         headerBtn.type = "button";
         headerBtn.addEventListener("click", function () {
@@ -597,9 +631,7 @@
           const pBtn = el("button", "rail-item rail-sub" + (active ? " active" : ""));
           pBtn.type = "button";
           pBtn.appendChild(el("span", "", pn));
-          if (hydratedSet[pn]) {
-            pBtn.appendChild(el("span", "hydrated-dot", "Hydrated"));
-          }
+          if (hydratedSet[pn]) pBtn.appendChild(el("span", "hydrated-dot", "Hydrated"));
           pBtn.addEventListener("click", function () {
             state.selectedStore = { scope: "player", key: k, player: pn };
             renderState();
@@ -607,17 +639,15 @@
           grp.appendChild(pBtn);
         });
       });
-      rail.appendChild(grp);
+      railFrag.appendChild(grp);
     }
+    dom.stateRailList.appendChild(railFrag);
 
     const totalStores = globalKeys.length + playerKeys.length;
-    document.getElementById("state-rail-footer").textContent =
+    dom.stateRailFooter.textContent =
       totalStores + " store" + (totalStores === 1 ? "" : "s") + " · " + (data.hydrated || []).length + " hydrated";
 
-    // Snapshot body
-    const snapBody = document.getElementById("state-snapshot-body");
-    clearNode(snapBody);
-
+    clearNode(dom.stateSnapshotBody);
     let snapValue = null;
     let snapSrc = "";
     let snapTitle = "Live Snapshot";
@@ -632,16 +662,13 @@
         snapSrc = ps.src || "";
         const pn = state.selectedStore.player;
         snapTitle = displayEndpoint(state.selectedStore.key) + (pn ? " · " + pn : "");
-        if (pn && ps.players && ps.players[pn]) {
-          snapValue = ps.players[pn].value;
-        }
+        if (pn && ps.players && ps.players[pn]) snapValue = ps.players[pn].value;
       }
     }
 
-    document.getElementById("state-title").textContent = snapTitle;
-    document.getElementById("state-src").textContent = snapSrc;
+    dom.stateTitle.textContent = snapTitle;
+    dom.stateSrc.textContent = snapSrc;
 
-    // Collect recently changed top-level field paths for highlight badges
     const recentPaths = {};
     (data.mutations || []).slice(0, 12).forEach(function (m) {
       if (!state.selectedStore || m.key !== state.selectedStore.key) return;
@@ -652,44 +679,43 @@
     });
 
     if (snapValue === null || snapValue === undefined) {
-      snapBody.appendChild(el("div", "empty-state", "No state values captured yet."));
+      dom.stateSnapshotBody.appendChild(el("div", "empty-state", "No state values captured yet."));
     } else if (state.stateMode === "json") {
       const pre = el("pre", "code-card");
       renderSyntaxValue(pre, snapValue, 0);
-      snapBody.appendChild(pre);
+      dom.stateSnapshotBody.appendChild(pre);
     } else {
-      renderTreeNodes(snapBody, snapValue, "", 0, recentPaths);
+      const treeFrag = document.createDocumentFragment();
+      renderTreeNodes(treeFrag, snapValue, "", 0, recentPaths);
+      dom.stateSnapshotBody.appendChild(treeFrag);
     }
 
-    // Recent mutations
-    const mutRows = document.getElementById("mutations-rows");
-    clearNode(mutRows);
+    clearNode(dom.mutationsRows);
     const muts = data.mutations || [];
-    document.getElementById("mutations-count").textContent = muts.length + " recorded";
-
+    dom.mutationsCount.textContent = muts.length + " recorded";
     if (muts.length === 0) {
-      mutRows.appendChild(el("div", "empty-state", "No state mutations recorded yet."));
+      dom.mutationsRows.appendChild(el("div", "empty-state", "No state mutations recorded yet."));
       return;
     }
 
+    const mutFrag = document.createDocumentFragment();
     muts.slice(0, 40).forEach(function (m) {
       (m.diffs || []).forEach(function (d) {
         const row = el("div", "mut-row mut-grid");
         const fieldName = displayEndpoint(m.key) + (m.player ? "[" + m.player.name + "]" : "") + "." + d.path;
         row.appendChild(el("span", "cell-endpoint", fieldName));
-
         const diffCell = el("span");
         diffCell.appendChild(el("span", "diff-old", formatPreviewInline(d.old)));
         diffCell.appendChild(document.createTextNode(" → "));
         diffCell.appendChild(el("span", "diff-new", formatPreviewInline(d.new)));
         row.appendChild(diffCell);
-
         row.appendChild(el("span", "muted-meta", m.via ? "via " + displayEndpoint(m.via) : "direct"));
         row.appendChild(el("span", "source-tag", m.source || "—"));
         row.appendChild(el("span", "cell-dur", formatAgo(m.receivedAt)));
-        mutRows.appendChild(row);
+        mutFrag.appendChild(row);
       });
     });
+    dom.mutationsRows.appendChild(mutFrag);
   }
 
   function renderTreeNodes(container, val, prefix, depth, recentPaths) {
@@ -700,12 +726,11 @@
       container.appendChild(row);
       return;
     }
-    const keys = Array.isArray(val)
-      ? val.map(function (_, i) { return String(i + 1); })
-      : Object.keys(val);
+    const isArr = Array.isArray(val);
+    const keys = isArr ? val.map(function (_, i) { return String(i + 1); }) : Object.keys(val);
 
     keys.forEach(function (k, idx) {
-      const itemVal = Array.isArray(val) ? val[idx] : val[k];
+      const itemVal = isArr ? val[idx] : val[k];
       const fullPath = prefix ? prefix + "." + k : k;
       const isNested = itemVal !== null && typeof itemVal === "object" && !(itemVal.t && Object.keys(itemVal).length <= 4);
 
@@ -748,7 +773,7 @@
     if (!data) return;
 
     const totals = data.totals || {};
-    document.getElementById("endpoints-summary").textContent =
+    dom.endpointsSummary.textContent =
       (totals.declared || 0) + " declared · " +
       (totals.active || 0) + " active · " +
       ((totals.rejections || 0) + (totals.invalid || 0) + (totals.errors || 0)) + " rejections/errors · " +
@@ -774,28 +799,16 @@
       return Math.max(m, (r.rejections || 0) + (r.invalid || 0) + (r.errors || 0));
     }, 1);
 
-    const body = document.getElementById("ep-rows");
-    clearNode(body);
-
+    clearNode(dom.epRows);
     if (rows.length === 0) {
-      body.appendChild(el("div", "empty-state", "No declared endpoints match the filter."));
+      dom.epRows.appendChild(el("div", "empty-state", "No declared endpoints match the filter."));
       return;
     }
 
+    const frag = document.createDocumentFragment();
     rows.forEach(function (ep) {
       const row = el("div", "ep-row ep-grid" + (ep.unused ? " unused" : ""));
-      const epCell = el("div", "cell-endpoint");
-      epCell.appendChild(el("span", "dir-arrow" + (ep.direction === "s2c" ? " s2c" : ""), ep.direction === "s2c" ? "S\u2192C" : "C\u2192S"));
-      const epText = el("span", "");
-      const parts = splitEndpoint(ep.key);
-      if (parts.ns) epText.appendChild(el("span", "ep-ns", parts.ns));
-      epText.appendChild(el("span", "ep-fn", parts.fn));
-      epCell.appendChild(epText);
-      if (ep.unused) {
-        epCell.appendChild(el("span", "pill pill-muted", "Unused"));
-      }
-      row.appendChild(epCell);
-
+      row.appendChild(buildEndpointCell(ep.key, ep.direction, ep.unused ? el("span", "pill pill-muted", "Unused") : null));
       row.appendChild(el("span", "kind-tag", ep.kind));
       row.appendChild(el("span", "cell-dur", String(ep.calls || 0)));
 
@@ -813,157 +826,192 @@
 
       row.appendChild(el("span", "cell-dur", ep.calls > 0 ? Number(ep.maxMs || 0).toFixed(1) + " ms" : "—"));
       row.appendChild(el("span", "source-tag", ep.src || "—"));
-      body.appendChild(row);
+      frag.appendChild(row);
     });
+    dom.epRows.appendChild(frag);
   }
 
-  // --- Polling Loop (GET-only) ---
-  function pollNow() {
+  // --- Polling Loop (GET-only, non-overlapping) ---
+  function schedulePoll() {
+    if (state.pollTimer) clearTimeout(state.pollTimer);
     if (!state.token || state.paused || document.hidden) return;
+    state.pollTimer = setTimeout(pollNow, POLL_MS);
+  }
+
+  function pollNow() {
+    if (!state.token || state.paused || document.hidden || state.inFlight) return;
+    state.inFlight = true;
     const sessParam = state.sessionId ? "&session=" + encodeURIComponent(state.sessionId) : "";
+    const sessOnly = state.sessionId ? "session=" + encodeURIComponent(state.sessionId) : "";
+    let req;
 
     if (state.tab === "network") {
-      apiGet("/v1/inspect/events?since=" + state.latestSeq + "&limit=250" + sessParam)
+      req = apiGet("/v1/inspect/events?since=" + state.latestSeq + "&limit=250" + sessParam)
         .then(function (res) {
+          let reset = false;
           if (state.epoch && res.epoch && res.epoch !== state.epoch) {
             state.events = [];
+            state.eventsBySeq.clear();
             state.latestSeq = 0;
             state.clearedBeforeSeq = 0;
             state.sessionId = null;
+            state.selectedSeq = null;
+            state.lastDetailSeq = undefined;
+            reset = true;
           }
           state.epoch = res.epoch || state.epoch;
           updateChrome(res);
-          if (Array.isArray(res.events) && res.events.length > 0) {
-            res.events.forEach(function (ev) {
+          const incoming = Array.isArray(res.events) ? res.events : [];
+          if (incoming.length > 0) {
+            for (let i = 0; i < incoming.length; i++) {
+              const ev = indexEvent(incoming[i]);
               state.events.push(ev);
+              state.eventsBySeq.set(ev.seq, ev);
               if (ev.seq > state.latestSeq) state.latestSeq = ev.seq;
-            });
+            }
             if (state.events.length > MAX_CLIENT_EVENTS) {
-              state.events.splice(0, state.events.length - MAX_CLIENT_EVENTS);
+              const removed = state.events.splice(0, state.events.length - MAX_CLIENT_EVENTS);
+              for (let i = 0; i < removed.length; i++) {
+                state.eventsBySeq.delete(removed[i].seq);
+              }
             }
           }
-          renderNetwork();
-        })
-        .catch(function () {});
+          if (reset || incoming.length > 0 || !state.hasRenderedNetwork) {
+            renderNetwork();
+          }
+        });
     } else if (state.tab === "state") {
-      apiGet("/v1/inspect/state?" + (state.sessionId ? "session=" + encodeURIComponent(state.sessionId) : ""))
-        .then(function (res) {
-          state.epoch = res.epoch || state.epoch;
-          state.stateData = res;
-          updateChrome(res);
-          renderState();
-        })
-        .catch(function () {});
-    } else if (state.tab === "endpoints") {
-      apiGet("/v1/inspect/endpoints?" + (state.sessionId ? "session=" + encodeURIComponent(state.sessionId) : ""))
-        .then(function (res) {
-          state.epoch = res.epoch || state.epoch;
-          state.endpointsData = res;
-          updateChrome(res);
-          renderEndpoints();
-        })
-        .catch(function () {});
+      req = apiGetText("/v1/inspect/state?" + sessOnly).then(function (raw) {
+        if (raw === state.lastStateRaw) return;
+        state.lastStateRaw = raw;
+        const res = JSON.parse(raw);
+        state.epoch = res.epoch || state.epoch;
+        state.stateData = res;
+        updateChrome(res);
+        renderState();
+      });
+    } else {
+      req = apiGetText("/v1/inspect/endpoints?" + sessOnly).then(function (raw) {
+        if (raw === state.lastEndpointsRaw) return;
+        state.lastEndpointsRaw = raw;
+        const res = JSON.parse(raw);
+        state.epoch = res.epoch || state.epoch;
+        state.endpointsData = res;
+        updateChrome(res);
+        renderEndpoints();
+      });
     }
+
+    req.catch(function () {}).finally(function () {
+      state.inFlight = false;
+      schedulePoll();
+    });
   }
 
   function startPolling() {
-    if (state.pollTimer) clearInterval(state.pollTimer);
+    if (state.pollTimer) clearTimeout(state.pollTimer);
     pollNow();
-    state.pollTimer = setInterval(pollNow, POLL_MS);
   }
 
   // --- Wire UI Events ---
-  document.querySelectorAll(".nav-tab").forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      state.tab = btn.getAttribute("data-tab") || "network";
-      document.querySelectorAll(".nav-tab").forEach(function (b) {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", active ? "true" : "false");
+  function wireToggleGroup(selector, attr, onSelect) {
+    const buttons = Array.prototype.slice.call(document.querySelectorAll(selector));
+    buttons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        buttons.forEach(function (b) {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          if (b.hasAttribute("aria-selected")) {
+            b.setAttribute("aria-selected", active ? "true" : "false");
+          }
+        });
+        onSelect(btn.getAttribute(attr) || "");
       });
-      document.getElementById("view-network").classList.toggle("hidden", state.tab !== "network");
-      document.getElementById("view-state").classList.toggle("hidden", state.tab !== "state");
-      document.getElementById("view-endpoints").classList.toggle("hidden", state.tab !== "endpoints");
-      pollNow();
     });
+  }
+
+  wireToggleGroup(".nav-tab", "data-tab", function (tab) {
+    state.tab = tab || "network";
+    dom.viewNetwork.classList.toggle("hidden", state.tab !== "network");
+    dom.viewState.classList.toggle("hidden", state.tab !== "state");
+    dom.viewEndpoints.classList.toggle("hidden", state.tab !== "endpoints");
+    pollNow();
   });
 
-  document.getElementById("session-btn").addEventListener("click", function () {
-    const menu = document.getElementById("session-menu");
-    const open = menu.classList.toggle("hidden") === false;
-    document.getElementById("session-btn").setAttribute("aria-expanded", open ? "true" : "false");
+  wireToggleGroup("#net-filter-group .seg-btn", "data-filter", function (f) {
+    state.netFilter = f || "all";
+    renderNetwork();
+  });
+
+  wireToggleGroup("#state-view-toggle .seg-btn", "data-mode", function (m) {
+    state.stateMode = m || "tree";
+    renderState();
+  });
+
+  // Single delegated click listener for all network rows
+  dom.netRows.addEventListener("click", function (ev) {
+    const row = ev.target && ev.target.closest ? ev.target.closest(".net-row") : null;
+    if (!row || !row.dataset.seq) return;
+    selectNetworkSeq(Number(row.dataset.seq), false);
+  });
+
+  dom.sessionBtn.addEventListener("click", function () {
+    const open = dom.sessionMenu.classList.toggle("hidden") === false;
+    dom.sessionBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) renderSessionMenu();
   });
 
   document.addEventListener("click", function (ev) {
-    const picker = document.getElementById("session-picker");
-    if (!picker.contains(ev.target)) {
-      document.getElementById("session-menu").classList.add("hidden");
-      document.getElementById("session-btn").setAttribute("aria-expanded", "false");
+    if (!dom.sessionPicker.contains(ev.target)) {
+      dom.sessionMenu.classList.add("hidden");
+      dom.sessionBtn.setAttribute("aria-expanded", "false");
     }
   });
 
-  document.getElementById("pause-btn").addEventListener("click", function () {
+  dom.pauseBtn.addEventListener("click", function () {
     state.paused = !state.paused;
-    const btn = document.getElementById("pause-btn");
-    btn.classList.toggle("active", state.paused);
-    btn.textContent = state.paused ? "Resume" : "Pause";
-    if (!state.paused) pollNow();
+    dom.pauseBtn.classList.toggle("active", state.paused);
+    dom.pauseBtn.textContent = state.paused ? "Resume" : "Pause";
+    if (state.paused) {
+      if (state.pollTimer) clearTimeout(state.pollTimer);
+    } else {
+      pollNow();
+    }
     renderNetwork();
   });
 
-  document.getElementById("clear-btn").addEventListener("click", function () {
+  dom.clearBtn.addEventListener("click", function () {
     state.clearedBeforeSeq = state.latestSeq;
     state.selectedSeq = null;
+    state.lastDetailSeq = undefined;
     renderNetwork();
   });
 
-  document.querySelectorAll("#net-filter-group .seg-btn").forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      state.netFilter = btn.getAttribute("data-filter") || "all";
-      document.querySelectorAll("#net-filter-group .seg-btn").forEach(function (b) {
-        b.classList.toggle("active", b === btn);
-      });
-      renderNetwork();
-    });
-  });
-
-  document.getElementById("net-search").addEventListener("input", function (ev) {
+  dom.netSearch.addEventListener("input", function (ev) {
     state.netSearch = ev.target.value || "";
     renderNetwork();
   });
 
-  document.querySelectorAll("#state-view-toggle .seg-btn").forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      state.stateMode = btn.getAttribute("data-mode") || "tree";
-      document.querySelectorAll("#state-view-toggle .seg-btn").forEach(function (b) {
-        b.classList.toggle("active", b === btn);
-      });
-      renderState();
-    });
-  });
-
-  document.getElementById("ep-search").addEventListener("input", function (ev) {
+  dom.epSearch.addEventListener("input", function (ev) {
     state.epSearch = ev.target.value || "";
     renderEndpoints();
   });
 
-  document.getElementById("ep-sort").addEventListener("change", function (ev) {
+  dom.epSort.addEventListener("change", function (ev) {
     state.epSort = ev.target.value || "rejections";
     renderEndpoints();
   });
 
-  document.getElementById("ep-cli-copy").addEventListener("click", function () {
-    copyText("rogrid inspect endpoints --unused", document.getElementById("ep-cli-copy"));
+  dom.epCliCopy.addEventListener("click", function () {
+    copyText("rogrid inspect endpoints --unused", dom.epCliCopy);
   });
 
-  document.getElementById("auth-form").addEventListener("submit", function (ev) {
+  dom.authForm.addEventListener("submit", function (ev) {
     ev.preventDefault();
-    const val = (document.getElementById("auth-input").value || "").trim();
+    const val = (dom.authInput.value || "").trim();
     if (!val) return;
     state.token = val;
-    try {
-      sessionStorage.setItem(STORAGE_KEY, val);
-    } catch (_) {}
+    try { sessionStorage.setItem(STORAGE_KEY, val); } catch (_) {}
     apiGet("/v1/inspect/ping")
       .then(function () {
         hideAuthGate();
@@ -980,7 +1028,7 @@
     }
     if (ev.key === "/") {
       ev.preventDefault();
-      const target = state.tab === "endpoints" ? document.getElementById("ep-search") : document.getElementById("net-search");
+      const target = state.tab === "endpoints" ? dom.epSearch : dom.netSearch;
       if (target) target.focus();
       return;
     }
@@ -988,14 +1036,18 @@
       const list = getFilteredEvents();
       if (list.length === 0) return;
       ev.preventDefault();
-      // Visual order is newest first (reversed list)
-      const rev = list.slice().reverse();
-      const curIdx = rev.findIndex(function (e) { return e.seq === state.selectedSeq; });
-      const nextIdx = ev.key === "ArrowDown"
-        ? Math.min(rev.length - 1, curIdx + 1)
+      // Visual order is newest first (index len-1 down to 0)
+      let curIdx = -1;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].seq === state.selectedSeq) {
+          curIdx = list.length - 1 - i;
+          break;
+        }
+      }
+      const nextVis = ev.key === "ArrowDown"
+        ? Math.min(list.length - 1, curIdx + 1)
         : Math.max(0, curIdx - 1);
-      state.selectedSeq = rev[nextIdx].seq;
-      renderNetwork();
+      selectNetworkSeq(list[list.length - 1 - nextVis].seq, true);
     }
   });
 
