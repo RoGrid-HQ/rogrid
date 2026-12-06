@@ -27,7 +27,7 @@ rokit add RoGrid-HQ/rogrid
 ### Cargo (Recommended)
 
 ```sh
-cargo install --git https://github.com/RoGrid-HQ/rogrid rogrid
+cargo install rogrid
 ```
 
 ---
