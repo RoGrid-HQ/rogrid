@@ -9,6 +9,10 @@ use rogrid::dev::{DevOptions, run_dev};
 use rogrid::diagnostics::render_diagnostics;
 use rogrid::eject::{EjectOptions, eject_project};
 use rogrid::init::{InitOptions, init_project};
+use rogrid::inspect::{
+    InspectClient, build_query_string, format_endpoints_human, format_events_table,
+    format_logs_human, format_state_human, format_summary_human,
+};
 use rogrid::plugin::{
     PLUGIN_INSTALL_TIP, PluginStatus, UninstallOutcome, export_plugin, install_plugin,
     plugin_status, should_show_plugin_install_tip, uninstall_plugin,
@@ -92,6 +96,11 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Inspect live network traffic, replicated state, endpoints, and logs from a running `rogrid dev` session
+    Inspect {
+        #[command(subcommand)]
+        action: InspectCommand,
+    },
     /// Materialize a standalone Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency
     Eject {
         /// Path to the RoGrid project directory (defaults to current directory)
@@ -127,6 +136,115 @@ enum PluginCommand {
     Export {
         /// Output `.rbxm` path (e.g. `dist/RoGrid.rbxm`)
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum InspectCommand {
+    /// Print recent network events (C->S and S->C) from the active or ended Studio session
+    Events {
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Filter by endpoint name (substring match, e.g. `Shop.buyItem`)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Filter by player name
+        #[arg(long)]
+        player: Option<String>,
+        /// Filter by outcome (`ok`, `rejected`, `invalid`, `error`, `errors`)
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Filter by endpoint kind (`event`, `unreliable`, `request`)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Return only events with sequence number greater than `since`
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Maximum number of events to return
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Target a specific session ID (defaults to latest session)
+        #[arg(long)]
+        session: Option<String>,
+        /// Read from the protected failure ring only
+        #[arg(long)]
+        failures: bool,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+        /// Emit one JSON event object per line (NDJSON)
+        #[arg(long)]
+        ndjson: bool,
+    },
+    /// Print live replicated `RoGrid.state` and `RoGrid.playerState` snapshots and recent mutations
+    State {
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Filter to a specific state store (e.g. `Profile` or `Match`)
+        #[arg(long)]
+        store: Option<String>,
+        /// Filter per-player state and mutations to a specific player
+        #[arg(long)]
+        player: Option<String>,
+        /// Target a specific session ID
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print IR-joined endpoint audit statistics (including declared-but-never-called endpoints)
+    Endpoints {
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Show only declared endpoints with 0 calls in the session
+        #[arg(long)]
+        unused: bool,
+        /// Target a specific session ID
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a concise numeric and build-sync summary of the session
+    Summary {
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Target a specific session ID
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print recent Studio Output logs captured during the session
+    Logs {
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Filter by log level (`error`, `warning`, `info`, `output`)
+        #[arg(long)]
+        level: Option<String>,
+        /// Maximum number of log entries to return
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Target a specific session ID
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the tokenized browser URL for the running Inspector UI
+    Url {
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
     },
 }
 
@@ -351,6 +469,226 @@ fn main() -> ExitCode {
                 }
             }
         }
+
+        Command::Inspect { action } => match action {
+            InspectCommand::Events {
+                path,
+                endpoint,
+                player,
+                outcome,
+                kind,
+                since,
+                limit,
+                session,
+                failures,
+                json,
+                ndjson,
+            } => {
+                let root = rogrid::fs_util::canonicalize_clean(&path);
+                let client = match InspectClient::connect(&root) {
+                    Ok(c) => c,
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let qs = build_query_string(&[
+                    ("since", (since > 0).then(|| since.to_string())),
+                    ("limit", Some(limit.to_string())),
+                    ("endpoint", endpoint),
+                    ("player", player),
+                    ("outcome", outcome),
+                    ("kind", kind),
+                    ("session", session),
+                    ("failures", failures.then(|| "1".to_string())),
+                ]);
+                match client.get_json(&format!("/v1/inspect/events{qs}")) {
+                    Ok(data) => {
+                        if ndjson {
+                            if let Some(arr) = data.get("events").and_then(|v| v.as_array()) {
+                                for item in arr {
+                                    println!("{item}");
+                                }
+                            }
+                        } else if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&data)
+                                    .unwrap_or_else(|_| data.to_string())
+                            );
+                        } else {
+                            print!("{}", format_events_table(&data));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            InspectCommand::State {
+                path,
+                store,
+                player,
+                session,
+                json,
+            } => {
+                let root = rogrid::fs_util::canonicalize_clean(&path);
+                let client = match InspectClient::connect(&root) {
+                    Ok(c) => c,
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let qs = build_query_string(&[
+                    ("store", store),
+                    ("player", player),
+                    ("session", session),
+                ]);
+                match client.get_json(&format!("/v1/inspect/state{qs}")) {
+                    Ok(data) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&data)
+                                    .unwrap_or_else(|_| data.to_string())
+                            );
+                        } else {
+                            print!("{}", format_state_human(&data));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            InspectCommand::Endpoints {
+                path,
+                unused,
+                session,
+                json,
+            } => {
+                let root = rogrid::fs_util::canonicalize_clean(&path);
+                let client = match InspectClient::connect(&root) {
+                    Ok(c) => c,
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let qs = build_query_string(&[
+                    ("unused", unused.then(|| "1".to_string())),
+                    ("session", session),
+                ]);
+                match client.get_json(&format!("/v1/inspect/endpoints{qs}")) {
+                    Ok(data) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&data)
+                                    .unwrap_or_else(|_| data.to_string())
+                            );
+                        } else {
+                            print!("{}", format_endpoints_human(&data));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            InspectCommand::Summary {
+                path,
+                session,
+                json,
+            } => {
+                let root = rogrid::fs_util::canonicalize_clean(&path);
+                let client = match InspectClient::connect(&root) {
+                    Ok(c) => c,
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let qs = build_query_string(&[("session", session)]);
+                match client.get_json(&format!("/v1/inspect/summary{qs}")) {
+                    Ok(data) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&data)
+                                    .unwrap_or_else(|_| data.to_string())
+                            );
+                        } else {
+                            print!("{}", format_summary_human(&data));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            InspectCommand::Logs {
+                path,
+                level,
+                limit,
+                session,
+                json,
+            } => {
+                let root = rogrid::fs_util::canonicalize_clean(&path);
+                let client = match InspectClient::connect(&root) {
+                    Ok(c) => c,
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let qs = build_query_string(&[
+                    ("level", level),
+                    ("limit", Some(limit.to_string())),
+                    ("session", session),
+                ]);
+                match client.get_json(&format!("/v1/inspect/logs{qs}")) {
+                    Ok(data) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&data)
+                                    .unwrap_or_else(|_| data.to_string())
+                            );
+                        } else {
+                            print!("{}", format_logs_human(&data));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            InspectCommand::Url { path } => {
+                let root = rogrid::fs_util::canonicalize_clean(&path);
+                match InspectClient::connect(&root) {
+                    Ok(client) => {
+                        println!("{}", client.inspector_url());
+                        ExitCode::SUCCESS
+                    }
+                    Err(d) => {
+                        eprint!("{}", d.render());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
 
         Command::Eject { path, force } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);

@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::check_project;
+use crate::check_project_with_options;
 use crate::diagnostics::{Diagnostic, codes};
+use crate::emitter::EmitMode;
 use crate::emitter::project::build_rojo_project_json_value;
 use crate::fs_util;
 
@@ -27,7 +28,7 @@ pub fn eject_project(
     project_root: &Path,
     options: EjectOptions,
 ) -> Result<EjectResult, Vec<Diagnostic>> {
-    let check = check_project(project_root)?;
+    let check = check_project_with_options(project_root, None, EmitMode::Release, 0)?;
 
     let ejected_dir = project_root.join("ejected");
     let project_json = project_root.join("default.project.json");

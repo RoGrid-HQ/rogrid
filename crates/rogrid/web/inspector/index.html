@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RoGrid Inspector</title>
+  <link rel="stylesheet" href="/inspector/app.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 52px Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="6.25" height="6.25" rx="1.6" fill="#3B82F6"/>
+            <rect x="10.25" y="1.5" width="6.25" height="6.25" rx="1.6" fill="#3B82F6" fill-opacity="0.45"/>
+            <rect x="1.5" y="10.25" width="6.25" height="6.25" rx="1.6" fill="#3B82F6" fill-opacity="0.45"/>
+            <rect x="10.25" y="10.25" width="6.25" height="6.25" rx="1.6" fill="#3B82F6"/>
+          </svg>
+          <span class="brand-name" id="project-name">RoGrid</span>
+        </div>
+
+        <div class="session-picker" id="session-picker">
+          <button type="button" class="session-pill" id="session-btn" aria-haspopup="listbox" aria-expanded="false">
+            <span class="status-dot" id="live-dot"></span>
+            <span id="session-label">Waiting for Studio</span>
+            <span class="chevron" aria-hidden="true">&#9662;</span>
+          </button>
+          <div class="session-menu hidden" id="session-menu" role="listbox"></div>
+        </div>
+
+        <span class="stale-pill hidden" id="stale-pill" title="Roblox Studio is running an older dev build than disk"></span>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="Inspector sections">
+        <button type="button" class="nav-tab active" data-tab="network" role="tab" aria-selected="true">Network</button>
+        <button type="button" class="nav-tab" data-tab="state" role="tab" aria-selected="false">State</button>
+        <button type="button" class="nav-tab" data-tab="endpoints" role="tab" aria-selected="false">Endpoints</button>
+      </nav>
+
+      <div class="topbar-right">
+        <button type="button" class="top-btn" id="pause-btn">Pause</button>
+        <button type="button" class="top-btn" id="clear-btn">Clear</button>
+      </div>
+    </header>
+
+    <!-- Auth Gate (only shown when no bearer token is present) -->
+    <section id="auth-gate" class="auth-gate hidden">
+      <div class="auth-card">
+        <h1 class="auth-title">Inspector Token Required</h1>
+        <p class="auth-desc">Open the tokenized URL printed by <code>rogrid dev</code>, or paste the session token from <code>.rogrid/companion.json</code> below.</p>
+        <form id="auth-form" class="auth-form">
+          <input id="auth-input" class="search-input" type="password" placeholder="64-char hex bearer token" autocomplete="off" />
+          <button type="submit" class="primary-btn">Connect</button>
+        </form>
+        <p id="auth-error" class="auth-error hidden"></p>
+      </div>
+    </section>
+
+    <!-- Main Workspace -->
+    <main id="workspace" class="workspace">
+      <!-- NETWORK TAB -->
+      <section id="view-network" class="view-section network-layout">
+        <div class="net-left">
+          <div class="filter-strip">
+            <div class="search-wrap">
+              <input id="net-search" class="search-input" type="text" placeholder="Search endpoints, players, payloads..." autocomplete="off" />
+              <kbd class="kbd-hint">/</kbd>
+            </div>
+            <div class="segmented" id="net-filter-group" role="group" aria-label="Filter network events">
+              <button type="button" class="seg-btn active" data-filter="all">All</button>
+              <button type="button" class="seg-btn" data-filter="request">Requests</button>
+              <button type="button" class="seg-btn" data-filter="event">Events</button>
+              <button type="button" class="seg-btn" data-filter="errors">Errors <span class="seg-count" id="err-count">0</span></button>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <div class="table-head net-grid">
+              <span>Time</span>
+              <span>Endpoint</span>
+              <span>Player</span>
+              <span>Status</span>
+              <span class="align-right">Duration</span>
+            </div>
+            <div id="net-rows" class="table-body"></div>
+            <div class="table-footer">
+              <span id="net-footer-status">Waiting for Play Solo...</span>
+              <span class="footer-hints">/ search · ↑↓ navigate</span>
+            </div>
+          </div>
+        </div>
+
+        <aside class="net-right">
+          <div class="detail-card" id="net-detail">
+            <div class="empty-state">Select a network event to inspect its checks pipeline, decoded payload, and outcome.</div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- STATE TAB -->
+      <section id="view-state" class="view-section state-layout hidden">
+        <aside class="state-rail">
+          <div class="rail-scroll" id="state-rail-list"></div>
+          <div class="rail-footer" id="state-rail-footer">0 stores · 0 players hydrated</div>
+        </aside>
+
+        <div class="state-main">
+          <div class="surface-card">
+            <div class="card-head">
+              <div class="card-head-left">
+                <span class="card-title" id="state-title">Live Snapshot</span>
+                <span class="source-tag" id="state-src"></span>
+              </div>
+              <div class="segmented small" id="state-view-toggle">
+                <button type="button" class="seg-btn active" data-mode="tree">Tree</button>
+                <button type="button" class="seg-btn" data-mode="json">JSON</button>
+              </div>
+            </div>
+            <div id="state-snapshot-body" class="snapshot-body">
+              <div class="empty-state">Start Play Solo to inspect live global and per-player replicated state.</div>
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <div class="card-head">
+              <span class="card-title">Recent Mutations</span>
+              <span class="muted-meta" id="mutations-count">0 recorded</span>
+            </div>
+            <div class="table-head mut-grid">
+              <span>Field</span>
+              <span>Diff</span>
+              <span>Trigger</span>
+              <span>Source</span>
+              <span class="align-right">When</span>
+            </div>
+            <div id="mutations-rows" class="mutations-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ENDPOINTS TAB -->
+      <section id="view-endpoints" class="view-section endpoints-layout hidden">
+        <div class="endpoints-toolbar">
+          <div class="summary-line" id="endpoints-summary">0 declared · 0 active · 0 rejections · 0 size warnings</div>
+          <div class="endpoints-controls">
+            <input id="ep-search" class="search-input compact" type="text" placeholder="Filter endpoints..." autocomplete="off" />
+            <select id="ep-sort" class="select-input" aria-label="Sort endpoints">
+              <option value="rejections">Sort: Rejections</option>
+              <option value="calls">Sort: Calls</option>
+              <option value="maxMs">Sort: Max Time</option>
+              <option value="name">Sort: Name</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-card endpoints-card">
+          <div class="table-head ep-grid">
+            <span>Endpoint</span>
+            <span>Kind</span>
+            <span class="align-right">Calls</span>
+            <span>Rejections</span>
+            <span class="align-right">Max Time</span>
+            <span>Source</span>
+          </div>
+          <div id="ep-rows" class="table-body"></div>
+          <div class="table-footer">
+            <span id="ep-footer-note">Joined with RoGrid IR — declared-but-never-called endpoints appear dimmed.</span>
+            <button type="button" class="cli-copy-inline" id="ep-cli-copy">rogrid inspect endpoints --unused</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/inspector/app.js"></script>
+</body>
+</html>

@@ -5,7 +5,11 @@ pub const RUNTIME_INIT: &str = include_str!("../luau/runtime/init.luau");
 pub const RUNTIME_VALIDATORS: &str = include_str!("../luau/runtime/Validators.luau");
 pub const RUNTIME_TYPES: &str = include_str!("../luau/runtime/Types.luau");
 pub const RUNTIME_STATE: &str = include_str!("../luau/runtime/State.luau");
+pub const RUNTIME_INSPECTOR: &str = include_str!("../luau/runtime/Inspector.luau");
 pub const PLUGIN_SOURCE: &str = include_str!("../luau/plugin/init.server.luau");
+pub const INSPECTOR_HTML: &str = include_str!("../web/inspector/index.html");
+pub const INSPECTOR_CSS: &str = include_str!("../web/inspector/app.css");
+pub const INSPECTOR_JS: &str = include_str!("../web/inspector/app.js");
 
 pub const DEV_ASSETS_ENV: &str = "ROGRID_DEV_ASSETS";
 
@@ -41,6 +45,18 @@ pub fn plugin_source() -> Cow<'static, str> {
     load_asset("plugin/init.server.luau", PLUGIN_SOURCE)
 }
 
+pub fn inspector_html() -> Cow<'static, str> {
+    Cow::Borrowed(INSPECTOR_HTML)
+}
+
+pub fn inspector_css() -> Cow<'static, str> {
+    Cow::Borrowed(INSPECTOR_CSS)
+}
+
+pub fn inspector_js() -> Cow<'static, str> {
+    Cow::Borrowed(INSPECTOR_JS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +68,7 @@ mod tests {
             ("luau/runtime/Validators.luau", RUNTIME_VALIDATORS),
             ("luau/runtime/Types.luau", RUNTIME_TYPES),
             ("luau/runtime/State.luau", RUNTIME_STATE),
+            ("luau/runtime/Inspector.luau", RUNTIME_INSPECTOR),
             ("luau/plugin/init.server.luau", PLUGIN_SOURCE),
         ];
 

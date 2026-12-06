@@ -17,12 +17,14 @@ use crate::companion::{
 };
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, render_diagnostics, render_diagnostics_client_safe};
+use crate::emitter::EmitMode;
 use crate::emitter::project::build_rojo_project_json_value;
 use crate::fs_util;
+use crate::inspector::{EndpointIndex, InspectorStore};
 use crate::plugin;
 use crate::summary::format_endpoint_summary;
 use crate::world::WorldData;
-use crate::{CheckResult, check_project_with_live_world};
+use crate::{CheckResult, check_project_with_options};
 
 pub const SERVER_ERROR_OVERLAY_REL: &str =
     ".rogrid/out/ServerScriptService/RoGridDevError.server.luau";
@@ -169,8 +171,17 @@ pub fn run_build_cycle_with_live_world(
     project_root: &Path,
     live_world: Option<&WorldData>,
 ) -> BuildCycleOutcome {
+    run_build_cycle_with_build_id(project_root, live_world, 1)
+}
+
+/// Executes one Dev build cycle with a monotonic `dev_build_id` stamped into `RoGridBoot.server.luau`.
+pub fn run_build_cycle_with_build_id(
+    project_root: &Path,
+    live_world: Option<&WorldData>,
+    dev_build_id: u64,
+) -> BuildCycleOutcome {
     let start = Instant::now();
-    match check_project_with_live_world(project_root, live_world) {
+    match check_project_with_options(project_root, live_world, EmitMode::Dev, dev_build_id) {
         Ok(check) => {
             clear_studio_error_overlay(project_root);
             let pm = create_package_manager(check.config.package_manager);
@@ -338,9 +349,10 @@ fn print_cycle_outcome(
 /// Returns `Ok(true)` if the initial build succeeded (or clean shutdown after dev loop).
 pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let mut last_revision: Option<String> = None;
+    let mut dev_build_id: u64 = 1;
 
     // 1. Initial build cycle
-    let initial = run_build_cycle(project_root);
+    let initial = run_build_cycle_with_build_id(project_root, None, dev_build_id);
     let initial_ok = matches!(initial, BuildCycleOutcome::Ok { .. });
     print_cycle_outcome(&initial, &mut last_revision, true);
 
@@ -375,6 +387,15 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         ),
     };
 
+    let initial_index = match initial_ir.as_ref() {
+        Some(ir) => Arc::new(EndpointIndex::from_ir(ir, &initial_config, dev_build_id)),
+        None => Arc::new(EndpointIndex::empty(
+            initial_config.project.name.clone(),
+            dev_build_id,
+        )),
+    };
+    let inspector_store = Arc::new(Mutex::new(InspectorStore::new(initial_index)));
+
     let shared_state = Arc::new(Mutex::new(CompanionSharedState::new(
         project_root.to_path_buf(),
         initial_config.clone(),
@@ -386,17 +407,20 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let mut companion_server: Option<CompanionServer> = if options.no_plugin {
         None
     } else {
-        match CompanionServer::start(
+        match CompanionServer::start_with_inspector(
             options.plugin_port,
             Arc::clone(&shared_state),
+            Arc::clone(&inspector_store),
             Arc::clone(&emit_lock),
             default_log_emitter(),
+            true,
         ) {
             Ok(server) => {
                 println!(
                     "[rogrid] Studio companion listening on http://127.0.0.1:{}",
                     server.port()
                 );
+                println!("[rogrid] Inspector UI -> {}", server.inspector_url());
                 Some(server)
             }
             Err(e) => {
@@ -524,18 +548,31 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                 }
 
                 if rebuild_project {
+                    dev_build_id += 1;
                     let outcome = {
                         let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let live_world =
                             shared_state.lock().ok().and_then(|s| s.live_world.clone());
-                        run_build_cycle_with_live_world(project_root, live_world.as_ref())
+                        run_build_cycle_with_build_id(
+                            project_root,
+                            live_world.as_ref(),
+                            dev_build_id,
+                        )
                     };
-                    if let BuildCycleOutcome::Ok { ref check, .. } = outcome
-                        && let Ok(mut state) = shared_state.lock()
-                    {
-                        state.config = check.config.clone();
-                        state.project_name = check.ir.project_name.clone();
-                        state.latest_ir = Some(check.ir.clone());
+                    if let BuildCycleOutcome::Ok { ref check, .. } = outcome {
+                        if let Ok(mut state) = shared_state.lock() {
+                            state.config = check.config.clone();
+                            state.project_name = check.ir.project_name.clone();
+                            state.latest_ir = Some(check.ir.clone());
+                        }
+                        let next_index = Arc::new(EndpointIndex::from_ir(
+                            &check.ir,
+                            &check.config,
+                            dev_build_id,
+                        ));
+                        if let Ok(mut store) = inspector_store.lock() {
+                            store.update_index(next_index);
+                        }
                     }
                     print_cycle_outcome(&outcome, &mut last_revision, false);
                 }

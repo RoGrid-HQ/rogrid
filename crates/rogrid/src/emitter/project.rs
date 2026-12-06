@@ -153,17 +153,32 @@ fn emit_rojo_project_json(
     config: &RoGridConfig,
     rogrid_dir: &Path,
 ) -> Result<(), Diagnostic> {
-    let project =
-        build_rojo_project_json_value(&ir.project_name, &ir.project_root, config, "out", "../");
+    emit_rojo_project_json_to(ir, config, rogrid_dir, "out", "default.project.json")
+}
+
+pub fn emit_rojo_project_json_to(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    rogrid_dir: &Path,
+    out_prefix: &str,
+    filename: &str,
+) -> Result<(), Diagnostic> {
+    let project = build_rojo_project_json_value(
+        &ir.project_name,
+        &ir.project_root,
+        config,
+        out_prefix,
+        "../",
+    );
     let pretty = serde_json::to_string_pretty(&project).map_err(|e| {
         Diagnostic::error(
             codes::BUILD_FAILED,
-            format!("failed to serialize `.rogrid/default.project.json`: {e}"),
+            format!("failed to serialize `.rogrid/{filename}`: {e}"),
         )
     })?;
     fs_util::safe_write_file(
         &ir.project_root,
-        &rogrid_dir.join("default.project.json"),
+        &rogrid_dir.join(filename),
         format!("{pretty}\n"),
     )
 }

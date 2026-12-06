@@ -132,6 +132,7 @@ export type TaskLike = {
 
 export type RuntimeEnv = {
 	ReplicatedStorage: any?,
+	ServerStorage: any?,
 	Players: any?,
 	CollectionService: any?,
 	Heartbeat: any?,
@@ -142,6 +143,7 @@ export type RuntimeEnv = {
 	typeof: ((value: any) -> string)?,
 	isServer: boolean?,
 	isClient: boolean?,
+	isStudio: boolean?,
 }
 
 return {}

@@ -17,6 +17,7 @@ clap = { version = "4.6", features = ["derive"] }
 ctrlc = "3.5"
 dialoguer = "0.11"
 full_moon = { version = "3.1", features = ["luau"] }
+getrandom = "0.2"
 notify-debouncer-mini = "0.8"
 rbx_binary = "3.0"
 rbx_dom_weak = "4.2"

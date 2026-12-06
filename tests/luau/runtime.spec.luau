@@ -7,6 +7,7 @@ local roblox = require("@lune/roblox")
 local task = require("@lune/task")
 
 local RoGrid = require("../../crates/rogrid/luau/runtime")
+local Inspector = require("../../crates/rogrid/luau/runtime/Inspector")
 local Validators = RoGrid.Validators
 
 --------------------------------------------------------------------------------
@@ -181,6 +182,7 @@ end
 
 type MockEnv = {
 	ReplicatedStorage: any,
+	ServerStorage: any,
 	Players: any,
 	CollectionService: any,
 	Heartbeat: any,
@@ -190,6 +192,7 @@ type MockEnv = {
 	task: any,
 	warn: (...any) -> (),
 	typeof: (v: any) -> string,
+	isStudio: boolean?,
 	warnings: { string },
 	localPlayer: any,
 	setLocalPlayer: (player: any) -> (),
@@ -221,6 +224,16 @@ local function createMockEnv(): MockEnv
 
 		function methods:IsA(targetClass: string): boolean
 			return classInherits(fields.ClassName, targetClass)
+		end
+
+		function methods:GetFullName(): string
+			local parts = { fields.Name }
+			local cur = parent
+			while cur ~= nil do
+				table.insert(parts, 1, cur.Name)
+				cur = cur.Parent
+			end
+			return table.concat(parts, ".")
 		end
 
 		function methods:FindFirstChild(name: string): any
@@ -299,6 +312,15 @@ local function createMockEnv(): MockEnv
 			local idx = table.find(children, child)
 			if idx ~= nil then
 				table.remove(children, idx)
+			end
+		end
+
+		if className == "BindableFunction" then
+			function methods:Invoke(...: any): any
+				if type(fields.OnInvoke) == "function" then
+					return fields.OnInvoke(...)
+				end
+				return nil
 			end
 		end
 
@@ -383,6 +405,7 @@ local function createMockEnv(): MockEnv
 	end
 
 	local replicatedStorage = createInstance("ReplicatedStorage", "ReplicatedStorage")
+	local serverStorage = createInstance("ServerStorage", "ServerStorage")
 	local players = createInstance("Players", "Players")
 	local playerRemoving = createSignal()
 	players.PlayerRemoving = playerRemoving
@@ -448,6 +471,7 @@ local function createMockEnv(): MockEnv
 
 	local env: MockEnv = {
 		ReplicatedStorage = replicatedStorage,
+		ServerStorage = serverStorage,
 		Players = players,
 		CollectionService = collectionService,
 		Heartbeat = heartbeat,
@@ -2978,6 +3002,173 @@ test("No-checks event handler errors sanitize control characters in server warni
 		string.find(env.warnings[#env.warnings], "\n", 1, true) == nil,
 		"no-checks handler warning must strip newlines"
 	)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Inspector: inert when isStudio is false and attaches BindableFunction in Studio", function()
+	local env = createMockEnv()
+	env.isStudio = false
+	RoGrid._internal.setEnv(env)
+	local schema = { revision = "rev-insp-inert", server = {}, client = {} }
+	RoGrid._internal.initServer(schema)
+	local attached = RoGrid._internal.attachInspector(Inspector, { projectName = "Test", buildId = 1 })
+	assertEqual(attached, nil, "inspector must stay inert when isStudio=false")
+	assertEqual(env.ServerStorage:FindFirstChild("__RoGridInspector"), nil)
+	RoGrid._internal.resetEnv()
+end)
+
+test("Inspector: traces every arrival, records check labels/timings, peeks state safely, and aggregates bursts", function()
+	local env = createMockEnv()
+	env.isStudio = true
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-insp-1",
+		server = {
+			Shop = {
+				buy = {
+					kind = "request" :: "request",
+					validateArgs = Validators.tuple({ Validators.string, Validators.number }),
+					validateReturn = Validators.boolean,
+				},
+				ping = {
+					kind = "unreliable" :: "unreliable",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+			},
+		},
+		client = {},
+		state = {
+			Shop = {
+				globalCount = {
+					kind = "state" :: "state",
+					validateValue = Validators.record({ n = Validators.number }),
+				},
+			},
+		},
+		playerState = {
+			Shop = {
+				profile = {
+					kind = "playerState" :: "playerState",
+					validateValue = Validators.record({ gold = Validators.number }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+	RoGrid._internal.attachInspector(Inspector, {
+		projectName = "Demo",
+		buildId = 7,
+		revision = "rev-insp-1",
+		checkLabels = {
+			Shop = {
+				endpoints = {
+					buy = { "hasGold" },
+				},
+			},
+		},
+	})
+
+	local bf = env.ServerStorage:FindFirstChild("__RoGridInspector")
+	assertTrue(bf ~= nil, "ServerStorage.__RoGridInspector BindableFunction must exist in Studio")
+
+	local allowGold = false
+	local Shop: any = {}
+	Shop.globalCount = RoGrid.state(function()
+		return { n = 0 }
+	end)
+	Shop.profile = RoGrid.playerState(function(_p: any)
+		return { gold = 100 }
+	end)
+	Shop.buy = RoGrid.request(function(player: any, _item: string, _qty: number): boolean
+		Shop.profile.update(player, function(d: any)
+			d.gold -= 25
+		end)
+		return true
+	end, {
+		checks = {
+			function(_p: any, _ep: any): (boolean, string?)
+				if not allowGold then
+					return false, "NotEnoughGold"
+				end
+				return true
+			end,
+		},
+	})
+	Shop.ping = RoGrid.unreliable(function(_p: any, _msg: string) end)
+
+	RoGrid._internal.registerServerModule("Shop", Shop, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local buyProxy = RoGrid._internal.createServerRequestProxy("Shop", "buy")
+	local pingProxy = RoGrid._internal.createServerEventProxy("Shop", "ping", "unreliable")
+	local profileClient = RoGrid._internal.createPlayerStateProxy("Shop", "profile")
+
+	-- Hydrate Alice and verify inspector _peekAll does NOT swallow pending playerState deltas
+	assertEqual(profileClient.get().gold, 100)
+
+	-- 1. Rejected request
+	local ok1, err1 = pcall(buyProxy.invoke, "sword", 1)
+	assertFalse(ok1)
+	assertEqual(err1, "NotEnoughGold")
+
+	-- 2. Invalid request args (NaN)
+	local ok2, _ = pcall(buyProxy.invoke, "sword", 0 / 0)
+	assertFalse(ok2)
+
+	-- 3. Successful request that mutates playerState
+	allowGold = true
+	local ok3, res3 = pcall(buyProxy.invoke, "sword", 1)
+	assertTrue(ok3)
+	assertEqual(res3, true)
+	assertEqual(profileClient.get().gold, 75, "client playerState replication must remain intact")
+
+	-- Drain via BindableFunction and verify all 3 arrivals + mutation + check label
+	local drained = bf:Invoke("drain", 0)
+	assertEqual(drained.projectName, "Demo")
+	assertEqual(drained.buildId, 7)
+	assertEqual(#drained.events, 3, "every arrival must produce exactly 1 trace")
+	assertEqual(drained.events[1].outcome, "rejected")
+	assertEqual(drained.events[1].checks[1].label, "hasGold")
+	assertEqual(drained.events[2].outcome, "invalid")
+	assertEqual(drained.events[3].outcome, "ok")
+	assertEqual(drained.events[3].reply, true)
+	assertEqual(#drained.mutations, 1)
+	assertEqual(drained.mutations[1].via, "Shop::buy")
+	assertEqual(drained.mutations[1].diffs[1].path, "gold")
+	assertEqual(drained.mutations[1].diffs[1].old, 100)
+	assertEqual(drained.mutations[1].diffs[1].new, 75)
+	assertTrue(drained.states ~= nil and drained.states.player["Shop::profile"]["Alice"].value.gold == 75)
+
+	-- 4. Burst traffic triggers rate-based aggregation & invalid UTF-8 / sizeWarn handled safely
+	local seqBeforeBurst = drained.latestSeq
+	local bigPayload = string.rep("A", 860)
+	for _ = 1, 10 do
+		pingProxy.fire(bigPayload)
+	end
+	local invalidUtf8 = string.char(0xFF, 0xFE, 0x80, 0x81)
+	pingProxy.fire(invalidUtf8)
+	env.advanceClock(0.3)
+
+	local drained2 = bf:Invoke("drain", seqBeforeBurst)
+	local foundAgg = false
+	local foundSizeWarn = false
+	for _, ev in ipairs(drained2.events) do
+		if ev.aggregated == true then
+			foundAgg = true
+			assertTrue(ev.count >= 6, "burst should fold remaining calls into aggregated record")
+		end
+		if ev.sizeWarn == true then
+			foundSizeWarn = true
+		end
+	end
+	assertTrue(foundAgg, "rate-based aggregation must fold burst calls")
+	assertTrue(foundSizeWarn, "860B unreliable payload must trigger sizeWarn")
 
 	RoGrid._internal.resetEnv()
 end)

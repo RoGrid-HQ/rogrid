@@ -5,12 +5,20 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::emitter::EmitMode;
 use crate::emitter::validators::{collect_unique_tag_classes, luau_string_literal};
 use crate::ir::ProjectIR;
 
 /// Emits server and client auto-boot scripts so networking is initialized, all endpoint
 /// and `RoGrid.tag(...)` modules are loaded, and finally `main.luau` executes.
-pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
+/// In `EmitMode::Dev`, attaches the Studio-only server inspector (`ServerScriptService/RoGridInspector`)
+/// gated behind `RunService:IsStudio()`. In `EmitMode::Release`, zero inspector code or metadata is emitted.
+pub fn emit_bootstrap_scripts(
+    ir: &ProjectIR,
+    out_dir: &Path,
+    mode: EmitMode,
+    dev_build_id: u64,
+) -> Result<()> {
     // 1. Server auto-boot script (keeps server tag metadata server-only in ServerScriptService)
     let server_dir = out_dir.join("ServerScriptService");
     fs::create_dir_all(&server_dir)?;
@@ -105,6 +113,73 @@ pub fn emit_bootstrap_scripts(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
             "RoGrid._internal.initServer(Schema, SERVER_TAGS, SERVER_CHECKS)"
         )
         .unwrap(),
+    }
+
+    if mode == EmitMode::Dev {
+        writeln!(sbuf, "\nlocal SERVER_INSPECTOR_META = table.freeze({{").unwrap();
+        writeln!(
+            sbuf,
+            "\tprojectName = {},",
+            luau_string_literal(&ir.project_name)
+        )
+        .unwrap();
+        writeln!(sbuf, "\tbuildId = {dev_build_id},").unwrap();
+        writeln!(sbuf, "\trevision = {},", luau_string_literal(&ir.revision)).unwrap();
+        if !server_check_entries.is_empty() {
+            writeln!(sbuf, "\tcheckLabels = table.freeze({{").unwrap();
+            for m in &server_check_entries {
+                let has_mod_labels = m.inline_module_check_labels.is_some();
+                let ep_label_entries: Vec<_> = m
+                    .endpoints
+                    .iter()
+                    .filter(|e| e.options.inline_check_labels.is_some())
+                    .collect();
+                if !has_mod_labels && ep_label_entries.is_empty() {
+                    continue;
+                }
+                writeln!(
+                    sbuf,
+                    "\t\t[{}] = table.freeze({{",
+                    luau_string_literal(&m.module_path)
+                )
+                .unwrap();
+                if let Some(ref labels) = m.inline_module_check_labels {
+                    let rendered: Vec<String> =
+                        labels.iter().map(|l| luau_string_literal(l)).collect();
+                    writeln!(
+                        sbuf,
+                        "\t\t\tmodule = table.freeze({{ {} }}),",
+                        rendered.join(", ")
+                    )
+                    .unwrap();
+                }
+                if !ep_label_entries.is_empty() {
+                    writeln!(sbuf, "\t\t\tendpoints = table.freeze({{").unwrap();
+                    for ep in ep_label_entries {
+                        if let Some(ref labels) = ep.options.inline_check_labels {
+                            let rendered: Vec<String> =
+                                labels.iter().map(|l| luau_string_literal(l)).collect();
+                            writeln!(
+                                sbuf,
+                                "\t\t\t\t[{}] = table.freeze({{ {} }}),",
+                                luau_string_literal(&ep.name),
+                                rendered.join(", ")
+                            )
+                            .unwrap();
+                        }
+                    }
+                    writeln!(sbuf, "\t\t\t}}),").unwrap();
+                }
+                writeln!(sbuf, "\t\t}}),").unwrap();
+            }
+            writeln!(sbuf, "\t}}),").unwrap();
+        }
+        writeln!(sbuf, "}})").unwrap();
+        writeln!(
+            sbuf,
+            "if game:GetService(\"RunService\"):IsStudio() then\n\tRoGrid._internal.attachInspector(require(\"@game/ServerScriptService/RoGridInspector\"), SERVER_INSPECTOR_META)\nend\n"
+        )
+        .unwrap();
     }
     let mut required_server: HashSet<&str> = HashSet::new();
     for m in ir.server_net_modules() {
