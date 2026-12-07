@@ -74,12 +74,16 @@ jobs:
           cache: true
           token: ${{ github.token }}
 
-      - name: Format, Clippy, Rust & Luau tests
+      - name: Format, Clippy, Rust, Luau & Inspector UI tests
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           lune run tests/luau/runtime.spec.luau
+          cargo run --locked -p rogrid -- check examples/basic
+          cargo run --locked -p rogrid -- build examples/basic
+          lune run tests/luau/e2e_example.spec.luau
+          node --test tests/web/inspector.spec.mjs
 
   build:
     name: Build (${{ matrix.asset_suffix }})

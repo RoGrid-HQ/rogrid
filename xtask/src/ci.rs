@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -10,14 +11,22 @@ fn run_step(
     label: &str,
     program: &str,
     args: &[&str],
+    optional: bool,
 ) -> Result<()> {
     println!("\n[ci {index}/{total}] {label}");
-    let status = Command::new(program)
+    let status = match Command::new(program)
         .args(args)
         .current_dir(root)
         .stdin(Stdio::null())
         .status()
-        .with_context(|| format!("failed to spawn `{program}`"))?;
+    {
+        Ok(s) => s,
+        Err(err) if optional && err.kind() == ErrorKind::NotFound => {
+            println!("[ci {index}/{total}] skipped (`{program}` not found on PATH)");
+            return Ok(());
+        }
+        Err(err) => return Err(err).with_context(|| format!("failed to spawn `{program}`")),
+    };
 
     if !status.success() {
         bail!("[ci {index}/{total}] `{label}` failed with exit status {status}");
@@ -26,11 +35,12 @@ fn run_step(
 }
 
 pub fn run_ci(root: &Path) -> Result<()> {
-    let steps: &[(&str, &str, &[&str])] = &[
+    let steps: &[(&str, &str, &[&str], bool)] = &[
         (
             "Format check (cargo fmt)",
             "cargo",
             &["fmt", "--all", "--", "--check"],
+            false,
         ),
         (
             "Clippy lints",
@@ -44,16 +54,19 @@ pub fn run_ci(root: &Path) -> Result<()> {
                 "-D",
                 "warnings",
             ],
+            false,
         ),
         (
             "Rust workspace tests (including Luau syntax check)",
             "cargo",
             &["test", "--workspace", "--locked"],
+            false,
         ),
         (
             "Luau runtime tests (Lune)",
             "lune",
             &["run", "tests/luau/runtime.spec.luau"],
+            false,
         ),
         (
             "Check examples/basic with local binary",
@@ -67,6 +80,7 @@ pub fn run_ci(root: &Path) -> Result<()> {
                 "check",
                 "examples/basic",
             ],
+            false,
         ),
         (
             "Build examples/basic with local binary",
@@ -80,17 +94,25 @@ pub fn run_ci(root: &Path) -> Result<()> {
                 "build",
                 "examples/basic",
             ],
+            false,
         ),
         (
             "E2E verification of examples/basic (Lune)",
             "lune",
             &["run", "tests/luau/e2e_example.spec.luau"],
+            false,
+        ),
+        (
+            "Inspector UI JS tests (Node)",
+            "node",
+            &["--test", "tests/web/inspector.spec.mjs"],
+            true,
         ),
     ];
 
     let total = steps.len();
-    for (i, (label, program, args)) in steps.iter().enumerate() {
-        run_step(root, i + 1, total, label, program, args)?;
+    for (i, (label, program, args, optional)) in steps.iter().enumerate() {
+        run_step(root, i + 1, total, label, program, args, *optional)?;
     }
 
     println!("\n[ci] All {total} checks passed.");
