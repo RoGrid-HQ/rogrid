@@ -29,6 +29,7 @@ export type f32 = number
 export type EndpointOptions = {
 	read checks: { read Check }?,
 	read wire: WireEncoding?,
+	read batch: boolean?,
 }
 
 export type ServerModuleCheckMeta = {
@@ -73,9 +74,47 @@ export type EncodeReturnFn = (value: any) -> (boolean, any, { any }?, number?)
 export type EncodeReplyOkFn = (requestId: number, value: any) -> (boolean, any, { any }?, number?)
 export type DecodeReturnFn = (rawBuf: any, offset: number, ...any) -> (boolean, any, any?)
 
+export type BatchWriteArgsFn = (
+	buf: buffer,
+	off: number,
+	refs: { any }?,
+	rc: number,
+	maxB: number,
+	...any
+) -> (boolean, any, number, number)
+export type BatchReadArgsFn = (
+	buf: buffer,
+	off: number,
+	len: number,
+	refs: { any }?,
+	ri: number,
+	rc: number,
+	budget: number
+) -> (boolean, any, number, number, number, ...any)
+export type BatchWriteReturnFn = (
+	buf: buffer,
+	off: number,
+	refs: { any }?,
+	rc: number,
+	maxB: number,
+	val: any
+) -> (boolean, any, number, number)
+export type BatchReadReturnFn = (
+	buf: buffer,
+	off: number,
+	len: number,
+	refs: { any }?,
+	ri: number,
+	rc: number,
+	budget: number
+) -> (boolean, any, number, number, number, any)
+
 export type ServerEndpointSchema = {
 	kind: EndpointKind,
 	wire: WireEncoding?,
+	batch: boolean?,
+	batchId: number?,
+	replyBatchId: number?,
 	maxBytes: number?,
 	staticSize: number?,
 	hasRefs: boolean?,
@@ -88,16 +127,24 @@ export type ServerEndpointSchema = {
 	encodeReturn: EncodeReturnFn?,
 	encodeReplyOk: EncodeReplyOkFn?,
 	decodeReturn: DecodeReturnFn?,
+	writeArgs: BatchWriteArgsFn?,
+	readArgs: BatchReadArgsFn?,
+	writeReturn: BatchWriteReturnFn?,
+	readReturn: BatchReadReturnFn?,
 }
 
 export type ClientEndpointSchema = {
 	kind: EventKind,
 	wire: WireEncoding?,
+	batch: boolean?,
+	batchId: number?,
 	staticSize: number?,
 	hasRefs: boolean?,
 	validateArgs: TupleValidator?,
 	encodeArgs: EncodeArgsFn?,
 	decodeArgs: DecodeArgsFn?,
+	writeArgs: BatchWriteArgsFn?,
+	readArgs: BatchReadArgsFn?,
 }
 
 export type StateWriteValueFn = (
@@ -176,6 +223,9 @@ export type ClientStateProxy<T = any> = {
 
 export type RuntimeSchema = {
 	revision: string,
+	reliableBatch: boolean?,
+	maxPacketBytes: number?,
+	maxBatchMessages: number?,
 	stateWire: WireEncoding?,
 	globalStateCount: number?,
 	server: { [string]: { [string]: ServerEndpointSchema } },

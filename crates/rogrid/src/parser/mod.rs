@@ -14,7 +14,7 @@ use full_moon::node::Node;
 use full_moon::tokenizer::{Symbol, TokenType};
 use full_moon::visitors::Visitor;
 
-use crate::config::{RoGridConfig, WireEncoding};
+use crate::config::{BatchMode, RoGridConfig, WireEncoding};
 use crate::diagnostics::{Diagnostic, SourceSpan, codes};
 use crate::emitter::codecs::resolve_endpoint_wire;
 use crate::fs_util;
@@ -321,8 +321,14 @@ pub fn parse_project_with_wire_override(
         }
     };
 
-    // Pass 4: Resolve compile-time wire mode per endpoint (`standard` or `buffer`) and
-    // validate buffer-wire constraints only on endpoints resolved to `buffer`.
+    // Pass 4: Resolve compile-time wire mode (`standard` or `buffer`) and reliable batching per endpoint,
+    // validating buffer-wire constraints on buffer endpoints and explicitly batched endpoints.
+    let wire = force_wire_override.unwrap_or(config.network.wire);
+    let project_batch = if wire == WireEncoding::Standard {
+        BatchMode::Off
+    } else {
+        config.network.batch
+    };
     for m in &mut modules {
         for ep in &mut m.endpoints {
             ep.wire = resolve_endpoint_wire(ep, config.network.wire, force_wire_override);
@@ -346,6 +352,39 @@ pub fn parse_project_with_wire_override(
                     );
                 }
             }
+            if project_batch == BatchMode::Auto
+                && ep.kind != EndpointKind::Unreliable
+                && ep.options.batch != Some(false)
+            {
+                let codable = ep.params.iter().all(|p| is_buffer_codable_type(&p.ty))
+                    && ep.return_type.as_ref().is_none_or(is_buffer_codable_type);
+                if codable {
+                    ep.batched = true;
+                } else if ep.options.batch == Some(true) {
+                    for p in &ep.params {
+                        validate_buffer_wire_type(
+                            &p.ty,
+                            &m.source_file,
+                            ep.line,
+                            &ep.name,
+                            &mut diagnostics,
+                        );
+                    }
+                    if let Some(ret) = &ep.return_type {
+                        validate_buffer_wire_type(
+                            ret,
+                            &m.source_file,
+                            ep.line,
+                            &ep.name,
+                            &mut diagnostics,
+                        );
+                    }
+                } else {
+                    ep.batched = false;
+                }
+            } else {
+                ep.batched = false;
+            }
         }
     }
 
@@ -353,19 +392,44 @@ pub fn parse_project_with_wire_override(
         return Err(diagnostics);
     }
 
-    let wire = force_wire_override.unwrap_or(config.network.wire);
     let max_packet_bytes = config.network.max_packet_bytes;
+    let max_batch_messages = config.network.max_batch_messages;
     let binary_state_wire = wire != WireEncoding::Standard;
-    let revision = ProjectIR::compute_revision_full(&modules, max_packet_bytes, binary_state_wire);
+    let reliable_batch = project_batch == BatchMode::Auto;
+    let revision = ProjectIR::compute_revision_v2(
+        &modules,
+        max_packet_bytes,
+        binary_state_wire,
+        reliable_batch,
+        max_batch_messages,
+    );
     Ok(ProjectIR {
         project_name: config.project.name.clone(),
         project_root: project_root.to_path_buf(),
         modules,
         wire,
+        batch: project_batch,
         max_packet_bytes,
+        max_batch_messages,
         revision,
         world: world_data,
     })
+}
+
+fn is_buffer_codable_type(ty: &TypeIR) -> bool {
+    match ty {
+        TypeIR::Optional(inner) | TypeIR::Array(inner) => is_buffer_codable_type(inner),
+        TypeIR::Map { key, value } => {
+            !matches!(
+                key.as_ref(),
+                TypeIR::Record(_) | TypeIR::Array(_) | TypeIR::Map { .. }
+            ) && is_buffer_codable_type(key)
+                && is_buffer_codable_type(value)
+        }
+        TypeIR::Record(fields) => fields.iter().all(|f| is_buffer_codable_type(&f.ty)),
+        TypeIR::Union(variants) => variants.iter().all(is_buffer_codable_type),
+        _ => true,
+    }
 }
 
 fn validate_buffer_wire_type(
@@ -457,6 +521,10 @@ const ROGRID_DECLARATION_METHODS: &[&str] = &[
 impl<'a> Visitor for RoGridCallCollector<'a> {
     fn visit_function_call(&mut self, call: &FunctionCall) {
         if let Some((method_name, span)) = match_rogrid_call_head(call, self.alias) {
+            // `RoGrid.flush()` is a runtime helper callable anywhere (e.g. before `player:Kick()` or `BindToClose`).
+            if method_name == "flush" {
+                return;
+            }
             let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
             self.calls.push((start_byte, span, method_name));
             return;
@@ -1446,6 +1514,7 @@ fn extract_module_declarations(
             return_display_type,
             options,
             wire: EndpointWire::Standard,
+            batched: false,
             line: call_span.line,
         });
     }
@@ -1870,9 +1939,15 @@ fn parse_options_table(
     let span = node_span(expr).unwrap_or(fallback_span);
     let kind_name = kind.as_str();
     let allowed_keys_help = if realm == Realm::Server {
-        "supported options: `checks`, `wire`"
-    } else {
+        if kind == EndpointKind::Unreliable {
+            "supported options: `checks`, `wire`"
+        } else {
+            "supported options: `checks`, `wire`, `batch`"
+        }
+    } else if kind == EndpointKind::Unreliable {
         "supported client option: `wire` (`\"standard\"` or `\"buffer\"`)"
+    } else {
+        "supported client options: `wire` (`\"standard\"` or `\"buffer\"`), `batch` (`true` or `false`)"
     };
 
     let Expression::TableConstructor(tbl) = expr else {
@@ -1951,6 +2026,47 @@ fn parse_options_table(
                     .with_span(val_span)),
                 }?;
                 opts.wire = Some(parsed_wire);
+            }
+            "batch" => {
+                if kind == EndpointKind::Unreliable {
+                    return Err(Diagnostic::error(
+                        codes::API_INVALID_OPTIONS,
+                        "`batch` option is not supported on `RoGrid.unreliable` endpoints",
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(key_span)
+                    .with_help(
+                        "unreliable endpoints always send immediately to avoid ~900 B MTU fate-sharing",
+                    ));
+                }
+                let val_span = node_span(value).unwrap_or(key_span);
+                let parsed_batch = match &**value {
+                    Expression::Symbol(tok) => match tok.token_type() {
+                        TokenType::Symbol {
+                            symbol: Symbol::True,
+                        } => Ok(true),
+                        TokenType::Symbol {
+                            symbol: Symbol::False,
+                        } => Ok(false),
+                        _ => Err(Diagnostic::error(
+                            codes::API_INVALID_OPTIONS,
+                            format!(
+                                "`batch` option on `RoGrid.{kind_name}` must be a boolean literal (`true` or `false`)"
+                            ),
+                        )
+                        .with_file(source_file.to_path_buf())
+                        .with_span(val_span)),
+                    },
+                    _ => Err(Diagnostic::error(
+                        codes::API_INVALID_OPTIONS,
+                        format!(
+                            "`batch` option on `RoGrid.{kind_name}` must be a static boolean literal (`true` or `false`)"
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(val_span)),
+                }?;
+                opts.batch = Some(parsed_batch);
             }
             "timeout" => {
                 return Err(Diagnostic::error(

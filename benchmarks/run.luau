@@ -132,6 +132,7 @@ local function createMockWorld()
 	local lastS2CBytes = 0
 	local totalC2SBytes = 0
 	local totalS2CBytes = 0
+	local totalLocalS2CBytes = 0
 
 	local function makeSignal()
 		local listeners: { (...any) -> () } = {}
@@ -216,16 +217,20 @@ local function createMockWorld()
 				totalC2SBytes += b
 				inst.OnServerEvent:_fire(localPlayer, ...)
 			end
-			function inst:FireClient(_player: any, ...: any)
+			function inst:FireClient(player: any, ...: any)
 				local b = measureFireArgsWireBytes(...)
 				lastS2CBytes = b
 				totalS2CBytes += b
-				inst.OnClientEvent:_fire(...)
+				if player == localPlayer then
+					totalLocalS2CBytes += b
+					inst.OnClientEvent:_fire(...)
+				end
 			end
 			function inst:FireAllClients(...: any)
 				local b = measureFireArgsWireBytes(...)
 				lastS2CBytes = b
 				totalS2CBytes += b
+				totalLocalS2CBytes += b
 				inst.OnClientEvent:_fire(...)
 			end
 		end
@@ -255,6 +260,14 @@ local function createMockWorld()
 	localPlayer.Name = "BenchPlayer"
 	localPlayer.UserId = 1
 
+	local allPlayers: { any } = { localPlayer }
+	for i = 2, 20 do
+		local p = makeInstance("Player")
+		p.Name = "Bot" .. tostring(i)
+		p.UserId = i
+		table.insert(allPlayers, p)
+	end
+
 	local replicatedStorage = makeInstance("ReplicatedStorage")
 	local serverStorage = makeInstance("ServerStorage")
 	local heartbeat = makeSignal()
@@ -266,7 +279,7 @@ local function createMockWorld()
 		PlayerRemoving = playerRemoving,
 		LocalPlayer = localPlayer,
 		GetPlayers = function()
-			return { localPlayer }
+			return allPlayers
 		end,
 	}
 
@@ -373,6 +386,7 @@ local function createMockWorld()
 			lastS2CBytes = 0
 			totalC2SBytes = 0
 			totalS2CBytes = 0
+			totalLocalS2CBytes = 0
 		end,
 		getLastC2SBytes = function()
 			return lastC2SBytes
@@ -386,6 +400,9 @@ local function createMockWorld()
 		getTotalS2CBytes = function()
 			return totalS2CBytes
 		end,
+		getTotalLocalS2CBytes = function()
+			return totalLocalS2CBytes
+		end,
 	}
 end
 
@@ -393,8 +410,8 @@ end
 local PROJECT_DIR = "benchmarks/rogrid_project"
 local function compileRoGrid(): any
 	local candidates = if process.os == "windows"
-		then { "target/release/rogrid.exe", "target/debug/rogrid.exe" }
-		else { "target/release/rogrid", "target/debug/rogrid" }
+		then { "target/debug/rogrid.exe", "target/release/rogrid.exe" }
+		else { "target/debug/rogrid", "target/release/rogrid" }
 	local exe: string? = nil
 	for _, c in ipairs(candidates) do
 		if fs.isFile(c) then
@@ -597,6 +614,10 @@ local rawBytesMap: { [string]: number } = {
 			+ (stdStr("tags") + 2 + (stdNum() + stdStr("default")) + (stdNum() + stdStr("pvp")))
 			+ (stdStr("stats") + 2 + (stdStr("damage") + stdNum()) + (stdStr("speed") + stdNum()))
 		),
+	-- S7: 20x C->S reliable (targetId: number, dmg: number, crit: boolean) = 20 x (9 + 9 + 2) = 400 B args
+	S7 = 20 * (stdNum() + stdNum() + stdBool()),
+	-- S8: 20x S->C reliable FireAll (targetId: number, dmg: number, crit: boolean) per player = 400 B args
+	S8 = 20 * (stdNum() + stdNum() + stdBool()),
 }
 
 local function timePassUs(iters: number, fn: () -> ()): number
@@ -642,7 +663,7 @@ type ScenarioRow = {
 type LibRunner = {
 	name: string,
 	scenarios: { [string]: () -> () },
-	measureWire: (id: string, isReq: boolean) -> number,
+	measureWire: (id: string, mode: string) -> number,
 	cleanup: () -> (),
 }
 
@@ -685,6 +706,16 @@ local function createRoGridRunner(): LibRunner
 			sink += 1
 			return loadoutRG
 		end),
+		hitBurst = RoGrid.event(function(_p: any, _tid: number, _dmg: number, _crit: boolean)
+			sink += 1
+		end),
+	}, RoGridSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(RoGridSchema)
+	RoGrid._internal.registerClientModule("Feed", {
+		damageBroadcast = RoGrid.event(function(_tid: number, _dmg: number, _crit: boolean)
+			sink += 1
+		end),
 	}, RoGridSchema)
 
 	local pSetReady = RoGrid._internal.createServerEventProxy("Bench", "setReady", "event", RoGridSchema.server.Bench.setReady)
@@ -693,10 +724,13 @@ local function createRoGridRunner(): LibRunner
 	local pSyncCF = RoGrid._internal.createServerEventProxy("Bench", "syncCFrames", "unreliable", RoGridSchema.server.Bench.syncCFrames)
 	local pSnap = RoGrid._internal.createServerEventProxy("Bench", "snapshot", "unreliable", RoGridSchema.server.Bench.snapshot)
 	local pLoadout = RoGrid._internal.createServerRequestProxy("Bench", "getLoadout", RoGridSchema.server.Bench.getLoadout)
+	local pHitBurst = RoGrid._internal.createServerEventProxy("Bench", "hitBurst", "event", RoGridSchema.server.Bench.hitBurst)
+	local pDmgBcast = RoGrid._internal.createClientEventProxy("Feed", "damageBroadcast", "event", RoGridSchema.client.Feed.damageBroadcast)
 
 	local fns: { [string]: () -> () } = {
 		S1 = function()
 			pSetReady.fire(true)
+			w.Heartbeat:_fire()
 		end,
 		S2 = function()
 			pAim.fire(aimVec)
@@ -711,18 +745,42 @@ local function createRoGridRunner(): LibRunner
 			pSnap.fire(entities20RG)
 		end,
 		S6 = function()
-			local r = pLoadout.invoke(1)
-			assert(r.id == 1)
+			local done = false
+			local got: any = nil
+			w.task.spawn(function()
+				got = pLoadout.invoke(1)
+				done = true
+			end)
+			w.Heartbeat:_fire()
+			w.Heartbeat:_fire()
+			assert(done and got.id == 1)
+		end,
+		S7 = function()
+			for i = 1, 20 do
+				pHitBurst.fire(i, 50 + i, i % 4 == 0)
+			end
+			w.Heartbeat:_fire()
+		end,
+		S8 = function()
+			for i = 1, 20 do
+				pDmgBcast.fireAll(i, 50 + i, i % 4 == 0)
+			end
+			w.Heartbeat:_fire()
 		end,
 	}
 
 	return {
 		name = "rogrid",
 		scenarios = fns,
-		measureWire = function(id: string, isReq: boolean): number
+		measureWire = function(id: string, mode: string): number
 			w.resetBytes()
 			fns[id]()
-			return if isReq then (w.getLastC2SBytes() + w.getLastS2CBytes()) else w.getLastC2SBytes()
+			if mode == "req" then
+				return w.getTotalC2SBytes() + w.getTotalLocalS2CBytes()
+			elseif mode == "s2c" then
+				return w.getTotalLocalS2CBytes()
+			end
+			return w.getTotalC2SBytes()
 		end,
 		cleanup = function()
 			RoGrid._internal.resetEnv()
@@ -757,6 +815,12 @@ local function createBlinkRunner(serverSrc: string, clientSrc: string): LibRunne
 		sink += 1
 		return loadoutIDL
 	end)
+	blinkServer.HitBurst.On(function(_p: any, _tid: number, _dmg: number, _crit: boolean)
+		sink += 1
+	end)
+	blinkClient.DamageBroadcast.On(function(_tid: number, _dmg: number, _crit: boolean)
+		sink += 1
+	end)
 
 	local fns: { [string]: () -> () } = {
 		S1 = function()
@@ -786,15 +850,32 @@ local function createBlinkRunner(serverSrc: string, clientSrc: string): LibRunne
 			blinkServer.StepReplication()
 			assert(done and got.id == 1)
 		end,
+		S7 = function()
+			for i = 1, 20 do
+				blinkClient.HitBurst.Fire(i, 50 + i, i % 4 == 0)
+			end
+			blinkClient.StepReplication()
+		end,
+		S8 = function()
+			for i = 1, 20 do
+				blinkServer.DamageBroadcast.FireAll(i, 50 + i, i % 4 == 0)
+			end
+			blinkServer.StepReplication()
+		end,
 	}
 
 	return {
 		name = "blink",
 		scenarios = fns,
-		measureWire = function(id: string, isReq: boolean): number
+		measureWire = function(id: string, mode: string): number
 			w.resetBytes()
 			fns[id]()
-			return if isReq then (w.getLastC2SBytes() + w.getLastS2CBytes()) else w.getLastC2SBytes()
+			if mode == "req" then
+				return w.getTotalC2SBytes() + w.getTotalLocalS2CBytes()
+			elseif mode == "s2c" then
+				return w.getTotalLocalS2CBytes()
+			end
+			return w.getTotalC2SBytes()
 		end,
 		cleanup = function()
 			assert(sink > 0)
@@ -828,6 +909,12 @@ local function createZapRunner(serverSrc: string, clientSrc: string): LibRunner
 		sink += 1
 		return loadoutIDL
 	end)
+	zapServer.HitBurst.SetCallback(function(_p: any, _tid: number, _dmg: number, _crit: boolean)
+		sink += 1
+	end)
+	zapClient.DamageBroadcast.SetCallback(function(_tid: number, _dmg: number, _crit: boolean)
+		sink += 1
+	end)
 
 	local fns: { [string]: () -> () } = {
 		S1 = function()
@@ -857,15 +944,32 @@ local function createZapRunner(serverSrc: string, clientSrc: string): LibRunner
 			zapServer.SendEvents()
 			assert(done and got.id == 1)
 		end,
+		S7 = function()
+			for i = 1, 20 do
+				zapClient.HitBurst.Fire(i, 50 + i, i % 4 == 0)
+			end
+			w.Heartbeat:_fire()
+		end,
+		S8 = function()
+			for i = 1, 20 do
+				zapServer.DamageBroadcast.FireAll(i, 50 + i, i % 4 == 0)
+			end
+			zapServer.SendEvents()
+		end,
 	}
 
 	return {
 		name = "zap",
 		scenarios = fns,
-		measureWire = function(id: string, isReq: boolean): number
+		measureWire = function(id: string, mode: string): number
 			w.resetBytes()
 			fns[id]()
-			return if isReq then (w.getLastC2SBytes() + w.getLastS2CBytes()) else w.getLastC2SBytes()
+			if mode == "req" then
+				return w.getTotalC2SBytes() + w.getTotalLocalS2CBytes()
+			elseif mode == "s2c" then
+				return w.getTotalLocalS2CBytes()
+			end
+			return w.getTotalC2SBytes()
 		end,
 		cleanup = function()
 			assert(sink > 0)
@@ -893,7 +997,7 @@ local scenarios = {
 		ep = RoGridSchema.server.Bench.setReady,
 		itersPerRound = 5000,
 		warmup = 300,
-		isReq = false,
+		mode = "c2s",
 	},
 	{
 		id = "S2",
@@ -902,7 +1006,7 @@ local scenarios = {
 		ep = RoGridSchema.server.Bench.aim,
 		itersPerRound = 5000,
 		warmup = 300,
-		isReq = false,
+		mode = "c2s",
 	},
 	{
 		id = "S3",
@@ -911,7 +1015,7 @@ local scenarios = {
 		ep = RoGridSchema.server.Bench.moveTick,
 		itersPerRound = 3000,
 		warmup = 200,
-		isReq = false,
+		mode = "c2s",
 	},
 	{
 		id = "S4",
@@ -920,7 +1024,7 @@ local scenarios = {
 		ep = RoGridSchema.server.Bench.syncCFrames,
 		itersPerRound = 500,
 		warmup = 50,
-		isReq = false,
+		mode = "c2s",
 	},
 	{
 		id = "S5",
@@ -929,7 +1033,7 @@ local scenarios = {
 		ep = RoGridSchema.server.Bench.snapshot,
 		itersPerRound = 500,
 		warmup = 50,
-		isReq = false,
+		mode = "c2s",
 	},
 	{
 		id = "S6",
@@ -938,7 +1042,25 @@ local scenarios = {
 		ep = RoGridSchema.server.Bench.getLoadout,
 		itersPerRound = 1200,
 		warmup = 100,
-		isReq = true,
+		mode = "req",
+	},
+	{
+		id = "S7",
+		name = "hitBurst(20x reliable)",
+		description = "20 reliable C->S hit events batched in 1 frame",
+		ep = RoGridSchema.server.Bench.hitBurst,
+		itersPerRound = 800,
+		warmup = 80,
+		mode = "c2s",
+	},
+	{
+		id = "S8",
+		name = "damageBroadcast(20x all, 20p)",
+		description = "20 reliable S->C FireAll events across 20 players in 1 frame",
+		ep = RoGridSchema.client.Feed.damageBroadcast,
+		itersPerRound = 400,
+		warmup = 40,
+		mode = "s2c",
 	},
 }
 
@@ -951,7 +1073,7 @@ for _, s in ipairs(scenarios) do
 	-- 1. Measure exact deterministic wire bytes
 	local wireByLib: { [string]: number } = {}
 	for _, runner in ipairs(runners) do
-		wireByLib[runner.name] = runner.measureWire(s.id, s.isReq)
+		wireByLib[runner.name] = runner.measureWire(s.id, s.mode)
 	end
 
 	-- 2. Warm up each library on this scenario

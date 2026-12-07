@@ -48,4 +48,10 @@ Bench.getLoadout = RoGrid.request(function(_player: Player, slot: RoGrid.u16): T
 	}
 end)
 
+-- S7: 20x same-frame reliable hit burst (auto -> buffer + adaptive RLE batch)
+Bench.hitBurst = RoGrid.event(function(_player: Player, targetId: RoGrid.u16, dmg: RoGrid.u16, crit: boolean)
+	local _ = targetId + dmg
+	local _c = crit
+end)
+
 return Bench

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::config::{DEFAULT_MAX_BATCH_MESSAGES, DEFAULT_MAX_PACKET_BYTES};
 use crate::emitter::codecs::CodecEmitter;
 use crate::ir::{EndpointDef, EndpointKind, EndpointWire, ProjectIR, StateKind, TypeIR};
 
@@ -86,7 +87,13 @@ pub fn render_validator_expr(ty: &TypeIR) -> String {
     }
 }
 
-fn render_endpoint_schema(buf: &mut String, ep: &EndpointDef) {
+fn render_endpoint_schema(
+    buf: &mut String,
+    ep: &EndpointDef,
+    codecs: Option<&mut CodecEmitter>,
+    batch_id: Option<usize>,
+    reply_batch_id: Option<usize>,
+) {
     let param_validators: Vec<String> = ep
         .params
         .iter()
@@ -100,6 +107,9 @@ fn render_endpoint_schema(buf: &mut String, ep: &EndpointDef) {
         luau_string_literal(ep.kind.as_str())
     )
     .unwrap();
+    if ep.options.batch == Some(false) {
+        writeln!(buf, "\t\t\t\tbatch = false,").unwrap();
+    }
     writeln!(
         buf,
         "\t\t\t\tvalidateArgs = Validators.tuple({{ {} }}),",
@@ -116,10 +126,19 @@ fn render_endpoint_schema(buf: &mut String, ep: &EndpointDef) {
         )
         .unwrap();
     }
+    if let (Some(ce), Some(bid)) = (codecs, batch_id) {
+        ce.render_batch_codecs(buf, ep, bid, reply_batch_id, false);
+    }
     writeln!(buf, "\t\t\t}},").unwrap();
 }
 
-fn render_endpoint_schema_buffer(buf: &mut String, ep: &EndpointDef, codecs: &mut CodecEmitter) {
+fn render_endpoint_schema_buffer(
+    buf: &mut String,
+    ep: &EndpointDef,
+    codecs: &mut CodecEmitter,
+    batch_id: Option<usize>,
+    reply_batch_id: Option<usize>,
+) {
     writeln!(buf, "\t\t\t[{}] = {{", luau_string_literal(&ep.name)).unwrap();
     writeln!(
         buf,
@@ -128,7 +147,13 @@ fn render_endpoint_schema_buffer(buf: &mut String, ep: &EndpointDef, codecs: &mu
     )
     .unwrap();
     writeln!(buf, "\t\t\t\twire = \"buffer\",").unwrap();
+    if ep.options.batch == Some(false) {
+        writeln!(buf, "\t\t\t\tbatch = false,").unwrap();
+    }
     codecs.render_endpoint_codecs(buf, ep);
+    if let Some(bid) = batch_id {
+        codecs.render_batch_codecs(buf, ep, bid, reply_batch_id, true);
+    }
     writeln!(buf, "\t\t\t}},").unwrap();
 }
 
@@ -141,11 +166,54 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
 
     let any_buffer = ir.has_any_buffer_codec();
     let binary_state = ir.uses_binary_state_wire();
+    let reliable_batch = ir.uses_reliable_batch();
     let mut codec_emitter = if any_buffer {
         Some(CodecEmitter::new(ir.max_packet_bytes))
     } else {
         None
     };
+
+    // Assign deterministic 1-based batch IDs for adaptive reliable frame-batching:
+    // - C->S: all batched server endpoints sorted by (module_path, ep.name): 1..=N_c2s
+    // - S->C: all batched client events 1..=C, followed by batched server request replies C+1..=C+R
+    //         (ID 0 is reserved for inline embedded binary state deltas).
+    let mut c2s_batch_ids: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut s2c_client_batch_ids: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut s2c_reply_batch_ids: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    if reliable_batch {
+        for m in ir.server_endpoint_modules() {
+            for ep in &m.endpoints {
+                if ep.batched {
+                    c2s_batch_ids.insert((m.module_path.clone(), ep.name.clone()), 0);
+                    if ep.kind == EndpointKind::Request {
+                        s2c_reply_batch_ids.insert((m.module_path.clone(), ep.name.clone()), 0);
+                    }
+                }
+            }
+        }
+        for m in ir.client_endpoint_modules() {
+            for ep in &m.endpoints {
+                if ep.batched {
+                    s2c_client_batch_ids.insert((m.module_path.clone(), ep.name.clone()), 0);
+                }
+            }
+        }
+        for (idx, id) in c2s_batch_ids.values_mut().enumerate() {
+            *id = idx + 1;
+        }
+        let mut next_s2c = 1usize;
+        for id in s2c_client_batch_ids.values_mut() {
+            *id = next_s2c;
+            next_s2c += 1;
+        }
+        for id in s2c_reply_batch_ids.values_mut() {
+            *id = next_s2c;
+            next_s2c += 1;
+        }
+    }
 
     // Assign deterministic 1-based binary state IDs: globals 1..=G, player states G+1..=G+P.
     let mut global_state_ids: std::collections::BTreeMap<(String, String), usize> =
@@ -179,6 +247,15 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     let mut body = String::new();
     writeln!(body, "return table.freeze({{").unwrap();
     writeln!(body, "\trevision = {},", luau_string_literal(&ir.revision)).unwrap();
+    if reliable_batch {
+        writeln!(body, "\treliableBatch = true,").unwrap();
+        if ir.max_packet_bytes != DEFAULT_MAX_PACKET_BYTES {
+            writeln!(body, "\tmaxPacketBytes = {},", ir.max_packet_bytes).unwrap();
+        }
+        if ir.max_batch_messages != DEFAULT_MAX_BATCH_MESSAGES {
+            writeln!(body, "\tmaxBatchMessages = {},", ir.max_batch_messages).unwrap();
+        }
+    }
     if binary_state {
         writeln!(body, "\tstateWire = \"buffer\",").unwrap();
         writeln!(body, "\tglobalStateCount = {},", global_state_ids.len()).unwrap();
@@ -188,10 +265,19 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     for m in ir.server_endpoint_modules() {
         writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
         for ep in &m.endpoints {
+            let key = (m.module_path.clone(), ep.name.clone());
+            let bid = c2s_batch_ids.get(&key).copied();
+            let rid = s2c_reply_batch_ids.get(&key).copied();
             if ep.wire == EndpointWire::Buffer {
-                render_endpoint_schema_buffer(&mut body, ep, codec_emitter.as_mut().unwrap());
+                render_endpoint_schema_buffer(
+                    &mut body,
+                    ep,
+                    codec_emitter.as_mut().unwrap(),
+                    bid,
+                    rid,
+                );
             } else {
-                render_endpoint_schema(&mut body, ep);
+                render_endpoint_schema(&mut body, ep, codec_emitter.as_mut(), bid, rid);
             }
         }
         writeln!(body, "\t\t}},").unwrap();
@@ -202,10 +288,18 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     for m in ir.client_endpoint_modules() {
         writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
         for ep in &m.endpoints {
+            let key = (m.module_path.clone(), ep.name.clone());
+            let bid = s2c_client_batch_ids.get(&key).copied();
             if ep.wire == EndpointWire::Buffer {
-                render_endpoint_schema_buffer(&mut body, ep, codec_emitter.as_mut().unwrap());
+                render_endpoint_schema_buffer(
+                    &mut body,
+                    ep,
+                    codec_emitter.as_mut().unwrap(),
+                    bid,
+                    None,
+                );
             } else {
-                render_endpoint_schema(&mut body, ep);
+                render_endpoint_schema(&mut body, ep, codec_emitter.as_mut(), bid, None);
             }
         }
         writeln!(body, "\t\t}},").unwrap();

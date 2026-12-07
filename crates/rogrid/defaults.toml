@@ -6,6 +6,9 @@
 default_max_packet_bytes = 65536
 min_max_packet_bytes = 1024
 max_max_packet_bytes = 1048576
+default_max_batch_messages = 256
+min_max_batch_messages = 16
+max_max_batch_messages = 4096
 max_unreliable_bytes = 1024
 unreliable_warn_bytes = 850
 max_zero_size_budget = 4096

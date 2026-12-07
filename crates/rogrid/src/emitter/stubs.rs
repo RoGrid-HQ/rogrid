@@ -99,6 +99,7 @@ export type f32 = number
 export type EndpointOptions = {{
 	read checks: {{ read Check }}?,
 	read wire: WireEncoding?,
+	read batch: boolean?,
 }}
 
 export type StateHandle<T> = {{
@@ -167,6 +168,8 @@ export type RoGridApi = {{
 	--- Private per-player replicated state (replicated only to that Player). Factory must not yield.
 	read playerState: <T>(factory: (player: Player) -> T) -> PlayerStateHandle<T>,
 	read tag: <T>(tag: WorldTag, handler: (instance: T) -> (() -> ())?) -> (),
+	--- Synchronously flushes any queued reliable events, request replies, and dirty replicated state immediately.
+	read flush: () -> (),
 }}
 
 return (nil :: any) :: RoGridApi

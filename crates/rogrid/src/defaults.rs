@@ -17,6 +17,9 @@ pub struct NetworkDefaults {
     pub default_max_packet_bytes: usize,
     pub min_max_packet_bytes: usize,
     pub max_max_packet_bytes: usize,
+    pub default_max_batch_messages: usize,
+    pub min_max_batch_messages: usize,
+    pub max_max_batch_messages: usize,
     pub max_unreliable_bytes: usize,
     pub unreliable_warn_bytes: usize,
     pub max_zero_size_budget: usize,
@@ -58,8 +61,9 @@ mod tests {
     use crate::assets;
     use crate::companion::{DEFAULT_COMPANION_PORT, MAX_WORLD_NODES};
     use crate::config::{
-        DEFAULT_MAX_PACKET_BYTES, DEFAULT_MAX_WORLD_NODES, MAX_MAX_PACKET_BYTES,
-        MIN_MAX_PACKET_BYTES, MIN_MAX_WORLD_NODES,
+        DEFAULT_MAX_BATCH_MESSAGES, DEFAULT_MAX_PACKET_BYTES, DEFAULT_MAX_WORLD_NODES,
+        MAX_MAX_BATCH_MESSAGES, MAX_MAX_PACKET_BYTES, MIN_MAX_BATCH_MESSAGES, MIN_MAX_PACKET_BYTES,
+        MIN_MAX_WORLD_NODES,
     };
     use crate::emitter::codecs::{MAX_REFS, MAX_UNRELIABLE_BYTES, MAX_ZERO_SIZE_BUDGET};
     use crate::world::{MAX_WORLD_DEPTH, SYNCED_SERVICES};
@@ -80,6 +84,12 @@ mod tests {
         assert_eq!(DEFAULT_MAX_PACKET_BYTES, d.network.default_max_packet_bytes);
         assert_eq!(MIN_MAX_PACKET_BYTES, d.network.min_max_packet_bytes);
         assert_eq!(MAX_MAX_PACKET_BYTES, d.network.max_max_packet_bytes);
+        assert_eq!(
+            DEFAULT_MAX_BATCH_MESSAGES,
+            d.network.default_max_batch_messages
+        );
+        assert_eq!(MIN_MAX_BATCH_MESSAGES, d.network.min_max_batch_messages);
+        assert_eq!(MAX_MAX_BATCH_MESSAGES, d.network.max_max_batch_messages);
         assert_eq!(MAX_UNRELIABLE_BYTES, d.network.max_unreliable_bytes);
         assert_eq!(MAX_ZERO_SIZE_BUDGET, d.network.max_zero_size_budget);
         assert_eq!(MAX_REFS, d.network.max_refs);
@@ -113,8 +123,20 @@ mod tests {
         assert_luau_const(
             assets::RUNTIME_CODEC,
             "Codec.luau",
+            "MAX_BATCH_MESSAGES",
+            &d.network.default_max_batch_messages.to_string(),
+        );
+        assert_luau_const(
+            assets::RUNTIME_CODEC,
+            "Codec.luau",
             "MAX_UNRELIABLE_BYTES",
             &d.network.max_unreliable_bytes.to_string(),
+        );
+        assert_luau_const(
+            assets::RUNTIME_CODEC,
+            "Codec.luau",
+            "MAX_REFS",
+            &d.network.max_refs.to_string(),
         );
         assert_luau_const(
             assets::RUNTIME_CODEC,

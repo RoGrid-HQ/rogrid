@@ -63,3 +63,17 @@ funct GetLoadout = {
     args: u16,
     rets: Loadout,
 }
+
+event HitBurst = {
+    from: Client,
+    type: Reliable,
+    call: SingleSync,
+    data: (targetId: u16, dmg: u16, crit: boolean),
+}
+
+event DamageBroadcast = {
+    from: Server,
+    type: Reliable,
+    call: SingleSync,
+    data: (targetId: u16, dmg: u16, crit: boolean),
+}

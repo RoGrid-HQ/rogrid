@@ -710,6 +710,8 @@ enum FailMode {
     ReturnDecodeFalse,
     ReturnNoThrowWrite,
     ReturnNoThrowRead,
+    ReturnStreamWriteFalse,
+    ReturnStreamReadFalse,
 }
 
 impl FailMode {
@@ -721,6 +723,10 @@ impl FailMode {
             FailMode::ReturnDecodeFalse => format!("return false, {lit}"),
             FailMode::ReturnNoThrowWrite => format!("return false, buf, off, cap, {lit}"),
             FailMode::ReturnNoThrowRead => format!("return false, {lit}, off"),
+            FailMode::ReturnStreamWriteFalse => {
+                format!("return false, {lit}, _startOff, _startRc")
+            }
+            FailMode::ReturnStreamReadFalse => format!("return false, {lit}, off, ri, budget"),
         }
     }
 }
@@ -4710,7 +4716,582 @@ impl CodecEmitter {
         }
     }
 
-    /// Returns the combined hoisted prelude + deduplicated codec helper functions for the top of `Schema.luau`.
+    /// Emits in-place stream codecs (`batchId`, optional `replyBatchId`, `writeArgs`, `readArgs`,
+    /// and for requests `writeReturn`, `readReturn`) used by the Adaptive Reliable Frame Batcher.
+    pub fn render_batch_codecs(
+        &mut self,
+        ep_buf: &mut String,
+        ep: &EndpointDef,
+        batch_id: usize,
+        reply_batch_id: Option<usize>,
+        already_emitted_buffer_meta: bool,
+    ) {
+        self.used_any_codec = true;
+        let max_reliable = self.max_reliable_bytes;
+        let is_request = ep.kind == EndpointKind::Request;
+
+        let norm_params: Vec<TypeIR> = ep.params.iter().map(|p| normalize_type(&p.ty)).collect();
+        let params_have_refs = norm_params.iter().any(has_refs);
+
+        writeln!(ep_buf, "\t\t\t\tbatchId = {batch_id},").unwrap();
+        if let Some(rid) = reply_batch_id {
+            writeln!(ep_buf, "\t\t\t\treplyBatchId = {rid},").unwrap();
+        }
+        if !already_emitted_buffer_meta {
+            writeln!(ep_buf, "\t\t\t\thasRefs = {params_have_refs},").unwrap();
+            if is_request && max_reliable != DEFAULT_MAX_PACKET_BYTES {
+                writeln!(ep_buf, "\t\t\t\tmaxBytes = {max_reliable},").unwrap();
+            }
+        }
+
+        let n = norm_params.len();
+        if n == 0 {
+            writeln!(
+                ep_buf,
+                "\t\t\t\twriteArgs = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, _maxB: number, ...: any)"
+            )
+            .unwrap();
+            writeln!(
+                ep_buf,
+                "\t\t\t\t\tlocal _an = _select(\"#\", ...); if _an > 0 then for i = 1, _an do if _select(i, ...) ~= nil then return false, \"expected 0 arguments\", off, rc end end end"
+            )
+            .unwrap();
+            writeln!(ep_buf, "\t\t\t\t\treturn true, buf, off, rc").unwrap();
+            writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+            writeln!(
+                ep_buf,
+                "\t\t\t\treadArgs = function(_buf: buffer, off: number, _len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+            )
+            .unwrap();
+            writeln!(ep_buf, "\t\t\t\t\treturn true, nil, off, ri, budget").unwrap();
+            writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+        } else {
+            let bool_indices: Vec<usize> = norm_params
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| matches!(t, TypeIR::Boolean).then_some(i))
+                .collect();
+            let pack_bools = bool_indices.len() >= 2;
+            let bool_mask_bytes = if pack_bools {
+                bool_indices.len().div_ceil(8)
+            } else {
+                0
+            };
+
+            let static_params_size: Option<usize> = {
+                let mut acc = bool_mask_bytes;
+                let mut ok = true;
+                for (i, t) in norm_params.iter().enumerate() {
+                    if pack_bools && bool_indices.contains(&i) {
+                        continue;
+                    }
+                    match static_wire_size(t).and_then(|s| acc.checked_add(s)) {
+                        Some(next) => acc = next,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && acc <= max_reliable {
+                    Some(acc)
+                } else {
+                    None
+                }
+            };
+
+            let all_fast_inlineable = !params_have_refs
+                && static_params_size.is_some()
+                && norm_params.iter().all(is_fast_inlineable);
+            let all_nothrow =
+                !params_have_refs && !pack_bools && norm_params.iter().all(is_nothrow_eligible);
+
+            let arg_names: Vec<String> = (1..=n).map(|i| format!("a{i}")).collect();
+            let arg_list = arg_names.join(", ");
+            let typed_arg_list = arg_names
+                .iter()
+                .map(|a| format!("{a}: any"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let res_names: Vec<String> = (1..=n).map(|i| format!("r{i}")).collect();
+            let res_list = res_names.join(", ");
+
+            if all_fast_inlineable {
+                let fixed_n = static_params_size.unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list}, ...: any)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal _startOff, _startRc = off, rc").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", _startOff, _startRc end end end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif off + {fixed_n} > maxB then return false, \"payload exceeds max packet size\", _startOff, _startRc end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off + {fixed_n}, maxB) end"
+                )
+                .unwrap();
+                let mut delta = 0usize;
+                if pack_bools {
+                    for byte_idx in 0..bool_mask_bytes {
+                        writeln!(ep_buf, "\t\t\t\t\tlocal _bm{byte_idx} = 0").unwrap();
+                    }
+                    for (slot_idx, &p_idx) in bool_indices.iter().enumerate() {
+                        let a_var = &arg_names[p_idx];
+                        let byte_idx = slot_idx / 8;
+                        let bit_val = 1u32 << (slot_idx % 8);
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tif _type({a_var}) ~= \"boolean\" then return false, \"expected boolean\", _startOff, _startRc end"
+                        )
+                        .unwrap();
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tif {a_var} then _bm{byte_idx} += {bit_val} end"
+                        )
+                        .unwrap();
+                    }
+                    for byte_idx in 0..bool_mask_bytes {
+                        let off_s = fmt_offset("off", delta);
+                        writeln!(ep_buf, "\t\t\t\t\t_wU8(buf, {off_s}, _bm{byte_idx})").unwrap();
+                        delta += 1;
+                    }
+                }
+                for (i, t) in norm_params.iter().enumerate() {
+                    if pack_bools && bool_indices.contains(&i) {
+                        continue;
+                    }
+                    self.emit_inline_write_at(
+                        t,
+                        &arg_names[i],
+                        OffsetPos::new("off", delta),
+                        EmitStyle::new(FailMode::ReturnStreamWriteFalse, "\t\t\t\t\t"),
+                        ep_buf,
+                    );
+                    delta += static_wire_size(t).unwrap();
+                }
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, off + {fixed_n}, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\treadArgs = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif off + {fixed_n} > len then return false, \"truncated\", off, ri, budget end"
+                )
+                .unwrap();
+                let mut r_delta = 0usize;
+                if pack_bools {
+                    for byte_idx in 0..bool_mask_bytes {
+                        let off_s = fmt_offset("off", r_delta);
+                        writeln!(ep_buf, "\t\t\t\t\tlocal _bm{byte_idx} = _rU8(buf, {off_s})")
+                            .unwrap();
+                        r_delta += 1;
+                    }
+                    let rem = bool_indices.len() % 8;
+                    if rem != 0 {
+                        let last = bool_mask_bytes - 1;
+                        let unused_mask = 255u32 ^ ((1u32 << rem) - 1);
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tif _band(_bm{last}, {unused_mask}) ~= 0 then return false, \"invalid boolean bitmask\", off, ri, budget end"
+                        )
+                        .unwrap();
+                    }
+                    for (slot_idx, &p_idx) in bool_indices.iter().enumerate() {
+                        let byte_idx = slot_idx / 8;
+                        let bit_val = 1u32 << (slot_idx % 8);
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tlocal {} = (_band(_bm{byte_idx}, {bit_val}) ~= 0)",
+                            res_names[p_idx]
+                        )
+                        .unwrap();
+                    }
+                }
+                for (i, t) in norm_params.iter().enumerate() {
+                    if pack_bools && bool_indices.contains(&i) {
+                        continue;
+                    }
+                    self.emit_inline_read_at(
+                        t,
+                        "buf",
+                        &res_names[i],
+                        OffsetPos::new("off", r_delta),
+                        EmitStyle::new(FailMode::ReturnStreamReadFalse, "\t\t\t\t\t"),
+                        ep_buf,
+                    );
+                    r_delta += static_wire_size(t).unwrap();
+                }
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\treturn true, nil, off + {fixed_n}, ri, budget, {res_list}"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            } else if all_nothrow {
+                let pairs: Vec<(String, String)> = norm_params
+                    .iter()
+                    .map(|t| self.ensure_nothrow_codec(t))
+                    .collect();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list}, ...: any)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal _startOff = off").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", _startOff, rc end end end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal cap = _bufLen(buf)").unwrap();
+                for (i, (wnt, _)) in pairs.iter().enumerate() {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal _ok{i}, _err{i}; _ok{i}, buf, off, cap, _err{i} = {wnt}(buf, off, cap, {}, maxB)",
+                        arg_names[i]
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif not _ok{i} then return false, _err{i}, _startOff, rc end"
+                    )
+                    .unwrap();
+                }
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, off, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\treadArgs = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal _startOff = off").unwrap();
+                for (i, (_, rnt)) in pairs.iter().enumerate() {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal _ok{i}, {}; _ok{i}, {}, off = {rnt}(buf, off, len)",
+                        res_names[i], res_names[i]
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif not _ok{i} then return false, {}, _startOff, ri, budget end",
+                        res_names[i]
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\treturn true, nil, off, ri, budget, {res_list}"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            } else {
+                let param_codecs: Vec<(String, String)> = norm_params
+                    .iter()
+                    .map(|t| self.ensure_type_codec(t))
+                    .collect();
+                let fn_id = self.fresh_id();
+                let bwa_name = format!("_bwa_{fn_id}");
+                let bra_name = format!("_bra_{fn_id}");
+
+                let mut w_body = String::new();
+                if pack_bools {
+                    writeln!(w_body, "\tbuf = _ensure(buf, off, {bool_mask_bytes}, maxB)").unwrap();
+                    for byte_idx in 0..bool_mask_bytes {
+                        writeln!(w_body, "\tlocal _bm{byte_idx} = 0").unwrap();
+                    }
+                    for (slot_idx, &p_idx) in bool_indices.iter().enumerate() {
+                        let a_var = &arg_names[p_idx];
+                        let byte_idx = slot_idx / 8;
+                        let bit_val = 1u32 << (slot_idx % 8);
+                        writeln!(
+                            w_body,
+                            "\tif _type({a_var}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
+                        )
+                        .unwrap();
+                        writeln!(w_body, "\tif {a_var} then _bm{byte_idx} += {bit_val} end")
+                            .unwrap();
+                    }
+                    for byte_idx in 0..bool_mask_bytes {
+                        writeln!(w_body, "\t_wU8(buf, off, _bm{byte_idx}); off += 1").unwrap();
+                    }
+                }
+                for (i, (w_fn, _)) in param_codecs.iter().enumerate() {
+                    if pack_bools && bool_indices.contains(&i) {
+                        continue;
+                    }
+                    writeln!(
+                        w_body,
+                        "\tbuf, off, rc = {w_fn}(buf, off, refs, rc, {}, maxB)",
+                        arg_names[i]
+                    )
+                    .unwrap();
+                }
+                writeln!(w_body, "\treturn buf, off, rc").unwrap();
+                writeln!(
+                    self.helpers,
+                    "local function {bwa_name}(buf: buffer, off: number, refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list}): (buffer, number, number)"
+                )
+                .unwrap();
+                self.helpers.push_str(&w_body);
+                writeln!(self.helpers, "end\n").unwrap();
+
+                let mut r_body = String::new();
+                if pack_bools {
+                    writeln!(
+                        r_body,
+                        "\tif off + {bool_mask_bytes} > len then error(\"truncated\", 0) end"
+                    )
+                    .unwrap();
+                    for byte_idx in 0..bool_mask_bytes {
+                        writeln!(r_body, "\tlocal _bm{byte_idx} = _rU8(buf, off); off += 1")
+                            .unwrap();
+                    }
+                    let rem = bool_indices.len() % 8;
+                    if rem != 0 {
+                        let last = bool_mask_bytes - 1;
+                        let unused_mask = 255u32 ^ ((1u32 << rem) - 1);
+                        writeln!(
+                            r_body,
+                            "\tif _band(_bm{last}, {unused_mask}) ~= 0 then error(\"invalid boolean bitmask\", 0) end"
+                        )
+                        .unwrap();
+                    }
+                    for (slot_idx, &p_idx) in bool_indices.iter().enumerate() {
+                        let byte_idx = slot_idx / 8;
+                        let bit_val = 1u32 << (slot_idx % 8);
+                        writeln!(
+                            r_body,
+                            "\tlocal {} = (_band(_bm{byte_idx}, {bit_val}) ~= 0)",
+                            res_names[p_idx]
+                        )
+                        .unwrap();
+                    }
+                }
+                for (i, (_, r_fn)) in param_codecs.iter().enumerate() {
+                    if pack_bools && bool_indices.contains(&i) {
+                        continue;
+                    }
+                    writeln!(
+                        r_body,
+                        "\tlocal {}; {}, off, ri, budget = {r_fn}(buf, off, len, refs, ri, rc, budget)",
+                        res_names[i], res_names[i]
+                    )
+                    .unwrap();
+                }
+                writeln!(r_body, "\treturn off, ri, budget, {res_list}").unwrap();
+                writeln!(
+                    self.helpers,
+                    "local function {bra_name}(buf: buffer, off: number, len: number, refs: {{ any }}?, ri: number, rc: number, budget: number)"
+                )
+                .unwrap();
+                self.helpers.push_str(&r_body);
+                writeln!(self.helpers, "end\n").unwrap();
+
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list}, ...: any)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", off, rc end end end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal ok, bOrErr, noff, nrc = pcall({bwa_name}, buf, off, refs, rc, maxB, {arg_list})"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif not ok then return false, tostring(bOrErr), off, rc end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, bOrErr, noff, nrc").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\treadArgs = function(buf: buffer, off: number, len: number, refs: {{ any }}?, ri: number, rc: number, budget: number)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal ok, noffOrErr, nri, nbud, {res_list} = pcall({bra_name}, buf, off, len, refs, ri, rc, budget)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif not ok then return false, tostring(noffOrErr), off, ri, budget end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\treturn true, nil, noffOrErr, nri, nbud, {res_list}"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            }
+        }
+
+        if is_request && let Some(ret_ty) = &ep.return_type {
+            let norm_ret = normalize_type(ret_ty);
+            let ret_has_refs = has_refs(&norm_ret);
+            if !already_emitted_buffer_meta {
+                writeln!(ep_buf, "\t\t\t\treturnHasRefs = {ret_has_refs},").unwrap();
+            }
+            if !ret_has_refs
+                && is_fast_inlineable(&norm_ret)
+                && let Some(fixed_n) = static_wire_size(&norm_ret).filter(|&s| s <= max_reliable)
+            {
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, val: any)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal _startOff, _startRc = off, rc").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif off + {fixed_n} > maxB then return false, \"reply exceeds max packet size\", _startOff, _startRc end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off + {fixed_n}, maxB) end"
+                )
+                .unwrap();
+                self.emit_inline_write_at(
+                    &norm_ret,
+                    "val",
+                    OffsetPos::new("off", 0),
+                    EmitStyle::new(FailMode::ReturnStreamWriteFalse, "\t\t\t\t\t"),
+                    ep_buf,
+                );
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, off + {fixed_n}, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\treadReturn = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif off + {fixed_n} > len then return false, \"truncated reply\", off, ri, budget end"
+                )
+                .unwrap();
+                self.emit_inline_read_at(
+                    &norm_ret,
+                    "buf",
+                    "val",
+                    OffsetPos::new("off", 0),
+                    EmitStyle::new(FailMode::ReturnStreamReadFalse, "\t\t\t\t\t"),
+                    ep_buf,
+                );
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\treturn true, nil, off + {fixed_n}, ri, budget, val"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            } else if !ret_has_refs && is_nothrow_eligible(&norm_ret) {
+                let (wnt, rnt) = self.ensure_nothrow_codec(&norm_ret);
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, val: any)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal cap = _bufLen(buf)").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal ok, nb, noff, _ncap, err = {wnt}(buf, off, cap, val, maxB)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif not ok then return false, err, off, rc end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, nb, noff, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\treadReturn = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal ok, val, noff = {rnt}(buf, off, len)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif not ok then return false, val, off, ri, budget end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, nil, noff, ri, budget, val").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            } else {
+                let (rw, rr) = self.ensure_type_codec(&norm_ret);
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, refs: {{ any }}?, rc: number, maxB: number, val: any)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal ok, bOrErr, noff, nrc = pcall({rw}, buf, off, refs, rc, val, maxB)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif not ok then return false, tostring(bOrErr), off, rc end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, bOrErr, noff, nrc").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\treadReturn = function(buf: buffer, off: number, len: number, refs: {{ any }}?, ri: number, rc: number, budget: number)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal ok, valOrErr, noff, nri, nbud = pcall({rr}, buf, off, len, refs, ri, rc, budget)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif not ok then return false, tostring(valOrErr), off, ri, budget end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\treturn true, nil, noff, nri, nbud, valOrErr"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            }
+        }
+    }
     pub fn finish_definitions(self) -> String {
         let mut out = String::new();
         if self.used_any_codec || !self.prelude.is_empty() || !self.helpers.is_empty() {
