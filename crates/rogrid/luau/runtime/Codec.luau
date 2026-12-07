@@ -1633,4 +1633,66 @@ function Codec.readEnum(buf: buffer, off: number, enumObj: any, enumName: string
 	return item, nextOff
 end
 
+function Codec.deepFreeze(value: any): any
+	if type(value) ~= "table" or getmetatable(value) ~= nil then
+		return value
+	end
+	if table.isfrozen(value) then
+		return value
+	end
+	for _, v in value do
+		if type(v) == "table" and getmetatable(v) == nil and not table.isfrozen(v) then
+			Codec.deepFreeze(v)
+		end
+	end
+	table.freeze(value)
+	return value
+end
+
+function Codec.buffersEqual(a: any, b: any): boolean
+	if a == b then
+		return true
+	end
+	if type(a) ~= "buffer" or type(b) ~= "buffer" then
+		return false
+	end
+	if bufEnsureLen(a) ~= bufEnsureLen(b) then
+		return false
+	end
+	return buffer.tostring(a) == buffer.tostring(b)
+end
+
+function Codec.deepEqual(a: any, b: any): boolean
+	if a == b then
+		return true
+	end
+	local ta = type(a)
+	if ta ~= type(b) then
+		return false
+	end
+	if ta == "number" and a ~= a and b ~= b then
+		return true
+	end
+	if ta == "buffer" then
+		if bufEnsureLen(a) ~= bufEnsureLen(b) then
+			return false
+		end
+		return buffer.tostring(a) == buffer.tostring(b)
+	end
+	if ta ~= "table" or getmetatable(a) ~= nil or getmetatable(b) ~= nil then
+		return false
+	end
+	for k, av in a do
+		if not Codec.deepEqual(av, b[k]) then
+			return false
+		end
+	end
+	for k in b do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+
 return table.freeze(Codec)

@@ -184,13 +184,16 @@ local function createMockEnv()
 			inst._s2cCount = 0
 			inst._lastServerArgs = nil
 			inst._lastClientArgs = nil
+			inst._s2cLog = {}
 			function inst:FireServer(...: any)
 				inst._lastServerArgs = table.pack(...)
 				inst.OnServerEvent:_fire(localPlayer, ...)
 			end
 			function inst:FireClient(player: any, ...: any)
 				inst._s2cCount += 1
-				inst._lastClientArgs = table.pack(...)
+				local packed = table.pack(...)
+				inst._lastClientArgs = packed
+				table.insert(inst._s2cLog, { player = player, args = packed })
 				if player == localPlayer then
 					inst.OnClientEvent:_fire(...)
 				end
@@ -1614,6 +1617,376 @@ test("Codec & Schema: uniform CFrame arrays, folded reply headers, 1-pass >=254 
 		expectEq(v, bigMap[k], `bigLoadout.stats[{k}]`)
 	end
 	expectEq(cntBl, 260, "260-entry map exact key count (_wnt_*)")
+end)
+
+test("Binary State Wire: snapshots, bitmask deltas, nested records/maps, refs, privacy, and >64KiB chunking", function()
+	local STATE_TMP = ".rogrid-state-wire-tmp"
+	removeDirRecursive(STATE_TMP)
+	writeText(
+		`{STATE_TMP}/rogrid.toml`,
+		[[
+[project]
+name = "StateWireLab"
+]]
+	)
+	writeText(
+		`{STATE_TMP}/src/shared/Types.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+
+export type UnitState = {
+	hp: RoGrid.u16,
+	pos: Vector3,
+	alive: boolean,
+}
+
+export type BonusState = {
+	label: string,
+	mult: RoGrid.f32,
+}
+
+export type MatchState = {
+	phase: "lobby" | "playing" | "ended",
+	timeLeft: RoGrid.u16,
+	meta: {
+		map: string,
+		round: RoGrid.u8,
+	},
+	bonus: BonusState?,
+	units: { [string]: UnitState },
+	tags: { string },
+	sig: buffer,
+	anchor: BasePart?,
+	bigBlob: string,
+}
+
+export type WorldFlags = {
+	storm: boolean,
+	gravity: RoGrid.f32,
+}
+
+export type PlayerData = {
+	coins: RoGrid.u32,
+	scores: { [string]: RoGrid.u16 },
+	title: string?,
+}
+
+return {}
+]]
+	)
+	writeText(
+		`{STATE_TMP}/src/server/Match.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+local Match = {}
+Match.state = RoGrid.state(function(): Types.MatchState
+	return {
+		phase = "lobby",
+		timeLeft = 60,
+		meta = { map = "Arena", round = 1 },
+		bonus = nil,
+		units = {},
+		tags = { "ranked" },
+		sig = buffer.create(4),
+		anchor = nil,
+		bigBlob = "",
+	}
+end)
+return Match
+]]
+	)
+	writeText(
+		`{STATE_TMP}/src/server/World.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+local World = {}
+World.flags = RoGrid.state(function(): Types.WorldFlags
+	return { storm = false, gravity = 196.2 }
+end)
+return World
+]]
+	)
+	writeText(
+		`{STATE_TMP}/src/server/Profile.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+local Profile = {}
+Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerData
+	return { coins = 100, scores = { wins = 0 }, title = nil }
+end)
+return Profile
+]]
+	)
+
+	local exePath = if process.os == "windows" then "target/debug/rogrid.exe" else "target/debug/rogrid"
+	local res = if fs.isFile(exePath)
+		then process.exec(exePath, { "check", STATE_TMP })
+		else process.exec("cargo", { "run", "-q", "-p", "rogrid", "--", "check", STATE_TMP })
+	if not res.ok then
+		removeDirRecursive(STATE_TMP)
+		error(`rogrid check failed on state wire fixture:\nstdout: {res.stdout}\nstderr: {res.stderr}`)
+	end
+
+	local schemaSrc = fs.readFile(`{STATE_TMP}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	removeDirRecursive(STATE_TMP)
+	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
+	local loadEnv = setmetatable({
+		require = function(path: string): any
+			if path == "./Validators" then
+				return Validators
+			elseif path == "./Codec" then
+				return Codec
+			end
+			error("unexpected require: " .. tostring(path))
+		end,
+	}, { __index = _G })
+	local StateSchema = luau.load(bytecode, { debugName = "BinaryStateSchema", environment = loadEnv })()
+
+	expectEq(StateSchema.stateWire, "buffer", "stateWire should auto-select buffer")
+	expectEq(StateSchema.globalStateCount, 2, "globalStateCount = 2 (Match.state, World.flags)")
+
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	local bob = env.addPlayer("Bob")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local mockPartA = setmetatable({
+		__mockType = "Instance",
+		ClassName = "Part",
+		IsA = function(_self: any, c: string)
+			return c == "BasePart" or c == "Instance"
+		end,
+	}, {})
+	local mockPartB = setmetatable({
+		__mockType = "Instance",
+		ClassName = "Part",
+		IsA = function(_self: any, c: string)
+			return c == "BasePart" or c == "Instance"
+		end,
+	}, {})
+	local sigInit = buffer.create(4)
+	buffer.writeu32(sigInit, 0, 0xCAFEBABE)
+
+	local Match = {
+		state = RoGrid.state(function()
+			return {
+				phase = "lobby",
+				timeLeft = 60,
+				meta = { map = "Arena", round = 1 },
+				bonus = nil,
+				units = {
+					hero = { hp = 100, pos = roblox.Vector3.new(1, 2, 3), alive = true },
+				},
+				tags = { "ranked" },
+				sig = sigInit,
+				anchor = mockPartA,
+				bigBlob = "",
+			}
+		end),
+	}
+	local World = {
+		flags = RoGrid.state(function()
+			return { storm = false, gravity = 196.2 }
+		end),
+	}
+	local Profile = {
+		data = RoGrid.playerState(function(p: any)
+			return {
+				coins = if p == alice then 100 else 500,
+				scores = { wins = 1 },
+				title = nil,
+			}
+		end),
+	}
+
+	RoGrid._internal.initServer(StateSchema)
+	RoGrid._internal.registerServerModule("Match", Match, StateSchema)
+	RoGrid._internal.registerServerModule("World", World, StateSchema)
+	RoGrid._internal.registerServerModule("Profile", Profile, StateSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(StateSchema)
+
+	local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+	local matchProxy = RoGrid._internal.createGlobalStateProxy("Match", "state")
+	local worldProxy = RoGrid._internal.createGlobalStateProxy("World", "flags")
+	local profileProxy = RoGrid._internal.createPlayerStateProxy("Profile", "data")
+
+	-- 1. Verify binary snapshot hydration (op=0x01) + deep freeze + ref parity
+	local snap1 = matchProxy.get()
+	expect(table.isfrozen(snap1) and table.isfrozen(snap1.meta) and table.isfrozen(snap1.units.hero), "binary snapshot deeply frozen")
+	expectEq(snap1.phase, "lobby", "snap1.phase")
+	expectEq(snap1.timeLeft, 60, "snap1.timeLeft")
+	expectEq(snap1.units.hero.hp, 100, "snap1.units.hero.hp")
+	expectEq(buffer.readu32(snap1.sig, 0), 0xCAFEBABE, "snap1.sig buffer")
+	expectEq(snap1.anchor, mockPartA, "snap1.anchor Instance ref")
+	expectEq(profileProxy.get().coins, 100, "Alice hydrated coins")
+
+	-- Also hydrate Bob on the server so we can verify multi-player encode-once broadcast & privacy
+	stateRemote.OnServerEvent:_fire(bob, "hello")
+
+	-- 2. Single-field mutation (timeLeft: u16) -> 6 bytes ([0x02][id=1][dm0][dm1][u16]) + structural sharing!
+	local watchCalls = 0
+	local watchConn = matchProxy.watch(function(_v, _prev)
+		watchCalls += 1
+	end)
+	expectEq(watchCalls, 1, "initial watch call")
+
+	table.clear(stateRemote._s2cLog)
+	Match.state.update(function(d: any)
+		d.timeLeft = 59
+	end)
+	RoGrid._internal.flushStates()
+
+	expectEq(#stateRemote._s2cLog, 2, "global delta sent to both Alice and Bob")
+	local aliceBuf = stateRemote._s2cLog[1].args[1]
+	local bobBuf = stateRemote._s2cLog[2].args[1]
+	expect(type(aliceBuf) == "buffer" and aliceBuf == bobBuf, "encode-once global broadcast shares exact buffer")
+	expectEq(buffer.len(aliceBuf), 6, "single u16 delta in 9-field record must be exact 6 bytes")
+	expectEq(buffer.readu8(aliceBuf, 0), 2, "single-state delta opcode = 0x02")
+
+	local snap2 = matchProxy.get()
+	expectEq(snap2.timeLeft, 59, "snap2.timeLeft updated")
+	expectEq(snap2.meta, snap1.meta, "untouched nested record meta structurally shared")
+	expectEq(snap2.units, snap1.units, "untouched map units structurally shared")
+	expect(table.isfrozen(snap2), "snap2 frozen")
+	expectEq(watchCalls, 2, "watcher fired on binary delta")
+
+	-- 3. No-op update (clones everything, changes nothing) -> ZERO bytes sent!
+	table.clear(stateRemote._s2cLog)
+	Match.state.update(function(_d: any) end)
+	RoGrid._internal.flushStates()
+	expectEq(#stateRemote._s2cLog, 0, "no-op binary state update must emit 0 packets")
+
+	-- 4. Multi-state global batch (0x03) mutating BOTH Match.state and World.flags
+	table.clear(stateRemote._s2cLog)
+	Match.state.update(function(d: any)
+		d.meta.round = 2
+		d.bonus = { label = "2x", mult = 2.5 }
+		d.units.hero.hp = 85
+		d.units.boss = { hp = 500, pos = roblox.Vector3.new(9, 0, -4), alive = true }
+		local nextSig = buffer.create(4)
+		buffer.writeu32(nextSig, 0, 0xDEADC0DE)
+		d.sig = nextSig
+	end)
+	World.flags.update(function(w: any)
+		w.storm = true
+	end)
+	RoGrid._internal.flushStates()
+
+	expectEq(#stateRemote._s2cLog, 2, "multi-state batch sent once per hydrated player")
+	expectEq(buffer.readu8(stateRemote._s2cLog[1].args[1], 0), 3, "multi-state delta batch opcode = 0x03")
+	local snap3 = matchProxy.get()
+	expectEq(snap3.meta.round, 2, "nested record meta.round updated")
+	expectEq(snap3.meta.map, "Arena", "untouched meta.map preserved")
+	expect(snap3.bonus ~= nil and snap3.bonus.label == "2x", "Optional<Record> nil->record")
+	expectNear(snap3.bonus.mult, 2.5, 1e-4, "Optional<Record> f32 mult")
+	expectEq(snap3.units.hero.hp, 85, "Map<string, Record> nested delta hp")
+	expect(snap3.units.hero.pos == roblox.Vector3.new(1, 2, 3) and snap3.units.hero.alive == true, "Map<string, Record> untouched sibling fields preserved")
+	expect(snap3.units.boss ~= nil and snap3.units.boss.hp == 500, "Map<string, Record> inserted key")
+	expectEq(buffer.readu32(snap3.sig, 0), 0xDEADC0DE, "buffer field delta updated")
+	expectEq(worldProxy.get().storm, true, "second global state updated in same batch")
+
+	-- 5. Optional<Record> nested delta -> then clear back to nil + Map key removal + StreamingEnabled nil-ref delta
+	Match.state.update(function(d: any)
+		d.bonus.mult = 3.0
+		d.units.boss = nil
+		d.anchor = mockPartB
+	end)
+	RoGrid._internal.flushStates()
+	local snap4 = matchProxy.get()
+	expect(snap4.bonus ~= nil and snap4.bonus.label == "2x", "Optional<Record> nested delta preserved label")
+	expectNear(snap4.bonus.mult, 3.0, 1e-4, "Optional<Record> nested delta updated mult")
+	expectEq(snap4.units.boss, nil, "Map key removed")
+	expectEq(snap4.anchor, mockPartB, "Instance ref delta updated")
+
+	-- Simulate StreamingEnabled nil ref arriving for Optional<BasePart> delta
+	table.clear(stateRemote._s2cLog)
+	Match.state.update(function(d: any)
+		d.bonus = nil
+		d.anchor = mockPartA
+	end)
+	RoGrid._internal.flushStates()
+	expectEq(matchProxy.get().bonus, nil, "Optional<Record> cleared to nil")
+	-- Replay that exact delta buffer with streamed-out nil ref directly to client
+	local streamDeltaBuf = stateRemote._s2cLog[1].args[1]
+	stateRemote.OnClientEvent:_fire(streamDeltaBuf, nil)
+	expectEq(matchProxy.get().anchor, nil, "StreamingEnabled nil ref in binary state delta decodes cleanly as nil")
+
+	-- 6. Strict per-player privacy: Alice's Profile.data delta NEVER sent to Bob
+	table.clear(stateRemote._s2cLog)
+	Profile.data.update(alice, function(p: any)
+		p.coins = 250
+		p.scores.kills = 7
+		p.title = "Champion"
+	end)
+	RoGrid._internal.flushStates()
+	expectEq(#stateRemote._s2cLog, 1, "private playerState delta sent to exactly 1 player")
+	expectEq(stateRemote._s2cLog[1].player, alice, "private delta delivered only to Alice")
+	expectEq(profileProxy.get().coins, 250, "Alice coins updated")
+	expectEq(profileProxy.get().scores.kills, 7, "Alice scores map updated")
+	expectEq(profileProxy.get().title, "Champion", "Alice optional title updated")
+
+	-- 7. Automatic byte-level Delta Chunking (0x05) with small chunk size (48 B)
+	env.stateChunkBytes = 48
+	table.clear(stateRemote._s2cLog)
+	local bigPayload = string.rep("RoGridBinaryStateChunk!", 20) -- 460 bytes -> ~10 chunks!
+	Match.state.update(function(d: any)
+		d.bigBlob = bigPayload
+		d.anchor = mockPartB
+	end)
+	RoGrid._internal.flushStates()
+	local aliceChunks = 0
+	for _, entry in ipairs(stateRemote._s2cLog) do
+		if entry.player == alice then
+			aliceChunks += 1
+			expectEq(buffer.readu8(entry.args[1], 0), 5, "chunked delta opcode = 0x05")
+		end
+	end
+	expect(aliceChunks > 2, "large delta must split into multiple 0x05 chunks")
+	expectEq(matchProxy.get().bigBlob, bigPayload, "chunked delta reassembled losslessly")
+	expectEq(matchProxy.get().anchor, mockPartB, "ref on final delta chunk preserved")
+
+	-- 8. Automatic byte-level Snapshot Chunking (0x04) at BOTH small chunk size (48 B) AND real >64 KiB (75 KiB at default 56 KiB chunks!)
+	env.stateChunkBytes = nil -- default 56_000 B chunks!
+	local huge75k = string.rep("X", 75_000)
+	Match.state.update(function(d: any)
+		d.bigBlob = huge75k
+		d.anchor = mockPartA
+	end)
+	RoGrid._internal.flushStates()
+	expectEq(#matchProxy.get().bigBlob, 75_000, "75 KiB delta chunked and applied cleanly at default 56 KiB limit")
+
+	-- Fresh client hydration of the 75 KiB snapshot (2 x 0x04 chunks + Instance ref on final chunk!)
+	table.clear(stateRemote._s2cLog)
+	env.advanceClock(20) -- clear hello rate window
+	RoGrid._internal.initClient(StateSchema)
+	local snapChunks = 0
+	for _, entry in ipairs(stateRemote._s2cLog) do
+		if entry.player == alice then
+			snapChunks += 1
+			expectEq(buffer.readu8(entry.args[1], 0), 4, "75 KiB snapshot chunk opcode = 0x04")
+		end
+	end
+	expectEq(snapChunks, 2, "75 KiB snapshot split into 2 x 0x04 chunks")
+	expectEq(#matchProxy.get().bigBlob, 75_000, "75 KiB snapshot hydrated losslessly")
+	expectEq(matchProxy.get().anchor, mockPartA, "75 KiB snapshot preserved Instance ref on final chunk")
+
+	-- 9. Corrupted / tampered delta rejected without corrupting state
+	local beforeCorrupt = matchProxy.get()
+	local badDelta = buffer.create(4)
+	buffer.writeu8(badDelta, 0, 2) -- single delta
+	buffer.writeu8(badDelta, 1, 1) -- Match.state
+	buffer.writeu8(badDelta, 2, 0)
+	buffer.writeu8(badDelta, 3, 0x80) -- unused high bit in 2-byte mask for 9-field record!
+	stateRemote.OnClientEvent:_fire(badDelta)
+	expectEq(matchProxy.get(), beforeCorrupt, "tampered state delta must not mutate client state")
+
+	watchConn:Disconnect()
+	RoGrid._internal.resetEnv()
 end)
 
 -- Cleanup temp fixture dir
