@@ -1102,11 +1102,10 @@ impl CodecEmitter {
         let mut delta = 0usize;
         if plan.mask_bytes > 0 {
             let err_bm = fail.emit_fail("invalid bitmask");
-            for byte_idx in 0..plan.mask_bytes {
+            for (byte_idx, &used) in plan.byte_used_bits.iter().enumerate() {
                 let off_s = fmt_offset("off", delta);
                 writeln!(out, "{ind}local _bm{byte_idx} = _rU8({buf_expr}, {off_s})").unwrap();
                 delta += 1;
-                let used = plan.byte_used_bits[byte_idx];
                 if used < 8 {
                     let unused_mask = 255u32 ^ ((1u32 << used) - 1);
                     writeln!(
@@ -1760,10 +1759,9 @@ impl CodecEmitter {
                         plan.mask_bytes
                     )
                     .unwrap();
-                    for byte_idx in 0..plan.mask_bytes {
+                    for (byte_idx, &used) in plan.byte_used_bits.iter().enumerate() {
                         let off_s = fmt_offset("off", byte_idx);
                         writeln!(out, "{ind}local _bm{u}_{byte_idx} = _rU8(buf, {off_s})").unwrap();
-                        let used = plan.byte_used_bits[byte_idx];
                         if used < 8 {
                             let unused_mask = 255u32 ^ ((1u32 << used) - 1);
                             writeln!(
@@ -2598,10 +2596,9 @@ impl CodecEmitter {
                 }
                 let plan = analyze_record_bits(fields);
                 if plan.mask_bytes > 0 {
-                    for byte_idx in 0..plan.mask_bytes {
+                    for (byte_idx, &used) in plan.byte_used_bits.iter().enumerate() {
                         let off_s = fmt_offset("off", byte_idx);
                         writeln!(out, "\tlocal _bm{byte_idx} = _rU8(buf, {off_s})").unwrap();
-                        let used = plan.byte_used_bits[byte_idx];
                         if used < 8 {
                             let unused_mask = 255u32 ^ ((1u32 << used) - 1);
                             writeln!(
