@@ -1,5 +1,11 @@
 # RoGrid Networking Benchmarks
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/reference/benchmarks-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../docs/reference/benchmarks-light.svg" />
+  <img alt="RoGrid vs Blink vs Zap Benchmarks" src="../docs/reference/benchmarks-dark.svg" width="100%" />
+</picture>
+
 Reproducible end-to-end wire-size and CPU benchmarks running **actual unmodified generated Luau code** from:
 
 1. **Raw Roblox `RemoteEvent`** (standard Roblox Variant wire encoding)

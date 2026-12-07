@@ -1,0 +1,326 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 1326" width="820" height="1326" role="img" aria-label="RoGrid vs Blink vs Zap Benchmarks">
+<style>
+  .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+<rect width="820" height="1326" rx="10" fill="#ffffff"/>
+<text x="14" y="23" class="sans" font-size="13" font-weight="700" fill="#1f2328">Lower is better</text>
+<text x="116" y="23" class="sans" font-size="12" fill="#57606a">RoGrid v0.7.0 vs Blink 0.18.9 vs Zap 0.6.29 (median of 9 interleaved rounds)</text>
+<circle cx="718" cy="19" r="3.5" fill="#1a7f37"/>
+<text x="727" y="23" class="sans" font-size="12" fill="#57606a">Best in metric</text>
+<rect x="12" y="36" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="59" class="mono" font-size="11" font-weight="700" fill="#57606a">S1</text>
+<text x="48" y="59" class="sans" font-size="13" font-weight="700" fill="#1f2328">setReady(boolean)</text>
+<rect x="682.8" y="45" width="111.2" height="20" rx="10" fill="#eaeef2"/>
+<text x="738.4" y="58" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: standard</text>
+<line x1="26" y1="71" x2="794" y2="71" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="80" x2="410" y2="172" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="88" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="88" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="106" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="96" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="96" width="80.0" height="12" rx="3" fill="#2563eb"/>
+<circle cx="364.4" cy="102" r="3" fill="#1a7f37"/>
+<text x="394" y="106" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">2 B</text>
+<text x="72" y="127" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="117" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="117" width="240.0" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="127" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">6 B</text>
+<text x="72" y="148" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="138" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="138" width="240.0" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="148" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">6 B</text>
+<text x="72" y="169" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="159" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="159" width="80.0" height="12" rx="3" fill="#afb8c1"/>
+<circle cx="364.4" cy="165" r="3" fill="#1a7f37"/>
+<text x="394" y="169" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">2 B</text>
+<text x="472" y="106" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="96" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="96" width="64.3" height="12" rx="3" fill="#2563eb"/>
+<circle cx="735.6" cy="102" r="3" fill="#1a7f37"/>
+<text x="794" y="106" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">0.27 us</text>
+<text x="472" y="127" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="117" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="117" width="219.2" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="127" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">0.92 us</text>
+<text x="472" y="148" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="138" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="138" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="148" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">0.94 us</text>
+<rect x="12" y="194" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="217" class="mono" font-size="11" font-weight="700" fill="#57606a">S2</text>
+<text x="48" y="217" class="sans" font-size="13" font-weight="700" fill="#1f2328">aim(Vector3)</text>
+<rect x="682.8" y="203" width="111.2" height="20" rx="10" fill="#eaeef2"/>
+<text x="738.4" y="216" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: standard</text>
+<line x1="26" y1="229" x2="794" y2="229" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="238" x2="410" y2="330" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="246" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="246" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="264" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="254" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="254" width="183.5" height="12" rx="3" fill="#2563eb"/>
+<circle cx="357.2" cy="260" r="3" fill="#1a7f37"/>
+<text x="394" y="264" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">13 B</text>
+<text x="72" y="285" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="275" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="275" width="240.0" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="285" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">17 B</text>
+<text x="72" y="306" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="296" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="296" width="225.9" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="306" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">16 B</text>
+<text x="72" y="327" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="317" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="317" width="183.5" height="12" rx="3" fill="#afb8c1"/>
+<circle cx="357.2" cy="323" r="3" fill="#1a7f37"/>
+<text x="394" y="327" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">13 B</text>
+<text x="472" y="264" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="254" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="254" width="52.4" height="12" rx="3" fill="#2563eb"/>
+<circle cx="735.6" cy="260" r="3" fill="#1a7f37"/>
+<text x="794" y="264" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">0.47 us</text>
+<text x="472" y="285" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="275" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="275" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="285" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">2.01 us</text>
+<text x="472" y="306" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="296" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="296" width="197.3" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="306" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">1.77 us</text>
+<rect x="12" y="352" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="375" class="mono" font-size="11" font-weight="700" fill="#57606a">S3</text>
+<text x="48" y="375" class="sans" font-size="13" font-weight="700" fill="#1f2328">moveTick(5 args)</text>
+<rect x="696.4" y="361" width="97.6" height="20" rx="10" fill="#eaeef2"/>
+<text x="745.2" y="374" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: buffer</text>
+<line x1="26" y1="387" x2="794" y2="387" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="396" x2="410" y2="488" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="404" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="404" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="422" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="412" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="412" width="190.8" height="12" rx="3" fill="#2563eb"/>
+<circle cx="357.2" cy="418" r="3" fill="#1a7f37"/>
+<text x="394" y="422" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">31 B</text>
+<text x="72" y="443" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="433" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="433" width="215.4" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="443" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">35 B</text>
+<text x="72" y="464" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="454" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="454" width="203.1" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="464" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">33 B</text>
+<text x="72" y="485" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="475" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="475" width="240.0" height="12" rx="3" fill="#afb8c1"/>
+<text x="394" y="485" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">39 B</text>
+<text x="472" y="422" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="412" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="412" width="175.0" height="12" rx="3" fill="#2563eb"/>
+<circle cx="735.6" cy="418" r="3" fill="#1a7f37"/>
+<text x="794" y="422" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">2.43 us</text>
+<text x="472" y="443" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="433" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="433" width="219.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="443" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">3.04 us</text>
+<text x="472" y="464" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="454" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="454" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="464" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">3.11 us</text>
+<rect x="12" y="510" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="533" class="mono" font-size="11" font-weight="700" fill="#57606a">S4</text>
+<text x="48" y="533" class="sans" font-size="13" font-weight="700" fill="#1f2328">syncCFrames(20 CFrames)</text>
+<rect x="696.4" y="519" width="97.6" height="20" rx="10" fill="#eaeef2"/>
+<text x="745.2" y="532" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: buffer</text>
+<line x1="26" y1="545" x2="794" y2="545" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="554" x2="410" y2="646" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="562" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="562" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="580" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="570" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="570" width="98.5" height="12" rx="3" fill="#2563eb"/>
+<circle cx="350.0" cy="576" r="3" fill="#1a7f37"/>
+<text x="394" y="580" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">485 B</text>
+<text x="72" y="601" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="591" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="591" width="99.1" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="601" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">488 B</text>
+<text x="72" y="622" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="612" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="612" width="98.9" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="622" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">487 B</text>
+<text x="72" y="643" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="633" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="633" width="240.0" height="12" rx="3" fill="#afb8c1"/>
+<text x="394" y="643" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">1182 B</text>
+<text x="472" y="580" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="570" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="570" width="31.2" height="12" rx="3" fill="#2563eb"/>
+<circle cx="728.4" cy="576" r="3" fill="#1a7f37"/>
+<text x="794" y="580" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">11.99 us</text>
+<text x="472" y="601" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="591" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="591" width="147.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="601" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">56.47 us</text>
+<text x="472" y="622" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="612" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="612" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="622" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">86.03 us</text>
+<rect x="12" y="668" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="691" class="mono" font-size="11" font-weight="700" fill="#57606a">S5</text>
+<text x="48" y="691" class="sans" font-size="13" font-weight="700" fill="#1f2328">snapshot(20 entities)</text>
+<rect x="696.4" y="677" width="97.6" height="20" rx="10" fill="#eaeef2"/>
+<text x="745.2" y="690" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: buffer</text>
+<line x1="26" y1="703" x2="794" y2="703" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="712" x2="410" y2="804" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="720" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="720" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="738" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="728" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="728" width="68.7" height="12" rx="3" fill="#2563eb"/>
+<circle cx="350.0" cy="734" r="3" fill="#1a7f37"/>
+<text x="394" y="738" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">384 B</text>
+<text x="72" y="759" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="749" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="749" width="69.4" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="759" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">388 B</text>
+<text x="72" y="780" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="770" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="770" width="69.2" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="780" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">387 B</text>
+<text x="72" y="801" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="791" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="791" width="240.0" height="12" rx="3" fill="#afb8c1"/>
+<text x="394" y="801" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">1342 B</text>
+<text x="472" y="738" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="728" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="728" width="145.2" height="12" rx="3" fill="#2563eb"/>
+<circle cx="728.4" cy="734" r="3" fill="#1a7f37"/>
+<text x="794" y="738" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">25.08 us</text>
+<text x="472" y="759" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="749" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="749" width="179.7" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="759" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">31.05 us</text>
+<text x="472" y="780" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="770" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="770" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="780" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">38.70 us</text>
+<rect x="12" y="826" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="849" class="mono" font-size="11" font-weight="700" fill="#57606a">S6</text>
+<text x="48" y="849" class="sans" font-size="13" font-weight="700" fill="#1f2328">getLoadout(req + reply)</text>
+<rect x="696.4" y="835" width="97.6" height="20" rx="10" fill="#eaeef2"/>
+<text x="745.2" y="848" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: buffer</text>
+<line x1="26" y1="861" x2="794" y2="861" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="870" x2="410" y2="962" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="878" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="878" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="896" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="886" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="886" width="101.4" height="12" rx="3" fill="#2563eb"/>
+<circle cx="357.2" cy="892" r="3" fill="#1a7f37"/>
+<text x="394" y="896" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">68 B</text>
+<text x="72" y="917" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="907" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="907" width="120.7" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="917" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">81 B</text>
+<text x="72" y="938" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="928" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="928" width="117.8" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="938" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">79 B</text>
+<text x="72" y="959" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="949" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="949" width="240.0" height="12" rx="3" fill="#afb8c1"/>
+<text x="394" y="959" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">161 B</text>
+<text x="472" y="896" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="886" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="886" width="179.2" height="12" rx="3" fill="#2563eb"/>
+<circle cx="735.6" cy="892" r="3" fill="#1a7f37"/>
+<text x="794" y="896" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">7.55 us</text>
+<text x="472" y="917" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="907" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="907" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="917" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">9.44 us</text>
+<text x="472" y="938" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="928" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="928" width="207.2" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="938" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">8.73 us</text>
+<rect x="12" y="984" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="1007" class="mono" font-size="11" font-weight="700" fill="#57606a">S7</text>
+<text x="48" y="1007" class="sans" font-size="13" font-weight="700" fill="#1f2328">hitBurst(20x reliable)</text>
+<rect x="696.4" y="993" width="97.6" height="20" rx="10" fill="#eaeef2"/>
+<text x="745.2" y="1006" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: buffer</text>
+<line x1="26" y1="1019" x2="794" y2="1019" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="1028" x2="410" y2="1120" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="1036" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="1036" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="1054" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="1044" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1044" width="62.4" height="12" rx="3" fill="#2563eb"/>
+<circle cx="350.0" cy="1050" r="3" fill="#1a7f37"/>
+<text x="394" y="1054" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">104 B</text>
+<text x="72" y="1075" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="1065" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1065" width="74.4" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="1075" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">124 B</text>
+<text x="72" y="1096" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="1086" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1086" width="74.4" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="1096" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">124 B</text>
+<text x="72" y="1117" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="1107" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1107" width="240.0" height="12" rx="3" fill="#afb8c1"/>
+<text x="394" y="1117" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">400 B</text>
+<text x="472" y="1054" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="1044" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="1044" width="182.6" height="12" rx="3" fill="#2563eb"/>
+<circle cx="728.4" cy="1050" r="3" fill="#1a7f37"/>
+<text x="794" y="1054" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">11.52 us</text>
+<text x="472" y="1075" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="1065" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="1065" width="188.6" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="1075" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">11.90 us</text>
+<text x="472" y="1096" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="1086" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="1086" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="1096" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">14.13 us</text>
+<rect x="12" y="1142" width="796" height="148" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="1165" class="mono" font-size="11" font-weight="700" fill="#57606a">S8</text>
+<text x="48" y="1165" class="sans" font-size="13" font-weight="700" fill="#1f2328">damageBroadcast(20x all, 20p)</text>
+<rect x="696.4" y="1151" width="97.6" height="20" rx="10" fill="#eaeef2"/>
+<text x="745.2" y="1164" text-anchor="middle" class="mono" font-size="10.5" fill="#24292f">auto: buffer</text>
+<line x1="26" y1="1177" x2="794" y2="1177" stroke="#d0d7de" stroke-width="1"/>
+<line x1="410" y1="1186" x2="410" y2="1278" stroke="#d0d7de" stroke-width="1"/>
+<text x="26" y="1194" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">ON-WIRE SIZE (BYTES)</text>
+<text x="426" y="1194" class="sans" font-size="10" font-weight="700" letter-spacing="0.5" fill="#57606a">END-TO-END CPU (US/OP)</text>
+<text x="72" y="1212" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="80" y="1202" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1202" width="62.4" height="12" rx="3" fill="#2563eb"/>
+<circle cx="350.0" cy="1208" r="3" fill="#1a7f37"/>
+<text x="394" y="1212" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">104 B</text>
+<text x="72" y="1233" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="80" y="1223" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1223" width="74.4" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="1233" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">124 B</text>
+<text x="72" y="1254" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="80" y="1244" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1244" width="74.4" height="12" rx="3" fill="#8c959f"/>
+<text x="394" y="1254" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">124 B</text>
+<text x="72" y="1275" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Raw</text>
+<rect x="80" y="1265" width="240" height="12" rx="3" fill="#eaeef2"/>
+<rect x="80" y="1265" width="240.0" height="12" rx="3" fill="#afb8c1"/>
+<text x="394" y="1275" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">400 B</text>
+<text x="472" y="1212" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#1f2328">RoGrid</text>
+<rect x="480" y="1202" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="1202" width="16.2" height="12" rx="3" fill="#2563eb"/>
+<circle cx="728.4" cy="1208" r="3" fill="#1a7f37"/>
+<text x="794" y="1212" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#1a7f37">11.79 us</text>
+<text x="472" y="1233" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Blink</text>
+<rect x="480" y="1223" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="1223" width="191.5" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="1233" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">139.34 us</text>
+<text x="472" y="1254" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#57606a">Zap</text>
+<rect x="480" y="1244" width="224" height="12" rx="3" fill="#eaeef2"/>
+<rect x="480" y="1244" width="224.0" height="12" rx="3" fill="#8c959f"/>
+<text x="794" y="1254" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#57606a">162.95 us</text>
+<text x="14" y="1314" class="sans" font-size="11" fill="#57606a">Measured 2026-12-07 on AMD Ryzen 7 9800X3D 8-Core Processor (windows/x86_64) | Lune 0.10.5 (--!optimize 2) | RoGrid v0.7.0 | Blink 0.18.9 | Zap 0.6.29</text>
+</svg>
