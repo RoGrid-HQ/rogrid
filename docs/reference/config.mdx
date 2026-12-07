@@ -25,6 +25,12 @@ shared = "src/shared"
 # packages = "Packages"
 # server_packages = "ServerPackages"
 
+[network]
+wire = "auto"
+max_packet_bytes = 65536
+batch = "auto"
+max_batch_messages = 256
+
 [tree.ReplicatedStorage.Assets]
 "$path" = "assets/shared"
 ```
@@ -60,6 +66,15 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 :::note[Custom directories and `rogrid dev` watching]
 `rogrid dev`'s watcher checks top-level path segments against `src`, `rogrid.toml`, `wally.toml`, `pesde.toml`, standard package directories (`Packages`, `ServerPackages`, `roblox_packages`, `roblox_server_packages`, `luau_packages`), and `project.place`. Keeping `server`, `client`, and `shared` inside `src/` ensures automatic live rebuilds on save.
 :::
+
+## `[network]`
+
+| Key | Type | Default | Constraints / Description |
+| :--- | :--- | :--- | :--- |
+| `wire` | `"auto" \| "buffer" \| "standard"` | `"auto"` | Selects native Roblox arguments (`standard`), generated binary `buffer` codecs (`buffer`), or automatic per-endpoint selection (`auto`). |
+| `max_packet_bytes` | `integer` | `65536` | Maximum reliable packet size in bytes (`1024` to `1048576`). |
+| `batch` | `"auto" \| "off"` | `"auto"` | Enables (`auto`) or disables (`off`) adaptive reliable frame-batching across `RoGrid.event` and `RoGrid.request`. Automatically disabled when `wire = "standard"`. |
+| `max_batch_messages` | `integer` | `256` | Maximum inbound client-to-server messages accepted in a single reliable batch packet (`16` to `4096`). |
 
 ## `[tree]`
 

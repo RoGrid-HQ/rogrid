@@ -8,7 +8,9 @@
 -- and injectable constructors for Lune tests.
 
 local MAX_RELIABLE_BYTES = 65536
+local MAX_BATCH_MESSAGES = 256
 local MAX_UNRELIABLE_BYTES = 1024
+local MAX_REFS = 2048
 local UNRELIABLE_SEND_WARN_BYTES = 850
 local SCRATCH_INITIAL_BYTES = 256
 
@@ -135,7 +137,9 @@ end
 local Codec = {}
 
 Codec.MAX_RELIABLE_BYTES = MAX_RELIABLE_BYTES
+Codec.MAX_BATCH_MESSAGES = MAX_BATCH_MESSAGES
 Codec.MAX_UNRELIABLE_BYTES = MAX_UNRELIABLE_BYTES
+Codec.MAX_REFS = MAX_REFS
 Codec.UNRELIABLE_SEND_WARN_BYTES = UNRELIABLE_SEND_WARN_BYTES
 
 function Codec._onEnvChange(cb: (typeofFn: (any) -> string, vec3NewFn: any, cfNewFn: any) -> ())
@@ -336,6 +340,46 @@ function Codec.readLen(buf: buffer, off: number): (number, number)
 	return buffer.readu32(buf, off + 1), off + 5
 end
 
+function Codec.readLenAt(buf: buffer, off: number, len: number): (boolean, number, number)
+	if off >= len then
+		return false, 0, off
+	end
+	local first = bufReadU8(buf, off)
+	if first < 254 then
+		return true, first, off + 1
+	elseif first == 254 then
+		if off + 3 > len then
+			return false, 0, off
+		end
+		return true, bufReadU16(buf, off + 1), off + 3
+	else
+		if off + 5 > len then
+			return false, 0, off
+		end
+		return true, bufReadU32(buf, off + 1), off + 5
+	end
+end
+
+function Codec.readU32CompactAt(buf: buffer, off: number, len: number): (boolean, number, number)
+	if off >= len then
+		return false, 0, off
+	end
+	local first = bufReadU8(buf, off)
+	if first < 254 then
+		return true, first, off + 1
+	elseif first == 254 then
+		if off + 3 > len then
+			return false, 0, off
+		end
+		return true, bufReadU16(buf, off + 1), off + 3
+	else
+		if off + 5 > len then
+			return false, 0, off
+		end
+		return true, bufReadU32(buf, off + 1), off + 5
+	end
+end
+
 -- Compact u32 prefix (used for requestId and Enum.Value):
 --   < 254 -> 1 byte (u8)
 --   < 65536 -> 0xFE + u16 (3 bytes)
@@ -502,6 +546,145 @@ function Codec.encodeReplyErr(requestId: number, reason: string, maxBytes: numbe
 		bufWriteStr(out, nextOff, reason, reasonLen)
 	end
 	return out
+end
+
+function Codec.writeReplyOkHeader(buf: buffer, off: number, requestId: number, maxBytes: number): (buffer, number)
+	if requestId >= 1 and requestId <= 125 then
+		buf = Codec.ensure(buf, off, 1, maxBytes)
+		bufWriteU8(buf, off, 128 + requestId)
+		return buf, off + 1
+	elseif requestId < 65536 then
+		buf = Codec.ensure(buf, off, 4, maxBytes)
+		bufWriteU8(buf, off, 254)
+		bufWriteU16(buf, off + 1, requestId)
+		bufWriteU8(buf, off + 3, 1)
+		return buf, off + 4
+	else
+		buf = Codec.ensure(buf, off, 6, maxBytes)
+		bufWriteU8(buf, off, 255)
+		bufWriteU32(buf, off + 1, requestId)
+		bufWriteU8(buf, off + 5, 1)
+		return buf, off + 6
+	end
+end
+
+function Codec.writeReplyErrAt(
+	buf: buffer,
+	off: number,
+	requestId: number,
+	reason: string,
+	maxBytes: number
+): (buffer, number)
+	local reasonLen = #reason
+	if reasonLen > 512 then
+		reason = string.sub(reason, 1, 512)
+		reasonLen = 512
+	end
+	local idLen = if requestId >= 1 and requestId <= 125 then 1 elseif requestId < 65536 then 3 else 5
+	local lenHeader = if reasonLen < 254 then 1 else 3
+	local total = idLen + 1 + lenHeader + reasonLen
+	buf = Codec.ensure(buf, off, total, maxBytes)
+	local cur = off
+	if idLen == 1 then
+		bufWriteU8(buf, cur, requestId)
+		cur += 1
+	elseif idLen == 3 then
+		bufWriteU8(buf, cur, 254)
+		bufWriteU16(buf, cur + 1, requestId)
+		cur += 3
+	else
+		bufWriteU8(buf, cur, 255)
+		bufWriteU32(buf, cur + 1, requestId)
+		cur += 5
+	end
+	bufWriteU8(buf, cur, 0)
+	cur += 1
+	if reasonLen < 254 then
+		bufWriteU8(buf, cur, reasonLen)
+		cur += 1
+	else
+		bufWriteU8(buf, cur, 254)
+		bufWriteU16(buf, cur + 1, reasonLen)
+		cur += 3
+	end
+	if reasonLen > 0 then
+		bufWriteStr(buf, cur, reason, reasonLen)
+		cur += reasonLen
+	end
+	return buf, cur
+end
+
+function Codec.readReplyHeaderAt(
+	rawBuf: buffer,
+	startOff: number,
+	totalLen: number
+): (boolean, number, boolean, number, string?)
+	if startOff >= totalLen then
+		return false, 0, false, startOff, nil
+	end
+	local first = bufReadU8(rawBuf, startOff)
+	if first >= 129 and first <= 253 then
+		return true, first - 128, true, startOff + 1, nil
+	end
+	local reqId: number
+	local off: number
+	if first >= 1 and first <= 125 then
+		reqId = first
+		off = startOff + 1
+	elseif first == 254 then
+		if startOff + 4 > totalLen then
+			return false, 0, false, startOff, nil
+		end
+		reqId = bufReadU16(rawBuf, startOff + 1)
+		if reqId < 1 then
+			return false, 0, false, startOff, nil
+		end
+		off = startOff + 3
+	elseif first == 255 then
+		if startOff + 6 > totalLen then
+			return false, 0, false, startOff, nil
+		end
+		reqId = bufReadU32(rawBuf, startOff + 1)
+		if reqId < 1 then
+			return false, 0, false, startOff, nil
+		end
+		off = startOff + 5
+	else
+		return false, 0, false, startOff, nil
+	end
+	if off >= totalLen then
+		return false, 0, false, startOff, nil
+	end
+	local statusByte = bufReadU8(rawBuf, off)
+	if statusByte == 1 then
+		return true, reqId, true, off + 1, nil
+	elseif statusByte == 0 then
+		local lenOff = off + 1
+		if lenOff >= totalLen then
+			return false, 0, false, startOff, nil
+		end
+		local b0 = bufReadU8(rawBuf, lenOff)
+		local errLen: number
+		local strOff: number
+		if b0 < 254 then
+			errLen = b0
+			strOff = lenOff + 1
+		elseif b0 == 254 then
+			if lenOff + 3 > totalLen then
+				return false, 0, false, startOff, nil
+			end
+			errLen = bufReadU16(rawBuf, lenOff + 1)
+			strOff = lenOff + 3
+		else
+			return false, 0, false, startOff, nil
+		end
+		if errLen > 512 or strOff + errLen > totalLen then
+			return false, 0, false, startOff, nil
+		end
+		local reason = if errLen > 0 then bufReadStr(rawBuf, strOff, errLen) else "Internal server error"
+		return true, reqId, false, strOff + errLen, reason
+	end
+	return false, 0, false, startOff, nil
 end
 
 function Codec.readReplyHeader(rawBuf: any, maxBytes: number?): (boolean, number, boolean, number, string?)

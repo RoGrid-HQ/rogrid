@@ -798,3 +798,183 @@ return Net
     };
     assert!(errs.iter().any(|d| d.code == codes::TYPE_UNRESOLVED));
 }
+
+#[test]
+fn adaptive_reliable_batching_config_options_flush_and_revision() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BatchTest\"\n",
+    );
+    write_file(
+        dir.path(),
+        "src/server/Combat.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+
+local Combat = {}
+
+Combat.setReady = RoGrid.event(function(_player: Player, ready: boolean)
+	local _ = ready
+end)
+
+Combat.hit = RoGrid.event(function(_player: Player, targetId: RoGrid.u16, dmg: RoGrid.u16, crit: boolean)
+	local _ = targetId + dmg
+	local _c = crit
+end)
+
+Combat.aim = RoGrid.unreliable(function(_player: Player, dir: Vector3)
+	local _ = dir
+end)
+
+Combat.getScore = RoGrid.request(function(_player: Player, id: RoGrid.u16): RoGrid.u32
+	RoGrid.flush()
+	return id * 10
+end)
+
+Combat.kickNotice = RoGrid.event(function(_player: Player, reason: string)
+	local _ = reason
+	RoGrid.flush()
+end, { batch = false })
+
+return Combat
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/client/Hud.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+
+local Hud = {}
+
+Hud.toast = RoGrid.event(function(msg: string)
+	local _ = msg
+end)
+
+Hud.immediateKick = RoGrid.event(function(msg: string)
+	local _ = msg
+end, { batch = false })
+
+return Hud
+"#,
+    );
+
+    // 1. Default `batch = "auto"` enables reliable batching on reliable endpoints only
+    let res = check_project(dir.path()).expect("batch auto check failed");
+    assert!(res.ir.uses_reliable_batch());
+    let combat = res
+        .ir
+        .modules
+        .iter()
+        .find(|m| m.module_path == "Combat")
+        .unwrap();
+    let batched_of = |name: &str| {
+        combat
+            .endpoints
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .batched
+    };
+    assert!(batched_of("setReady"));
+    assert!(batched_of("hit"));
+    assert!(batched_of("getScore"));
+    assert!(!batched_of("aim"), "unreliable must never be batched");
+    assert!(
+        !batched_of("kickNotice"),
+        "batch = false must disable batching"
+    );
+
+    let schema = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(schema.contains("reliableBatch = true"));
+    assert!(schema.contains("batchId = 1"));
+    assert!(schema.contains("replyBatchId ="));
+    assert!(schema.contains("writeArgs ="));
+    assert!(schema.contains("readArgs ="));
+    assert!(schema.contains("writeReturn ="));
+    assert!(schema.contains("readReturn ="));
+    assert!(schema.contains("batch = false"));
+
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    assert!(stub.contains("read batch: boolean?"));
+    assert!(stub.contains("read flush: () -> ()"));
+
+    let rev_auto = res.ir.revision.clone();
+
+    // 2. `[network] batch = "off"` disables reliableBatch and changes schema revision
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BatchTest\"\n[network]\nbatch = \"off\"\n",
+    );
+    let res_off = check_project(dir.path()).expect("batch off check failed");
+    assert!(!res_off.ir.uses_reliable_batch());
+    assert_ne!(rev_auto, res_off.ir.revision);
+    let schema_off = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(!schema_off.contains("reliableBatch = true"));
+    assert!(!schema_off.contains("batchId ="));
+
+    // 3. Custom `max_batch_messages` emits into Schema and changes revision
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BatchTest\"\n[network]\nmax_batch_messages = 512\n",
+    );
+    let res_cap = check_project(dir.path()).expect("custom max_batch_messages failed");
+    assert_ne!(rev_auto, res_cap.ir.revision);
+    let schema_cap = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(schema_cap.contains("maxBatchMessages = 512"));
+
+    // 4. Invalid `max_batch_messages` (< 16) fails config validation cleanly
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BatchTest\"\n[network]\nmax_batch_messages = 4\n",
+    );
+    let cfg_errs = match check_project(dir.path()) {
+        Ok(_) => panic!("expected invalid max_batch_messages error"),
+        Err(e) => e,
+    };
+    assert!(cfg_errs.iter().any(|d| d.code == codes::CONFIG_INVALID));
+
+    // 5. `{ batch = false }` on `RoGrid.unreliable` is rejected with a clear diagnostic
+    let bad_unrel = tempdir().unwrap();
+    write_file(
+        bad_unrel.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BadBatch\"\n",
+    );
+    write_file(
+        bad_unrel.path(),
+        "src/server/Net.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Net = {}
+Net.aim = RoGrid.unreliable(function(_p: Player, v: Vector3) local _ = v end, { batch = false })
+return Net
+"#,
+    );
+    let unrel_errs = match check_project(bad_unrel.path()) {
+        Ok(_) => panic!("expected error for batch option on unreliable"),
+        Err(e) => e,
+    };
+    assert!(
+        unrel_errs
+            .iter()
+            .any(|d| d.code == codes::API_INVALID_OPTIONS)
+    );
+}

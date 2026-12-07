@@ -61,6 +61,15 @@ RoGrid gives you six focused building blocks on `require("@rogrid")`:
 | `RoGrid.playerState` | Live session state synced privately to one player | Coins, inventory, player settings |
 | `RoGrid.tag` | Typed lifecycle scripts for `CollectionService`-tagged objects | Coins, doors, jump pads, hazards |
 
+## Performance
+
+RoGrid's compiler picks native Roblox primitives for tiny single-value calls, generates binary `buffer` codecs with compact `RoGrid.u8` to `f32` types and bitpacking for larger payloads, and batches reliable bursts automatically with RLE headers and O(1) `FireAllClients` broadcasts:
+
+![RoGrid vs Blink vs Zap Benchmarks](./reference/benchmarks-dark.svg)
+![RoGrid vs Blink vs Zap Benchmarks](./reference/benchmarks-light.svg)
+
+See [Benchmarks](/docs/reference/benchmarks/) for exact tables, methodology, and local reproduction steps.
+
 ## Start building
 
 - [Installation & Editor Setup](/docs/getting-started/installation/) to install `rogrid` and enable full `luau-lsp` autocomplete.

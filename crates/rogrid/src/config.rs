@@ -9,6 +9,9 @@ use crate::fs_util;
 pub const DEFAULT_MAX_PACKET_BYTES: usize = 65_536;
 pub const MIN_MAX_PACKET_BYTES: usize = 1_024;
 pub const MAX_MAX_PACKET_BYTES: usize = 1_048_576;
+pub const DEFAULT_MAX_BATCH_MESSAGES: usize = 256;
+pub const MIN_MAX_BATCH_MESSAGES: usize = 16;
+pub const MAX_MAX_BATCH_MESSAGES: usize = 4_096;
 pub const DEFAULT_MAX_WORLD_NODES: usize = 25_000;
 pub const MIN_MAX_WORLD_NODES: usize = 100;
 
@@ -50,18 +53,43 @@ impl WireEncoding {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchMode {
+    /// Automatically frame-batches reliable events and requests on Heartbeat (disabled under `wire = "standard"`).
+    #[default]
+    Auto,
+    /// Disables reliable frame-batching and sends every endpoint immediately on its own RemoteEvent.
+    Off,
+}
+
+impl BatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BatchMode::Auto => "auto",
+            BatchMode::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct NetworkConfig {
     pub wire: WireEncoding,
+    pub batch: BatchMode,
     pub max_packet_bytes: usize,
+    pub max_batch_messages: usize,
 }
 
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             wire: WireEncoding::default(),
+            batch: BatchMode::default(),
             max_packet_bytes: DEFAULT_MAX_PACKET_BYTES,
+            max_batch_messages: DEFAULT_MAX_BATCH_MESSAGES,
         }
     }
 }
@@ -246,6 +274,18 @@ impl RoGridConfig {
                 format!(
                     "`network.max_packet_bytes` ({}) must be between {MIN_MAX_PACKET_BYTES} and {MAX_MAX_PACKET_BYTES}",
                     cfg.network.max_packet_bytes
+                ),
+            )
+            .with_file(config_path.clone()));
+        }
+        if cfg.network.max_batch_messages < MIN_MAX_BATCH_MESSAGES
+            || cfg.network.max_batch_messages > MAX_MAX_BATCH_MESSAGES
+        {
+            return Err(Diagnostic::error(
+                codes::CONFIG_INVALID,
+                format!(
+                    "`network.max_batch_messages` ({}) must be between {MIN_MAX_BATCH_MESSAGES} and {MAX_MAX_BATCH_MESSAGES}",
+                    cfg.network.max_batch_messages
                 ),
             )
             .with_file(config_path.clone()));

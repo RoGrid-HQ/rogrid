@@ -93,6 +93,14 @@ KillFeed.showMessage.fireList(redTeamPlayers, "Your flag was captured!", true)
 
 When you update [Game & Player State](/docs/building/state/) and then fire a reliable `RoGrid.event`, the state update always arrives on the client before the event runs.
 
+### Automatic frame batching and `RoGrid.flush()`
+
+By default (`batch = "auto"` in [`rogrid.toml`](/docs/reference/config/#network)), RoGrid batches reliable `RoGrid.event` and `RoGrid.request` traffic per `Heartbeat` frame onto a shared `__RoGridReliable` transport with run-length encoding for repeated calls and an O(1) `FireAllClients` broadcast stream for `.fireAll(...)`. Single `standard`-wire calls still take the zero-allocation native `RemoteEvent` fast path.
+
+- **Flush immediately:** Call `RoGrid.flush()` at any time on the server or client to dispatch all queued reliable events, request replies, and replicated state deltas synchronously without waiting for `Heartbeat`.
+- **Opt out per endpoint:** Pass `{ batch = false }` on any reliable `RoGrid.event` or `RoGrid.request` (for example, an urgent disconnect notice) to send it immediately on its own dedicated `RemoteEvent`.
+- **Disable globally:** Set `batch = "off"` under `[network]` in `rogrid.toml`.
+
 ## Asking the server for an answer (`RoGrid.request`)
 
 Use `RoGrid.request` when the client needs a return value back from the server, like buying an item or fetching a loadout. Always annotate the return type:

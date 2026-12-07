@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DEFAULT_MAX_PACKET_BYTES, WireEncoding};
+use crate::config::{
+    BatchMode, DEFAULT_MAX_BATCH_MESSAGES, DEFAULT_MAX_PACKET_BYTES, WireEncoding,
+};
 use crate::world::WorldData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -325,6 +327,9 @@ pub struct EndpointOptions {
     /// Optional per-endpoint wire override (`{ wire = "standard" | "buffer" }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire: Option<EndpointWire>,
+    /// Optional per-endpoint batch override (`{ batch = false }` forces immediate send on its own RemoteEvent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -339,6 +344,9 @@ pub struct EndpointDef {
     /// Final resolved compile-time wire format (`standard` or `buffer`).
     #[serde(default)]
     pub wire: EndpointWire,
+    /// Whether this reliable endpoint participates in adaptive frame-batching (`__RoGridReliable`).
+    #[serde(default)]
+    pub batched: bool,
     pub line: usize,
 }
 
@@ -397,9 +405,15 @@ pub struct ProjectIR {
     /// Project-level wire serialization setting (`auto`, `standard`, or `buffer`) from `rogrid.toml`.
     #[serde(default)]
     pub wire: WireEncoding,
+    /// Project-level reliable frame-batching mode (`auto` or `off`) from `rogrid.toml`.
+    #[serde(default)]
+    pub batch: BatchMode,
     /// Maximum reliable buffer wire packet size in bytes (`network.max_packet_bytes`).
     #[serde(default = "default_max_packet_bytes")]
     pub max_packet_bytes: usize,
+    /// Maximum messages decoded per incoming C->S reliable batch frame (`network.max_batch_messages`).
+    #[serde(default = "default_max_batch_messages")]
+    pub max_batch_messages: usize,
     /// Deterministic schema revision hash shared by server and client.
     pub revision: String,
     /// World DataModel tree and CollectionService tags extracted from `project.place` + `project.extra_tags`.
@@ -410,22 +424,54 @@ fn default_max_packet_bytes() -> usize {
     DEFAULT_MAX_PACKET_BYTES
 }
 
+fn default_max_batch_messages() -> usize {
+    DEFAULT_MAX_BATCH_MESSAGES
+}
+
 impl ProjectIR {
     pub fn compute_revision(modules: &[ModuleIR]) -> String {
-        Self::compute_revision_full(modules, DEFAULT_MAX_PACKET_BYTES, false)
+        Self::compute_revision_v2(
+            modules,
+            DEFAULT_MAX_PACKET_BYTES,
+            false,
+            false,
+            DEFAULT_MAX_BATCH_MESSAGES,
+        )
     }
 
     pub fn compute_revision_with_max_packet_bytes(
         modules: &[ModuleIR],
         max_packet_bytes: usize,
     ) -> String {
-        Self::compute_revision_full(modules, max_packet_bytes, false)
+        Self::compute_revision_v2(
+            modules,
+            max_packet_bytes,
+            false,
+            false,
+            DEFAULT_MAX_BATCH_MESSAGES,
+        )
     }
 
     pub fn compute_revision_full(
         modules: &[ModuleIR],
         max_packet_bytes: usize,
         binary_state_wire: bool,
+    ) -> String {
+        Self::compute_revision_v2(
+            modules,
+            max_packet_bytes,
+            binary_state_wire,
+            false,
+            DEFAULT_MAX_BATCH_MESSAGES,
+        )
+    }
+
+    pub fn compute_revision_v2(
+        modules: &[ModuleIR],
+        max_packet_bytes: usize,
+        binary_state_wire: bool,
+        reliable_batch: bool,
+        max_batch_messages: usize,
     ) -> String {
         #[derive(Serialize)]
         struct CanonicalEndpoint<'a> {
@@ -437,6 +483,8 @@ impl ProjectIR {
             return_type: &'a Option<TypeIR>,
             #[serde(skip_serializing_if = "Option::is_none")]
             wire: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            batched: Option<bool>,
         }
 
         #[derive(Serialize)]
@@ -455,16 +503,27 @@ impl ProjectIR {
             #[serde(skip_serializing_if = "Option::is_none")]
             state_wire: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            reliable_batch: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             max_packet_bytes: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_batch_messages: Option<usize>,
         }
 
         let mut endpoints: Vec<CanonicalEndpoint<'_>> = Vec::new();
         let mut states: Vec<CanonicalState<'_>> = Vec::new();
+        let mut any_batched = false;
         for m in modules {
             for ep in &m.endpoints {
                 let ep_wire = match ep.wire {
                     EndpointWire::Standard => None,
                     EndpointWire::Buffer => Some("buffer-v1"),
+                };
+                let ep_batched = if reliable_batch && ep.batched {
+                    any_batched = true;
+                    Some(true)
+                } else {
+                    None
                 };
                 endpoints.push(CanonicalEndpoint {
                     realm: m.realm,
@@ -474,6 +533,7 @@ impl ProjectIR {
                     params: &ep.params,
                     return_type: &ep.return_type,
                     wire: ep_wire,
+                    batched: ep_batched,
                 });
             }
             for st in &m.states {
@@ -504,16 +564,28 @@ impl ProjectIR {
         } else {
             None
         };
+        let reliable_batch_tag = if reliable_batch && any_batched {
+            Some("batch-v1")
+        } else {
+            None
+        };
         let max_bytes_tag = if max_packet_bytes == DEFAULT_MAX_PACKET_BYTES {
             None
         } else {
             Some(max_packet_bytes)
         };
+        let max_batch_tag = if !any_batched || max_batch_messages == DEFAULT_MAX_BATCH_MESSAGES {
+            None
+        } else {
+            Some(max_batch_messages)
+        };
         let canonical_json = serde_json::to_string(&CanonicalSchema {
             endpoints,
             states,
             state_wire: state_wire_tag,
+            reliable_batch: reliable_batch_tag,
             max_packet_bytes: max_bytes_tag,
+            max_batch_messages: max_batch_tag,
         })
         .expect("canonical schema serialization cannot fail");
         // Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars.
@@ -537,9 +609,21 @@ impl ProjectIR {
         self.wire != WireEncoding::Standard && self.total_states() > 0
     }
 
-    /// Returns true if `Schema.luau` needs `Codec.luau` (for buffer endpoints or binary state wire).
+    /// Returns true if at least one reliable endpoint uses adaptive frame-batching.
+    pub fn uses_reliable_batch(&self) -> bool {
+        self.wire != WireEncoding::Standard
+            && self.batch == BatchMode::Auto
+            && self
+                .modules
+                .iter()
+                .any(|m| m.endpoints.iter().any(|ep| ep.batched))
+    }
+
+    /// Returns true if `Schema.luau` needs `Codec.luau` (for buffer endpoints, binary state wire, or reliable batching).
     pub fn has_any_buffer_codec(&self) -> bool {
-        self.has_any_buffer_endpoint() || self.uses_binary_state_wire()
+        self.has_any_buffer_endpoint()
+            || self.uses_binary_state_wire()
+            || self.uses_reliable_batch()
     }
 
     pub fn server_endpoint_modules(&self) -> Vec<&ModuleIR> {

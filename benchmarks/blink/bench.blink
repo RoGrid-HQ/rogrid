@@ -64,3 +64,17 @@ function GetLoadout {
     Data: u16,
     Return: Loadout,
 }
+
+event HitBurst {
+    From: Client,
+    Type: Reliable,
+    Call: SingleSync,
+    Data: (u16, u16, boolean),
+}
+
+event DamageBroadcast {
+    From: Server,
+    Type: Reliable,
+    Call: SingleSync,
+    Data: (u16, u16, boolean),
+}

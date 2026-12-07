@@ -58,6 +58,81 @@ local STATE_OP_DELTA_SINGLE = 2
 local STATE_OP_DELTA_BATCH = 3
 local STATE_OP_SNAPSHOT_CHUNK = 4
 local STATE_OP_DELTA_CHUNK = 5
+local RELIABLE_REMOTE_NAME = "__RoGridReliable"
+local BATCH_TAG_STATE = 0
+local BATCH_TAG_EXT_SINGLE = 127
+local BATCH_TAG_EXT_RLE = 255
+local BATCH_RLE_MAX_PAYLOAD = 64
+local BATCH_SCRATCH_INIT = 256
+local BATCH_SCRATCH_SHRINK_THRESHOLD = 16384
+local BATCH_MAX_REFS_PER_PACKET = 64
+local BATCH_SERVER_MAX_MSGS = 4096
+local BATCH_ZERO_SIZE_BUDGET = 4096
+
+type BatchStream = {
+	mode: number, -- 0 = empty, 1 = single standard deferred call, 2 = binary buffer active
+	buf: buffer,
+	cap: number,
+	off: number,
+	refs: { any }?,
+	rc: number,
+	msgCount: number,
+	lastEpId: number,
+	lastHeaderOff: number,
+	lastPayloadOff: number,
+	lastRunCount: number,
+	singleRemote: any,
+	singleEp: any,
+	singleArgCount: number,
+	singleArg1: any,
+	singleArgs: { any }?,
+}
+
+local function createBatchStream(): BatchStream
+	return {
+		mode = 0,
+		buf = buffer.create(BATCH_SCRATCH_INIT),
+		cap = BATCH_SCRATCH_INIT,
+		off = 0,
+		refs = nil,
+		rc = 0,
+		msgCount = 0,
+		lastEpId = 0,
+		lastHeaderOff = 0,
+		lastPayloadOff = 0,
+		lastRunCount = 0,
+		singleRemote = nil,
+		singleEp = nil,
+		singleArgCount = 0,
+		singleArg1 = nil,
+		singleArgs = nil,
+	}
+end
+
+local function resetBatchStream(s: BatchStream)
+	s.mode = 0
+	if s.cap > BATCH_SCRATCH_SHRINK_THRESHOLD then
+		s.buf = buffer.create(BATCH_SCRATCH_INIT)
+		s.cap = BATCH_SCRATCH_INIT
+	end
+	s.off = 0
+	if s.refs ~= nil and s.rc > 0 then
+		for i = 1, s.rc do
+			s.refs[i] = nil
+		end
+	end
+	s.rc = 0
+	s.msgCount = 0
+	s.lastEpId = 0
+	s.lastHeaderOff = 0
+	s.lastPayloadOff = 0
+	s.lastRunCount = 0
+	s.singleRemote = nil
+	s.singleEp = nil
+	s.singleArgCount = 0
+	s.singleArg1 = nil
+	s.singleArgs = nil
+end
 
 type RequestRemoteState = {
 	pendingThreads: { [number]: thread },
@@ -75,14 +150,49 @@ local envGeneration = 0
 local cachedIsStudio: boolean? = nil
 local playerRemovingConnection: any = nil
 local heartbeatConnection: any = nil
+local clientHeartbeatConnection: any = nil
 local stateServerConnection: any = nil
 local stateClientConnection: any = nil
+local serverReliableConnection: any = nil
+local clientReliableConnection: any = nil
 local requestRemoteStates: { [any]: RequestRemoteState } = {}
 local tagConnections: { any } = {}
 local activeTagClasses: { [string]: string }? = nil
 local activeServerChecks: { [string]: ServerModuleCheckMeta }? = nil
 local activeInspector: any = nil
 local moduleChecksBySource: { [string]: { Check } } = {}
+
+-- Adaptive reliable frame-batcher state
+local serverReliableRemote: any = nil
+local clientReliableRemote: any = nil
+local serverReliableBatchMode = false
+local clientReliableBatchMode = false
+local serverMaxPacketBytes = Codec.MAX_RELIABLE_BYTES
+local serverMaxBatchMessages = Codec.MAX_BATCH_MESSAGES
+local clientMaxPacketBytes = Codec.MAX_RELIABLE_BYTES
+local clientMaxBatchMessages = Codec.MAX_BATCH_MESSAGES
+local serverBatchById: { [number]: any } = {}
+local clientBatchById: { [number]: any } = {}
+local clientRequestStatesByReplyId: { [number]: RequestRemoteState } = {}
+local serverGlobalBatch: BatchStream = createBatchStream()
+local serverPlayerBatches: { [any]: BatchStream } = {}
+local serverDirtyPlayers: { any } = {}
+local serverDirtyPlayerSet: { [any]: boolean } = {}
+local clientBatch: BatchStream = createBatchStream()
+local cachedHasHeartbeat = false
+local activeFlushPlayer: any = nil
+local activeReplyReqId = 0
+local activeReplyResult: any = nil
+local activeReplyWriteReturn: any = nil
+local activeReplyErrReason = ""
+local applyEmbeddedBinaryState: ((
+	buf: buffer,
+	startOff: number,
+	endOff: number,
+	refs: { any }?,
+	ri: number,
+	rc: number
+) -> (boolean, number))? = nil
 
 -- Server replicated state registries
 local serverStateRemote: any = nil
@@ -121,6 +231,12 @@ local function clearRuntimeState()
 		end)
 		heartbeatConnection = nil
 	end
+	if clientHeartbeatConnection ~= nil then
+		pcall(function()
+			clientHeartbeatConnection:Disconnect()
+		end)
+		clientHeartbeatConnection = nil
+	end
 	if stateServerConnection ~= nil then
 		pcall(function()
 			stateServerConnection:Disconnect()
@@ -132,6 +248,18 @@ local function clearRuntimeState()
 			stateClientConnection:Disconnect()
 		end)
 		stateClientConnection = nil
+	end
+	if serverReliableConnection ~= nil then
+		pcall(function()
+			serverReliableConnection:Disconnect()
+		end)
+		serverReliableConnection = nil
+	end
+	if clientReliableConnection ~= nil then
+		pcall(function()
+			clientReliableConnection:Disconnect()
+		end)
+		clientReliableConnection = nil
 	end
 	for _, state in pairs(requestRemoteStates) do
 		if state.connection ~= nil then
@@ -180,6 +308,28 @@ local function clearRuntimeState()
 	table.clear(clientGlobalStore)
 	table.clear(clientPlayerStore)
 	table.clear(clientWatchers)
+
+	serverReliableRemote = nil
+	clientReliableRemote = nil
+	serverReliableBatchMode = false
+	clientReliableBatchMode = false
+	serverMaxPacketBytes = Codec.MAX_RELIABLE_BYTES
+	serverMaxBatchMessages = Codec.MAX_BATCH_MESSAGES
+	clientMaxPacketBytes = Codec.MAX_RELIABLE_BYTES
+	clientMaxBatchMessages = Codec.MAX_BATCH_MESSAGES
+	table.clear(serverBatchById)
+	table.clear(clientBatchById)
+	table.clear(clientRequestStatesByReplyId)
+	resetBatchStream(serverGlobalBatch)
+	table.clear(serverPlayerBatches)
+	table.clear(serverDirtyPlayers)
+	table.clear(serverDirtyPlayerSet)
+	resetBatchStream(clientBatch)
+	cachedHasHeartbeat = false
+	activeFlushPlayer = nil
+	activeReplyResult = nil
+	activeReplyWriteReturn = nil
+	applyEmbeddedBinaryState = nil
 end
 
 local function getClock(): number
@@ -464,6 +614,25 @@ local function resolvePendingRequest(
 	end
 end
 
+local function getOrCreateBatchedRequestState(replyBatchId: number): RequestRemoteState
+	local existing = clientRequestStatesByReplyId[replyBatchId]
+	if existing ~= nil then
+		return existing
+	end
+	local state: RequestRemoteState = {
+		pendingThreads = {},
+		pendingTimeouts = {},
+		syncDone = {},
+		syncOk = {},
+		syncPayload = {},
+		nextId = 1,
+		spillId = 126,
+		connection = nil,
+	}
+	clientRequestStatesByReplyId[replyBatchId] = state
+	return state
+end
+
 local function getOrCreateRequestState(remote: any, epSchema: ServerEndpointSchema?): RequestRemoteState
 	local existing = requestRemoteStates[remote]
 	if existing ~= nil then
@@ -677,6 +846,12 @@ local function validateEndpointOptions(
 		assert(
 			options.wire == "standard" or options.wire == "buffer",
 			callerLabel .. " options.wire must be 'standard' or 'buffer'"
+		)
+	end
+	if options.batch ~= nil then
+		assert(
+			type(options.batch) == "boolean",
+			callerLabel .. " options.batch must be a boolean"
 		)
 	end
 	return checks, table.freeze(table.clone(options))
@@ -1191,6 +1366,811 @@ local function flushStates()
 			end
 		end
 	end
+end
+
+-- ============================================================================
+-- Adaptive Reliable Frame-Batcher (`__RoGridReliable`)
+-- ============================================================================
+
+local function getOrCreatePlayerBatch(player: any): BatchStream
+	local s = serverPlayerBatches[player]
+	if s == nil then
+		s = createBatchStream()
+		serverPlayerBatches[player] = s
+	end
+	if not serverDirtyPlayerSet[player] then
+		serverDirtyPlayerSet[player] = true
+		table.insert(serverDirtyPlayers, player)
+	end
+	return s
+end
+
+local function takeBatchStreamBuffer(s: BatchStream): (buffer?, { any }?, number)
+	if s.mode ~= 2 or s.off <= 0 then
+		resetBatchStream(s)
+		return nil, nil, 0
+	end
+	local used = s.off
+	local trimmed = buffer.create(used)
+	buffer.copy(trimmed, 0, s.buf, 0, used)
+	local refs = s.refs
+	local rc = s.rc
+	local sendRefs: { any }? = nil
+	if rc > 0 and refs ~= nil then
+		sendRefs = table.create(rc)
+		for i = 1, rc do
+			(sendRefs :: { any })[i] = refs[i]
+			refs[i] = nil
+		end
+	end
+	s.mode = 0
+	if s.cap > BATCH_SCRATCH_SHRINK_THRESHOLD then
+		s.buf = buffer.create(BATCH_SCRATCH_INIT)
+		s.cap = BATCH_SCRATCH_INIT
+	end
+	s.off = 0
+	s.rc = 0
+	s.msgCount = 0
+	s.lastEpId = 0
+	s.lastHeaderOff = 0
+	s.lastPayloadOff = 0
+	s.lastRunCount = 0
+	s.singleRemote = nil
+	s.singleEp = nil
+	s.singleArgCount = 0
+	s.singleArg1 = nil
+	s.singleArgs = nil
+	return trimmed, sendRefs, rc
+end
+
+local function flushClientSingleStandard(s: BatchStream)
+	local remote = s.singleRemote
+	local n = s.singleArgCount
+	local a1 = s.singleArg1
+	local args = s.singleArgs
+	s.mode = 0
+	s.msgCount = 0
+	s.singleRemote = nil
+	s.singleEp = nil
+	s.singleArgCount = 0
+	s.singleArg1 = nil
+	s.singleArgs = nil
+	if remote == nil then
+		return
+	end
+	if n == 0 then
+		remote:FireServer()
+	elseif n == 1 then
+		remote:FireServer(a1)
+	elseif args ~= nil then
+		remote:FireServer(table.unpack(args, 1, n))
+	end
+end
+
+local function flushServerGlobalSingleStandard(s: BatchStream)
+	local remote = s.singleRemote
+	local n = s.singleArgCount
+	local a1 = s.singleArg1
+	local args = s.singleArgs
+	s.mode = 0
+	s.msgCount = 0
+	s.singleRemote = nil
+	s.singleEp = nil
+	s.singleArgCount = 0
+	s.singleArg1 = nil
+	s.singleArgs = nil
+	if remote == nil then
+		return
+	end
+	if n == 0 then
+		remote:FireAllClients()
+	elseif n == 1 then
+		remote:FireAllClients(a1)
+	elseif args ~= nil then
+		remote:FireAllClients(table.unpack(args, 1, n))
+	end
+end
+
+local function flushServerPlayerSingleStandard(player: any, s: BatchStream)
+	local remote = s.singleRemote
+	local n = s.singleArgCount
+	local a1 = s.singleArg1
+	local args = s.singleArgs
+	s.mode = 0
+	s.msgCount = 0
+	s.singleRemote = nil
+	s.singleEp = nil
+	s.singleArgCount = 0
+	s.singleArg1 = nil
+	s.singleArgs = nil
+	if remote == nil then
+		return
+	end
+	if n == 0 then
+		remote:FireClient(player)
+	elseif n == 1 then
+		remote:FireClient(player, a1)
+	elseif args ~= nil then
+		remote:FireClient(player, table.unpack(args, 1, n))
+	end
+end
+
+local function writeBatchTagSingle(s: BatchStream, epId: number, maxBytes: number): (boolean, number, number)
+	local off = s.off
+	if epId <= 126 then
+		if off + 1 > maxBytes then
+			return false, off, off
+		end
+		if off + 1 > s.cap then
+			s.buf = Codec.grow(s.buf, off + 1, maxBytes)
+			s.cap = buffer.len(s.buf)
+		end
+		buffer.writeu8(s.buf, off, epId)
+		s.off = off + 1
+		return true, off, off + 1
+	end
+	local idLen = if epId < 254 then 1 elseif epId < 65536 then 3 else 5
+	if off + 1 + idLen > maxBytes then
+		return false, off, off
+	end
+	if off + 1 + idLen > s.cap then
+		s.buf = Codec.grow(s.buf, off + 1 + idLen, maxBytes)
+		s.cap = buffer.len(s.buf)
+	end
+	buffer.writeu8(s.buf, off, BATCH_TAG_EXT_SINGLE)
+	local nb, noff = Codec.writeLen(s.buf, off + 1, epId, maxBytes)
+	s.buf = nb
+	s.cap = buffer.len(nb)
+	s.off = noff
+	return true, off, noff
+end
+
+local function promoteBatchStreamToBinary(
+	s: BatchStream,
+	maxBytes: number,
+	flushSingleFn: (BatchStream) -> ()
+)
+	if s.mode ~= 1 then
+		return
+	end
+	local ep = s.singleEp
+	local n = s.singleArgCount
+	local a1 = s.singleArg1
+	local args = s.singleArgs
+	if ep == nil or ep.batchId == nil or ep.writeArgs == nil then
+		flushSingleFn(s)
+		return
+	end
+	local epId: number = ep.batchId
+	local hasRefs = ep.hasRefs == true
+	local tagOk, hdrOff, payloadOff = writeBatchTagSingle(s, epId, maxBytes)
+	if not tagOk then
+		flushSingleFn(s)
+		return
+	end
+	if hasRefs and s.refs == nil then
+		s.refs = {}
+	end
+	local ok: boolean
+	local bOrErr: any
+	local newOff: number
+	local newRc: number
+	if n == 0 then
+		ok, bOrErr, newOff, newRc = ep.writeArgs(s.buf, s.off, s.refs, 0, maxBytes)
+	elseif n == 1 then
+		ok, bOrErr, newOff, newRc = ep.writeArgs(s.buf, s.off, s.refs, 0, maxBytes, a1)
+	elseif args ~= nil then
+		ok, bOrErr, newOff, newRc = ep.writeArgs(s.buf, s.off, s.refs, 0, maxBytes, table.unpack(args, 1, n))
+	else
+		ok, bOrErr, newOff, newRc = false, "missing args", 0, 0
+	end
+	if not ok or newRc > BATCH_MAX_REFS_PER_PACKET then
+		-- Preserve invalid/oversized standard call by flushing it directly on its native RemoteEvent.
+		s.off = 0
+		if s.refs ~= nil and newRc > 0 then
+			for i = 1, newRc do
+				s.refs[i] = nil
+			end
+		end
+		flushSingleFn(s)
+		return
+	end
+	s.buf = bOrErr :: buffer
+	s.cap = buffer.len(s.buf)
+	s.off = newOff
+	s.rc = newRc
+	s.mode = 2
+	s.msgCount = 1
+	s.lastEpId = epId
+	s.lastHeaderOff = hdrOff
+	s.lastPayloadOff = payloadOff
+	s.lastRunCount = 1
+	s.singleRemote = nil
+	s.singleEp = nil
+	s.singleArgCount = 0
+	s.singleArg1 = nil
+	s.singleArgs = nil
+end
+
+local function clearRefsAbove(refs: { any }?, savedRc: number, curRc: number)
+	if refs ~= nil and curRc > savedRc then
+		for i = savedRc + 1, curRc do
+			refs[i] = nil
+		end
+	end
+end
+
+local function appendEncodedToBatch(
+	s: BatchStream,
+	epId: number,
+	hasRefs: boolean,
+	writeFn: any,
+	maxBytes: number,
+	maxMsgs: number,
+	flushStreamFn: () -> (),
+	flushSingleFn: (BatchStream) -> (),
+	...: any
+): (boolean, string?, number)
+	if s.mode == 1 then
+		promoteBatchStreamToBinary(s, maxBytes, flushSingleFn)
+	end
+	if s.mode == 2 and s.off > 0 and (s.msgCount >= maxMsgs or (hasRefs and s.rc >= BATCH_MAX_REFS_PER_PACKET)) then
+		flushStreamFn()
+	end
+
+	for attempt = 1, 2 do
+		local savedOff = s.off
+		local savedRc = s.rc
+		local savedLastEpId = s.lastEpId
+		local savedLastHeaderOff = s.lastHeaderOff
+		local savedLastPayloadOff = s.lastPayloadOff
+		local savedLastRunCount = s.lastRunCount
+		local upgradedRle = false
+		local rleShiftedLen = 0
+		local savedTagByte = 0
+		local bumpedRle = false
+
+		local canExtend = s.mode == 2
+			and savedLastEpId == epId
+			and savedLastRunCount >= 1
+			and savedLastRunCount < 255
+			and (savedLastRunCount > 1 or (savedOff - savedLastPayloadOff) <= BATCH_RLE_MAX_PAYLOAD)
+
+		local headerOk = true
+		if canExtend then
+			if savedLastRunCount == 1 then
+				if savedOff + 1 > maxBytes then
+					headerOk = false
+				else
+					if savedOff + 1 > s.cap then
+						s.buf = Codec.grow(s.buf, savedOff + 1, maxBytes)
+						s.cap = buffer.len(s.buf)
+					end
+					rleShiftedLen = savedOff - savedLastPayloadOff
+					savedTagByte = buffer.readu8(s.buf, savedLastHeaderOff)
+					if rleShiftedLen > 0 then
+						buffer.copy(s.buf, savedLastPayloadOff + 1, s.buf, savedLastPayloadOff, rleShiftedLen)
+					end
+					buffer.writeu8(s.buf, savedLastHeaderOff, if epId <= 126 then epId + 128 else BATCH_TAG_EXT_RLE)
+					buffer.writeu8(s.buf, savedLastPayloadOff, 2)
+					s.off = savedOff + 1
+					s.lastRunCount = 2
+					upgradedRle = true
+				end
+			else
+				buffer.writeu8(s.buf, savedLastPayloadOff, savedLastRunCount + 1)
+				s.lastRunCount = savedLastRunCount + 1
+				bumpedRle = true
+			end
+		else
+			local tagOk, hdrOff, payloadOff = writeBatchTagSingle(s, epId, maxBytes)
+			if not tagOk then
+				headerOk = false
+			else
+				s.lastEpId = epId
+				s.lastHeaderOff = hdrOff
+				s.lastPayloadOff = payloadOff
+				s.lastRunCount = 1
+			end
+		end
+
+		if not headerOk then
+			if attempt == 1 and savedOff > 0 then
+				s.off = savedOff
+				s.lastEpId = savedLastEpId
+				s.lastHeaderOff = savedLastHeaderOff
+				s.lastPayloadOff = savedLastPayloadOff
+				s.lastRunCount = savedLastRunCount
+				flushStreamFn()
+				continue
+			end
+			return false, "payload exceeds max packet size", 0
+		end
+
+		if hasRefs and s.refs == nil then
+			s.refs = {}
+		end
+		local payloadStart = s.off
+		local ok, bOrErr, newOff, newRc = writeFn(s.buf, payloadStart, s.refs, savedRc, maxBytes, ...)
+		if ok and newRc <= BATCH_MAX_REFS_PER_PACKET then
+			s.buf = bOrErr :: buffer
+			s.cap = buffer.len(s.buf)
+			s.off = newOff
+			s.rc = newRc
+			s.mode = 2
+			s.msgCount += 1
+			return true, nil, newOff - payloadStart
+		end
+
+		-- Roll back any buffer/ref/RLE mutations cleanly
+		clearRefsAbove(s.refs, savedRc, newRc)
+		if upgradedRle then
+			if rleShiftedLen > 0 then
+				buffer.copy(s.buf, savedLastPayloadOff, s.buf, savedLastPayloadOff + 1, rleShiftedLen)
+			end
+			buffer.writeu8(s.buf, savedLastHeaderOff, savedTagByte)
+		elseif bumpedRle then
+			buffer.writeu8(s.buf, savedLastPayloadOff, savedLastRunCount)
+		end
+		s.off = savedOff
+		s.rc = savedRc
+		s.lastEpId = savedLastEpId
+		s.lastHeaderOff = savedLastHeaderOff
+		s.lastPayloadOff = savedLastPayloadOff
+		s.lastRunCount = savedLastRunCount
+
+		if attempt == 1 and savedOff > 0 then
+			flushStreamFn()
+			continue
+		end
+		return false, if ok then "too many Instance references" else tostring(bOrErr), 0
+	end
+	return false, "failed to encode batched message", 0
+end
+
+local function appendPreEncodedSliceToBatch(
+	s: BatchStream,
+	epId: number,
+	sliceBuf: buffer,
+	sliceLen: number,
+	sliceRefs: { any }?,
+	sliceRc: number,
+	maxBytes: number,
+	maxMsgs: number,
+	flushStreamFn: () -> (),
+	flushSingleFn: (BatchStream) -> ()
+)
+	if s.mode == 1 then
+		promoteBatchStreamToBinary(s, maxBytes, flushSingleFn)
+	end
+	if
+		s.mode == 2
+		and s.off > 0
+		and (
+			s.msgCount >= maxMsgs
+			or (s.off + sliceLen + 6 > maxBytes)
+			or (s.rc + sliceRc > BATCH_MAX_REFS_PER_PACKET)
+		)
+	then
+		flushStreamFn()
+	end
+
+	local savedOff = s.off
+	local canExtend = s.mode == 2
+		and s.lastEpId == epId
+		and s.lastRunCount >= 1
+		and s.lastRunCount < 255
+		and (s.lastRunCount > 1 or (savedOff - s.lastPayloadOff) <= BATCH_RLE_MAX_PAYLOAD)
+
+	if canExtend then
+		if s.lastRunCount == 1 then
+			local needed = savedOff + 1 + sliceLen
+			if needed > s.cap then
+				s.buf = Codec.grow(s.buf, needed, maxBytes)
+				s.cap = buffer.len(s.buf)
+			end
+			local p1Len = savedOff - s.lastPayloadOff
+			if p1Len > 0 then
+				buffer.copy(s.buf, s.lastPayloadOff + 1, s.buf, s.lastPayloadOff, p1Len)
+			end
+			buffer.writeu8(s.buf, s.lastHeaderOff, if epId <= 126 then epId + 128 else BATCH_TAG_EXT_RLE)
+			buffer.writeu8(s.buf, s.lastPayloadOff, 2)
+			s.off = savedOff + 1
+			s.lastRunCount = 2
+		else
+			local needed = savedOff + sliceLen
+			if needed > s.cap then
+				s.buf = Codec.grow(s.buf, needed, maxBytes)
+				s.cap = buffer.len(s.buf)
+			end
+			s.lastRunCount += 1
+			buffer.writeu8(s.buf, s.lastPayloadOff, s.lastRunCount)
+		end
+	else
+		local tagOk, hdrOff, payloadOff = writeBatchTagSingle(s, epId, maxBytes)
+		if not tagOk then
+			flushStreamFn()
+			tagOk, hdrOff, payloadOff = writeBatchTagSingle(s, epId, maxBytes)
+		end
+		s.lastEpId = epId
+		s.lastHeaderOff = hdrOff
+		s.lastPayloadOff = payloadOff
+		s.lastRunCount = 1
+		local needed = s.off + sliceLen
+		if needed > s.cap then
+			s.buf = Codec.grow(s.buf, needed, maxBytes)
+			s.cap = buffer.len(s.buf)
+		end
+	end
+
+	if sliceLen > 0 then
+		buffer.copy(s.buf, s.off, sliceBuf, 0, sliceLen)
+		s.off += sliceLen
+	end
+	if sliceRc > 0 and sliceRefs ~= nil then
+		if s.refs == nil then
+			s.refs = {}
+		end
+		local dstRefs = s.refs :: { any }
+		for i = 1, sliceRc do
+			s.rc += 1
+			dstRefs[s.rc] = sliceRefs[i]
+		end
+	end
+	s.mode = 2
+	s.msgCount += 1
+end
+
+local function appendEmbeddedStateToBatch(
+	s: BatchStream,
+	stateBuf: buffer,
+	stateLen: number,
+	maxBytes: number,
+	flushStreamFn: () -> (),
+	flushSingleFn: (BatchStream) -> ()
+): boolean
+	if stateLen <= 0 then
+		return true
+	end
+	local lenHeader = if stateLen < 254 then 1 elseif stateLen < 65536 then 3 else 5
+	local needed = 1 + lenHeader + stateLen
+	if needed > maxBytes then
+		return false
+	end
+	if s.mode == 1 then
+		promoteBatchStreamToBinary(s, maxBytes, flushSingleFn)
+	end
+	if s.mode == 2 and s.off > 0 and s.off + needed > maxBytes then
+		flushStreamFn()
+	end
+	if s.off + needed > s.cap then
+		s.buf = Codec.grow(s.buf, s.off + needed, maxBytes)
+		s.cap = buffer.len(s.buf)
+	end
+	local off = s.off
+	buffer.writeu8(s.buf, off, BATCH_TAG_STATE)
+	local nb, noff = Codec.writeLen(s.buf, off + 1, stateLen, maxBytes)
+	s.buf = nb
+	s.cap = buffer.len(nb)
+	buffer.copy(s.buf, noff, stateBuf, 0, stateLen)
+	s.off = noff + stateLen
+	s.mode = 2
+	s.msgCount += 1
+	s.lastEpId = 0
+	s.lastRunCount = 0
+	return true
+end
+
+local function resolveClientReliableRemote(): any
+	if clientReliableRemote ~= nil then
+		return clientReliableRemote
+	end
+	local root = getReplicatedStorage():WaitForChild(ROOT_FOLDER_NAME)
+	local r = root:WaitForChild(RELIABLE_REMOTE_NAME)
+	clientReliableRemote = r
+	return r
+end
+
+local function flushClientBatch()
+	if clientBatch.mode == 0 then
+		return
+	end
+	if clientBatch.mode == 1 then
+		flushClientSingleStandard(clientBatch)
+		return
+	end
+	local remote = clientReliableRemote or resolveClientReliableRemote()
+	local trimmed, sendRefs, rc = takeBatchStreamBuffer(clientBatch)
+	if trimmed ~= nil then
+		if rc == 0 or sendRefs == nil then
+			remote:FireServer(trimmed)
+		else
+			remote:FireServer(trimmed, table.unpack(sendRefs, 1, rc))
+		end
+	end
+end
+
+local function flushServerGlobalBatch()
+	if serverGlobalBatch.mode == 0 then
+		return
+	end
+	if serverGlobalBatch.mode == 1 then
+		flushServerGlobalSingleStandard(serverGlobalBatch)
+		return
+	end
+	local remote = serverReliableRemote
+	if remote == nil then
+		resetBatchStream(serverGlobalBatch)
+		return
+	end
+	local trimmed, sendRefs, rc = takeBatchStreamBuffer(serverGlobalBatch)
+	if trimmed ~= nil then
+		if rc == 0 or sendRefs == nil then
+			remote:FireAllClients(trimmed)
+		else
+			remote:FireAllClients(trimmed, table.unpack(sendRefs, 1, rc))
+		end
+	end
+end
+
+local function flushServerPlayerBatch(player: any)
+	local s = serverPlayerBatches[player]
+	if s == nil or s.mode == 0 then
+		return
+	end
+	if s.mode == 1 then
+		flushServerPlayerSingleStandard(player, s)
+		return
+	end
+	local remote = serverReliableRemote
+	if remote == nil then
+		resetBatchStream(s)
+		return
+	end
+	local trimmed, sendRefs, rc = takeBatchStreamBuffer(s)
+	if trimmed ~= nil and playerLifecycle[player] ~= "leaving" then
+		if rc == 0 or sendRefs == nil then
+			remote:FireClient(player, trimmed)
+		else
+			remote:FireClient(player, trimmed, table.unpack(sendRefs, 1, rc))
+		end
+	end
+end
+
+local function flushActivePlayerBatch()
+	if activeFlushPlayer ~= nil then
+		flushServerPlayerBatch(activeFlushPlayer)
+	end
+end
+
+local function flushActivePlayerSingle(st: BatchStream)
+	if activeFlushPlayer ~= nil then
+		flushServerPlayerSingleStandard(activeFlushPlayer, st)
+	end
+end
+
+local function writeBatchedReplyOkPayload(
+	buf: buffer,
+	off: number,
+	refs: { any }?,
+	rc: number,
+	maxB: number
+): (boolean, any, number, number)
+	local reqId = activeReplyReqId
+	local afterHdr: number
+	if reqId >= 1 and reqId <= 125 then
+		if off + 1 > maxB then
+			return false, "reply exceeds max packet size", off, rc
+		end
+		if off + 1 > buffer.len(buf) then
+			buf = Codec.grow(buf, off + 1, maxB)
+		end
+		buffer.writeu8(buf, off, 128 + reqId)
+		afterHdr = off + 1
+	elseif reqId < 65536 then
+		if off + 4 > maxB then
+			return false, "reply exceeds max packet size", off, rc
+		end
+		if off + 4 > buffer.len(buf) then
+			buf = Codec.grow(buf, off + 4, maxB)
+		end
+		buffer.writeu8(buf, off, 254)
+		buffer.writeu16(buf, off + 1, reqId)
+		buffer.writeu8(buf, off + 3, 1)
+		afterHdr = off + 4
+	else
+		if off + 6 > maxB then
+			return false, "reply exceeds max packet size", off, rc
+		end
+		if off + 6 > buffer.len(buf) then
+			buf = Codec.grow(buf, off + 6, maxB)
+		end
+		buffer.writeu8(buf, off, 255)
+		buffer.writeu32(buf, off + 1, reqId)
+		buffer.writeu8(buf, off + 5, 1)
+		afterHdr = off + 6
+	end
+	local writeRet = activeReplyWriteReturn
+	if writeRet ~= nil then
+		local okR, b2, noff, nrc = writeRet(buf, afterHdr, refs, rc, maxB, activeReplyResult)
+		if not okR then
+			return false, b2, off, rc
+		end
+		return true, b2, noff, nrc
+	end
+	return true, buf, afterHdr, rc
+end
+
+local function writeBatchedReplyErrPayload(
+	buf: buffer,
+	off: number,
+	_refs: { any }?,
+	rc: number,
+	maxB: number
+): (boolean, any, number, number)
+	local okW, bOrErr, noff = pcall(Codec.writeReplyErrAt, buf, off, activeReplyReqId, activeReplyErrReason, maxB)
+	if not okW then
+		return false, tostring(bOrErr), off, rc
+	end
+	return true, bOrErr, noff, rc
+end
+
+local function flushServerDirtyPlayers()
+	local count = #serverDirtyPlayers
+	if count == 0 then
+		return
+	end
+	if count == 1 then
+		local p = serverDirtyPlayers[1]
+		serverDirtyPlayers[1] = nil
+		serverDirtyPlayerSet[p] = nil
+		flushServerPlayerBatch(p)
+		return
+	end
+	local list = table.clone(serverDirtyPlayers)
+	table.clear(serverDirtyPlayers)
+	table.clear(serverDirtyPlayerSet)
+	for i = 1, count do
+		flushServerPlayerBatch(list[i])
+	end
+end
+
+local function flushServerReliableBatches()
+	-- Global batch ALWAYS flushes before per-player batches to preserve causal FIFO order.
+	if serverGlobalBatch.mode ~= 0 then
+		flushServerGlobalBatch()
+	end
+	if #serverDirtyPlayers > 0 then
+		flushServerDirtyPlayers()
+	end
+end
+
+local function flushServerAll()
+	-- Note: any state dirtied BEFORE a reliable event/reply was already embedded or flushed by the
+	-- event/reply call itself. Any state still dirty here was mutated AFTER queued events, so flushing
+	-- reliable batches first and remaining dirty state second preserves 100% causal order in both directions!
+	flushServerReliableBatches()
+	if anyGlobalDirty or anyPlayerDirty then
+		flushStates()
+	end
+end
+
+--- Embeds dirty global binary state delta directly into `serverGlobalBatch` (tag 0x00) when possible
+--- (0 refs and fits within a single packet), or falls back to `flushStates()` strictly beforehand.
+local function syncStateBeforeGlobalReliable()
+	if not anyGlobalDirty and not anyPlayerDirty then
+		return
+	end
+	if anyPlayerDirty or not serverBinaryStateMode or not serverReliableBatchMode or serverStateRemote == nil then
+		flushStates()
+		return
+	end
+	-- Only global binary state is dirty: encode ONCE and embed directly into serverGlobalBatch if 0 refs & single frame.
+	anyGlobalDirty = false
+	local scratchBuf = Codec.acquireScratch()
+	local refs: { any }? = if serverBinaryHasRefs then {} else nil
+	local rc = 0
+	local singleBuf: buffer? = nil
+	local chunks: { buffer }? = nil
+	local encOk, encErr = pcall(function()
+		local buf = scratchBuf
+		local off = 2
+		local changedCount = 0
+		for id = 1, serverBinaryGlobalCount do
+			local st = serverBinaryStatesById[id]
+			if st ~= nil and st.key ~= nil and st.writeDelta ~= nil then
+				local record = globalStates[st.key]
+				if record ~= nil and record._isDirty() then
+					local prevVal, curVal = record._consumePair()
+					local entryOff = off
+					buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
+					local ch: boolean
+					ch, buf, off, rc =
+						(st.writeDelta :: any)(buf, off, refs, rc, prevVal, curVal, STATE_MAX_BUFFER_BYTES)
+					if ch then
+						changedCount += 1
+					else
+						off = entryOff
+					end
+				end
+			end
+		end
+		scratchBuf = buf
+		if changedCount == 1 then
+			buffer.writeu8(buf, 1, STATE_OP_DELTA_SINGLE)
+			singleBuf, chunks = buildBinaryStateFrames(buf, 1, off - 1, false)
+		elseif changedCount >= 2 then
+			if changedCount < 254 then
+				buffer.writeu8(buf, 0, STATE_OP_DELTA_BATCH)
+				buffer.writeu8(buf, 1, changedCount)
+				singleBuf, chunks = buildBinaryStateFrames(buf, 0, off, false)
+			else
+				local payLen = off - 2
+				buf = Codec.ensure(buf, off, 2, STATE_MAX_BUFFER_BYTES)
+				scratchBuf = buf
+				if payLen > 0 then
+					buffer.copy(buf, 4, buf, 2, payLen)
+				end
+				buffer.writeu8(buf, 0, STATE_OP_DELTA_BATCH)
+				buffer.writeu8(buf, 1, 254)
+				buffer.writeu16(buf, 2, changedCount)
+				singleBuf, chunks = buildBinaryStateFrames(buf, 0, off + 2, false)
+			end
+		end
+	end)
+	Codec.releaseScratch(scratchBuf)
+	if not encOk then
+		logWarn("[RoGrid] Failed to encode global state delta: " .. tostring(encErr))
+		return
+	end
+	if singleBuf ~= nil and chunks == nil and rc == 0 then
+		if
+			appendEmbeddedStateToBatch(
+				serverGlobalBatch,
+				singleBuf,
+				buffer.len(singleBuf),
+				serverMaxPacketBytes,
+				flushServerGlobalBatch,
+				flushServerGlobalSingleStandard
+			)
+		then
+			return
+		end
+	end
+	if singleBuf ~= nil or chunks ~= nil then
+		local stateRem = serverStateRemote
+		for player in hydratedPlayers do
+			if playerLifecycle[player] ~= "leaving" then
+				sendBinaryStateFrames(stateRem, player, singleBuf, chunks, refs, rc)
+			end
+		end
+	end
+end
+
+local function onServerHeartbeat()
+	if
+		not anyGlobalDirty
+		and not anyPlayerDirty
+		and serverGlobalBatch.mode == 0
+		and #serverDirtyPlayers == 0
+	then
+		return
+	end
+	flushServerAll()
+end
+
+local function onClientHeartbeat()
+	if clientBatch.mode == 0 then
+		return
+	end
+	flushClientBatch()
+end
+
+--- Synchronously flushes any queued reliable events, request replies, and dirty replicated state.
+--- Useful immediately before `player:Kick()` or inside `game:BindToClose()`.
+function RoGrid.flush()
+	flushServerAll()
+	flushClientBatch()
 end
 
 function RoGrid.state<T>(factory: () -> T): StateHandle<T>
@@ -1747,6 +2727,9 @@ function internal.initServer(
 	activeServerChecks = serverChecks
 	serverBinaryStateMode, serverBinaryStatesById, serverBinaryGlobalCount, serverBinaryHasRefs =
 		buildBinaryStateTable(schema)
+	serverReliableBatchMode = schema.reliableBatch == true
+	serverMaxPacketBytes = schema.maxPacketBytes or Codec.MAX_RELIABLE_BYTES
+	serverMaxBatchMessages = schema.maxBatchMessages or Codec.MAX_BATCH_MESSAGES
 
 	local replicatedStorage = getReplicatedStorage()
 	local existing = replicatedStorage:FindFirstChild(ROOT_FOLDER_NAME)
@@ -1770,12 +2753,17 @@ function internal.initServer(
 	if schema.server ~= nil then
 		for modulePath, endpoints in pairs(schema.server) do
 			for endpointName, epSchema in pairs(endpoints) do
-				local className = if epSchema.kind == "unreliable"
-					then "UnreliableRemoteEvent"
-					else "RemoteEvent"
-				local remote = createInstance(className)
-				remote.Name = makeRemoteName(modulePath, endpointName)
-				remote.Parent = serverFolder
+				local skipDedicated = serverReliableBatchMode
+					and epSchema.batchId ~= nil
+					and (epSchema.wire == "buffer" or epSchema.kind == "request")
+				if not skipDedicated then
+					local className = if epSchema.kind == "unreliable"
+						then "UnreliableRemoteEvent"
+						else "RemoteEvent"
+					local remote = createInstance(className)
+					remote.Name = makeRemoteName(modulePath, endpointName)
+					remote.Parent = serverFolder
+				end
 			end
 		end
 	end
@@ -1783,14 +2771,19 @@ function internal.initServer(
 	if schema.client ~= nil then
 		for modulePath, endpoints in pairs(schema.client) do
 			for endpointName, epSchema in pairs(endpoints) do
-				local className = if epSchema.kind == "unreliable"
-					then "UnreliableRemoteEvent"
-					else "RemoteEvent"
-				local remote = createInstance(className)
-				remote.Name = makeRemoteName(modulePath, endpointName)
-				-- Sink client->server sends on client-bound remotes so exploiters cannot queue payloads
-				remote.OnServerEvent:Connect(function() end)
-				remote.Parent = clientFolder
+				local skipDedicated = serverReliableBatchMode
+					and epSchema.batchId ~= nil
+					and epSchema.wire == "buffer"
+				if not skipDedicated then
+					local className = if epSchema.kind == "unreliable"
+						then "UnreliableRemoteEvent"
+						else "RemoteEvent"
+					local remote = createInstance(className)
+					remote.Name = makeRemoteName(modulePath, endpointName)
+					-- Sink client->server sends on client-bound remotes so exploiters cannot queue payloads
+					remote.OnServerEvent:Connect(function() end)
+					remote.Parent = clientFolder
+				end
 			end
 		end
 	end
@@ -1799,6 +2792,225 @@ function internal.initServer(
 	stateRemote.Name = STATE_REMOTE_NAME
 	stateRemote.Parent = root
 	serverStateRemote = stateRemote
+
+	if serverReliableBatchMode then
+		local reliableRemote = createInstance("RemoteEvent")
+		reliableRemote.Name = RELIABLE_REMOTE_NAME
+		reliableRemote.Parent = root
+		serverReliableRemote = reliableRemote
+
+		local function handleBatchedEventDecoded(
+			entry: any,
+			player: any,
+			prevOff: number,
+			okDec: boolean,
+			decErr: any,
+			newOff: number,
+			newRi: number,
+			newBudget: number,
+			...: any
+		): (boolean, number, number, number)
+			if not okDec then
+				logWarnForPlayer(
+					player,
+					string.format(
+						"[RoGrid] Dropped invalid event '%s' from %s: %s",
+						entry.remoteName,
+						tostring(player),
+						tostring(decErr)
+					)
+				)
+				return false, prevOff, newRi, newBudget
+			end
+			if activeInspector == nil and entry.fastHandler ~= nil then
+				local okCall, errCall = pcall(entry.fastHandler, player, ...)
+				if not okCall then
+					logWarn(
+						string.format(
+							"[RoGrid] Error in event handler '%s': %s",
+							entry.remoteName,
+							sanitizeControlText(safeToString(errCall))
+						)
+					)
+				end
+				return true, newOff, newRi, newBudget
+			end
+			entry.dispatch(player, newOff - prevOff, ...)
+			return true, newOff, newRi, newBudget
+		end
+
+		local function handleBatchedRequestDecoded(
+			entry: any,
+			player: any,
+			reqId: number,
+			prevOff: number,
+			isLastInRun: boolean,
+			totalLen: number,
+			okDec: boolean,
+			decErr: any,
+			newOff: number,
+			newRi: number,
+			newBudget: number,
+			...: any
+		): (boolean, number, number, number)
+			if not okDec then
+				entry.rejectInvalid(player, reqId, decErr)
+				return false, prevOff, newRi, newBudget
+			end
+			entry.dispatch(player, reqId, newOff - prevOff, isLastInRun and newOff == totalLen, ...)
+			return true, newOff, newRi, newBudget
+		end
+
+		serverReliableConnection = reliableRemote.OnServerEvent:Connect(function(player: any, rawBuf: any, ...: any)
+			if type(rawBuf) ~= "buffer" then
+				logWarnForPlayer(player, "[RoGrid] Dropped non-buffer payload on __RoGridReliable from " .. tostring(player))
+				return
+			end
+			local len = buffer.len(rawBuf)
+			if len < 1 or len > serverMaxPacketBytes then
+				logWarnForPlayer(
+					player,
+					"[RoGrid] Dropped out-of-range reliable batch payload from " .. tostring(player)
+				)
+				return
+			end
+			local rc = select("#", ...)
+			if rc > Codec.MAX_REFS then
+				logWarnForPlayer(player, "[RoGrid] Dropped reliable batch with too many refs from " .. tostring(player))
+				return
+			end
+			local refs: { any }? = if rc > 0 then table.pack(...) else nil
+			local off = 0
+			local ri = 0
+			local budget = BATCH_ZERO_SIZE_BUDGET
+			local msgCount = 0
+			local maxMsgs = serverMaxBatchMessages
+
+			while off < len do
+				local tag = buffer.readu8(rawBuf, off)
+				off += 1
+				if tag == BATCH_TAG_STATE or tag == 128 then
+					logWarnForPlayer(player, "[RoGrid] Dropped reserved reliable batch tag from " .. tostring(player))
+					return
+				end
+				local epId: number
+				local runCount: number
+				if tag <= 126 then
+					epId = tag
+					runCount = 1
+				elseif tag == BATCH_TAG_EXT_SINGLE then
+					local okId: boolean
+					okId, epId, off = Codec.readLenAt(rawBuf, off, len)
+					if not okId or epId < 1 then
+						logWarnForPlayer(player, "[RoGrid] Dropped malformed extended batch id from " .. tostring(player))
+						return
+					end
+					runCount = 1
+				elseif tag >= 129 and tag <= 254 then
+					if off >= len then
+						logWarnForPlayer(player, "[RoGrid] Dropped truncated RLE reliable batch from " .. tostring(player))
+						return
+					end
+					epId = tag - 128
+					runCount = buffer.readu8(rawBuf, off)
+					off += 1
+					if runCount < 2 then
+						logWarnForPlayer(player, "[RoGrid] Dropped invalid RLE count from " .. tostring(player))
+						return
+					end
+				elseif tag == BATCH_TAG_EXT_RLE then
+					local okId: boolean
+					okId, epId, off = Codec.readLenAt(rawBuf, off, len)
+					if not okId or epId < 1 or off >= len then
+						logWarnForPlayer(player, "[RoGrid] Dropped malformed extended RLE batch from " .. tostring(player))
+						return
+					end
+					runCount = buffer.readu8(rawBuf, off)
+					off += 1
+					if runCount < 2 then
+						logWarnForPlayer(player, "[RoGrid] Dropped invalid extended RLE count from " .. tostring(player))
+						return
+					end
+				else
+					logWarnForPlayer(player, "[RoGrid] Dropped unknown reliable batch tag from " .. tostring(player))
+					return
+				end
+
+				msgCount += runCount
+				if msgCount > maxMsgs then
+					logWarnForPlayer(
+						player,
+						string.format(
+							"[RoGrid] Dropped oversized reliable batch (%d > %d messages) from %s",
+							msgCount,
+							maxMsgs,
+							tostring(player)
+						)
+					)
+					return
+				end
+
+				local entry = serverBatchById[epId]
+				if entry == nil then
+					logWarnForPlayer(
+						player,
+						"[RoGrid] Dropped unknown reliable batch endpoint id " .. tostring(epId) .. " from " .. tostring(player)
+					)
+					return
+				end
+
+				local readArgs = entry.readArgs
+				if entry.kind == "request" then
+					for msgIdx = 1, runCount do
+						local msgStart = off
+						local okReq, reqId, afterReqOff = Codec.readU32CompactAt(rawBuf, off, len)
+						if not okReq or reqId < 1 then
+							logWarnForPlayer(
+								player,
+								"[RoGrid] Dropped malformed batched request header from " .. tostring(player)
+							)
+							return
+						end
+						local okStep: boolean
+						okStep, off, ri, budget = handleBatchedRequestDecoded(
+							entry,
+							player,
+							reqId,
+							msgStart,
+							msgIdx == runCount,
+							len,
+							readArgs(rawBuf, afterReqOff, len, refs, ri, rc, budget)
+						)
+						if not okStep then
+							return
+						end
+					end
+				else
+					for _ = 1, runCount do
+						local okStep: boolean
+						okStep, off, ri, budget = handleBatchedEventDecoded(
+							entry,
+							player,
+							off,
+							readArgs(rawBuf, off, len, refs, ri, rc, budget)
+						)
+						if not okStep then
+							return
+						end
+					end
+				end
+			end
+
+			if refs ~= nil and ri < rc then
+				for j = ri + 1, rc do
+					if refs[j] ~= nil then
+						logWarnForPlayer(player, "[RoGrid] Ignored extra trailing Instance ref in reliable batch from " .. tostring(player))
+						break
+					end
+				end
+			end
+		end)
+	end
 
 	root.Parent = replicatedStorage
 
@@ -1829,10 +3041,10 @@ function internal.initServer(
 			rl.count += 1
 		end
 
-		-- Flush any pending global deltas to existing players before adding this joiner,
+		-- Flush any pending global deltas & reliable batches to existing players before adding this joiner,
 		-- so the joiner receives a clean snapshot without a duplicate delta on the next flush.
 		local snapOk, snapErr = pcall(function()
-			flushStates()
+			flushServerAll()
 			if serverBinaryStateMode then
 				local scratchBuf = Codec.acquireScratch()
 				local refs: { any }? = if serverBinaryHasRefs then {} else nil
@@ -1905,16 +3117,19 @@ function internal.initServer(
 		end
 	end)
 
-	-- Batch & replicate state deltas on Heartbeat
+	-- Batch & replicate state deltas and reliable frames on Heartbeat
 	local hb = getHeartbeat()
 	if hb ~= nil then
-		heartbeatConnection = hb:Connect(flushStates)
+		cachedHasHeartbeat = true
+		heartbeatConnection = hb:Connect(onServerHeartbeat)
 	end
 
 	local players = getPlayers()
 	playerRemovingConnection = players.PlayerRemoving:Connect(function(player: any)
 		hydratedPlayers[player] = nil
 		hydratedAtByPlayer[player] = nil
+		serverPlayerBatches[player] = nil
+		serverDirtyPlayerSet[player] = nil
 		if activeInspector ~= nil then
 			activeInspector.markStateDirty()
 		end
@@ -1939,6 +3154,10 @@ end
 
 function internal.flushStates()
 	flushStates()
+end
+
+function internal.flush()
+	RoGrid.flush()
 end
 
 function internal.registerServerModule(
@@ -2288,8 +3507,14 @@ function internal.registerServerModule(
 		)
 
 		local remoteName = makeRemoteName(modulePath, endpointName)
-		local remote = serverFolder:FindFirstChild(remoteName)
-		assert(remote ~= nil, "RoGrid server remote not found: " .. remoteName)
+		local epBatchId = if serverReliableBatchMode then epSchema.batchId else nil
+		local epReplyBatchId = if serverReliableBatchMode then epSchema.replyBatchId else nil
+		local skipDedicatedRemote = epBatchId ~= nil
+			and (epSchema.wire == "buffer" or epSchema.kind == "request")
+		local remote = if not skipDedicatedRemote then serverFolder:FindFirstChild(remoteName) else nil
+		if not skipDedicatedRemote then
+			assert(remote ~= nil, "RoGrid server remote not found: " .. remoteName)
+		end
 
 		local moduleChecks: { Check }? = if marker.source ~= nil
 			then moduleChecksBySource[marker.source]
@@ -2574,7 +3799,131 @@ function internal.registerServerModule(
 		end
 
 		if epSchema.kind == "event" then
-			if isBufferWire and decodeArgs ~= nil then
+			if epBatchId ~= nil and epSchema.readArgs ~= nil then
+				local dispatchBatchedEvent: (player: any, exactBytes: number, ...any) -> ()
+				if combinedChecks == nil then
+					dispatchBatchedEvent = function(player: any, exactBytes: number, ...: any)
+						local inspector = activeInspector
+						if inspector == nil then
+							local ok, err = pcall(handler, player, ...)
+							if not ok then
+								logWarn(
+									string.format(
+										"[RoGrid] Error in event handler '%s': %s",
+										remoteName,
+										sanitizeControlText(safeToString(err))
+									)
+								)
+							end
+							return
+						end
+						if inspector.isBurstAggregating(remoteName, "ok") then
+							local startedAt = inspector.clock()
+							inspector.enterHandler(remoteName)
+							local ok, err = pcall(handler, player, ...)
+							inspector.leaveHandler()
+							if not ok then
+								local errStr = sanitizeControlText(safeToString(err))
+								logWarn(string.format("[RoGrid] Error in event handler '%s': %s", remoteName, errStr))
+								local tErr = inspector.beginTrace(
+									"c2s",
+									modulePath,
+									endpointName,
+									"event",
+									player,
+									table.pack(...),
+									remoteName,
+									exactBytes
+								)
+								inspector.finishTrace(tErr, "error", errStr, nil, false)
+							elseif not inspector.recordBurstOk(remoteName, "event", startedAt, exactBytes) then
+								local tNew = inspector.beginTrace(
+									"c2s",
+									modulePath,
+									endpointName,
+									"event",
+									player,
+									table.pack(...),
+									remoteName,
+									exactBytes
+								)
+								tNew.startedAt = startedAt
+								inspector.finishTrace(tNew, "ok", nil, nil, false)
+							end
+							return
+						end
+						local trace = inspector.beginTrace(
+							"c2s",
+							modulePath,
+							endpointName,
+							"event",
+							player,
+							table.pack(...),
+							remoteName,
+							exactBytes
+						)
+						callEventHandler(inspector, trace, player, ...)
+					end
+				else
+					dispatchBatchedEvent = function(player: any, exactBytes: number, ...: any)
+						local inspector = activeInspector
+						local packed = table.pack(...)
+						local trace = if inspector ~= nil
+							then inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"event",
+								player,
+								packed,
+								remoteName,
+								exactBytes
+							)
+							else nil
+						if not isPlayerCurrentlyInGame(player) then
+							if trace ~= nil then
+								inspector.finishTrace(trace, "left", "player left", nil, false)
+							end
+							return
+						end
+						t.spawn(function()
+							local status, detail = runChecksAsync(
+								combinedChecks,
+								"event",
+								remoteName,
+								endpointInfo,
+								player,
+								trace,
+								checkLabels,
+								table.unpack(packed, 1, packed.n)
+							)
+							if status ~= "pass" then
+								if trace ~= nil then
+									local mappedOutcome: "rejected" | "error" | "left" = if status == "reject"
+										then "rejected"
+										elseif status == "left" then "left"
+										else "error"
+									inspector.finishTrace(trace, mappedOutcome, detail, nil, false)
+								end
+								return
+							end
+							callEventHandler(inspector, trace, player, table.unpack(packed, 1, packed.n))
+						end)
+					end
+				end
+
+				serverBatchById[epBatchId] = {
+					kind = "event",
+					remoteName = remoteName,
+					readArgs = epSchema.readArgs,
+					fastHandler = if combinedChecks == nil then handler else nil,
+					dispatch = dispatchBatchedEvent,
+				}
+			end
+
+			if remote == nil then
+				-- Purely batched buffer-wire event: no dedicated RemoteEvent needed.
+			elseif isBufferWire and decodeArgs ~= nil then
 				if combinedChecks == nil then
 					remote.OnServerEvent:Connect(function(player: any, ...: any)
 						local inspector = activeInspector
@@ -3033,7 +4382,236 @@ function internal.registerServerModule(
 			local encodeReplyOk = epSchema.encodeReplyOk
 			local maxReqBytes = epSchema.maxBytes or Codec.MAX_RELIABLE_BYTES
 
-			if isBufferWire then
+			if epBatchId ~= nil and epReplyBatchId ~= nil and epSchema.readArgs ~= nil then
+				local writeReturn = epSchema.writeReturn
+				local returnHasRefs = epSchema.returnHasRefs == true
+				local replyId = epReplyBatchId
+
+				local function queueReplyErr(player: any, requestId: number, reason: string)
+					if playerLifecycle[player] == "leaving" then
+						return
+					end
+					local s = getOrCreatePlayerBatch(player)
+					local prevFlushPlayer = activeFlushPlayer
+					local prevReqId = activeReplyReqId
+					local prevErrReason = activeReplyErrReason
+					activeFlushPlayer = player
+					activeReplyReqId = requestId
+					activeReplyErrReason = reason
+					appendEncodedToBatch(
+						s,
+						replyId,
+						false,
+						writeBatchedReplyErrPayload,
+						serverMaxPacketBytes,
+						BATCH_SERVER_MAX_MSGS,
+						flushActivePlayerBatch,
+						flushActivePlayerSingle
+					)
+					activeFlushPlayer = prevFlushPlayer
+					activeReplyReqId = prevReqId
+					activeReplyErrReason = prevErrReason
+				end
+
+				local function queueReplyOk(player: any, requestId: number, result: any): (boolean, string?)
+					if playerLifecycle[player] == "leaving" then
+						return true, nil
+					end
+					if anyGlobalDirty or anyPlayerDirty then
+						if anyPlayerDirty then
+							flushStates()
+						else
+							syncStateBeforeGlobalReliable()
+						end
+					end
+					local s = getOrCreatePlayerBatch(player)
+					local prevFlushPlayer = activeFlushPlayer
+					local prevReqId = activeReplyReqId
+					local prevResult = activeReplyResult
+					local prevWriteRet = activeReplyWriteReturn
+					activeFlushPlayer = player
+					activeReplyReqId = requestId
+					activeReplyResult = result
+					activeReplyWriteReturn = writeReturn
+					local okApp, errApp = appendEncodedToBatch(
+						s,
+						replyId,
+						returnHasRefs,
+						writeBatchedReplyOkPayload,
+						serverMaxPacketBytes,
+						BATCH_SERVER_MAX_MSGS,
+						flushActivePlayerBatch,
+						flushActivePlayerSingle
+					)
+					activeFlushPlayer = prevFlushPlayer
+					activeReplyReqId = prevReqId
+					activeReplyResult = prevResult
+					activeReplyWriteReturn = prevWriteRet
+					return okApp, errApp
+				end
+
+				local function runBatchedRequest(
+					player: any,
+					requestId: number,
+					inspector: any,
+					trace: any,
+					...: any
+				)
+					if combinedChecks ~= nil then
+						local status, rejectReason = runChecksAsync(
+							combinedChecks,
+							"request",
+							remoteName,
+							endpointInfo,
+							player,
+							trace,
+							checkLabels,
+							...
+						)
+						if status ~= "pass" then
+							if status == "reject" then
+								local safeReason = sanitizeRejectReason(rejectReason)
+								queueReplyErr(player, requestId, safeReason)
+								if trace ~= nil then
+									inspector.finishTrace(trace, "rejected", safeReason, safeReason, true)
+								end
+							elseif status == "error" then
+								queueReplyErr(player, requestId, "Internal server error")
+								if trace ~= nil then
+									inspector.finishTrace(
+										trace,
+										"error",
+										rejectReason or "check error",
+										"Internal server error",
+										true
+									)
+								end
+							elseif trace ~= nil then
+								inspector.finishTrace(trace, "left", "player left", nil, false)
+							end
+							return
+						end
+					end
+
+					if inspector ~= nil then
+						inspector.enterHandler(remoteName)
+					end
+					local ok, result = pcall(handler, player, ...)
+					if inspector ~= nil then
+						inspector.leaveHandler()
+					end
+
+					if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
+						if trace ~= nil then
+							inspector.finishTrace(trace, "left", "player left", nil, false)
+						end
+						return
+					end
+
+					if not ok then
+						local errStr = sanitizeControlText(safeToString(result))
+						logWarn(
+							string.format("[RoGrid] Error in request handler '%s': %s", remoteName, errStr)
+						)
+						queueReplyErr(player, requestId, "Internal server error")
+						if trace ~= nil then
+							inspector.finishTrace(trace, "error", errStr, "Internal server error", true)
+						end
+						return
+					end
+
+					local okSend, sendErr = queueReplyOk(player, requestId, result)
+					if not okSend then
+						local errStr = tostring(sendErr)
+						logWarn(
+							string.format(
+								"[RoGrid] Invalid return value from request handler '%s': %s",
+								remoteName,
+								errStr
+							)
+						)
+						queueReplyErr(player, requestId, "Internal server error")
+						if trace ~= nil then
+							inspector.finishTrace(
+								trace,
+								"error",
+								"invalid return: " .. errStr,
+								"Internal server error",
+								true
+							)
+						end
+						return
+					end
+
+					if trace ~= nil then
+						inspector.finishTrace(trace, "ok", nil, result, true)
+					end
+				end
+
+				serverBatchById[epBatchId] = {
+					kind = "request",
+					remoteName = remoteName,
+					readArgs = epSchema.readArgs,
+					rejectInvalid = function(player: any, reqId: number, decErr: any)
+						local errText = tostring(decErr)
+						logWarnForPlayer(
+							player,
+							string.format(
+								"[RoGrid] Rejected invalid request args for '%s' from %s: %s",
+								remoteName,
+								tostring(player),
+								errText
+							)
+						)
+						queueReplyErr(player, reqId, "Invalid request arguments")
+						local inspector = activeInspector
+						if inspector ~= nil then
+							local trace = inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"request",
+								player,
+								nil,
+								remoteName
+							)
+							inspector.finishTrace(trace, "invalid", errText, "Invalid request arguments", true)
+						end
+					end,
+					dispatch = function(
+						player: any,
+						reqId: number,
+						exactBytes: number,
+						isLastInBatch: boolean,
+						...: any
+					)
+						local inspector = activeInspector
+						local trace = if inspector ~= nil
+							then inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"request",
+								player,
+								table.pack(...),
+								remoteName,
+								exactBytes
+							)
+							else nil
+						if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
+							if trace ~= nil then
+								inspector.finishTrace(trace, "left", "player left", nil, false)
+							end
+							return
+						end
+						if isLastInBatch then
+							runBatchedRequest(player, reqId, inspector, trace, ...)
+						else
+							t.spawn(runBatchedRequest, player, reqId, inspector, trace, ...)
+						end
+					end,
+				}
+			elseif isBufferWire then
 				local readRequestHeader = Codec.readRequestHeader
 				local encodeReplyErr = Codec.encodeReplyErr
 				local codecEncodeReplyOk = Codec.encodeReplyOk
@@ -3650,6 +5228,241 @@ function internal.initClient(schema: RuntimeSchema)
 	end
 	activeTagClasses = schema.clientTags
 
+	-- Wire up Adaptive Reliable Frame-Batcher on client BEFORE early return for stateless projects
+	clientReliableBatchMode = schema.reliableBatch == true
+	clientMaxPacketBytes = schema.maxPacketBytes or Codec.MAX_RELIABLE_BYTES
+	clientMaxBatchMessages = schema.maxBatchMessages or Codec.MAX_BATCH_MESSAGES
+	if clientReliableBatchMode then
+		local reliableRemote = root:WaitForChild(RELIABLE_REMOTE_NAME)
+		clientReliableRemote = reliableRemote
+
+		-- Register reply decoders for all batched server requests
+		if schema.server ~= nil then
+			for modulePath, endpoints in pairs(schema.server) do
+				for endpointName, epSchema in pairs(endpoints) do
+					if epSchema.kind == "request" and epSchema.replyBatchId ~= nil then
+						local rid = epSchema.replyBatchId
+						clientBatchById[rid] = {
+							kind = "reply",
+							remoteName = makeRemoteName(modulePath, endpointName),
+							readReturn = epSchema.readReturn,
+							state = getOrCreateBatchedRequestState(rid),
+						}
+					end
+				end
+			end
+		end
+
+		if clientReliableConnection ~= nil then
+			pcall(function()
+				clientReliableConnection:Disconnect()
+			end)
+			clientReliableConnection = nil
+		end
+
+		local function handleBatchedClientEventDecoded(
+			entry: any,
+			prevOff: number,
+			okDec: boolean,
+			decErr: any,
+			newOff: number,
+			newRi: number,
+			newBudget: number,
+			...: any
+		): (boolean, number, number, number)
+			if not okDec then
+				logWarn(
+					string.format(
+						"[RoGrid] Dropped invalid client event '%s': %s",
+						entry.remoteName,
+						tostring(decErr)
+					)
+				)
+				return false, prevOff, newRi, newBudget
+			end
+			local okCall, errCall = pcall(entry.handler, ...)
+			if not okCall then
+				logWarn(
+					string.format(
+						"[RoGrid] Error in client event handler '%s': %s",
+						entry.remoteName,
+						tostring(errCall)
+					)
+				)
+			end
+			return true, newOff, newRi, newBudget
+		end
+
+		local function handleBatchedReplyDecoded(
+			entry: any,
+			reqId: number,
+			prevOff: number,
+			okDec: boolean,
+			decErr: any,
+			newOff: number,
+			newRi: number,
+			newBudget: number,
+			val: any
+		): (boolean, number, number, number)
+			if not okDec then
+				logWarn(
+					string.format(
+						"[RoGrid] Invalid reply payload for request '%s': %s",
+						entry.remoteName,
+						tostring(decErr)
+					)
+				)
+				resolvePendingRequest(entry.state, reqId, false, "Invalid reply payload from server")
+				return false, prevOff, newRi, newBudget
+			end
+			resolvePendingRequest(entry.state, reqId, true, val)
+			return true, newOff, newRi, newBudget
+		end
+
+		clientReliableConnection = reliableRemote.OnClientEvent:Connect(function(rawBuf: any, ...: any)
+			if type(rawBuf) ~= "buffer" then
+				return
+			end
+			local len = buffer.len(rawBuf)
+			if len < 1 then
+				return
+			end
+			local rc = select("#", ...)
+			local refs: { any }? = if rc > 0 then table.pack(...) else nil
+			local off = 0
+			local ri = 0
+			local budget = BATCH_ZERO_SIZE_BUDGET
+
+			while off < len do
+				local tag = buffer.readu8(rawBuf, off)
+				off += 1
+				if tag == BATCH_TAG_STATE then
+					local okLen, stateLen, afterLen = Codec.readLenAt(rawBuf, off, len)
+					if not okLen or afterLen + stateLen > len then
+						logWarn("[RoGrid] Truncated embedded state delta in __RoGridReliable")
+						return
+					end
+					if applyEmbeddedBinaryState ~= nil then
+						local okSt, newRi =
+							applyEmbeddedBinaryState(rawBuf, afterLen, afterLen + stateLen, refs, ri, rc)
+						if not okSt then
+							return
+						end
+						ri = newRi
+					end
+					off = afterLen + stateLen
+					continue
+				end
+
+				local epId: number
+				local runCount: number
+				if tag <= 126 then
+					epId = tag
+					runCount = 1
+				elseif tag == BATCH_TAG_EXT_SINGLE then
+					local okId: boolean
+					okId, epId, off = Codec.readLenAt(rawBuf, off, len)
+					if not okId or epId < 1 then
+						logWarn("[RoGrid] Malformed extended S->C batch id")
+						return
+					end
+					runCount = 1
+				elseif tag >= 129 and tag <= 254 then
+					if off >= len then
+						logWarn("[RoGrid] Truncated RLE S->C reliable batch")
+						return
+					end
+					epId = tag - 128
+					runCount = buffer.readu8(rawBuf, off)
+					off += 1
+					if runCount < 2 then
+						logWarn("[RoGrid] Invalid RLE count in S->C reliable batch")
+						return
+					end
+				elseif tag == BATCH_TAG_EXT_RLE then
+					local okId: boolean
+					okId, epId, off = Codec.readLenAt(rawBuf, off, len)
+					if not okId or epId < 1 or off >= len then
+						logWarn("[RoGrid] Malformed extended RLE S->C batch")
+						return
+					end
+					runCount = buffer.readu8(rawBuf, off)
+					off += 1
+					if runCount < 2 then
+						logWarn("[RoGrid] Invalid extended RLE count in S->C batch")
+						return
+					end
+				else
+					logWarn("[RoGrid] Unknown S->C reliable batch tag " .. tostring(tag))
+					return
+				end
+
+				local entry = clientBatchById[epId]
+				if entry == nil then
+					logWarn("[RoGrid] Unknown S->C reliable batch endpoint id " .. tostring(epId))
+					return
+				end
+
+				if entry.kind == "reply" then
+					local readRet = entry.readReturn
+					for _ = 1, runCount do
+						local okH, reqId, isOk, afterHdr, errReason =
+							Codec.readReplyHeaderAt(rawBuf, off, len)
+						if not okH then
+							logWarn("[RoGrid] Malformed batched reply header for " .. entry.remoteName)
+							return
+						end
+						if isOk then
+							if readRet ~= nil then
+								local okStep: boolean
+								okStep, off, ri, budget = handleBatchedReplyDecoded(
+									entry,
+									reqId,
+									off,
+									readRet(rawBuf, afterHdr, len, refs, ri, rc, budget)
+								)
+								if not okStep then
+									return
+								end
+							else
+								off = afterHdr
+								resolvePendingRequest(entry.state, reqId, true, nil)
+							end
+						else
+							off = afterHdr
+							resolvePendingRequest(entry.state, reqId, false, errReason or "Internal server error")
+						end
+					end
+				else
+					local readArgs = entry.readArgs
+					for _ = 1, runCount do
+						local okStep: boolean
+						okStep, off, ri, budget = handleBatchedClientEventDecoded(
+							entry,
+							off,
+							readArgs(rawBuf, off, len, refs, ri, rc, budget)
+						)
+						if not okStep then
+							return
+						end
+					end
+				end
+			end
+		end)
+
+		if clientHeartbeatConnection ~= nil then
+			pcall(function()
+				clientHeartbeatConnection:Disconnect()
+			end)
+			clientHeartbeatConnection = nil
+		end
+		local hb = getHeartbeat()
+		if hb ~= nil then
+			cachedHasHeartbeat = true
+			clientHeartbeatConnection = hb:Connect(onClientHeartbeat)
+		end
+	end
+
 	-- Hydrate replicated state via pull handshake on __RoGridState before any client code runs
 	local hasAnyState = false
 	if schema.state ~= nil then
@@ -3805,6 +5618,18 @@ function internal.initClient(schema: RuntimeSchema)
 			if not ok then
 				logWarn("[RoGrid] Failed to apply binary state delta: " .. tostring(err))
 			end
+		end
+
+		applyEmbeddedBinaryState = function(
+			buf: buffer,
+			startOff: number,
+			endOff: number,
+			refs: { any }?,
+			ri: number,
+			rc: number
+		): (boolean, number)
+			applyBinaryDelta(buf, startOff, endOff, refs, rc)
+			return true, ri
 		end
 
 		stateClientConnection = stateRemote.OnClientEvent:Connect(function(rawBuf: any, ...: any)
@@ -4025,12 +5850,27 @@ function internal.registerClientModule(
 		)
 
 		local remoteName = makeRemoteName(modulePath, endpointName)
-		local remote = clientFolder:WaitForChild(remoteName)
 		local handler: (...any) -> () = marker.handler
 		local isBufferWire = epSchema.wire == "buffer"
 		local validateArgs = epSchema.validateArgs
 		local decodeArgs = epSchema.decodeArgs
 		local epKind = epSchema.kind
+		local epBatchId = if clientReliableBatchMode then epSchema.batchId else nil
+
+		if epBatchId ~= nil and epSchema.readArgs ~= nil then
+			clientBatchById[epBatchId] = {
+				kind = "event",
+				remoteName = remoteName,
+				readArgs = epSchema.readArgs,
+				handler = handler,
+			}
+		end
+
+		if epBatchId ~= nil and isBufferWire then
+			continue
+		end
+
+		local remote = clientFolder:WaitForChild(remoteName)
 
 		if isBufferWire and decodeArgs ~= nil then
 			local function dispatchClientDecoded(decOk: boolean, decErr: any, ...: any)
@@ -4117,7 +5957,11 @@ function internal.createServerEventProxy(
 		"createServerEventProxy kind must be 'event' or 'unreliable'"
 	)
 	local remoteName = makeRemoteName(modulePath, endpointName)
-	local encodeArgs = if epSchema ~= nil and epSchema.wire == "buffer" then epSchema.encodeArgs else nil
+	local isBufferWire = epSchema ~= nil and epSchema.wire == "buffer"
+	local encodeArgs = if isBufferWire then (epSchema :: any).encodeArgs else nil
+	local batchId = if kind == "event" and epSchema ~= nil then epSchema.batchId else nil
+	local batchWriteArgs = if batchId ~= nil and epSchema ~= nil then epSchema.writeArgs else nil
+	local batchHasRefs = if epSchema ~= nil then epSchema.hasRefs == true else false
 	local staticSize = if epSchema ~= nil then epSchema.staticSize else nil
 	local checkUnreliableSize = kind == "unreliable"
 		and (staticSize == nil or staticSize >= Codec.UNRELIABLE_SEND_WARN_BYTES)
@@ -4143,6 +5987,110 @@ function internal.createServerEventProxy(
 			end)
 		end
 		return r
+	end
+
+	if batchId ~= nil and batchWriteArgs ~= nil then
+		local epId: number = batchId
+		local writeFn = batchWriteArgs
+		if not isBufferWire then
+			-- Adaptive N=1 native fast path for `standard`-wire reliable events; promotes to binary RLE batch on N>=2!
+			return table.freeze({
+				fire = function(...: any)
+					if clientBatch.mode == 0 then
+						local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+							then cachedRemote
+							else resolveRemote()
+						local n = select("#", ...)
+						clientBatch.mode = 1
+						clientBatch.singleRemote = remote
+						clientBatch.singleEp = epSchema
+						clientBatch.singleArgCount = n
+						if n == 1 then
+							local a1 = ...
+							clientBatch.singleArg1 = a1
+							clientBatch.singleArgs = nil
+						elseif n > 1 then
+							clientBatch.singleArg1 = nil
+							clientBatch.singleArgs = table.pack(...)
+						else
+							clientBatch.singleArg1 = nil
+							clientBatch.singleArgs = nil
+						end
+						clientBatch.msgCount = 1
+						if not cachedHasHeartbeat then
+							flushClientBatch()
+						end
+						return
+					end
+					local ok, err = appendEncodedToBatch(
+						clientBatch,
+						epId,
+						batchHasRefs,
+						writeFn,
+						clientMaxPacketBytes,
+						clientMaxBatchMessages,
+						flushClientBatch,
+						flushClientSingleStandard,
+						...
+					)
+					if not ok then
+						error(
+							string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)),
+							2
+						)
+					end
+					if not cachedHasHeartbeat then
+						flushClientBatch()
+					end
+				end,
+			})
+		end
+
+		return table.freeze({
+			fire = function(...: any)
+				local s = clientBatch
+				if
+					not batchHasRefs
+					and s.mode == 2
+					and s.lastEpId == epId
+					and s.lastRunCount >= 2
+					and s.lastRunCount < 255
+					and s.msgCount < clientMaxBatchMessages
+				then
+					local okFast, bOrErr, newOff = writeFn(s.buf, s.off, nil, 0, clientMaxPacketBytes, ...)
+					if okFast then
+						s.buf = bOrErr :: buffer
+						s.cap = buffer.len(s.buf)
+						s.off = newOff
+						s.msgCount += 1
+						local nextRun = s.lastRunCount + 1
+						s.lastRunCount = nextRun
+						buffer.writeu8(s.buf, s.lastPayloadOff, nextRun)
+						return
+					end
+				end
+				local ok, err = appendEncodedToBatch(
+					s,
+					epId,
+					batchHasRefs,
+					writeFn,
+					clientMaxPacketBytes,
+					clientMaxBatchMessages,
+					flushClientBatch,
+					flushClientSingleStandard,
+					...
+				)
+				if not ok then
+					error(
+						string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)),
+						2
+					)
+				end
+				if not cachedHasHeartbeat then
+					flushClientBatch()
+				end
+			end,
+		})
 	end
 
 	if encodeArgs ~= nil then
@@ -4193,6 +6141,10 @@ function internal.createServerRequestProxy(
 ): ServerRequestProxy
 	local remoteName = makeRemoteName(modulePath, endpointName)
 	local isBufferWire = epSchema ~= nil and epSchema.wire == "buffer"
+	local batchId = if epSchema ~= nil then epSchema.batchId else nil
+	local replyBatchId = if epSchema ~= nil then epSchema.replyBatchId else nil
+	local batchWriteArgs = if batchId ~= nil and epSchema ~= nil then epSchema.writeArgs else nil
+	local batchHasRefs = if epSchema ~= nil then epSchema.hasRefs == true else false
 	local encodeArgs = if isBufferWire then (epSchema :: any).encodeArgs else nil
 	local encodeRequest = if isBufferWire then (epSchema :: any).encodeRequest else nil
 	local maxReqBytes = if epSchema ~= nil and epSchema.maxBytes ~= nil
@@ -4201,6 +6153,129 @@ function internal.createServerRequestProxy(
 	local cachedRemote: any = nil
 	local cachedState: RequestRemoteState? = nil
 	local cachedGen = -1
+
+	if batchId ~= nil and replyBatchId ~= nil and batchWriteArgs ~= nil then
+		local epId: number = batchId
+		local rId: number = replyBatchId
+		local writeFn = batchWriteArgs
+		local curReqId = 0
+
+		local function writeReqPayload(
+			buf: buffer,
+			off: number,
+			refs: { any }?,
+			rc: number,
+			maxB: number,
+			...: any
+		): (boolean, any, number, number)
+			local id = curReqId
+			local afterId: number
+			if id < 254 then
+				if off + 1 > maxB then
+					return false, "request exceeds max packet size", off, rc
+				end
+				if off + 1 > buffer.len(buf) then
+					buf = Codec.grow(buf, off + 1, maxB)
+				end
+				buffer.writeu8(buf, off, id)
+				afterId = off + 1
+			elseif id < 65536 then
+				if off + 3 > maxB then
+					return false, "request exceeds max packet size", off, rc
+				end
+				if off + 3 > buffer.len(buf) then
+					buf = Codec.grow(buf, off + 3, maxB)
+				end
+				buffer.writeu8(buf, off, 254)
+				buffer.writeu16(buf, off + 1, id)
+				afterId = off + 3
+			else
+				if off + 5 > maxB then
+					return false, "request exceeds max packet size", off, rc
+				end
+				if off + 5 > buffer.len(buf) then
+					buf = Codec.grow(buf, off + 5, maxB)
+				end
+				buffer.writeu8(buf, off, 255)
+				buffer.writeu32(buf, off + 1, id)
+				afterId = off + 5
+			end
+			return writeFn(buf, afterId, refs, rc, maxB, ...)
+		end
+
+		local function invokeBatched(timeoutSeconds: number?, ...: any): any
+			local state: RequestRemoteState
+			if cachedState ~= nil and cachedGen == envGeneration then
+				state = cachedState
+			else
+				state = getOrCreateBatchedRequestState(rId)
+				cachedState = state
+				cachedGen = envGeneration
+			end
+
+			local requestId = allocRequestId(state)
+			curReqId = requestId
+			local okEnc, encErr = appendEncodedToBatch(
+				clientBatch,
+				epId,
+				batchHasRefs,
+				writeReqPayload,
+				maxReqBytes,
+				clientMaxBatchMessages,
+				flushClientBatch,
+				flushClientSingleStandard,
+				...
+			)
+			if not okEnc then
+				error(
+					string.format("RoGrid: failed to encode request '%s': %s", remoteName, tostring(encErr)),
+					3
+				)
+			end
+
+			state.pendingThreads[requestId] = coroutine.running()
+			if timeoutSeconds ~= nil then
+				local t = getTask()
+				state.pendingTimeouts[requestId] = t.delay(timeoutSeconds, function()
+					state.pendingTimeouts[requestId] = nil
+					resolvePendingRequest(state, requestId, false, "RoGrid request timed out")
+				end)
+			end
+
+			if not cachedHasHeartbeat then
+				flushClientBatch()
+			end
+
+			local ok: boolean
+			local payload: any
+			if state.syncDone[requestId] then
+				ok = state.syncOk[requestId]
+				payload = state.syncPayload[requestId]
+				state.syncDone[requestId] = nil
+				state.syncOk[requestId] = nil
+				state.syncPayload[requestId] = nil
+			else
+				ok, payload = coroutine.yield()
+			end
+
+			if not ok then
+				error(payload, 3)
+			end
+			return payload
+		end
+
+		return table.freeze({
+			invoke = function(...: any): any
+				return invokeBatched(nil, ...)
+			end,
+			invokeWithTimeout = function(timeout: number, ...: any): any
+				if type(timeout) ~= "number" or timeout * 0 ~= 0 or timeout <= 0 then
+					error("invokeWithTimeout expects a positive finite timeout in seconds", 2)
+				end
+				return invokeBatched(timeout, ...)
+			end,
+		})
+	end
 
 	local function resolveRemoteAndState(): (any, RequestRemoteState)
 		if cachedRemote ~= nil and cachedState ~= nil and cachedGen == envGeneration then
@@ -4395,11 +6470,15 @@ function internal.createClientEventProxy(
 		"createClientEventProxy kind must be 'event' or 'unreliable'"
 	)
 	local remoteName = makeRemoteName(modulePath, endpointName)
-	local encodeArgs = if epSchema ~= nil and epSchema.wire == "buffer" then epSchema.encodeArgs else nil
+	local isBufferWire = epSchema ~= nil and epSchema.wire == "buffer"
+	local encodeArgs = if isBufferWire then (epSchema :: any).encodeArgs else nil
 	local staticSize = if epSchema ~= nil then epSchema.staticSize else nil
 	local checkUnreliableSize = kind == "unreliable"
 		and (staticSize == nil or staticSize >= Codec.UNRELIABLE_SEND_WARN_BYTES)
 	local isReliable = kind == "event"
+	local batchId = if isReliable and epSchema ~= nil then epSchema.batchId else nil
+	local batchWriteArgs = if batchId ~= nil and epSchema ~= nil then epSchema.writeArgs else nil
+	local batchHasRefs = if epSchema ~= nil then epSchema.hasRefs == true else false
 	local cachedRemote: any = nil
 	local cachedGen = -1
 
@@ -4425,6 +6504,311 @@ function internal.createClientEventProxy(
 			end)
 		end
 		return remote
+	end
+
+	if batchId ~= nil and batchWriteArgs ~= nil then
+		local epId: number = batchId
+		local writeFn = batchWriteArgs
+		return table.freeze({
+			fire = function(player: any, ...: any)
+				if anyGlobalDirty or anyPlayerDirty then
+					if anyPlayerDirty then
+						flushStates()
+					else
+						syncStateBeforeGlobalReliable()
+					end
+				end
+				local s = getOrCreatePlayerBatch(player)
+				local exactBytes: number? = nil
+				if not isBufferWire and s.mode == 0 then
+					local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+						then cachedRemote
+						else resolveRemote()
+					local n = select("#", ...)
+					s.mode = 1
+					s.singleRemote = remote
+					s.singleEp = epSchema
+					s.singleArgCount = n
+					if n == 1 then
+						local a1 = ...
+						s.singleArg1 = a1
+						s.singleArgs = nil
+					elseif n > 1 then
+						s.singleArg1 = nil
+						s.singleArgs = table.pack(...)
+					else
+						s.singleArg1 = nil
+						s.singleArgs = nil
+					end
+					s.msgCount = 1
+				else
+					local prevFlushPlayer = activeFlushPlayer
+					activeFlushPlayer = player
+					local ok, err, writtenBytes = appendEncodedToBatch(
+						s,
+						epId,
+						batchHasRefs,
+						writeFn,
+						serverMaxPacketBytes,
+						BATCH_SERVER_MAX_MSGS,
+						flushActivePlayerBatch,
+						flushActivePlayerSingle,
+						...
+					)
+					activeFlushPlayer = prevFlushPlayer
+					if not ok then
+						error(
+							string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)),
+							2
+						)
+					end
+					exactBytes = writtenBytes
+				end
+				local inspector = activeInspector
+				if inspector ~= nil then
+					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes, ...) then
+						inspector.recordS2C(
+							modulePath,
+							endpointName,
+							kind,
+							"fire",
+							player,
+							table.pack(...),
+							remoteName,
+							exactBytes
+						)
+					end
+				end
+				if not cachedHasHeartbeat then
+					flushServerAll()
+				end
+			end,
+			fireAll = function(...: any)
+				if
+					#serverDirtyPlayers == 0
+					and not anyGlobalDirty
+					and not anyPlayerDirty
+					and activeInspector == nil
+					and not batchHasRefs
+				then
+					local s = serverGlobalBatch
+					if
+						s.mode == 2
+						and s.lastEpId == epId
+						and s.lastRunCount >= 2
+						and s.lastRunCount < 255
+						and s.msgCount < BATCH_SERVER_MAX_MSGS
+					then
+						local okFast, bOrErr, newOff =
+							writeFn(s.buf, s.off, nil, 0, serverMaxPacketBytes, ...)
+						if okFast then
+							s.buf = bOrErr :: buffer
+							s.cap = buffer.len(s.buf)
+							s.off = newOff
+							s.msgCount += 1
+							local nextRun = s.lastRunCount + 1
+							s.lastRunCount = nextRun
+							buffer.writeu8(s.buf, s.lastPayloadOff, nextRun)
+							return
+						end
+					end
+				end
+				-- Causal FIFO fence: if per-player writes are already queued, flush them before a new global broadcast.
+				if #serverDirtyPlayers > 0 then
+					flushServerReliableBatches()
+				end
+				if anyGlobalDirty or anyPlayerDirty then
+					syncStateBeforeGlobalReliable()
+				end
+				local exactBytes: number? = nil
+				if not isBufferWire and serverGlobalBatch.mode == 0 then
+					local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+						then cachedRemote
+						else resolveRemote()
+					local n = select("#", ...)
+					serverGlobalBatch.mode = 1
+					serverGlobalBatch.singleRemote = remote
+					serverGlobalBatch.singleEp = epSchema
+					serverGlobalBatch.singleArgCount = n
+					if n == 1 then
+						local a1 = ...
+						serverGlobalBatch.singleArg1 = a1
+						serverGlobalBatch.singleArgs = nil
+					elseif n > 1 then
+						serverGlobalBatch.singleArg1 = nil
+						serverGlobalBatch.singleArgs = table.pack(...)
+					else
+						serverGlobalBatch.singleArg1 = nil
+						serverGlobalBatch.singleArgs = nil
+					end
+					serverGlobalBatch.msgCount = 1
+				else
+					local ok, err, writtenBytes = appendEncodedToBatch(
+						serverGlobalBatch,
+						epId,
+						batchHasRefs,
+						writeFn,
+						serverMaxPacketBytes,
+						BATCH_SERVER_MAX_MSGS,
+						flushServerGlobalBatch,
+						flushServerGlobalSingleStandard,
+						...
+					)
+					if not ok then
+						error(
+							string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)),
+							2
+						)
+					end
+					exactBytes = writtenBytes
+				end
+				local inspector = activeInspector
+				if inspector ~= nil then
+					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes, ...) then
+						local count = 0
+						pcall(function()
+							count = #getPlayers():GetPlayers()
+						end)
+						inspector.recordS2C(
+							modulePath,
+							endpointName,
+							kind,
+							string.format("All (%d)", count),
+							nil,
+							table.pack(...),
+							remoteName,
+							exactBytes
+						)
+					end
+				end
+				if not cachedHasHeartbeat then
+					flushServerAll()
+				end
+			end,
+			fireExcept = function(excludedPlayer: any, ...: any)
+				if anyGlobalDirty or anyPlayerDirty then
+					if anyPlayerDirty then
+						flushStates()
+					else
+						syncStateBeforeGlobalReliable()
+					end
+				end
+				local scratch = Codec.acquireScratch()
+				local refs: { any }? = if batchHasRefs then {} else nil
+				local okEnc, bOrErr, sliceLen, sliceRc =
+					writeFn(scratch, 0, refs, 0, serverMaxPacketBytes, ...)
+				if not okEnc then
+					Codec.releaseScratch(scratch)
+					error(
+						string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(bOrErr)),
+						2
+					)
+				end
+				local encodedBuf = bOrErr :: buffer
+				local players = getPlayers():GetPlayers()
+				local sentCount = 0
+				local prevFlushPlayer = activeFlushPlayer
+				for i = 1, #players do
+					local player = players[i]
+					if player ~= excludedPlayer then
+						sentCount += 1
+						local s = getOrCreatePlayerBatch(player)
+						activeFlushPlayer = player
+						appendPreEncodedSliceToBatch(
+							s,
+							epId,
+							encodedBuf,
+							sliceLen,
+							refs,
+							sliceRc,
+							serverMaxPacketBytes,
+							BATCH_SERVER_MAX_MSGS,
+							flushActivePlayerBatch,
+							flushActivePlayerSingle
+						)
+					end
+				end
+				activeFlushPlayer = prevFlushPlayer
+				Codec.releaseScratch(encodedBuf)
+				local inspector = activeInspector
+				if inspector ~= nil then
+					if not inspector.recordBurstOk(remoteName, kind, nil, sliceLen) then
+						inspector.recordS2C(
+							modulePath,
+							endpointName,
+							kind,
+							string.format("Except (%d)", sentCount),
+							nil,
+							table.pack(...),
+							remoteName,
+							sliceLen
+						)
+					end
+				end
+				if not cachedHasHeartbeat then
+					flushServerAll()
+				end
+			end,
+			fireList = function(players: { any }, ...: any)
+				if anyGlobalDirty or anyPlayerDirty then
+					if anyPlayerDirty then
+						flushStates()
+					else
+						syncStateBeforeGlobalReliable()
+					end
+				end
+				local scratch = Codec.acquireScratch()
+				local refs: { any }? = if batchHasRefs then {} else nil
+				local okEnc, bOrErr, sliceLen, sliceRc =
+					writeFn(scratch, 0, refs, 0, serverMaxPacketBytes, ...)
+				if not okEnc then
+					Codec.releaseScratch(scratch)
+					error(
+						string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(bOrErr)),
+						2
+					)
+				end
+				local encodedBuf = bOrErr :: buffer
+				local prevFlushPlayer = activeFlushPlayer
+				for i = 1, #players do
+					local player = players[i]
+					local s = getOrCreatePlayerBatch(player)
+					activeFlushPlayer = player
+					appendPreEncodedSliceToBatch(
+						s,
+						epId,
+						encodedBuf,
+						sliceLen,
+						refs,
+						sliceRc,
+						serverMaxPacketBytes,
+						BATCH_SERVER_MAX_MSGS,
+						flushActivePlayerBatch,
+						flushActivePlayerSingle
+					)
+				end
+				activeFlushPlayer = prevFlushPlayer
+				Codec.releaseScratch(encodedBuf)
+				local inspector = activeInspector
+				if inspector ~= nil then
+					if not inspector.recordBurstOk(remoteName, kind, nil, sliceLen) then
+						inspector.recordS2C(
+							modulePath,
+							endpointName,
+							kind,
+							string.format("List (%d)", #players),
+							nil,
+							table.pack(...),
+							remoteName,
+							sliceLen
+						)
+					end
+				end
+				if not cachedHasHeartbeat then
+					flushServerAll()
+				end
+			end,
+		})
 	end
 
 	if encodeArgs ~= nil then

@@ -52,3 +52,20 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* Auto-swap light and dark generated benchmark SVGs with Starlight theme */
+:root[data-theme='dark'] img[src*='benchmarks-light'],
+:root:not([data-theme='light']) img[src*='benchmarks-light'] {
+  display: none;
+}
+
+:root[data-theme='light'] img[src*='benchmarks-dark'] {
+  display: none;
+}
+
+img[src*='benchmarks-dark'],
+img[src*='benchmarks-light'] {
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+}

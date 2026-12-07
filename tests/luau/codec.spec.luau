@@ -181,11 +181,14 @@ local function createMockEnv()
 		if className == "RemoteEvent" or className == "UnreliableRemoteEvent" then
 			inst.OnServerEvent = makeSignal()
 			inst.OnClientEvent = makeSignal()
+			inst._c2sCount = 0
 			inst._s2cCount = 0
+			inst._fireAllCount = 0
 			inst._lastServerArgs = nil
 			inst._lastClientArgs = nil
 			inst._s2cLog = {}
 			function inst:FireServer(...: any)
+				inst._c2sCount += 1
 				inst._lastServerArgs = table.pack(...)
 				inst.OnServerEvent:_fire(localPlayer, ...)
 			end
@@ -199,6 +202,7 @@ local function createMockEnv()
 				end
 			end
 			function inst:FireAllClients(...: any)
+				inst._fireAllCount += 1
 				inst._s2cCount += #playersList
 				inst._lastClientArgs = table.pack(...)
 				inst.OnClientEvent:_fire(...)
@@ -875,10 +879,13 @@ test("Generated Schema.luau: end-to-end C->S event, unreliable, refs, StreamingE
 		fastArray = RoGrid.unreliable(function() end),
 		syncCFrames = RoGrid.unreliable(function() end),
 	}, GeneratedSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(GeneratedSchema)
 
 	-- Zero-arg event
 	local pingProxy = RoGrid._internal.createServerEventProxy("Lab", "ping", "event", GeneratedSchema.server.Lab.ping)
 	pingProxy.fire()
+	mock.Heartbeat:_fire()
 	expectEq(pingCount, 1, "zero-arg event delivered")
 
 	-- Unreliable with Vector3 + CFrame
@@ -896,6 +903,7 @@ test("Generated Schema.luau: end-to-end C->S event, unreliable, refs, StreamingE
 	local contentRef = { __mockType = "Content", Uri = "rbxassetid://99" }
 	local payloadBuf = buffer.fromstring("hello-buf")
 	sendAllProxy.fire(true, 123.5, "hi", payloadBuf, roblox.Enum.KeyCode.Space, part, contentRef, "rare")
+	mock.Heartbeat:_fire()
 	expect(lastAll ~= nil, "sendAll delivered")
 	expectEq(lastAll[1], true, "bool")
 	expectEq(lastAll[2], 123.5, "number")
@@ -908,6 +916,7 @@ test("Generated Schema.luau: end-to-end C->S event, unreliable, refs, StreamingE
 
 	-- Optional Instance = nil AND Optional(Union) = nil
 	sendAllProxy.fire(false, -1, "", buffer.create(0), roblox.Enum.KeyCode.E, nil, contentRef, nil)
+	mock.Heartbeat:_fire()
 	expect(lastAll[6] == nil and lastAll[8] == nil, "nil optionals round-trip")
 
 	-- StreamingEnabled parity: Optional(Instance) wire flag=1 with streamed-out nil ref decodes cleanly as nil!
@@ -930,6 +939,7 @@ test("Generated Schema.luau: end-to-end C->S event, unreliable, refs, StreamingE
 	-- Union declaration-order parity for `{}`
 	local unionProxy = RoGrid._internal.createServerEventProxy("Lab", "unionOrder", "event", GeneratedSchema.server.Lab.unionOrder)
 	unionProxy.fire({}, {})
+	mock.Heartbeat:_fire()
 	expect(lastUnion ~= nil and type(lastUnion[1]) == "table" and type(lastUnion[2]) == "table", "empty table union parity")
 
 	-- Unreliable Studio send warning when payload >= 850 bytes
@@ -1002,13 +1012,36 @@ test("Generated Schema.luau: buffer requests (ok, zero-arg, Instance ref reply, 
 		fastArray = RoGrid.unreliable(function() end),
 		syncCFrames = RoGrid.unreliable(function() end),
 	}, GeneratedSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(GeneratedSchema)
 
 	local loadoutProxy = RoGrid._internal.createServerRequestProxy("Lab", "getLoadout", GeneratedSchema.server.Lab.getLoadout)
 	local zeroProxy = RoGrid._internal.createServerRequestProxy("Lab", "zeroArgReq", GeneratedSchema.server.Lab.zeroArgReq)
 	local partProxy = RoGrid._internal.createServerRequestProxy("Lab", "getPart", GeneratedSchema.server.Lab.getPart)
 
+	local function invokeFlush(fn: (...any) -> any, ...: any): (boolean, any)
+		local done = false
+		local okRes = false
+		local outVal: any = nil
+		local args = table.pack(...)
+		mock.task.spawn(function()
+			okRes, outVal = pcall(fn, table.unpack(args, 1, args.n))
+			done = true
+		end)
+		-- 1st Heartbeat flushes client request -> server runs handler & queues reply; 2nd Heartbeat flushes reply!
+		if not done then
+			mock.Heartbeat:_fire()
+		end
+		if not done then
+			mock.Heartbeat:_fire()
+		end
+		expect(done == true, "batched invoke did not complete within 2 Heartbeat flushes")
+		return okRes, outVal
+	end
+
 	-- Normal struct request + reply
-	local res = loadoutProxy.invoke(3)
+	local okL, res = invokeFlush(loadoutProxy.invoke, 3)
+	expect(okL == true, "loadout invoke ok: " .. tostring(res))
 	expectEq(res.id, 3, "loadout.id")
 	expectEq(res.name, "Kit-3", "loadout.name")
 	expectEq(res.rarity, "rare", "loadout.rarity")
@@ -1016,30 +1049,31 @@ test("Generated Schema.luau: buffer requests (ok, zero-arg, Instance ref reply, 
 	expectEq(res.stats.atk, 99, "loadout.stats.atk")
 
 	-- Zero-arg request
-	expectEq(zeroProxy.invoke(), true, "zeroArgReq reply")
+	local okZ, zVal = invokeFlush(zeroProxy.invoke)
+	expect(okZ == true and zVal == true, "zeroArgReq reply")
 
 	-- Instance ref in both request args AND reply!
 	local p1 = mock.InstanceNew("Part")
 	p1.Name = "HeroPart"
-	local gotPart = partProxy.invoke(p1)
-	expect(gotPart == p1, "getPart returned same Instance ref")
+	local okP, gotPart = invokeFlush(partProxy.invoke, p1)
+	expect(okP == true and gotPart == p1, "getPart returned same Instance ref")
 
 	-- Check rejection
 	rejectNext = true
-	local okRej, errRej = pcall(loadoutProxy.invoke, 1)
+	local okRej, errRej = invokeFlush(loadoutProxy.invoke, 1)
 	rejectNext = false
 	expect(okRej == false and string.find(tostring(errRej), "Cooldown active", 1, true) ~= nil, "check rejection reason")
 
 	-- Handler error -> sanitized "Internal server error"
 	throwNext = true
-	local okThrow, errThrow = pcall(loadoutProxy.invoke, 1)
+	local okThrow, errThrow = invokeFlush(loadoutProxy.invoke, 1)
 	throwNext = false
 	expect(okThrow == false and string.find(tostring(errThrow), "Internal server error", 1, true) ~= nil, "handler throw sanitized")
 	expect(string.find(tostring(errThrow), "secret", 1, true) == nil, "no error leak")
 
 	-- Invalid return -> sanitized "Internal server error"
 	badReturnNext = true
-	local okBadRet, errBadRet = pcall(loadoutProxy.invoke, 1)
+	local okBadRet, errBadRet = invokeFlush(loadoutProxy.invoke, 1)
 	badReturnNext = false
 	expect(okBadRet == false and string.find(tostring(errBadRet), "Internal server error", 1, true) ~= nil, "bad return sanitized")
 
@@ -1048,20 +1082,26 @@ test("Generated Schema.luau: buffer requests (ok, zero-arg, Instance ref reply, 
 	expect(okBadArg == false, "bad request arg must fail synchronously on client")
 
 	-- Corrupt server reply must reject `invoke()` cleanly (never hang!)
-	local zeroRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("Server"):FindFirstChild("Lab::zeroArgReq")
-	local origFireServer = zeroRemote.FireServer
-	zeroRemote.FireServer = function(self: any, rawBuf: any)
-		local okH, reqId = Codec.readRequestHeader(rawBuf, Codec.MAX_RELIABLE_BYTES)
-		expect(okH == true, "client sent valid request header")
-		-- Send corrupt status=1 reply with invalid bool byte (99)
-		local badPayload = buffer.create(1)
-		buffer.writeu8(badPayload, 0, 99)
-		local corruptReply = Codec.encodeReplyOk(reqId, badPayload)
+	local reliableRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridReliable")
+	local origFireServer = reliableRemote.FireServer
+	local zeroReplyId = GeneratedSchema.server.Lab.zeroArgReq.replyBatchId
+	reliableRemote.FireServer = function(self: any, rawBuf: any)
+		-- rawBuf = [epId (1B)][reqId (1B)]
+		local okId, reqId = Codec.readU32CompactAt(rawBuf, 1, buffer.len(rawBuf))
+		expect(okId == true, "client sent valid batched request header")
+		-- Send corrupt status=1 batched reply: [replyBatchId][128 + reqId][bad bool byte = 99]
+		local corruptReply = buffer.create(3)
+		buffer.writeu8(corruptReply, 0, zeroReplyId)
+		buffer.writeu8(corruptReply, 1, 128 + reqId)
+		buffer.writeu8(corruptReply, 2, 99)
 		self.OnClientEvent:_fire(corruptReply)
 	end
-	local okCorrupt, errCorrupt = pcall(zeroProxy.invoke)
-	zeroRemote.FireServer = origFireServer
-	expect(okCorrupt == false and string.find(tostring(errCorrupt), "invalid response", 1, true) ~= nil, "corrupt reply must reject invoke cleanly: " .. tostring(errCorrupt))
+	local okCorrupt, errCorrupt = invokeFlush(zeroProxy.invoke)
+	reliableRemote.FireServer = origFireServer
+	expect(
+		okCorrupt == false and string.find(tostring(errCorrupt), "Invalid reply payload", 1, true) ~= nil,
+		"corrupt reply must reject invoke cleanly: " .. tostring(errCorrupt)
+	)
 
 	RoGrid._internal.resetEnv()
 end)
@@ -1104,6 +1144,8 @@ test("Generated Schema.luau: S->C encode-once broadcasts & Inspector exact byte 
 		fastArray = RoGrid.unreliable(function() end),
 		syncCFrames = RoGrid.unreliable(function() end),
 	}, GeneratedSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(GeneratedSchema)
 
 	local receivedShow: { any }? = nil
 	local receivedPulse: any = nil
@@ -1129,14 +1171,16 @@ test("Generated Schema.luau: S->C encode-once broadcasts & Inspector exact byte 
 	}
 	local part = mock.InstanceNew("Part")
 	showProxy.fireAll("Hello", loadout, part)
+	mock.Heartbeat:_fire()
 	expect(receivedShow ~= nil and receivedShow[1] == "Hello" and receivedShow[2].id == 7 and receivedShow[3] == part, "S->C fireAll decoded")
 
 	-- Encode-once guarantee: invalid broadcast payload throws BEFORE any player is sent a packet!
-	local showRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("Client"):FindFirstChild("Notice::show")
-	local countBefore = showRemote._s2cCount
+	local reliableRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridReliable")
+	local countBefore = reliableRemote._s2cCount
 	local okBadList = pcall(showProxy.fireList, { alice, bob }, 12345 :: any, loadout, nil)
+	mock.Heartbeat:_fire()
 	expect(okBadList == false, "invalid fireList payload must throw")
-	expectEq(showRemote._s2cCount, countBefore, "zero FireClient calls on encode error")
+	expectEq(reliableRemote._s2cCount, countBefore, "zero FireClient calls on encode error")
 
 	-- S->C unreliable exact wire bytes (Vector3 = 12 bytes)
 	pulseProxy.fire(alice, roblox.Vector3.new(1, 2, 3))
@@ -1986,6 +2030,291 @@ return Profile
 	expectEq(matchProxy.get(), beforeCorrupt, "tampered state delta must not mutate client state")
 
 	watchConn:Disconnect()
+	RoGrid._internal.resetEnv()
+end)
+
+test("Adaptive Reliable Frame-Batcher: N=1 native fast path, RLE bursts, O(1) fireAll, embedded state, causal FIFO, auto-split, anti-DoS, and batch=false/flush()", function()
+	local batchDir = TMP_DIR .. "/batch_lab"
+	removeDirRecursive(batchDir)
+	writeText(
+		batchDir .. "/rogrid.toml",
+		"[project]\nname = \"BatchLab\"\n[network]\nmax_packet_bytes = 2048\nmax_batch_messages = 64\n"
+	)
+	writeText(
+		batchDir .. "/src/shared/Types.luau",
+		[[--!strict
+local RoGrid = require("@rogrid")
+export type MatchState = {
+	phase: "lobby" | "playing",
+	round: RoGrid.u16,
+}
+return {}
+]]
+	)
+	writeText(
+		batchDir .. "/src/server/Game.luau",
+		[[--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Game = {}
+
+Game.state = RoGrid.state(function(): Types.MatchState
+	return { phase = "lobby", round = 1 }
+end)
+
+Game.setReady = RoGrid.event(function(_p: Player, ready: boolean)
+	local _ = ready
+end)
+
+Game.hit = RoGrid.event(function(_p: Player, targetId: RoGrid.u16, dmg: RoGrid.u16, crit: boolean)
+	local _ = targetId + dmg
+	local _c = crit
+end)
+
+Game.bigMsg = RoGrid.event(function(_p: Player, payload: string)
+	local _ = payload
+end)
+
+Game.addOne = RoGrid.request(function(_p: Player, n: RoGrid.u16): RoGrid.u16
+	return n + 1
+end)
+
+return Game
+]]
+	)
+	writeText(
+		batchDir .. "/src/client/Feed.luau",
+		[[--!strict
+local RoGrid = require("@rogrid")
+
+local Feed = {}
+
+Feed.banner = RoGrid.event(function(msg: string)
+	local _ = msg
+end)
+
+Feed.damage = RoGrid.event(function(targetId: RoGrid.u16, amount: RoGrid.u16, crit: boolean)
+	local _ = targetId + amount
+	local _c = crit
+end)
+
+Feed.kickNotice = RoGrid.event(function(reason: string)
+	local _ = reason
+end, { batch = false })
+
+return Feed
+]]
+	)
+
+	local exePath = if process.os == "windows" then "target/debug/rogrid.exe" else "target/debug/rogrid"
+	local chk = if fs.isFile(exePath)
+		then process.exec(exePath, { "check", batchDir })
+		else process.exec("cargo", { "run", "-q", "-p", "rogrid", "--", "check", batchDir })
+	expect(chk.ok, "BatchLab rogrid check failed: " .. chk.stderr)
+	local schemaSrc = fs.readFile(batchDir .. "/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")
+	local bc = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
+	local schemaEnv = setmetatable({
+		require = function(path: string): any
+			if path == "./Validators" then
+				return Validators
+			elseif path == "./Codec" then
+				return Codec
+			end
+			error("unexpected require: " .. path)
+		end,
+	}, { __index = _G })
+	local BatchSchema = luau.load(bc, { debugName = "BatchLabSchema", environment = schemaEnv })()
+	expect(BatchSchema.reliableBatch == true, "BatchSchema.reliableBatch must be true")
+	expectEq(BatchSchema.maxPacketBytes, 2048, "BatchSchema.maxPacketBytes")
+	expectEq(BatchSchema.maxBatchMessages, 64, "BatchSchema.maxBatchMessages")
+
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice", 901)
+	local bob = env.addPlayer("Bob", 902)
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local readyLog: { boolean } = {}
+	local hitLog: { number } = {}
+	local bigLog: { number } = {}
+	local Game = {
+		state = RoGrid.state(function()
+			return { phase = "lobby", round = 1 }
+		end),
+		setReady = RoGrid.event(function(_p: any, r: boolean)
+			table.insert(readyLog, r)
+		end),
+		hit = RoGrid.event(function(_p: any, tid: number, dmg: number, crit: boolean)
+			table.insert(hitLog, tid * 1000 + dmg + (if crit then 1 else 0))
+		end),
+		bigMsg = RoGrid.event(function(_p: any, s: string)
+			table.insert(bigLog, #s)
+		end),
+		addOne = RoGrid.request(function(_p: any, n: number)
+			return n + 1
+		end),
+	}
+
+	local feedOrder: { string } = {}
+	local dmgLog: { number } = {}
+	local kickLog: { string } = {}
+	local stateInsideBanner: string? = nil
+
+	RoGrid._internal.initServer(BatchSchema)
+	RoGrid._internal.registerServerModule("Game", Game, BatchSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(BatchSchema)
+
+	local matchProxy = RoGrid._internal.createGlobalStateProxy("Game", "state")
+	RoGrid._internal.registerClientModule("Feed", {
+		banner = RoGrid.event(function(msg: string)
+			table.insert(feedOrder, msg)
+			stateInsideBanner = matchProxy.get().phase .. ":" .. tostring(matchProxy.get().round)
+		end),
+		damage = RoGrid.event(function(tid: number, amt: number, crit: boolean)
+			table.insert(dmgLog, tid * 1000 + amt + (if crit then 1 else 0))
+		end),
+		kickNotice = RoGrid.event(function(reason: string)
+			table.insert(kickLog, reason)
+		end, { batch = false }),
+	}, BatchSchema)
+
+	local netRoot = env.ReplicatedStorage:FindFirstChild("__RoGridNet")
+	local reliableRemote = netRoot:FindFirstChild("__RoGridReliable")
+	local setReadyRemote = netRoot:FindFirstChild("Server"):FindFirstChild("Game::setReady")
+	local stateRemote = netRoot:FindFirstChild("__RoGridState")
+	-- Also hydrate Bob on stateRemote
+	stateRemote.OnServerEvent:_fire(bob, "hello")
+
+	local setReadyProxy = RoGrid._internal.createServerEventProxy("Game", "setReady", "event", BatchSchema.server.Game.setReady)
+	local hitProxy = RoGrid._internal.createServerEventProxy("Game", "hit", "event", BatchSchema.server.Game.hit)
+	local bigProxy = RoGrid._internal.createServerEventProxy("Game", "bigMsg", "event", BatchSchema.server.Game.bigMsg)
+	local addOneProxy = RoGrid._internal.createServerRequestProxy("Game", "addOne", BatchSchema.server.Game.addOne)
+	local bannerProxy = RoGrid._internal.createClientEventProxy("Feed", "banner", "event", BatchSchema.client.Feed.banner)
+	local damageProxy = RoGrid._internal.createClientEventProxy("Feed", "damage", "event", BatchSchema.client.Feed.damage)
+	local kickProxy = RoGrid._internal.createClientEventProxy("Feed", "kickNotice", "event", BatchSchema.client.Feed.kickNotice)
+
+	-- 1. N=1 standard reliable event -> native fast path on dedicated RemoteEvent (0 buffer alloc, 0 __RoGridReliable traffic!)
+	local relC2SBefore = reliableRemote._c2sCount
+	local stdC2SBefore = setReadyRemote._c2sCount
+	setReadyProxy.fire(true)
+	expectEq(#readyLog, 0, "queued until Heartbeat")
+	env.Heartbeat:_fire()
+	expectEq(#readyLog, 1, "N=1 setReady delivered")
+	expectEq(readyLog[1], true, "N=1 setReady value")
+	expectEq(setReadyRemote._c2sCount, stdC2SBefore + 1, "N=1 standard event used native RemoteEvent")
+	expectEq(reliableRemote._c2sCount, relC2SBefore, "N=1 standard event did NOT touch __RoGridReliable")
+	expectEq(setReadyRemote._lastServerArgs[1], true, "N=1 sent raw boolean true")
+
+	-- 2. N=20 same-endpoint burst -> promotes to __RoGridReliable with RLE ([epId|0x80][20][20x1B] = exact 22 bytes!)
+	table.clear(readyLog)
+	relC2SBefore = reliableRemote._c2sCount
+	stdC2SBefore = setReadyRemote._c2sCount
+	for i = 1, 20 do
+		setReadyProxy.fire(i % 2 == 1)
+	end
+	env.Heartbeat:_fire()
+	expectEq(#readyLog, 20, "all 20 batched setReady delivered")
+	expectEq(reliableRemote._c2sCount, relC2SBefore + 1, "20 fires coalesced into 1 FireServer")
+	expectEq(setReadyRemote._c2sCount, stdC2SBefore, "promoted burst skipped native RemoteEvent")
+	local burstBuf = reliableRemote._lastServerArgs[1]
+	expectEq(buffer.len(burstBuf), 22, "20x boolean RLE buffer must be exact 22 bytes (1 tag + 1 count + 20 payload)")
+	expectEq(buffer.readu8(burstBuf, 0), BatchSchema.server.Game.setReady.batchId + 128, "RLE tag set")
+	expectEq(buffer.readu8(burstBuf, 1), 20, "RLE count = 20")
+
+	-- 3. 10 concurrent batched .invoke() requests -> 1 FireServer + 1 FireClient with RLE!
+	relC2SBefore = reliableRemote._c2sCount
+	local relS2CBefore = reliableRemote._s2cCount
+	local rpcResults: { number } = {}
+	for i = 1, 10 do
+		env.task.spawn(function()
+			rpcResults[i] = addOneProxy.invoke(i * 10)
+		end)
+	end
+	env.Heartbeat:_fire() -- flushes all 10 requests in 1 FireServer; server queues all 10 replies
+	env.Heartbeat:_fire() -- flushes all 10 replies in 1 FireClient
+	expectEq(reliableRemote._c2sCount, relC2SBefore + 1, "10 concurrent invokes sent in 1 FireServer")
+	expectEq(reliableRemote._s2cCount, relS2CBefore + 1, "10 concurrent replies sent in 1 FireClient")
+	for i = 1, 10 do
+		expectEq(rpcResults[i], i * 10 + 1, `concurrent RPC #{i} exact return`)
+	end
+
+	-- 4. O(1) S->C fireAll burst (20x 5-byte damage events) -> 1 single FireAllClients with RLE (exact 102 bytes!)
+	table.clear(dmgLog)
+	local relFireAllBefore = reliableRemote._fireAllCount
+	for i = 1, 20 do
+		damageProxy.fireAll(i, i * 10, i % 3 == 0)
+	end
+	env.Heartbeat:_fire()
+	expectEq(#dmgLog, 20, "all 20 fireAll damage events delivered")
+	expectEq(reliableRemote._fireAllCount, relFireAllBefore + 1, "20x fireAll coalesced into 1 single FireAllClients")
+	local dmgBuf = reliableRemote._lastClientArgs[1]
+	expectEq(buffer.len(dmgBuf), 102, "20x 5B damage RLE buffer must be exact 102 bytes (1 tag + 1 count + 100 payload)")
+
+	-- 5. Unified state + fireAll in 1 single FireAllClients packet (embedded 0x00 state delta, state-first!)
+	table.clear(feedOrder)
+	stateInsideBanner = nil
+	local stateS2CBefore = stateRemote._s2cCount
+	relFireAllBefore = reliableRemote._fireAllCount
+	Game.state.update(function(d: any)
+		d.phase = "playing"
+		d.round = 7
+	end)
+	bannerProxy.fireAll("Round 7 GO!")
+	env.Heartbeat:_fire()
+	expectEq(stateRemote._s2cCount, stateS2CBefore, "state delta embedded in __RoGridReliable, 0 extra __RoGridState packets")
+	expectEq(reliableRemote._fireAllCount, relFireAllBefore + 1, "state + fireAll delivered in 1 single FireAllClients packet")
+	expectEq(stateInsideBanner, "playing:7", "client saw updated state INSIDE banner handler")
+
+	-- 6. Strict causal FIFO fence: fire(alice, A) -> fireAll(B) -> fire(alice, C)
+	table.clear(feedOrder)
+	bannerProxy.fire(alice, "A")
+	bannerProxy.fireAll("B")
+	bannerProxy.fire(alice, "C")
+	env.Heartbeat:_fire()
+	expectEq(#feedOrder, 3, "all 3 interleaved events delivered")
+	expectEq(feedOrder[1] .. feedOrder[2] .. feedOrder[3], "ABC", "strict causal FIFO order preserved across fire + fireAll")
+
+	-- 7. Escape hatches: `{ batch = false }` fires immediately without Heartbeat; `RoGrid.flush()` flushes immediately!
+	kickProxy.fire(alice, "Kicked for AFK")
+	expectEq(#kickLog, 1, "batch = false delivered immediately without Heartbeat")
+	expectEq(kickLog[1], "Kicked for AFK", "batch = false payload intact")
+
+	table.clear(hitLog)
+	hitProxy.fire(5, 42, true)
+	expectEq(#hitLog, 0, "batched hit not yet flushed")
+	RoGrid.flush()
+	expectEq(#hitLog, 1, "RoGrid.flush() synchronously delivered queued event before Heartbeat")
+
+	-- 8. Auto-split on huge bursts exceeding max_packet_bytes (2048 B): 5 x 700 B = 3500 B -> splits into 2 packets, 0 lost!
+	table.clear(bigLog)
+	relC2SBefore = reliableRemote._c2sCount
+	for _ = 1, 5 do
+		bigProxy.fire(string.rep("A", 700))
+	end
+	env.Heartbeat:_fire()
+	expectEq(#bigLog, 5, "all 5 x 700B messages delivered across auto-split")
+	expect(reliableRemote._c2sCount >= relC2SBefore + 2, "oversized burst auto-split into >=2 packets")
+
+	-- 9. Anti-DoS: crafted packet exceeding max_batch_messages (64) or using reserved tag 0x00 is rejected cleanly!
+	table.clear(readyLog)
+	local warnsBefore = #env.warnings
+	local bomb = buffer.create(2 + 70)
+	buffer.writeu8(bomb, 0, BatchSchema.server.Game.setReady.batchId + 128)
+	buffer.writeu8(bomb, 1, 70) -- 70 > 64 max_batch_messages
+	reliableRemote.OnServerEvent:_fire(alice, bomb)
+	expectEq(#readyLog, 0, "anti-DoS >max_batch_messages bomb must execute 0 handlers")
+	expect(#env.warnings > warnsBefore, "anti-DoS bomb logged warning")
+
+	local forgedState = buffer.create(3)
+	buffer.writeu8(forgedState, 0, 0) -- reserved S->C state tag 0x00 sent by client!
+	buffer.writeu8(forgedState, 1, 1)
+	buffer.writeu8(forgedState, 2, 2)
+	local warnsBefore2 = #env.warnings
+	reliableRemote.OnServerEvent:_fire(alice, forgedState)
+	expect(#env.warnings > warnsBefore2, "forged client state tag 0x00 rejected with warning")
+
 	RoGrid._internal.resetEnv()
 end)
 
