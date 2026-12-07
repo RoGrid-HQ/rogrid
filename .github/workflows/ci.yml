@@ -83,6 +83,9 @@ jobs:
       - name: Run Luau runtime tests
         run: lune run tests/luau/runtime.spec.luau
 
+      - name: Run Luau buffer wire codec tests
+        run: lune run tests/luau/codec.spec.luau
+
       - name: Check and build examples/basic
         run: |
           cargo run --locked -p rogrid -- check examples/basic

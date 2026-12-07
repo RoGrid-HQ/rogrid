@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod assets;
 pub mod companion;
 pub mod config;
+pub mod defaults;
 pub mod dev;
 pub mod diagnostics;
 pub mod eject;
@@ -59,8 +60,22 @@ pub fn check_project_with_options(
     mode: EmitMode,
     dev_build_id: u64,
 ) -> Result<CheckResult, Vec<Diagnostic>> {
-    let config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
-    let mut ir = parser::parse_project(project_root, &config)?;
+    check_project_with_wire_override(project_root, live_world, mode, dev_build_id, None)
+}
+
+/// Runs project parsing/validation with an optional `WireEncoding` override (used by `rogrid eject --wire`).
+pub fn check_project_with_wire_override(
+    project_root: &Path,
+    live_world: Option<&crate::world::WorldData>,
+    mode: EmitMode,
+    dev_build_id: u64,
+    wire_override: Option<crate::config::WireEncoding>,
+) -> Result<CheckResult, Vec<Diagnostic>> {
+    let mut config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
+    if let Some(wire) = wire_override {
+        config.network.wire = wire;
+    }
+    let mut ir = parser::parse_project_with_wire_override(project_root, &config, wire_override)?;
     if let Some(live) = live_world {
         companion::merge_live_world(&mut ir.world, live, &config.project.extra_tags);
     }

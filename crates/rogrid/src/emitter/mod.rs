@@ -1,4 +1,5 @@
 pub mod bootstrap;
+pub mod codecs;
 pub mod project;
 pub mod runtime;
 pub mod stubs;

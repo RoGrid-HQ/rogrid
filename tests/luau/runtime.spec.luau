@@ -2759,6 +2759,7 @@ test("Server checks hardening: --!optimize 2 caller source, unreliable yield can
 	local runtimeSrc = fs.readFile("crates/rogrid/luau/runtime/init.luau")
 	local typesMod = require("../../crates/rogrid/luau/runtime/Types")
 	local validatorsMod = require("../../crates/rogrid/luau/runtime/Validators")
+	local codecMod = require("../../crates/rogrid/luau/runtime/Codec")
 	local stateMod = require("../../crates/rogrid/luau/runtime/State")
 	local bytecode = luau.compile(runtimeSrc, { optimizationLevel = 2, debugLevel = 1 })
 	local o2Env = setmetatable({
@@ -2767,6 +2768,8 @@ test("Server checks hardening: --!optimize 2 caller source, unreliable yield can
 				return typesMod
 			elseif path == "@self/Validators" then
 				return validatorsMod
+			elseif path == "@self/Codec" then
+				return codecMod
 			elseif path == "@self/State" then
 				return stateMod
 			end

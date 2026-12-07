@@ -69,6 +69,12 @@ pub fn run_ci(root: &Path) -> Result<()> {
             false,
         ),
         (
+            "Luau buffer wire codec tests (Lune)",
+            "lune",
+            &["run", "tests/luau/codec.spec.luau"],
+            false,
+        ),
+        (
             "Check examples/basic with local binary",
             "cargo",
             &[

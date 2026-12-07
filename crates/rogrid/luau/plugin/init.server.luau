@@ -137,6 +137,9 @@ local function postJson(url: string, payload: any): boolean
 	return reqOk and res.Success
 end
 
+local activeMaxWorldNodes = MAX_WORLD_NODES
+local activeSyncedServices: { string } = SYNCED_SERVICES
+
 local function pingServer(host: string, port: number): (boolean, string?)
 	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
 		Url = `{baseUrl(host, port)}/v1/ping`,
@@ -148,6 +151,20 @@ local function pingServer(host: string, port: number): (boolean, string?)
 	local decodeOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
 	if not decodeOk or type(data) ~= "table" or data.ok ~= true then
 		return false, nil
+	end
+	if type(data.worldMaxNodes) == "number" and data.worldMaxNodes >= 100 then
+		activeMaxWorldNodes = math.floor(data.worldMaxNodes)
+	end
+	if type(data.syncedServices) == "table" and #data.syncedServices > 0 then
+		local list: { string } = {}
+		for _, svc in data.syncedServices do
+			if type(svc) == "string" and svc ~= "" then
+				table.insert(list, svc)
+			end
+		end
+		if #list > 0 then
+			activeSyncedServices = list
+		end
 	end
 	local projectName = if type(data.projectName) == "string" then data.projectName else "RoGrid"
 	return true, projectName
@@ -1351,8 +1368,9 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 		end
 	end
 
+	local maxNodes = activeMaxWorldNodes
 	local function visitInstance(inst: Instance, depth: number, skipRoGrid: boolean): WorldNodePayload?
-		if depth > MAX_WORLD_DEPTH or nodeCount >= MAX_WORLD_NODES then
+		if depth > MAX_WORLD_DEPTH or nodeCount >= maxNodes then
 			return nil
 		end
 		nodeCount += 1
@@ -1369,12 +1387,12 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 		end
 
 		local childrenOut: { WorldNodePayload }? = nil
-		if depth < MAX_WORLD_DEPTH and nodeCount < MAX_WORLD_NODES then
+		if depth < MAX_WORLD_DEPTH and nodeCount < maxNodes then
 			for _, child in inst:GetChildren() do
 				if skipRoGrid and SKIPPED_REPLICATED_STORAGE_CHILDREN[child.Name] then
 					continue
 				end
-				if nodeCount >= MAX_WORLD_NODES then
+				if nodeCount >= maxNodes then
 					break
 				end
 				local childNode = visitInstance(child, depth + 1, false)
@@ -1391,7 +1409,7 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 	end
 
 	local servicesOut: { WorldNodePayload } = {}
-	for _, serviceName in SYNCED_SERVICES do
+	for _, serviceName in activeSyncedServices do
 		local service = game:FindService(serviceName)
 		if service then
 			local node = visitInstance(service, 1, serviceName == "ReplicatedStorage")
@@ -1526,7 +1544,7 @@ end
 local function attachWorldWatchers()
 	clearWorldConnections()
 
-	for _, serviceName in SYNCED_SERVICES do
+	for _, serviceName in activeSyncedServices do
 		local service = game:FindService(serviceName)
 		if service then
 			local isRepStorage = serviceName == "ReplicatedStorage"

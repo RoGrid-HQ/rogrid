@@ -66,6 +66,7 @@ pub trait SyncBackend {
         &self,
         project_json: &Path,
         out_dir: &Path,
+        sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic>;
 }
 
@@ -189,10 +190,14 @@ impl SyncBackend for RojoAdapter {
         &self,
         project_json: &Path,
         _out_dir: &Path,
+        sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic> {
-        let child = Command::new("rojo")
-            .arg("serve")
-            .arg(project_json)
+        let mut cmd = Command::new("rojo");
+        cmd.arg("serve").arg(project_json);
+        if let Some(port) = sync_port {
+            cmd.arg("--port").arg(port.to_string());
+        }
+        let child = cmd
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
@@ -203,8 +208,12 @@ impl SyncBackend for RojoAdapter {
                     )
             })?;
 
+        let port_note = match sync_port {
+            Some(p) => format!(" --port {p}"),
+            None => String::new(),
+        };
         let banner = format!(
-            "Sync: Rojo (`rojo serve {}`) — connect the Rojo plugin in Roblox Studio.",
+            "Sync: Rojo (`rojo serve {}{port_note}`) — connect the Rojo plugin in Roblox Studio.",
             project_json.display()
         );
         Ok((SyncProcess::from_child("rojo", child), banner))
@@ -272,10 +281,14 @@ impl SyncBackend for ArgonAdapter {
         &self,
         project_json: &Path,
         _out_dir: &Path,
+        sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic> {
-        let child = Command::new("argon")
-            .arg("serve")
-            .arg(project_json)
+        let mut cmd = Command::new("argon");
+        cmd.arg("serve").arg(project_json);
+        if let Some(port) = sync_port {
+            cmd.arg("--port").arg(port.to_string());
+        }
+        let child = cmd
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
@@ -286,8 +299,12 @@ impl SyncBackend for ArgonAdapter {
                     )
             })?;
 
+        let port_note = match sync_port {
+            Some(p) => format!(" --port {p}"),
+            None => String::new(),
+        };
         let banner = format!(
-            "Sync: Argon one-way (`argon serve {}`) — keep Two-Way Sync OFF in the Argon Studio plugin so Studio never overwrites `.rogrid/out/`.",
+            "Sync: Argon one-way (`argon serve {}{port_note}`) — keep Two-Way Sync OFF in the Argon Studio plugin so Studio never overwrites `.rogrid/out/`.",
             project_json.display()
         );
         Ok((SyncProcess::from_child("argon", child), banner))
@@ -343,6 +360,7 @@ impl SyncBackend for StudioScriptSyncAdapter {
         &self,
         _project_json: &Path,
         out_dir: &Path,
+        _sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic> {
         // Ensure all three target service directories exist cleanly on disk.
         let _ = std::fs::create_dir_all(out_dir.join("ReplicatedStorage"));

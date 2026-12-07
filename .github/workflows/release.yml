@@ -80,6 +80,7 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           lune run tests/luau/runtime.spec.luau
+          lune run tests/luau/codec.spec.luau
           cargo run --locked -p rogrid -- check examples/basic
           cargo run --locked -p rogrid -- build examples/basic
           lune run tests/luau/e2e_example.spec.luau

@@ -1,0 +1,655 @@
+use std::fs;
+use std::path::Path;
+
+use rogrid::check_project;
+use rogrid::config::WireEncoding;
+use rogrid::diagnostics::codes;
+use rogrid::eject::{EjectOptions, eject_project};
+use rogrid::ir::EndpointWire;
+use rogrid::summary::format_endpoint_summary;
+use tempfile::tempdir;
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(full, content).unwrap();
+}
+
+fn scaffold_rich_project(root: &Path, extra_toml: &str) {
+    write_file(
+        root,
+        "rogrid.toml",
+        &format!(
+            r#"name = "CodecTest"
+{extra_toml}
+"#
+        ),
+    );
+
+    write_file(
+        root,
+        "src/shared/Types.luau",
+        r#"--!strict
+
+export type Rarity = "common" | "rare" | "epic"
+
+export type SharedPayload = {
+	id: number,
+	title: string,
+	pos: Vector3,
+	rarity: Rarity,
+	tags: { string },
+	scores: { [string]: number },
+}
+
+export type MixedUnion = number | string | { x: number } | { string } | BasePart
+
+return {}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/server/CodecLab.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local CodecLab = {}
+
+CodecLab.ping = RoGrid.event(function(_player: Player) end)
+
+CodecLab.aim = RoGrid.unreliable(function(_player: Player, dir: Vector3, cf: CoordinateFrame)
+	local _ = dir
+	local _2 = cf
+end)
+
+CodecLab.sendShared = RoGrid.event(function(_player: Player, a: Types.SharedPayload, b: Types.SharedPayload)
+	local _ = a
+	local _2 = b
+end)
+
+CodecLab.allDatatypes = RoGrid.event(function(
+	_player: Player,
+	b: boolean,
+	n: number,
+	s: string,
+	buf: buffer,
+	v2: Vector2,
+	v3i: Vector3int16,
+	v2i: Vector2int16,
+	c3: Color3,
+	bc: BrickColor,
+	u1: UDim,
+	u2: UDim2,
+	dt: DateTime,
+	fc: Faces,
+	ax: Axes,
+	r3i: Region3int16,
+	kc: Enum.KeyCode,
+	mat: Enum.Material,
+	icon: Content,
+	part: BasePart?,
+	optUnion: (Types.Rarity | nil)?,
+	optNil: nil?,
+	optArr: { number? }
+)
+	local _ = { b, n, s, buf, v2, v3i, v2i, c3, bc, u1, u2, dt, fc, ax, r3i, kc, mat, icon, part, optUnion, optNil, optArr }
+end)
+
+CodecLab.echoShared = RoGrid.request(function(_player: Player, item: Types.SharedPayload): Types.SharedPayload
+	return item
+end)
+
+CodecLab.zeroArgReq = RoGrid.request(function(_player: Player): boolean
+	return true
+end)
+
+CodecLab.mixed = RoGrid.request(function(_player: Player, u: Types.MixedUnion, m: { [number]: Vector3 }): Types.MixedUnion
+	local _ = m
+	return u
+end)
+
+return CodecLab
+"#,
+    );
+
+    write_file(
+        root,
+        "src/client/Receiver.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Receiver = {}
+
+Receiver.notify = RoGrid.event(function(msg: string, item: Types.SharedPayload)
+	local _ = msg
+	local _2 = item
+end)
+
+Receiver.tick = RoGrid.unreliable(function(pos: Vector3)
+	local _ = pos
+end)
+
+return Receiver
+"#,
+    );
+
+    write_file(
+        root,
+        "src/client/Main.client.luau",
+        r#"--!strict
+local CodecLab = require("@net/server/CodecLab")
+local _ = CodecLab
+"#,
+    );
+}
+
+#[test]
+fn standard_wire_emits_no_codecs_and_preserves_validators() {
+    let dir = tempdir().unwrap();
+    scaffold_rich_project(dir.path(), "[network]\nwire = \"standard\"");
+
+    let check = check_project(dir.path()).expect("standard check failed");
+    assert_eq!(check.ir.wire, WireEncoding::Standard);
+    assert!(!check.ir.has_any_buffer_endpoint());
+
+    let schema = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+
+    assert!(schema.contains("validateArgs = Validators.tuple"));
+    assert!(schema.contains("validateReturn = "));
+    assert!(!schema.contains("require(\"./Codec\")"));
+    assert!(!schema.contains("wire = \"buffer\""));
+    assert!(!schema.contains("encodeArgs"));
+    assert!(
+        full_moon::parse(&schema).is_ok(),
+        "standard Schema.luau must parse cleanly"
+    );
+
+    // CoordinateFrame should be normalized to CFrame even in standard mode
+    assert!(
+        !schema.contains("CoordinateFrame"),
+        "CoordinateFrame should normalize to CFrame"
+    );
+    assert!(schema.contains("Validators.datatype(\"CFrame\")"));
+
+    // Proxy should pass endpoint schema from Schema.luau
+    let server_proxy = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/Net/Server/CodecLab.luau"),
+    )
+    .unwrap();
+    assert!(
+        server_proxy.contains("local Schema = require(\"@game/ReplicatedStorage/RoGrid/Schema\")")
+    );
+    assert!(server_proxy.contains("_modSchema[\"aim\"]"));
+    assert!(
+        full_moon::parse(&server_proxy).is_ok(),
+        "server net proxy must parse cleanly"
+    );
+}
+
+#[test]
+fn buffer_wire_emits_valid_deduped_codecs_and_updates_revision() {
+    let std_dir = tempdir().unwrap();
+    scaffold_rich_project(std_dir.path(), "[network]\nwire = \"standard\"");
+    let std_check = check_project(std_dir.path()).unwrap();
+
+    let buf_dir = tempdir().unwrap();
+    scaffold_rich_project(buf_dir.path(), "[network]\nwire = \"buffer\"");
+    let buf_check = check_project(buf_dir.path()).expect("buffer check failed");
+    assert_eq!(buf_check.ir.wire, WireEncoding::Buffer);
+
+    // Revision must change when wire mode changes
+    assert_ne!(
+        std_check.ir.revision, buf_check.ir.revision,
+        "schema revision must differ between standard and buffer wire modes"
+    );
+
+    let schema_path = buf_dir
+        .path()
+        .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau");
+    let schema = fs::read_to_string(&schema_path).unwrap();
+
+    if let Err(err) = full_moon::parse(&schema) {
+        panic!("generated buffer Schema.luau failed to parse:\n{err:?}\n---\n{schema}");
+    }
+
+    assert!(schema.contains("--!optimize 2"));
+    assert!(schema.contains("local Codec = require(\"./Codec\")"));
+    assert!(schema.contains("wire = \"buffer\","));
+    assert!(schema.contains("encodeArgs = function"));
+    assert!(schema.contains("decodeArgs = function"));
+    assert!(schema.contains("encodeReturn = function"));
+    assert!(schema.contains("decodeReturn = function"));
+    assert!(
+        !schema.contains("validateArgs = "),
+        "buffer mode should omit redundant validateArgs"
+    );
+    assert!(
+        !schema.contains("validateReturn = "),
+        "buffer mode should omit redundant validateReturn"
+    );
+    assert!(
+        !schema.contains("CoordinateFrame"),
+        "CoordinateFrame must normalize to CFrame"
+    );
+
+    // Codec.luau must be emitted in runtime folder
+    let codec_luau = fs::read_to_string(
+        buf_dir
+            .path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Codec.luau"),
+    )
+    .unwrap();
+    assert!(full_moon::parse(&codec_luau).is_ok());
+
+    // SharedPayload is used 4 times (sendShared a & b, echoShared arg & return, Receiver.notify item),
+    // yet its record writer body should be hoisted and deduplicated to a single helper function!
+    let shared_record_occurrences =
+        schema.matches("if v[\"rarity\"] == nil").count() + schema.matches("v[\"rarity\"]").count();
+    assert!(
+        shared_record_occurrences > 0 && shared_record_occurrences <= 3,
+        "expected SharedPayload record codec to be deduplicated, saw {shared_record_occurrences} references to v[\"rarity\"]"
+    );
+}
+
+#[test]
+fn buffer_wire_rejects_table_map_keys() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "name = \"BadMapKey\"\n[network]\nwire = \"buffer\"\n",
+    );
+    write_file(
+        dir.path(),
+        "src/server/Bad.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Bad = {}
+Bad.send = RoGrid.event(function(_player: Player, tbl: { [{ id: number }]: string })
+	local _ = tbl
+end)
+return Bad
+"#,
+    );
+
+    let err = match check_project(dir.path()) {
+        Ok(_) => panic!("expected error for table-valued map key"),
+        Err(e) => e,
+    };
+    assert!(
+        err.iter().any(|d| d.message.contains("table map key")
+            && d.message.contains("network.wire = \"buffer\"")),
+        "expected diagnostic rejecting table-valued map key, got: {:?}",
+        err
+    );
+}
+
+#[test]
+fn eject_supports_buffer_wire_and_standard_override() {
+    let dir = tempdir().unwrap();
+    scaffold_rich_project(dir.path(), "[network]\nwire = \"buffer\"");
+
+    // 1. Default eject respects rogrid.toml wire = "buffer"
+    let res = eject_project(
+        dir.path(),
+        EjectOptions {
+            force: false,
+            wire: None,
+        },
+    )
+    .expect("buffer eject failed");
+    assert_eq!(res.wire, WireEncoding::Buffer);
+    let ejected_schema = fs::read_to_string(
+        dir.path()
+            .join("ejected/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(ejected_schema.contains("wire = \"buffer\""));
+    assert!(
+        dir.path()
+            .join("ejected/ReplicatedStorage/RoGrid/Codec.luau")
+            .exists()
+    );
+
+    // 2. `--wire standard` overrides rogrid.toml to emit readable standard validators
+    let res_std = eject_project(
+        dir.path(),
+        EjectOptions {
+            force: true,
+            wire: Some(WireEncoding::Standard),
+        },
+    )
+    .expect("standard override eject failed");
+    assert_eq!(res_std.wire, WireEncoding::Standard);
+    assert!(!res_std.has_buffer_endpoints);
+    let ejected_std_schema = fs::read_to_string(
+        dir.path()
+            .join("ejected/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(!ejected_std_schema.contains("wire = \"buffer\""));
+    assert!(ejected_std_schema.contains("validateArgs = Validators.tuple"));
+}
+
+#[test]
+fn auto_wire_is_default_and_picks_optimal_mode_per_endpoint() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "rogrid.toml", "name = \"AutoWire\"\n");
+    write_file(
+        dir.path(),
+        "src/shared/Types.luau",
+        r#"--!strict
+export type Loadout = { id: number, name: string }
+return {}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/server/Game.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+local Game = {}
+
+-- Simple endpoints -> stay standard
+Game.ping = RoGrid.event(function(_p: Player) end)
+Game.setReady = RoGrid.event(function(_p: Player, ready: boolean) local _ = ready end)
+Game.aim = RoGrid.unreliable(function(_p: Player, dir: Vector3) local _ = dir end)
+Game.pair = RoGrid.event(function(_p: Player, id: number, tag: string) local _ = id; local _2 = tag end)
+-- Unsupported table map key -> auto falls back gracefully to standard without failing
+Game.tableMap = RoGrid.event(function(_p: Player, m: { [{ id: number }]: string }) local _ = m end)
+
+-- Compound / compactable / request / 3+ arg endpoints -> automatically use buffer
+Game.getLoadout = RoGrid.request(function(_p: Player, slot: number): Types.Loadout
+	return { id = slot, name = "Kit" }
+end)
+Game.uploadBadge = RoGrid.event(function(_p: Player, icon: Content, payload: buffer, key: Enum.KeyCode)
+	local _ = { icon, payload, key }
+end)
+Game.moveTick = RoGrid.unreliable(function(_p: Player, seq: number, pos: Vector3, dir: Vector3)
+	local _ = { seq, pos, dir }
+end)
+Game.moveCf = RoGrid.unreliable(function(_p: Player, cf: CFrame) local _ = cf end)
+
+return Game
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/client/Ui.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Ui = {}
+Ui.show = RoGrid.event(function(msg: string) local _ = msg end)
+Ui.toast = RoGrid.unreliable(function(title: string, priority: "low" | "high")
+	local _ = title
+	local _2 = priority
+end)
+return Ui
+"#,
+    );
+
+    let check = check_project(dir.path()).expect("auto check failed");
+    assert_eq!(check.ir.wire, WireEncoding::Auto);
+    assert!(check.ir.has_any_buffer_endpoint());
+
+    let wire_of = |mod_name: &str, ep_name: &str| -> EndpointWire {
+        check
+            .ir
+            .modules
+            .iter()
+            .find(|m| m.module_path == mod_name)
+            .and_then(|m| m.endpoints.iter().find(|e| e.name == ep_name))
+            .map(|e| e.wire)
+            .unwrap_or_else(|| panic!("missing endpoint {mod_name}.{ep_name}"))
+    };
+
+    assert_eq!(wire_of("Game", "ping"), EndpointWire::Standard);
+    assert_eq!(wire_of("Game", "setReady"), EndpointWire::Standard);
+    assert_eq!(wire_of("Game", "aim"), EndpointWire::Standard);
+    assert_eq!(wire_of("Game", "pair"), EndpointWire::Standard);
+    assert_eq!(wire_of("Game", "tableMap"), EndpointWire::Standard);
+    assert_eq!(wire_of("Ui", "show"), EndpointWire::Standard);
+
+    assert_eq!(wire_of("Game", "getLoadout"), EndpointWire::Buffer);
+    assert_eq!(wire_of("Game", "uploadBadge"), EndpointWire::Buffer);
+    assert_eq!(wire_of("Game", "moveTick"), EndpointWire::Buffer);
+    assert_eq!(wire_of("Game", "moveCf"), EndpointWire::Buffer);
+    assert_eq!(wire_of("Ui", "toast"), EndpointWire::Buffer);
+
+    let schema = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(full_moon::parse(&schema).is_ok());
+    assert!(schema.contains("local Codec = require(\"./Codec\")"));
+    assert!(schema.contains("validateArgs = Validators.tuple"));
+    assert!(schema.contains("wire = \"buffer\","));
+
+    let summary = format_endpoint_summary(&check.ir);
+    assert!(summary.contains("WIRE"));
+    assert!(summary.contains("standard"));
+    assert!(summary.contains("buffer"));
+}
+
+#[test]
+fn per_endpoint_wire_override_on_server_and_client_and_validation() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "rogrid.toml", "name = \"PerEpWire\"\n");
+    write_file(
+        dir.path(),
+        "src/server/Api.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local function isAlive(_p: Player): boolean return true end
+local Api = {}
+
+-- Force simple event to buffer
+Api.setReady = RoGrid.event(function(_p: Player, ready: boolean)
+	local _ = ready
+end, { wire = "buffer" })
+
+-- Force request to standard alongside server checks
+Api.getFlag = RoGrid.request(function(_p: Player, id: number): boolean
+	local _ = id
+	return true
+end, { wire = "standard", checks = { isAlive } })
+
+return Api
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/client/Notice.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Notice = {}
+-- Client endpoint supports `{ wire = "buffer" }` without server checks
+Notice.show = RoGrid.event(function(msg: string)
+	local _ = msg
+end, { wire = "buffer" })
+return Notice
+"#,
+    );
+
+    let check = check_project(dir.path()).expect("per-endpoint override check failed");
+    let find_wire = |mod_name: &str, ep_name: &str| {
+        check
+            .ir
+            .modules
+            .iter()
+            .find(|m| m.module_path == mod_name)
+            .unwrap()
+            .endpoints
+            .iter()
+            .find(|e| e.name == ep_name)
+            .unwrap()
+            .wire
+    };
+    assert_eq!(find_wire("Api", "setReady"), EndpointWire::Buffer);
+    assert_eq!(find_wire("Api", "getFlag"), EndpointWire::Standard);
+    assert_eq!(find_wire("Notice", "show"), EndpointWire::Buffer);
+
+    // `rogrid eject --wire standard` overrides even per-endpoint `{ wire = "buffer" }`!
+    let ejected = eject_project(
+        dir.path(),
+        EjectOptions {
+            force: true,
+            wire: Some(WireEncoding::Standard),
+        },
+    )
+    .expect("eject --wire standard failed");
+    assert!(!ejected.has_buffer_endpoints);
+    let ejected_schema = fs::read_to_string(
+        dir.path()
+            .join("ejected/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(!ejected_schema.contains("wire = \"buffer\""));
+
+    // Invalid wire value rejected
+    let bad_dir = tempdir().unwrap();
+    write_file(bad_dir.path(), "rogrid.toml", "name = \"BadWireOpt\"\n");
+    write_file(
+        bad_dir.path(),
+        "src/server/Api.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Api = {}
+Api.ping = RoGrid.event(function(_p: Player) end, { wire = "auto" })
+return Api
+"#,
+    );
+    let errs = match check_project(bad_dir.path()) {
+        Ok(_) => panic!("expected invalid wire option error"),
+        Err(e) => e,
+    };
+    assert!(errs.iter().any(|d| d.code == codes::API_INVALID_OPTIONS));
+
+    // Explicit `{ wire = "buffer" }` on table-key map is rejected cleanly
+    let bad_map_dir = tempdir().unwrap();
+    write_file(bad_map_dir.path(), "rogrid.toml", "name = \"BadMapOpt\"\n");
+    write_file(
+        bad_map_dir.path(),
+        "src/server/Api.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Api = {}
+Api.send = RoGrid.event(function(_p: Player, m: { [{ id: number }]: string }) local _ = m end, { wire = "buffer" })
+return Api
+"#,
+    );
+    let map_errs = match check_project(bad_map_dir.path()) {
+        Ok(_) => panic!("expected table map key error when forced to buffer"),
+        Err(e) => e,
+    };
+    assert!(
+        map_errs
+            .iter()
+            .any(|d| d.code == codes::TYPE_UNSUPPORTED && d.message.contains("table map key"))
+    );
+}
+
+#[test]
+fn configurable_max_packet_bytes_max_refs_and_world_config() {
+    // 1. Custom `[network] max_packet_bytes` emits custom limit, raises MAX_REFS to 2048, and updates revision
+    let default_dir = tempdir().unwrap();
+    scaffold_rich_project(default_dir.path(), "[network]\nwire = \"buffer\"");
+    let default_check = check_project(default_dir.path()).unwrap();
+
+    let custom_dir = tempdir().unwrap();
+    scaffold_rich_project(
+        custom_dir.path(),
+        "[network]\nwire = \"buffer\"\nmax_packet_bytes = 262144\n[world]\nmax_nodes = 100000\nservices = [\"Workspace\", \"Lighting\"]\n",
+    );
+    let custom_check = check_project(custom_dir.path()).expect("custom config check failed");
+    assert_eq!(custom_check.ir.max_packet_bytes, 262_144);
+    assert_eq!(custom_check.config.world.max_nodes, 100_000);
+    assert_eq!(
+        custom_check.config.world.services.as_deref(),
+        Some(&["Workspace".to_string(), "Lighting".to_string()][..])
+    );
+    assert_ne!(
+        default_check.ir.revision, custom_check.ir.revision,
+        "changing max_packet_bytes must change schema revision"
+    );
+
+    let schema = fs::read_to_string(
+        custom_dir
+            .path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(full_moon::parse(&schema).is_ok());
+    assert!(schema.contains("262144"));
+    assert!(schema.contains("maxBytes = 262144,"));
+    assert!(schema.contains("rc > 2048"));
+    assert!(!schema.contains("rc > 256"));
+
+    // 2. Out-of-range `network.max_packet_bytes` rejected
+    let bad_net = tempdir().unwrap();
+    write_file(
+        bad_net.path(),
+        "rogrid.toml",
+        "name = \"BadNet\"\n[network]\nmax_packet_bytes = 512\n",
+    );
+    let net_err = match check_project(bad_net.path()) {
+        Ok(_) => panic!("expected error for too-small max_packet_bytes"),
+        Err(e) => e,
+    };
+    assert!(net_err.iter().any(|d| d.code == codes::CONFIG_INVALID));
+
+    // 3. Out-of-range `world.max_nodes` and empty `world.services` entry rejected
+    let bad_world = tempdir().unwrap();
+    write_file(
+        bad_world.path(),
+        "rogrid.toml",
+        "name = \"BadWorld\"\n[world]\nmax_nodes = 10\n",
+    );
+    let world_err = match check_project(bad_world.path()) {
+        Ok(_) => panic!("expected error for too-small world.max_nodes"),
+        Err(e) => e,
+    };
+    assert!(world_err.iter().any(|d| d.code == codes::CONFIG_INVALID));
+
+    let bad_svc = tempdir().unwrap();
+    write_file(
+        bad_svc.path(),
+        "rogrid.toml",
+        "name = \"BadSvc\"\n[world]\nservices = [\"Workspace\", \"   \"]\n",
+    );
+    let svc_err = match check_project(bad_svc.path()) {
+        Ok(_) => panic!("expected error for empty world.services entry"),
+        Err(e) => e,
+    };
+    assert!(svc_err.iter().any(|d| d.code == codes::CONFIG_INVALID));
+
+    // 4. `parse_live_world_with_limit` honors configured `max_nodes`
+    let payload = rogrid::companion::LiveWorldPayload {
+        services: vec![rogrid::companion::LiveWorldNode {
+            name: "Workspace".to_string(),
+            class_name: "Workspace".to_string(),
+            children: (0..120)
+                .map(|i| rogrid::companion::LiveWorldNode {
+                    name: format!("Part{i}"),
+                    class_name: "Part".to_string(),
+                    children: vec![],
+                })
+                .collect(),
+        }],
+        tags: vec![],
+    };
+    assert!(rogrid::companion::parse_live_world_with_limit(payload.clone(), 100).is_err());
+    assert!(rogrid::companion::parse_live_world_with_limit(payload, 200).is_ok());
+}

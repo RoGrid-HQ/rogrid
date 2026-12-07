@@ -19,6 +19,7 @@ pub fn emit_runtime(out_dir: &Path, mode: EmitMode) -> Result<()> {
         ("Validators.luau", assets::RUNTIME_VALIDATORS),
         ("Types.luau", assets::RUNTIME_TYPES),
         ("State.luau", assets::RUNTIME_STATE),
+        ("Codec.luau", assets::RUNTIME_CODEC),
     ];
 
     for (name, embedded) in files {

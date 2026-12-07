@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::check_project_with_options;
+use crate::check_project_with_wire_override;
+use crate::config::WireEncoding;
 use crate::diagnostics::{Diagnostic, codes};
 use crate::emitter::EmitMode;
 use crate::emitter::project::build_rojo_project_json_value;
@@ -12,6 +13,7 @@ use crate::fs_util;
 #[derive(Debug, Clone, Default)]
 pub struct EjectOptions {
     pub force: bool,
+    pub wire: Option<WireEncoding>,
 }
 
 pub struct EjectResult {
@@ -19,6 +21,8 @@ pub struct EjectResult {
     pub ejected_dir: PathBuf,
     pub project_json: PathBuf,
     pub files_copied: usize,
+    pub wire: WireEncoding,
+    pub has_buffer_endpoints: bool,
 }
 
 /// Materializes a standalone Rojo project (`ejected/` + root `default.project.json`)
@@ -28,7 +32,8 @@ pub fn eject_project(
     project_root: &Path,
     options: EjectOptions,
 ) -> Result<EjectResult, Vec<Diagnostic>> {
-    let check = check_project_with_options(project_root, None, EmitMode::Release, 0)?;
+    let check =
+        check_project_with_wire_override(project_root, None, EmitMode::Release, 0, options.wire)?;
 
     let ejected_dir = project_root.join("ejected");
     let project_json = project_root.join("default.project.json");
@@ -86,10 +91,12 @@ pub fn eject_project(
         .map_err(|d| vec![d])?;
 
     Ok(EjectResult {
-        project_name: check.ir.project_name,
+        project_name: check.ir.project_name.clone(),
         ejected_dir,
         project_json,
         files_copied,
+        wire: check.ir.wire,
+        has_buffer_endpoints: check.ir.has_any_buffer_endpoint(),
     })
 }
 

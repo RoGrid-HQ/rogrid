@@ -169,16 +169,18 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     assert!(notif_stub.contains("read fireExcept: (excluded: Player, message: string) -> (),"));
     assert!(notif_stub.contains("read fireList: (players: { Player }, message: string) -> (),"));
 
-    // 4. Schema.luau validators include buffer, Content, Enum, record, array, map
+    // 4. Schema.luau emits standard validators for simple endpoints and buffer codecs for complex/request endpoints
     let schema = fs::read_to_string(
         dir.path()
             .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
     )
     .unwrap();
     assert!(schema.contains(&res.ir.revision));
-    assert!(schema.contains("Validators.datatype(\"Vector3\")"));
-    assert!(schema.contains("Validators.enum(\"KeyCode\")"));
-    assert!(schema.contains("Validators.buffer"));
+    assert!(schema.contains("Validators.boolean"));
+    assert!(schema.contains("Validators.string"));
+    assert!(schema.contains("Codec.writeVector3"));
+    assert!(schema.contains("Codec.writeEnum"));
+    assert!(schema.contains("Codec.writeBuffer"));
     assert!(schema.contains("Validators.datatype(\"Content\")"));
     assert!(!schema.contains("maxInFlight"));
     assert!(!schema.contains("defaultTimeout"));

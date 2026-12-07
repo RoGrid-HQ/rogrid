@@ -14,12 +14,13 @@ use full_moon::node::Node;
 use full_moon::tokenizer::{Symbol, TokenType};
 use full_moon::visitors::Visitor;
 
-use crate::config::RoGridConfig;
+use crate::config::{RoGridConfig, WireEncoding};
 use crate::diagnostics::{Diagnostic, SourceSpan, codes};
+use crate::emitter::codecs::resolve_endpoint_wire;
 use crate::fs_util;
 use crate::ir::{
-    EndpointDef, EndpointKind, EndpointOptions, ModuleIR, ParamDef, ProjectIR, PropertyAccess,
-    Realm, StateDef, StateKind, TagBindingDef, TypeIR,
+    EndpointDef, EndpointKind, EndpointOptions, EndpointWire, ModuleIR, ParamDef, ProjectIR,
+    PropertyAccess, Realm, StateDef, StateKind, TagBindingDef, TypeIR,
 };
 use crate::parser::types::{
     ModuleTypeTable, TypeIndex, extract_ident, node_span, register_type_decl, resolve_type_info,
@@ -44,6 +45,15 @@ struct ParsedFile {
 pub fn parse_project(
     project_root: &Path,
     config: &RoGridConfig,
+) -> Result<ProjectIR, Vec<Diagnostic>> {
+    parse_project_with_wire_override(project_root, config, None)
+}
+
+/// Parses a project with an optional CLI-level `WireEncoding` force override (used by `rogrid eject --wire`).
+pub fn parse_project_with_wire_override(
+    project_root: &Path,
+    config: &RoGridConfig,
+    force_wire_override: Option<WireEncoding>,
 ) -> Result<ProjectIR, Vec<Diagnostic>> {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut parsed_files: Vec<ParsedFile> = Vec::new();
@@ -310,18 +320,104 @@ pub fn parse_project(
         }
     };
 
+    // Pass 4: Resolve compile-time wire mode per endpoint (`standard` or `buffer`) and
+    // validate buffer-wire constraints only on endpoints resolved to `buffer`.
+    for m in &mut modules {
+        for ep in &mut m.endpoints {
+            ep.wire = resolve_endpoint_wire(ep, config.network.wire, force_wire_override);
+            if ep.wire == EndpointWire::Buffer {
+                for p in &ep.params {
+                    validate_buffer_wire_type(
+                        &p.ty,
+                        &m.source_file,
+                        ep.line,
+                        &ep.name,
+                        &mut diagnostics,
+                    );
+                }
+                if let Some(ret) = &ep.return_type {
+                    validate_buffer_wire_type(
+                        ret,
+                        &m.source_file,
+                        ep.line,
+                        &ep.name,
+                        &mut diagnostics,
+                    );
+                }
+            }
+        }
+    }
+
     if diagnostics.iter().any(Diagnostic::is_error) {
         return Err(diagnostics);
     }
 
-    let revision = ProjectIR::compute_revision(&modules);
+    let wire = force_wire_override.unwrap_or(config.network.wire);
+    let max_packet_bytes = config.network.max_packet_bytes;
+    let revision = ProjectIR::compute_revision_with_max_packet_bytes(&modules, max_packet_bytes);
     Ok(ProjectIR {
         project_name: config.project.name.clone(),
         project_root: project_root.to_path_buf(),
         modules,
+        wire,
+        max_packet_bytes,
         revision,
         world: world_data,
     })
+}
+
+fn validate_buffer_wire_type(
+    ty: &TypeIR,
+    source_file: &Path,
+    line: usize,
+    endpoint_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match ty {
+        TypeIR::Optional(inner) | TypeIR::Array(inner) => {
+            validate_buffer_wire_type(inner, source_file, line, endpoint_name, diagnostics);
+        }
+        TypeIR::Map { key, value } => {
+            if is_unusable_buffer_map_key(key) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::TYPE_UNSUPPORTED,
+                        format!(
+                            "endpoint `{endpoint_name}` uses a table map key (`{}`) which is not supported with `network.wire = \"buffer\"`",
+                            key.to_luau_type()
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(SourceSpan::new(line, 1, 1))
+                    .with_help(
+                        "use string, number, boolean, Enum, or Instance map keys, or send an array of `{ key, value }` records instead",
+                    ),
+                );
+            }
+            validate_buffer_wire_type(key, source_file, line, endpoint_name, diagnostics);
+            validate_buffer_wire_type(value, source_file, line, endpoint_name, diagnostics);
+        }
+        TypeIR::Record(fields) => {
+            for f in fields {
+                validate_buffer_wire_type(&f.ty, source_file, line, endpoint_name, diagnostics);
+            }
+        }
+        TypeIR::Union(variants) => {
+            for v in variants {
+                validate_buffer_wire_type(v, source_file, line, endpoint_name, diagnostics);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_unusable_buffer_map_key(ty: &TypeIR) -> bool {
+    match ty {
+        TypeIR::Record(_) | TypeIR::Array(_) | TypeIR::Map { .. } => true,
+        TypeIR::Optional(inner) => is_unusable_buffer_map_key(inner),
+        TypeIR::Union(variants) => variants.iter().any(is_unusable_buffer_map_key),
+        _ => false,
+    }
 }
 
 fn inspect_top_level_return(ast: &Ast) -> (bool, Option<String>, bool) {
@@ -1151,22 +1247,9 @@ fn extract_module_declarations(
 
         let mut options = EndpointOptions::default();
         if let Some(opt_expr) = arg_list.get(1) {
-            if pf.realm != Realm::Server {
-                diagnostics.push(
-                    Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
-                        format!(
-                            "options table is only supported on server endpoints in `src/server/`, not `RoGrid.{method_name}` in `src/{}/`",
-                            pf.realm.as_str()
-                        ),
-                    )
-                    .with_file(pf.source_file.clone())
-                    .with_span(node_span(*opt_expr).unwrap_or(call_span)),
-                );
-                continue;
-            }
             match parse_options_table(
                 opt_expr,
+                pf.realm,
                 kind,
                 &immutable_local_tables,
                 &pf.source_file,
@@ -1360,6 +1443,7 @@ fn extract_module_declarations(
             return_type,
             return_display_type,
             options,
+            wire: EndpointWire::Standard,
             line: call_span.line,
         });
     }
@@ -1775,6 +1859,7 @@ fn collect_table_constructor_endpoints<'a>(
 
 fn parse_options_table(
     expr: &Expression,
+    realm: Realm,
     kind: EndpointKind,
     local_tables: &HashMap<String, &TableConstructor>,
     source_file: &Path,
@@ -1782,12 +1867,16 @@ fn parse_options_table(
 ) -> Result<EndpointOptions, Diagnostic> {
     let span = node_span(expr).unwrap_or(fallback_span);
     let kind_name = kind.as_str();
-    let allowed_keys_help = "supported option: `checks`";
+    let allowed_keys_help = if realm == Realm::Server {
+        "supported options: `checks`, `wire`"
+    } else {
+        "supported client option: `wire` (`\"standard\"` or `\"buffer\"`)"
+    };
 
     let Expression::TableConstructor(tbl) = expr else {
         return Err(Diagnostic::error(
             codes::API_INVALID_OPTIONS,
-            format!("`RoGrid.{kind_name}` options must be a static table literal (e.g. `{{ checks = {{ isAlive }} }}`)"),
+            format!("`RoGrid.{kind_name}` options must be a static table literal (e.g. `{{ wire = \"buffer\" }}`)"),
         )
         .with_file(source_file.to_path_buf())
         .with_span(span));
@@ -1807,11 +1896,59 @@ fn parse_options_table(
         let key_span = token_span(key);
         match key_name.as_str() {
             "checks" => {
+                if realm != Realm::Server {
+                    return Err(Diagnostic::error(
+                        codes::API_INVALID_OPTIONS,
+                        format!(
+                            "`checks` is only supported on server endpoints in `src/server/`, not `RoGrid.{kind_name}` in `src/{}/`",
+                            realm.as_str()
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(key_span));
+                }
                 let (inline_count, inline_labels) =
                     validate_checks_expr(value, local_tables, source_file, key_span)?;
                 opts.has_checks = true;
                 opts.inline_check_count = inline_count;
                 opts.inline_check_labels = inline_labels;
+            }
+            "wire" => {
+                let val_span = node_span(value).unwrap_or(key_span);
+                let parsed_wire = match &**value {
+                    Expression::String(tok) => match unquote_string_token(tok).as_deref() {
+                        Some("standard") => Ok(EndpointWire::Standard),
+                        Some("buffer") => Ok(EndpointWire::Buffer),
+                        Some(other) => Err(Diagnostic::error(
+                            codes::API_INVALID_OPTIONS,
+                            format!(
+                                "invalid `wire` option `\"{other}\"` on `RoGrid.{kind_name}`"
+                            ),
+                        )
+                        .with_file(source_file.to_path_buf())
+                        .with_span(val_span)
+                        .with_help(
+                            "use `wire = \"standard\"` or `wire = \"buffer\"` (configure project-wide `wire = \"auto\"` in `rogrid.toml`)",
+                        )),
+                        None => Err(Diagnostic::error(
+                            codes::API_INVALID_OPTIONS,
+                            format!(
+                                "`wire` option on `RoGrid.{kind_name}` must be a string literal (`\"standard\"` or `\"buffer\"`)"
+                            ),
+                        )
+                        .with_file(source_file.to_path_buf())
+                        .with_span(val_span)),
+                    },
+                    _ => Err(Diagnostic::error(
+                        codes::API_INVALID_OPTIONS,
+                        format!(
+                            "`wire` option on `RoGrid.{kind_name}` must be a static string literal (`\"standard\"` or `\"buffer\"`)"
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(val_span)),
+                }?;
+                opts.wire = Some(parsed_wire);
             }
             "timeout" => {
                 return Err(Diagnostic::error(

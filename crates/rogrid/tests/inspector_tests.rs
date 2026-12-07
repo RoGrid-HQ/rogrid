@@ -158,7 +158,14 @@ fn release_emit_and_eject_strip_inspector_and_isolate_from_dev_out() {
     );
 
     // 3. Eject uses Release mode: `ejected/` has zero inspector files or references.
-    eject_project(root, EjectOptions { force: true }).expect("eject ok");
+    eject_project(
+        root,
+        EjectOptions {
+            force: true,
+            wire: None,
+        },
+    )
+    .expect("eject ok");
     assert!(
         !root
             .join("ejected/ServerScriptService/RoGridInspector.luau")

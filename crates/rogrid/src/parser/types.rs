@@ -199,7 +199,13 @@ fn resolve_inner(
                         ));
                     }
                     if roblox_api::is_datatype(&name) {
-                        return Ok(TypeIR::RobloxDataType(name));
+                        // Roblox's `typeof(CFrame.new())` returns `"CFrame"`, never `"CoordinateFrame"`.
+                        let canonical = if name == "CoordinateFrame" {
+                            "CFrame".to_string()
+                        } else {
+                            name
+                        };
+                        return Ok(TypeIR::RobloxDataType(canonical));
                     }
 
                     // 3. Roblox Instance class (Player, BasePart, Model, Instance, etc.)

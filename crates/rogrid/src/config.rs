@@ -6,16 +6,82 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 
+pub const DEFAULT_MAX_PACKET_BYTES: usize = 65_536;
+pub const MIN_MAX_PACKET_BYTES: usize = 1_024;
+pub const MAX_MAX_PACKET_BYTES: usize = 1_048_576;
+pub const DEFAULT_MAX_WORLD_NODES: usize = 25_000;
+pub const MIN_MAX_WORLD_NODES: usize = 100;
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RoGridConfig {
     pub project: ProjectConfig,
     pub paths: PathsConfig,
+    pub network: NetworkConfig,
+    pub world: WorldConfig,
     pub sync: SyncBackendKind,
     pub package_manager: PackageManagerKind,
     /// Optional Rojo tree escape hatch merged into `.rogrid/default.project.json` under `tree`.
     #[serde(default)]
     pub tree: Option<toml::Value>,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum WireEncoding {
+    /// Automatically picks `buffer` or `standard` per endpoint at compile time.
+    #[default]
+    Auto,
+    /// Uses standard Roblox RemoteEvent serialization for all endpoints.
+    Standard,
+    /// Forces compact binary buffer codecs for all endpoints.
+    Buffer,
+}
+
+impl WireEncoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WireEncoding::Auto => "auto",
+            WireEncoding::Standard => "standard",
+            WireEncoding::Buffer => "buffer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub wire: WireEncoding,
+    pub max_packet_bytes: usize,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            wire: WireEncoding::default(),
+            max_packet_bytes: DEFAULT_MAX_PACKET_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WorldConfig {
+    /// Maximum instances accepted from live Studio world sync before truncating/rejecting.
+    pub max_nodes: usize,
+    /// Optional override for top-level DataModel services synced into `.rogrid/sourcemap.json`.
+    pub services: Option<Vec<String>>,
+}
+
+impl Default for WorldConfig {
+    fn default() -> Self {
+        Self {
+            max_nodes: DEFAULT_MAX_WORLD_NODES,
+            services: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -170,6 +236,42 @@ impl RoGridConfig {
 
         // Enforce strictly disjoint server / client / shared realms
         validate_disjoint_realms(project_root, &cfg.paths, &config_path)?;
+
+        // Validate network & world settings
+        if cfg.network.max_packet_bytes < MIN_MAX_PACKET_BYTES
+            || cfg.network.max_packet_bytes > MAX_MAX_PACKET_BYTES
+        {
+            return Err(Diagnostic::error(
+                codes::CONFIG_INVALID,
+                format!(
+                    "`network.max_packet_bytes` ({}) must be between {MIN_MAX_PACKET_BYTES} and {MAX_MAX_PACKET_BYTES}",
+                    cfg.network.max_packet_bytes
+                ),
+            )
+            .with_file(config_path.clone()));
+        }
+        if cfg.world.max_nodes < MIN_MAX_WORLD_NODES {
+            return Err(Diagnostic::error(
+                codes::CONFIG_INVALID,
+                format!(
+                    "`world.max_nodes` ({}) must be at least {MIN_MAX_WORLD_NODES}",
+                    cfg.world.max_nodes
+                ),
+            )
+            .with_file(config_path.clone()));
+        }
+        if let Some(services) = &cfg.world.services {
+            for svc in services {
+                if svc.trim().is_empty() {
+                    return Err(Diagnostic::error(
+                        codes::CONFIG_INVALID,
+                        "`world.services` entries must be non-empty Roblox service names"
+                            .to_string(),
+                    )
+                    .with_file(config_path.clone()));
+                }
+            }
+        }
 
         Ok(cfg)
     }

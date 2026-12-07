@@ -9,7 +9,7 @@ fn clean_cell(raw: &str) -> String {
 
 /// Formats the public endpoint table printed on every `rogrid check` / `rogrid build`.
 pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
-    let mut rows: Vec<(String, String, String, String)> = Vec::new();
+    let mut rows: Vec<(String, String, String, String, String)> = Vec::new();
 
     for m in &ir.modules {
         let direction = match m.realm {
@@ -39,6 +39,7 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
             rows.push((
                 direction.to_string(),
                 ep.kind.as_str().to_string(),
+                ep.wire.as_str().to_string(),
                 clean_cell(&format!("{}.{}", m.module_path, ep.name)),
                 clean_cell(&sig),
             ));
@@ -73,31 +74,37 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
         .max()
         .unwrap_or(4)
         .max("KIND".len());
-    let w_ep = rows
+    let w_wire = rows
         .iter()
         .map(|r| r.2.len())
+        .max()
+        .unwrap_or(4)
+        .max("WIRE".len());
+    let w_ep = rows
+        .iter()
+        .map(|r| r.3.len())
         .max()
         .unwrap_or(8)
         .max("ENDPOINT".len());
 
     writeln!(
         out,
-        "  {:<w_dir$}  {:<w_kind$}  {:<w_ep$}  SIGNATURE",
-        "DIRECTION", "KIND", "ENDPOINT"
+        "  {:<w_dir$}  {:<w_kind$}  {:<w_wire$}  {:<w_ep$}  SIGNATURE",
+        "DIRECTION", "KIND", "WIRE", "ENDPOINT"
     )
     .unwrap();
     writeln!(
         out,
-        "  {:-<w_dir$}  {:-<w_kind$}  {:-<w_ep$}  ---------",
-        "", "", ""
+        "  {:-<w_dir$}  {:-<w_kind$}  {:-<w_wire$}  {:-<w_ep$}  ---------",
+        "", "", "", ""
     )
     .unwrap();
 
-    for (dir, kind, ep, sig) in rows {
+    for (dir, kind, wire, ep, sig) in rows {
         writeln!(
             out,
-            "  {:<w_dir$}  {:<w_kind$}  {:<w_ep$}  {}",
-            dir, kind, ep, sig
+            "  {:<w_dir$}  {:<w_kind$}  {:<w_wire$}  {:<w_ep$}  {}",
+            dir, kind, wire, ep, sig
         )
         .unwrap();
     }

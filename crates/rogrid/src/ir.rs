@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{DEFAULT_MAX_PACKET_BYTES, WireEncoding};
 use crate::world::WorldData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,6 +20,25 @@ impl Realm {
             Realm::Server => "server",
             Realm::Client => "client",
             Realm::Shared => "shared",
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum EndpointWire {
+    #[default]
+    Standard,
+    Buffer,
+}
+
+impl EndpointWire {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndpointWire::Standard => "standard",
+            EndpointWire::Buffer => "buffer",
         }
     }
 }
@@ -217,6 +237,9 @@ pub struct EndpointOptions {
     /// Source-derived display labels for inline check expressions (used by the dev inspector).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_check_labels: Option<Vec<String>>,
+    /// Optional per-endpoint wire override (`{ wire = "standard" | "buffer" }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<EndpointWire>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -228,6 +251,9 @@ pub struct EndpointDef {
     pub return_type: Option<TypeIR>,
     pub return_display_type: Option<String>,
     pub options: EndpointOptions,
+    /// Final resolved compile-time wire format (`standard` or `buffer`).
+    #[serde(default)]
+    pub wire: EndpointWire,
     pub line: usize,
 }
 
@@ -283,14 +309,31 @@ pub struct ProjectIR {
     pub project_name: String,
     pub project_root: PathBuf,
     pub modules: Vec<ModuleIR>,
+    /// Project-level wire serialization setting (`auto`, `standard`, or `buffer`) from `rogrid.toml`.
+    #[serde(default)]
+    pub wire: WireEncoding,
+    /// Maximum reliable buffer wire packet size in bytes (`network.max_packet_bytes`).
+    #[serde(default = "default_max_packet_bytes")]
+    pub max_packet_bytes: usize,
     /// Deterministic schema revision hash shared by server and client.
     pub revision: String,
     /// World DataModel tree and CollectionService tags extracted from `project.place` + `project.extra_tags`.
     pub world: WorldData,
 }
 
+fn default_max_packet_bytes() -> usize {
+    DEFAULT_MAX_PACKET_BYTES
+}
+
 impl ProjectIR {
     pub fn compute_revision(modules: &[ModuleIR]) -> String {
+        Self::compute_revision_with_max_packet_bytes(modules, DEFAULT_MAX_PACKET_BYTES)
+    }
+
+    pub fn compute_revision_with_max_packet_bytes(
+        modules: &[ModuleIR],
+        max_packet_bytes: usize,
+    ) -> String {
         #[derive(Serialize)]
         struct CanonicalEndpoint<'a> {
             realm: Realm,
@@ -299,6 +342,8 @@ impl ProjectIR {
             kind: EndpointKind,
             params: &'a [ParamDef],
             return_type: &'a Option<TypeIR>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            wire: Option<&'static str>,
         }
 
         #[derive(Serialize)]
@@ -314,12 +359,18 @@ impl ProjectIR {
         struct CanonicalSchema<'a> {
             endpoints: Vec<CanonicalEndpoint<'a>>,
             states: Vec<CanonicalState<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_packet_bytes: Option<usize>,
         }
 
         let mut endpoints: Vec<CanonicalEndpoint<'_>> = Vec::new();
         let mut states: Vec<CanonicalState<'_>> = Vec::new();
         for m in modules {
             for ep in &m.endpoints {
+                let ep_wire = match ep.wire {
+                    EndpointWire::Standard => None,
+                    EndpointWire::Buffer => Some("buffer-v1"),
+                };
                 endpoints.push(CanonicalEndpoint {
                     realm: m.realm,
                     module_path: &m.module_path,
@@ -327,6 +378,7 @@ impl ProjectIR {
                     kind: ep.kind,
                     params: &ep.params,
                     return_type: &ep.return_type,
+                    wire: ep_wire,
                 });
             }
             for st in &m.states {
@@ -352,8 +404,17 @@ impl ProjectIR {
                 .then_with(|| a.name.cmp(b.name))
         });
 
-        let canonical_json = serde_json::to_string(&CanonicalSchema { endpoints, states })
-            .expect("canonical schema serialization cannot fail");
+        let max_bytes_tag = if max_packet_bytes == DEFAULT_MAX_PACKET_BYTES {
+            None
+        } else {
+            Some(max_packet_bytes)
+        };
+        let canonical_json = serde_json::to_string(&CanonicalSchema {
+            endpoints,
+            states,
+            max_packet_bytes: max_bytes_tag,
+        })
+        .expect("canonical schema serialization cannot fail");
         // Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars.
         let mut hash: u64 = 0xcbf29ce484222325;
         for byte in canonical_json.as_bytes() {
@@ -361,6 +422,13 @@ impl ProjectIR {
             hash = hash.wrapping_mul(0x100000001b3);
         }
         format!("{hash:016x}")
+    }
+
+    /// Returns true if at least one endpoint in this project resolved to `EndpointWire::Buffer`.
+    pub fn has_any_buffer_endpoint(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.endpoints.iter().any(|ep| ep.wire == EndpointWire::Buffer))
     }
 
     pub fn server_endpoint_modules(&self) -> Vec<&ModuleIR> {
