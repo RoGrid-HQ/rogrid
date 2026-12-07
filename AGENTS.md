@@ -19,6 +19,7 @@ Treat the rest of this file as good defaults, not hard rules. The developer's in
 - `crates/rogrid/web/inspector/` - Embedded Live Inspector web UI (`index.html`, `app.css`, `app.js`).
 - `tests/luau/` and `tests/web/` - Lune runtime/E2E tests and Node Inspector UI tests.
 - `docs/` and `website/` - Astro Starlight docs site (`rogrid.dev`).
+- `NON_GOALS.md` - Features intentionally left out of RoGrid and why (check before proposing new framework features).
 - `examples/basic/` - Minimal example project verified in CI (keep it clean after local testing).
 
 ## Verifying changes
