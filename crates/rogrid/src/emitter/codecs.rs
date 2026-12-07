@@ -254,10 +254,37 @@ pub fn normalize_type(ty: &TypeIR) -> TypeIR {
     }
 }
 
+#[derive(Clone, Debug)]
+enum BitSlotKind {
+    Bool,
+    Optional,
+    /// Small pure string-literal union (`2..=16` variants -> `1..=4` bits), stored 0-based.
+    SmallStrUnion(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+struct RecordBitSlot {
+    field_idx: usize,
+    kind: BitSlotKind,
+    byte_idx: usize,
+    bit_offset: u32,
+    bit_width: u32,
+}
+
 struct RecordBitPlan {
-    /// `(field_idx, is_bool)`. When `is_bool == false`, the field is `TypeIR::Optional(inner)`.
-    bit_slots: Vec<(usize, bool)>,
+    slots: Vec<RecordBitSlot>,
+    byte_used_bits: Vec<u32>,
     mask_bytes: usize,
+}
+
+impl RecordBitPlan {
+    fn find_slot(&self, field_idx: usize) -> Option<&RecordBitSlot> {
+        self.slots.iter().find(|s| s.field_idx == field_idx)
+    }
+
+    fn has_slot(&self, field_idx: usize) -> bool {
+        self.slots.iter().any(|s| s.field_idx == field_idx)
+    }
 }
 
 fn is_folded_optional_string_union(inner: &TypeIR) -> bool {
@@ -268,27 +295,187 @@ fn is_folded_optional_string_union(inner: &TypeIR) -> bool {
 }
 
 fn analyze_record_bits(fields: &[RecordField]) -> RecordBitPlan {
-    let mut eligible: Vec<(usize, bool)> = Vec::new();
+    let mut candidates: Vec<(usize, BitSlotKind, u32)> = Vec::new();
     for (i, f) in fields.iter().enumerate() {
         match &f.ty {
-            TypeIR::Boolean => eligible.push((i, true)),
+            TypeIR::Boolean => candidates.push((i, BitSlotKind::Bool, 1)),
             TypeIR::Optional(inner) if !is_folded_optional_string_union(inner) => {
-                eligible.push((i, false));
+                candidates.push((i, BitSlotKind::Optional, 1));
+            }
+            TypeIR::Union(variants)
+                if is_pure_string_literal_union(variants) && (2..=16).contains(&variants.len()) =>
+            {
+                let lits: Vec<String> = variants
+                    .iter()
+                    .filter_map(|v| match v {
+                        TypeIR::LiteralString(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let width = (lits.len() as u32 - 1).ilog2() + 1;
+                candidates.push((i, BitSlotKind::SmallStrUnion(lits), width));
             }
             _ => {}
         }
     }
-    if eligible.len() >= 2 {
-        let mask_bytes = eligible.len().div_ceil(8);
+
+    let mut cur_byte = 0usize;
+    let mut cur_bit = 0u32;
+    let mut slots: Vec<RecordBitSlot> = Vec::with_capacity(candidates.len());
+    let mut byte_used_bits: Vec<u32> = Vec::new();
+    for (field_idx, kind, width) in candidates {
+        if cur_bit + width > 8 {
+            byte_used_bits.push(cur_bit);
+            cur_byte += 1;
+            cur_bit = 0;
+        }
+        slots.push(RecordBitSlot {
+            field_idx,
+            kind,
+            byte_idx: cur_byte,
+            bit_offset: cur_bit,
+            bit_width: width,
+        });
+        cur_bit += width;
+    }
+    if cur_bit > 0 {
+        byte_used_bits.push(cur_bit);
+    }
+    let mask_bytes = byte_used_bits.len();
+
+    // Only bitpack when mask bytes strictly save wire bytes compared to 1 byte per candidate.
+    if mask_bytes > 0 && mask_bytes < slots.len() {
         RecordBitPlan {
-            bit_slots: eligible,
+            slots,
+            byte_used_bits,
             mask_bytes,
         }
     } else {
         RecordBitPlan {
-            bit_slots: Vec::new(),
+            slots: Vec::new(),
+            byte_used_bits: Vec::new(),
             mask_bytes: 0,
         }
+    }
+}
+
+fn ast_node_count(ty: &TypeIR) -> usize {
+    match ty {
+        TypeIR::Optional(inner) | TypeIR::Array(inner) => 1 + ast_node_count(inner),
+        TypeIR::Map { key, value } => 1 + ast_node_count(key) + ast_node_count(value),
+        TypeIR::Record(fields) => 1 + fields.iter().map(|f| ast_node_count(&f.ty)).sum::<usize>(),
+        TypeIR::Union(variants) => 1 + variants.iter().map(ast_node_count).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+/// Returns true if `ty` can be compiled into a zero-`pcall`, inline-bounds-checked codec
+/// without vararg refs or zero-size collection element budgets.
+fn is_nothrow_eligible_inner(ty: &TypeIR) -> bool {
+    match ty {
+        TypeIR::Boolean
+        | TypeIR::Number
+        | TypeIR::CompactNumber(_)
+        | TypeIR::String
+        | TypeIR::Buffer => true,
+        TypeIR::RobloxDataType(dt) => dt == "Vector3",
+        TypeIR::Union(variants) => is_pure_string_literal_union(variants),
+        TypeIR::Optional(inner) => {
+            !matches!(inner.as_ref(), TypeIR::Nil) && is_nothrow_eligible_inner(inner)
+        }
+        TypeIR::Array(elem) => min_wire_bytes(elem) > 0 && is_nothrow_eligible_inner(elem),
+        TypeIR::Map { key, value } => {
+            min_wire_bytes(key) + min_wire_bytes(value) > 0
+                && is_nothrow_eligible_inner(key)
+                && is_nothrow_eligible_inner(value)
+        }
+        TypeIR::Record(fields) => {
+            !fields.is_empty() && fields.iter().all(|f| is_nothrow_eligible_inner(&f.ty))
+        }
+        _ => false,
+    }
+}
+
+fn is_nothrow_eligible(ty: &TypeIR) -> bool {
+    !has_refs(ty) && ast_node_count(ty) <= 40 && is_nothrow_eligible_inner(ty)
+}
+
+fn compact_check_expr(k: CompactNumberKind, val_expr: &str) -> (String, String) {
+    match k {
+        CompactNumberKind::U8 => (
+            format!("_type({val_expr}) ~= \"number\" or _band({val_expr}, 255) ~= {val_expr}"),
+            "expected u8 integer in [0, 255]".to_string(),
+        ),
+        CompactNumberKind::U16 => (
+            format!("_type({val_expr}) ~= \"number\" or _band({val_expr}, 65535) ~= {val_expr}"),
+            "expected u16 integer in [0, 65535]".to_string(),
+        ),
+        CompactNumberKind::U32 => (
+            format!("_type({val_expr}) ~= \"number\" or _bor({val_expr}, 0) ~= {val_expr}"),
+            "expected u32 integer in [0, 4294967295]".to_string(),
+        ),
+        CompactNumberKind::I8 => (
+            format!(
+                "_type({val_expr}) ~= \"number\" or _band({val_expr} + 128, 255) ~= {val_expr} + 128"
+            ),
+            "expected i8 integer in [-128, 127]".to_string(),
+        ),
+        CompactNumberKind::I16 => (
+            format!(
+                "_type({val_expr}) ~= \"number\" or _band({val_expr} + 32768, 65535) ~= {val_expr} + 32768"
+            ),
+            "expected i16 integer in [-32768, 32767]".to_string(),
+        ),
+        CompactNumberKind::I32 => (
+            format!(
+                "_type({val_expr}) ~= \"number\" or _bor({val_expr} + 2147483648, 0) ~= {val_expr} + 2147483648"
+            ),
+            "expected i32 integer in [-2147483648, 2147483647]".to_string(),
+        ),
+        CompactNumberKind::F32 => (
+            format!(
+                "_type({val_expr}) ~= \"number\" or not ({val_expr} <= 3.4028234663852886e38 and {val_expr} >= -3.4028234663852886e38)"
+            ),
+            "expected finite f32".to_string(),
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OffsetPos<'a> {
+    base: &'a str,
+    delta: usize,
+}
+
+impl<'a> OffsetPos<'a> {
+    fn new(base: &'a str, delta: usize) -> Self {
+        Self { base, delta }
+    }
+
+    fn fmt(self, extra: usize) -> String {
+        fmt_offset(self.base, self.delta + extra)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EmitStyle<'a> {
+    fail: FailMode,
+    ind: &'a str,
+}
+
+impl<'a> EmitStyle<'a> {
+    fn new(fail: FailMode, ind: &'a str) -> Self {
+        Self { fail, ind }
+    }
+}
+
+fn fmt_offset(base: &str, delta: usize) -> String {
+    if base == "0" {
+        delta.to_string()
+    } else if delta == 0 {
+        base.to_string()
+    } else {
+        format!("{base} + {delta}")
     }
 }
 
@@ -368,17 +555,19 @@ pub fn static_wire_size(ty: &TypeIR) -> Option<usize> {
             let plan = analyze_record_bits(fields);
             let mut sum = plan.mask_bytes;
             for (i, f) in fields.iter().enumerate() {
-                if let Some((_, is_bool)) = plan.bit_slots.iter().find(|(idx, _)| *idx == i) {
-                    if *is_bool {
-                        continue;
+                if let Some(slot) = plan.find_slot(i) {
+                    match slot.kind {
+                        BitSlotKind::Bool | BitSlotKind::SmallStrUnion(_) => continue,
+                        BitSlotKind::Optional => {
+                            // Bitpacked optional: fixed only if inner is 0 bytes (e.g. Optional(Instance)).
+                            if let TypeIR::Optional(inner) = &f.ty
+                                && static_wire_size(inner) == Some(0)
+                            {
+                                continue;
+                            }
+                            return None;
+                        }
                     }
-                    // Bitpacked optional: fixed only if inner is 0 bytes (e.g. Optional(Instance)).
-                    if let TypeIR::Optional(inner) = &f.ty
-                        && static_wire_size(inner) == Some(0)
-                    {
-                        continue;
-                    }
-                    return None;
                 }
                 sum = sum.checked_add(static_wire_size(&f.ty)?)?;
             }
@@ -425,7 +614,7 @@ pub fn min_wire_bytes(ty: &TypeIR) -> usize {
             let plan = analyze_record_bits(fields);
             let mut sum = plan.mask_bytes;
             for (i, f) in fields.iter().enumerate() {
-                if plan.bit_slots.iter().any(|(idx, _)| *idx == i) {
+                if plan.has_slot(i) {
                     continue;
                 }
                 sum += min_wire_bytes(&f.ty);
@@ -488,6 +677,8 @@ enum FailMode {
     Error,
     ReturnEncodeFalse,
     ReturnDecodeFalse,
+    ReturnNoThrowWrite,
+    ReturnNoThrowRead,
 }
 
 impl FailMode {
@@ -497,6 +688,8 @@ impl FailMode {
             FailMode::Error => format!("error({lit}, 0)"),
             FailMode::ReturnEncodeFalse => format!("return false, {lit}, nil, 0"),
             FailMode::ReturnDecodeFalse => format!("return false, {lit}"),
+            FailMode::ReturnNoThrowWrite => format!("return false, buf, off, cap, {lit}"),
+            FailMode::ReturnNoThrowRead => format!("return false, {lit}, off"),
         }
     }
 }
@@ -508,11 +701,14 @@ pub struct CodecEmitter {
     prelude: String,
     helpers: String,
     type_helpers: BTreeMap<String, (String, String)>,
+    nothrow_helpers: BTreeMap<String, (String, String)>,
     validator_hoists: BTreeMap<String, String>,
     enum_hoists: BTreeMap<String, String>,
     str_union_hoists: BTreeMap<String, (String, String)>,
+    str_union_i2s_hoists: BTreeMap<String, String>,
     next_id: usize,
     used_any_codec: bool,
+    used_cframe_array: bool,
 }
 
 impl Default for CodecEmitter {
@@ -528,11 +724,109 @@ impl CodecEmitter {
             prelude: String::new(),
             helpers: String::new(),
             type_helpers: BTreeMap::new(),
+            nothrow_helpers: BTreeMap::new(),
             validator_hoists: BTreeMap::new(),
             enum_hoists: BTreeMap::new(),
             str_union_hoists: BTreeMap::new(),
+            str_union_i2s_hoists: BTreeMap::new(),
             next_id: 0,
             used_any_codec: false,
+            used_cframe_array: false,
+        }
+    }
+
+    fn emit_inline_write_at(
+        &mut self,
+        ty: &TypeIR,
+        val_expr: &str,
+        pos: OffsetPos<'_>,
+        style: EmitStyle<'_>,
+        out: &mut String,
+    ) {
+        let ind = style.ind;
+        let fail = style.fail;
+        let off0 = pos.fmt(0);
+        match ty {
+            TypeIR::Boolean => {
+                let err = fail.emit_fail("expected boolean");
+                writeln!(
+                    out,
+                    "{ind}if _type({val_expr}) ~= \"boolean\" then {err} end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}_wU8(buf, {off0}, if {val_expr} then 1 else 0)").unwrap();
+            }
+            TypeIR::Number => {
+                let err = fail.emit_fail("expected finite number");
+                writeln!(
+                    out,
+                    "{ind}if _type({val_expr}) ~= \"number\" or {val_expr} * 0 ~= 0 then {err} end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}_wF64(buf, {off0}, {val_expr})").unwrap();
+            }
+            TypeIR::CompactNumber(k) => {
+                let wop = k.write_op();
+                let (cond, msg) = compact_check_expr(*k, val_expr);
+                let err = fail.emit_fail(&msg);
+                writeln!(out, "{ind}if {cond} then {err} end").unwrap();
+                writeln!(out, "{ind}{wop}(buf, {off0}, {val_expr})").unwrap();
+            }
+            TypeIR::RobloxDataType(dt) if dt == "Vector3" => {
+                let err_t = fail.emit_fail("expected Vector3");
+                let err_f = fail.emit_fail("Vector3 contains non-finite component");
+                let off4 = pos.fmt(4);
+                let off8 = pos.fmt(8);
+                writeln!(
+                    out,
+                    "{ind}if _typeof({val_expr}) ~= \"Vector3\" then {err_t} end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{ind}local _vx, _vy, _vz = {val_expr}.X, {val_expr}.Y, {val_expr}.Z"
+                )
+                .unwrap();
+                writeln!(out, "{ind}if (_vx + _vy + _vz) * 0 ~= 0 then {err_f} end").unwrap();
+                writeln!(out, "{ind}_wF32(buf, {off0}, _vx)").unwrap();
+                writeln!(out, "{ind}_wF32(buf, {off4}, _vy)").unwrap();
+                writeln!(out, "{ind}_wF32(buf, {off8}, _vz)").unwrap();
+            }
+            TypeIR::Union(variants) if is_pure_string_literal_union(variants) => {
+                let use_u16 = variants.len() > 255;
+                let wop = if use_u16 { "_wU16" } else { "_wU8" };
+                let lits: Vec<&str> = variants
+                    .iter()
+                    .filter_map(|v| match v {
+                        TypeIR::LiteralString(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let err = fail.emit_fail("invalid union literal");
+                if lits.len() <= 4 {
+                    write!(out, "{ind}local _uidx: number; ").unwrap();
+                    for (idx, lit) in lits.iter().enumerate() {
+                        let kw = if idx == 0 { "if" } else { "elseif" };
+                        write!(
+                            out,
+                            "{kw} {val_expr} == {} then _uidx = {} ",
+                            luau_string_literal(lit),
+                            idx + 1
+                        )
+                        .unwrap();
+                    }
+                    writeln!(out, "else {err} end").unwrap();
+                } else {
+                    let (s2i, _) = self.hoist_str_union(&lits);
+                    writeln!(
+                        out,
+                        "{ind}local _uidx = {s2i}[{val_expr}]; if _uidx == nil then {err} end"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "{ind}{wop}(buf, {off0}, _uidx)").unwrap();
+            }
+            _ => unreachable!("emit_inline_write_at called on non-inlineable type"),
         }
     }
 
@@ -545,88 +839,65 @@ impl CodecEmitter {
         ind: &str,
         out: &mut String,
     ) {
+        let sz = static_wire_size(ty).expect("inlineable type must have static size");
+        if !pre_ensured {
+            writeln!(out, "{ind}buf = _ensure(buf, off, {sz}, maxB)").unwrap();
+        }
+        self.emit_inline_write_at(
+            ty,
+            val_expr,
+            OffsetPos::new("off", 0),
+            EmitStyle::new(fail, ind),
+            out,
+        );
+        writeln!(out, "{ind}off += {sz}").unwrap();
+    }
+
+    fn emit_inline_read_at(
+        &mut self,
+        ty: &TypeIR,
+        buf_expr: &str,
+        dst_var: &str,
+        pos: OffsetPos<'_>,
+        style: EmitStyle<'_>,
+        out: &mut String,
+    ) {
+        let ind = style.ind;
+        let fail = style.fail;
+        let off0 = pos.fmt(0);
         match ty {
             TypeIR::Boolean => {
-                let err = fail.emit_fail("expected boolean");
-                writeln!(
-                    out,
-                    "{ind}if type({val_expr}) ~= \"boolean\" then {err} end"
-                )
-                .unwrap();
-                if !pre_ensured {
-                    writeln!(out, "{ind}buf = _ensure(buf, off, 1, maxB)").unwrap();
-                }
-                writeln!(out, "{ind}_wU8(buf, off, if {val_expr} then 1 else 0)").unwrap();
-                writeln!(out, "{ind}off += 1").unwrap();
+                let err = fail.emit_fail("invalid boolean byte");
+                writeln!(out, "{ind}local _bb = _rU8({buf_expr}, {off0})").unwrap();
+                writeln!(out, "{ind}if _bb > 1 then {err} end").unwrap();
+                writeln!(out, "{ind}local {dst_var} = (_bb == 1)").unwrap();
             }
             TypeIR::Number => {
-                let err = fail.emit_fail("expected finite number");
-                writeln!(
-                    out,
-                    "{ind}if type({val_expr}) ~= \"number\" or {val_expr} * 0 ~= 0 then {err} end"
-                )
-                .unwrap();
-                if !pre_ensured {
-                    writeln!(out, "{ind}buf = _ensure(buf, off, 8, maxB)").unwrap();
-                }
-                writeln!(out, "{ind}_wF64(buf, off, {val_expr})").unwrap();
-                writeln!(out, "{ind}off += 8").unwrap();
+                let err = fail.emit_fail("non-finite f64");
+                writeln!(out, "{ind}local {dst_var} = _rF64({buf_expr}, {off0})").unwrap();
+                writeln!(out, "{ind}if {dst_var} * 0 ~= 0 then {err} end").unwrap();
             }
             TypeIR::CompactNumber(k) => {
-                let sz = k.byte_size();
-                let wop = k.write_op();
-                if let Some((min_v, max_v)) = k.int_bounds() {
-                    let msg = format!("expected {} integer in [{min_v}, {max_v}]", k.as_str());
-                    let err = fail.emit_fail(&msg);
-                    writeln!(
-                        out,
-                        "{ind}if type({val_expr}) ~= \"number\" or {val_expr} < {min_v} or {val_expr} > {max_v} or {val_expr} % 1 ~= 0 then {err} end"
-                    )
-                    .unwrap();
-                } else {
-                    let err = fail.emit_fail("expected finite f32");
-                    writeln!(
-                        out,
-                        "{ind}if type({val_expr}) ~= \"number\" or {val_expr} * 0 ~= 0 or {val_expr} > 3.4028234663852886e38 or {val_expr} < -3.4028234663852886e38 then {err} end"
-                    )
-                    .unwrap();
+                let rop = k.read_op();
+                writeln!(out, "{ind}local {dst_var} = {rop}({buf_expr}, {off0})").unwrap();
+                if k == &CompactNumberKind::F32 {
+                    let err = fail.emit_fail("non-finite f32");
+                    writeln!(out, "{ind}if {dst_var} * 0 ~= 0 then {err} end").unwrap();
                 }
-                if !pre_ensured {
-                    writeln!(out, "{ind}buf = _ensure(buf, off, {sz}, maxB)").unwrap();
-                }
-                writeln!(out, "{ind}{wop}(buf, off, {val_expr})").unwrap();
-                writeln!(out, "{ind}off += {sz}").unwrap();
             }
             TypeIR::RobloxDataType(dt) if dt == "Vector3" => {
-                let err_t = fail.emit_fail("expected Vector3");
-                let err_f = fail.emit_fail("Vector3 contains non-finite component");
-                writeln!(
-                    out,
-                    "{ind}if _typeof({val_expr}) ~= \"Vector3\" then {err_t} end"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "{ind}local _vx, _vy, _vz = {val_expr}.X, {val_expr}.Y, {val_expr}.Z"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "{ind}if (_vx * 0 + _vy * 0 + _vz * 0) ~= 0 then {err_f} end"
-                )
-                .unwrap();
-                if !pre_ensured {
-                    writeln!(out, "{ind}buf = _ensure(buf, off, 12, maxB)").unwrap();
-                }
-                writeln!(out, "{ind}_wF32(buf, off, _vx)").unwrap();
-                writeln!(out, "{ind}_wF32(buf, off + 4, _vy)").unwrap();
-                writeln!(out, "{ind}_wF32(buf, off + 8, _vz)").unwrap();
-                writeln!(out, "{ind}off += 12").unwrap();
+                let err = fail.emit_fail("non-finite Vector3");
+                let off4 = pos.fmt(4);
+                let off8 = pos.fmt(8);
+                writeln!(out, "{ind}local _vx = _rF32({buf_expr}, {off0})").unwrap();
+                writeln!(out, "{ind}local _vy = _rF32({buf_expr}, {off4})").unwrap();
+                writeln!(out, "{ind}local _vz = _rF32({buf_expr}, {off8})").unwrap();
+                writeln!(out, "{ind}if (_vx + _vy + _vz) * 0 ~= 0 then {err} end").unwrap();
+                writeln!(out, "{ind}local {dst_var} = _vec3New(_vx, _vy, _vz)").unwrap();
             }
             TypeIR::Union(variants) if is_pure_string_literal_union(variants) => {
                 let use_u16 = variants.len() > 255;
-                let w = if use_u16 { 2 } else { 1 };
-                let wop = if use_u16 { "_wU16" } else { "_wU8" };
+                let rop = if use_u16 { "_rU16" } else { "_rU8" };
                 let lits: Vec<&str> = variants
                     .iter()
                     .filter_map(|v| match v {
@@ -634,20 +905,15 @@ impl CodecEmitter {
                         _ => None,
                     })
                     .collect();
-                let (s2i, _) = self.hoist_str_union(&lits);
-                let err = fail.emit_fail("invalid union literal");
+                let i2s = self.hoist_str_union_i2s(&lits);
+                let err = fail.emit_fail("invalid union tag");
                 writeln!(
                     out,
-                    "{ind}local _uidx = {s2i}[{val_expr}]; if _uidx == nil then {err} end"
+                    "{ind}local {dst_var} = {i2s}[{rop}({buf_expr}, {off0})]; if {dst_var} == nil then {err} end"
                 )
                 .unwrap();
-                if !pre_ensured {
-                    writeln!(out, "{ind}buf = _ensure(buf, off, {w}, maxB)").unwrap();
-                }
-                writeln!(out, "{ind}{wop}(buf, off, _uidx)").unwrap();
-                writeln!(out, "{ind}off += {w}").unwrap();
             }
-            _ => unreachable!("emit_inline_write called on non-inlineable type"),
+            _ => unreachable!("emit_inline_read_at called on non-inlineable type"),
         }
     }
 
@@ -660,65 +926,87 @@ impl CodecEmitter {
         ind: &str,
         out: &mut String,
     ) {
-        match ty {
-            TypeIR::Boolean => {
-                let err = fail.emit_fail("invalid boolean byte");
-                writeln!(out, "{ind}local _bb = _rU8({buf_expr}, off)").unwrap();
-                writeln!(out, "{ind}if _bb > 1 then {err} end").unwrap();
-                writeln!(out, "{ind}local {dst_var} = (_bb == 1)").unwrap();
-                writeln!(out, "{ind}off += 1").unwrap();
-            }
-            TypeIR::Number => {
-                let err = fail.emit_fail("non-finite f64");
-                writeln!(out, "{ind}local {dst_var} = _rF64({buf_expr}, off)").unwrap();
-                writeln!(out, "{ind}if {dst_var} * 0 ~= 0 then {err} end").unwrap();
-                writeln!(out, "{ind}off += 8").unwrap();
-            }
-            TypeIR::CompactNumber(k) => {
-                let sz = k.byte_size();
-                let rop = k.read_op();
-                writeln!(out, "{ind}local {dst_var} = {rop}({buf_expr}, off)").unwrap();
-                if k == &CompactNumberKind::F32 {
-                    let err = fail.emit_fail("non-finite f32");
-                    writeln!(out, "{ind}if {dst_var} * 0 ~= 0 then {err} end").unwrap();
+        let sz = static_wire_size(ty).expect("inlineable type must have static size");
+        self.emit_inline_read_at(
+            ty,
+            buf_expr,
+            dst_var,
+            OffsetPos::new("off", 0),
+            EmitStyle::new(fail, ind),
+            out,
+        );
+        writeln!(out, "{ind}off += {sz}").unwrap();
+    }
+
+    fn emit_small_union_bit_pack(
+        &mut self,
+        val_expr: &str,
+        lits: &[String],
+        bm_var: &str,
+        bit_offset: u32,
+        style: EmitStyle<'_>,
+        out: &mut String,
+    ) {
+        let ind = style.ind;
+        let err = style.fail.emit_fail("invalid union literal");
+        if lits.len() <= 4 {
+            write!(out, "{ind}").unwrap();
+            for (idx, lit) in lits.iter().enumerate() {
+                let kw = if idx == 0 { "if" } else { "elseif" };
+                let add = (idx as u32) << bit_offset;
+                if add == 0 {
+                    write!(out, "{kw} {val_expr} == {} then ", luau_string_literal(lit)).unwrap();
+                } else {
+                    write!(
+                        out,
+                        "{kw} {val_expr} == {} then {bm_var} += {add} ",
+                        luau_string_literal(lit)
+                    )
+                    .unwrap();
                 }
-                writeln!(out, "{ind}off += {sz}").unwrap();
             }
-            TypeIR::RobloxDataType(dt) if dt == "Vector3" => {
-                let err = fail.emit_fail("non-finite Vector3");
-                writeln!(out, "{ind}local _vx = _rF32({buf_expr}, off)").unwrap();
-                writeln!(out, "{ind}local _vy = _rF32({buf_expr}, off + 4)").unwrap();
-                writeln!(out, "{ind}local _vz = _rF32({buf_expr}, off + 8)").unwrap();
-                writeln!(
-                    out,
-                    "{ind}if (_vx * 0 + _vy * 0 + _vz * 0) ~= 0 then {err} end"
-                )
-                .unwrap();
-                writeln!(out, "{ind}local {dst_var} = _vec3New(_vx, _vy, _vz)").unwrap();
-                writeln!(out, "{ind}off += 12").unwrap();
+            writeln!(out, "else {err} end").unwrap();
+        } else {
+            let lit_refs: Vec<&str> = lits.iter().map(String::as_str).collect();
+            let (s2i, _) = self.hoist_str_union(&lit_refs);
+            let scale = 1u32 << bit_offset;
+            writeln!(
+                out,
+                "{ind}local _ui = {s2i}[{val_expr}]; if _ui == nil then {err} end"
+            )
+            .unwrap();
+            if scale == 1 {
+                writeln!(out, "{ind}{bm_var} += (_ui - 1)").unwrap();
+            } else {
+                writeln!(out, "{ind}{bm_var} += (_ui - 1) * {scale}").unwrap();
             }
-            TypeIR::Union(variants) if is_pure_string_literal_union(variants) => {
-                let use_u16 = variants.len() > 255;
-                let w = if use_u16 { 2 } else { 1 };
-                let rop = if use_u16 { "_rU16" } else { "_rU8" };
-                let lits: Vec<&str> = variants
-                    .iter()
-                    .filter_map(|v| match v {
-                        TypeIR::LiteralString(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let (_, i2s) = self.hoist_str_union(&lits);
-                let err = fail.emit_fail("invalid union tag");
-                writeln!(
-                    out,
-                    "{ind}local {dst_var} = {i2s}[{rop}({buf_expr}, off)]; if {dst_var} == nil then {err} end"
-                )
-                .unwrap();
-                writeln!(out, "{ind}off += {w}").unwrap();
-            }
-            _ => unreachable!("emit_inline_read called on non-inlineable type"),
         }
+    }
+
+    fn emit_small_union_bit_unpack(
+        &mut self,
+        dst_var: &str,
+        lits: &[String],
+        bm_var: &str,
+        slot: &RecordBitSlot,
+        style: EmitStyle<'_>,
+        out: &mut String,
+    ) {
+        let ind = style.ind;
+        let lit_refs: Vec<&str> = lits.iter().map(String::as_str).collect();
+        let i2s = self.hoist_str_union_i2s(&lit_refs);
+        let mask = (1u32 << slot.bit_width) - 1;
+        let idx_expr = if slot.bit_offset == 0 {
+            format!("_band({bm_var}, {mask}) + 1")
+        } else {
+            format!("_band(_rshift({bm_var}, {}), {mask}) + 1", slot.bit_offset)
+        };
+        let err = style.fail.emit_fail("invalid union tag");
+        writeln!(
+            out,
+            "{ind}local {dst_var} = {i2s}[{idx_expr}]; if {dst_var} == nil then {err} end"
+        )
+        .unwrap();
     }
 
     fn emit_fast_record_write_inline(
@@ -726,62 +1014,76 @@ impl CodecEmitter {
         fields: &[RecordField],
         val_expr: &str,
         pre_ensured: bool,
+        fail: FailMode,
         ind: &str,
         out: &mut String,
     ) {
         let rec_ty = TypeIR::Record(fields.to_vec());
         let total_sz = static_wire_size(&rec_ty).expect("fast record must be fixed size");
         let plan = analyze_record_bits(fields);
+        let style = EmitStyle::new(fail, ind);
 
+        let err_tbl = fail.emit_fail("expected record table");
+        let err_extra = fail.emit_fail("unexpected extra key in record");
         writeln!(
             out,
-            "{ind}if type({val_expr}) ~= \"table\" then error(\"expected record table\", 0) end"
+            "{ind}if _type({val_expr}) ~= \"table\" then {err_tbl} end"
         )
         .unwrap();
         writeln!(out, "{ind}local _seen = 0").unwrap();
-        writeln!(out, "{ind}for _ in pairs({val_expr}) do _seen += 1 end").unwrap();
+        writeln!(out, "{ind}for _ in {val_expr} do _seen += 1 end").unwrap();
         writeln!(
             out,
-            "{ind}if _seen ~= {} then error(\"unexpected extra key in record\", 0) end",
+            "{ind}if _seen ~= {} then {err_extra} end",
             fields.len()
         )
         .unwrap();
         if !pre_ensured {
             writeln!(out, "{ind}buf = _ensure(buf, off, {total_sz}, maxB)").unwrap();
         }
+        let mut delta = 0usize;
         if plan.mask_bytes > 0 {
             for byte_idx in 0..plan.mask_bytes {
                 writeln!(out, "{ind}local _bm{byte_idx} = 0").unwrap();
             }
-            for (slot_idx, &(field_idx, is_bool)) in plan.bit_slots.iter().enumerate() {
-                assert!(is_bool, "fast fixed record bit slots are booleans");
-                let fkey = luau_string_literal(&fields[field_idx].name);
-                let byte_idx = slot_idx / 8;
-                let bit_val = 1u32 << (slot_idx % 8);
-                writeln!(
-                    out,
-                    "{ind}local _bf{slot_idx} = {val_expr}[{fkey}]; if type(_bf{slot_idx}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "{ind}if _bf{slot_idx} then _bm{byte_idx} += {bit_val} end"
-                )
-                .unwrap();
+            for (slot_idx, slot) in plan.slots.iter().enumerate() {
+                let fkey = luau_string_literal(&fields[slot.field_idx].name);
+                let bm = format!("_bm{}", slot.byte_idx);
+                let bf = format!("_bf{slot_idx}");
+                writeln!(out, "{ind}local {bf} = {val_expr}[{fkey}]").unwrap();
+                match &slot.kind {
+                    BitSlotKind::Bool => {
+                        let err_b = fail.emit_fail("expected boolean");
+                        let bit_val = 1u32 << slot.bit_offset;
+                        writeln!(out, "{ind}if _type({bf}) ~= \"boolean\" then {err_b} end")
+                            .unwrap();
+                        writeln!(out, "{ind}if {bf} then {bm} += {bit_val} end").unwrap();
+                    }
+                    BitSlotKind::SmallStrUnion(lits) => {
+                        self.emit_small_union_bit_pack(&bf, lits, &bm, slot.bit_offset, style, out);
+                    }
+                    BitSlotKind::Optional => {
+                        unreachable!("fast fixed record cannot contain Optional bit slots")
+                    }
+                }
             }
             for byte_idx in 0..plan.mask_bytes {
-                writeln!(out, "{ind}_wU8(buf, off, _bm{byte_idx}); off += 1").unwrap();
+                let off_s = fmt_offset("off", delta);
+                writeln!(out, "{ind}_wU8(buf, {off_s}, _bm{byte_idx})").unwrap();
+                delta += 1;
             }
         }
         for (i, f) in fields.iter().enumerate() {
-            if plan.bit_slots.iter().any(|(idx, _)| *idx == i) {
+            if plan.has_slot(i) {
                 continue;
             }
             let fkey = luau_string_literal(&f.name);
             let var_name = format!("_fv{i}");
             writeln!(out, "{ind}local {var_name} = {val_expr}[{fkey}]").unwrap();
-            self.emit_inline_write(&f.ty, &var_name, true, FailMode::Error, ind, out);
+            self.emit_inline_write_at(&f.ty, &var_name, OffsetPos::new("off", delta), style, out);
+            delta += static_wire_size(&f.ty).unwrap();
         }
+        writeln!(out, "{ind}off += {total_sz}").unwrap();
     }
 
     fn emit_fast_record_read_inline(
@@ -789,46 +1091,64 @@ impl CodecEmitter {
         fields: &[RecordField],
         buf_expr: &str,
         dst_expr: &str,
+        fail: FailMode,
         ind: &str,
         out: &mut String,
     ) {
+        let rec_ty = TypeIR::Record(fields.to_vec());
+        let total_sz = static_wire_size(&rec_ty).expect("fast record must be fixed size");
         let plan = analyze_record_bits(fields);
+        let style = EmitStyle::new(fail, ind);
+        let mut delta = 0usize;
         if plan.mask_bytes > 0 {
+            let err_bm = fail.emit_fail("invalid bitmask");
             for byte_idx in 0..plan.mask_bytes {
-                writeln!(
-                    out,
-                    "{ind}local _bm{byte_idx} = _rU8({buf_expr}, off); off += 1"
-                )
-                .unwrap();
+                let off_s = fmt_offset("off", delta);
+                writeln!(out, "{ind}local _bm{byte_idx} = _rU8({buf_expr}, {off_s})").unwrap();
+                delta += 1;
+                let used = plan.byte_used_bits[byte_idx];
+                if used < 8 {
+                    let unused_mask = 255u32 ^ ((1u32 << used) - 1);
+                    writeln!(
+                        out,
+                        "{ind}if _band(_bm{byte_idx}, {unused_mask}) ~= 0 then {err_bm} end"
+                    )
+                    .unwrap();
+                }
             }
-            let rem = plan.bit_slots.len() % 8;
-            if rem != 0 {
-                let last = plan.mask_bytes - 1;
-                let unused_mask = 255u32 ^ ((1u32 << rem) - 1);
-                writeln!(
-                    out,
-                    "{ind}if _band(_bm{last}, {unused_mask}) ~= 0 then error(\"invalid bitmask\", 0) end"
-                )
-                .unwrap();
-            }
-            for (slot_idx, &(field_idx, is_bool)) in plan.bit_slots.iter().enumerate() {
-                assert!(is_bool);
-                let byte_idx = slot_idx / 8;
-                let bit_val = 1u32 << (slot_idx % 8);
-                writeln!(
-                    out,
-                    "{ind}local _rf{field_idx} = (_band(_bm{byte_idx}, {bit_val}) ~= 0)"
-                )
-                .unwrap();
+            for slot in &plan.slots {
+                let bm = format!("_bm{}", slot.byte_idx);
+                let dst = format!("_rf{}", slot.field_idx);
+                match &slot.kind {
+                    BitSlotKind::Bool => {
+                        let bit_val = 1u32 << slot.bit_offset;
+                        writeln!(out, "{ind}local {dst} = (_band({bm}, {bit_val}) ~= 0)").unwrap();
+                    }
+                    BitSlotKind::SmallStrUnion(lits) => {
+                        self.emit_small_union_bit_unpack(&dst, lits, &bm, slot, style, out);
+                    }
+                    BitSlotKind::Optional => {
+                        unreachable!("fast fixed record cannot contain Optional bit slots")
+                    }
+                }
             }
         }
         for (i, f) in fields.iter().enumerate() {
-            if plan.bit_slots.iter().any(|(idx, _)| *idx == i) {
+            if plan.has_slot(i) {
                 continue;
             }
             let dst_var = format!("_rf{i}");
-            self.emit_inline_read(&f.ty, buf_expr, &dst_var, FailMode::Error, ind, out);
+            self.emit_inline_read_at(
+                &f.ty,
+                buf_expr,
+                &dst_var,
+                OffsetPos::new("off", delta),
+                style,
+                out,
+            );
+            delta += static_wire_size(&f.ty).unwrap();
         }
+        writeln!(out, "{ind}off += {total_sz}").unwrap();
         let entries: Vec<String> = fields
             .iter()
             .enumerate()
@@ -869,14 +1189,30 @@ impl CodecEmitter {
         name
     }
 
+    fn hoist_str_union_i2s(&mut self, literals: &[&str]) -> String {
+        let key = literals.join("\0");
+        if let Some(i2s) = self.str_union_i2s_hoists.get(&key) {
+            return i2s.clone();
+        }
+        let id = self.fresh_id();
+        let i2s = format!("_i2s_{id}");
+        write!(self.prelude, "local {i2s} = table.freeze({{ ").unwrap();
+        for lit in literals {
+            write!(self.prelude, "{}, ", luau_string_literal(lit)).unwrap();
+        }
+        writeln!(self.prelude, "}})").unwrap();
+        self.str_union_i2s_hoists.insert(key, i2s.clone());
+        i2s
+    }
+
     fn hoist_str_union(&mut self, literals: &[&str]) -> (String, String) {
         let key = literals.join("\0");
         if let Some(pair) = self.str_union_hoists.get(&key) {
             return pair.clone();
         }
+        let i2s = self.hoist_str_union_i2s(literals);
         let id = self.fresh_id();
         let s2i = format!("_s2i_{id}");
-        let i2s = format!("_i2s_{id}");
         write!(self.prelude, "local {s2i} = table.freeze({{ ").unwrap();
         for (idx, lit) in literals.iter().enumerate() {
             write!(
@@ -889,15 +1225,645 @@ impl CodecEmitter {
         }
         writeln!(self.prelude, "}})").unwrap();
 
-        write!(self.prelude, "local {i2s} = table.freeze({{ ").unwrap();
-        for lit in literals {
-            write!(self.prelude, "{}, ", luau_string_literal(lit)).unwrap();
-        }
-        writeln!(self.prelude, "}})").unwrap();
-
         self.str_union_hoists
             .insert(key, (s2i.clone(), i2s.clone()));
         (s2i, i2s)
+    }
+
+    fn emit_nothrow_grow(need_expr: &str, ind: &str, out: &mut String) {
+        writeln!(
+            out,
+            "{ind}if off + {need_expr} > cap then buf, cap = _grow(buf, off, {need_expr}, maxB); if cap == 0 then return false, buf, off, 0, \"packet exceeds maximum wire size\" end end"
+        )
+        .unwrap();
+    }
+
+    fn emit_nothrow_write(&mut self, ty: &TypeIR, val_expr: &str, ind: &str, out: &mut String) {
+        self.used_any_codec = true;
+        match ty {
+            TypeIR::Boolean
+            | TypeIR::Number
+            | TypeIR::CompactNumber(_)
+            | TypeIR::RobloxDataType(_)
+            | TypeIR::Union(_) => {
+                let sz = static_wire_size(ty).expect("nothrow primitive must have static size");
+                Self::emit_nothrow_grow(&sz.to_string(), ind, out);
+                self.emit_inline_write_at(
+                    ty,
+                    val_expr,
+                    OffsetPos::new("off", 0),
+                    EmitStyle::new(FailMode::ReturnNoThrowWrite, ind),
+                    out,
+                );
+                writeln!(out, "{ind}off += {sz}").unwrap();
+            }
+            TypeIR::String => {
+                let u = self.fresh_id();
+                writeln!(
+                    out,
+                    "{ind}if _type({val_expr}) ~= \"string\" then return false, buf, off, cap, \"expected string\" end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}local _sl{u} = #{val_expr}").unwrap();
+                writeln!(out, "{ind}if _sl{u} < 254 then").unwrap();
+                Self::emit_nothrow_grow(&format!("(1 + _sl{u})"), &format!("{ind}\t"), out);
+                writeln!(out, "{ind}\t_wU8(buf, off, _sl{u}); off += 1").unwrap();
+                writeln!(out, "{ind}elseif _sl{u} < 65536 then").unwrap();
+                Self::emit_nothrow_grow(&format!("(3 + _sl{u})"), &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, off, 254); _wU16(buf, off + 1, _sl{u}); off += 3"
+                )
+                .unwrap();
+                writeln!(out, "{ind}else").unwrap();
+                Self::emit_nothrow_grow(&format!("(5 + _sl{u})"), &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, off, 255); _wU32(buf, off + 1, _sl{u}); off += 5"
+                )
+                .unwrap();
+                writeln!(out, "{ind}end").unwrap();
+                writeln!(
+                    out,
+                    "{ind}if _sl{u} > 0 then _wStr(buf, off, {val_expr}, _sl{u}); off += _sl{u} end"
+                )
+                .unwrap();
+            }
+            TypeIR::Buffer => {
+                let u = self.fresh_id();
+                writeln!(
+                    out,
+                    "{ind}if _type({val_expr}) ~= \"buffer\" then return false, buf, off, cap, \"expected buffer\" end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}local _bl{u} = _bufLen({val_expr})").unwrap();
+                writeln!(out, "{ind}if _bl{u} < 254 then").unwrap();
+                Self::emit_nothrow_grow(&format!("(1 + _bl{u})"), &format!("{ind}\t"), out);
+                writeln!(out, "{ind}\t_wU8(buf, off, _bl{u}); off += 1").unwrap();
+                writeln!(out, "{ind}elseif _bl{u} < 65536 then").unwrap();
+                Self::emit_nothrow_grow(&format!("(3 + _bl{u})"), &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, off, 254); _wU16(buf, off + 1, _bl{u}); off += 3"
+                )
+                .unwrap();
+                writeln!(out, "{ind}else").unwrap();
+                Self::emit_nothrow_grow(&format!("(5 + _bl{u})"), &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, off, 255); _wU32(buf, off + 1, _bl{u}); off += 5"
+                )
+                .unwrap();
+                writeln!(out, "{ind}end").unwrap();
+                writeln!(
+                    out,
+                    "{ind}if _bl{u} > 0 then _bufCopy(buf, off, {val_expr}, 0, _bl{u}); off += _bl{u} end"
+                )
+                .unwrap();
+            }
+            TypeIR::Optional(inner) => {
+                if let TypeIR::Union(variants) = inner.as_ref()
+                    && is_pure_string_literal_union(variants)
+                    && variants.len() <= 255
+                {
+                    let lits: Vec<&str> = variants
+                        .iter()
+                        .filter_map(|v| match v {
+                            TypeIR::LiteralString(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    Self::emit_nothrow_grow("1", ind, out);
+                    writeln!(out, "{ind}if {val_expr} == nil then").unwrap();
+                    writeln!(out, "{ind}\t_wU8(buf, off, 0); off += 1").unwrap();
+                    writeln!(out, "{ind}else").unwrap();
+                    let err = FailMode::ReturnNoThrowWrite.emit_fail("invalid union literal");
+                    if lits.len() <= 4 {
+                        write!(out, "{ind}\tlocal _ou: number; ").unwrap();
+                        for (idx, lit) in lits.iter().enumerate() {
+                            let kw = if idx == 0 { "if" } else { "elseif" };
+                            write!(
+                                out,
+                                "{kw} {val_expr} == {} then _ou = {} ",
+                                luau_string_literal(lit),
+                                idx + 1
+                            )
+                            .unwrap();
+                        }
+                        writeln!(out, "else {err} end").unwrap();
+                    } else {
+                        let (s2i, _) = self.hoist_str_union(&lits);
+                        writeln!(
+                            out,
+                            "{ind}\tlocal _ou = {s2i}[{val_expr}]; if _ou == nil then {err} end"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(out, "{ind}\t_wU8(buf, off, _ou); off += 1").unwrap();
+                    writeln!(out, "{ind}end").unwrap();
+                    return;
+                }
+                Self::emit_nothrow_grow("1", ind, out);
+                writeln!(out, "{ind}if {val_expr} == nil then").unwrap();
+                writeln!(out, "{ind}\t_wU8(buf, off, 0); off += 1").unwrap();
+                writeln!(out, "{ind}else").unwrap();
+                writeln!(out, "{ind}\t_wU8(buf, off, 1); off += 1").unwrap();
+                let inner_ind = format!("{ind}\t");
+                self.emit_nothrow_write(inner, val_expr, &inner_ind, out);
+                writeln!(out, "{ind}end").unwrap();
+            }
+            TypeIR::Array(elem) => {
+                let u = self.fresh_id();
+                writeln!(
+                    out,
+                    "{ind}if _type({val_expr}) ~= \"table\" then return false, buf, off, cap, \"expected array table\" end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}local _ac{u} = #{val_expr}").unwrap();
+                writeln!(
+                    out,
+                    "{ind}local _as{u} = 0; for _ in {val_expr} do _as{u} += 1 end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{ind}if _as{u} ~= _ac{u} then return false, buf, off, cap, \"expected contiguous array\" end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}if _ac{u} < 254 then").unwrap();
+                Self::emit_nothrow_grow("1", &format!("{ind}\t"), out);
+                writeln!(out, "{ind}\t_wU8(buf, off, _ac{u}); off += 1").unwrap();
+                writeln!(out, "{ind}elseif _ac{u} < 65536 then").unwrap();
+                Self::emit_nothrow_grow("3", &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, off, 254); _wU16(buf, off + 1, _ac{u}); off += 3"
+                )
+                .unwrap();
+                writeln!(out, "{ind}else").unwrap();
+                Self::emit_nothrow_grow("5", &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, off, 255); _wU32(buf, off + 1, _ac{u}); off += 5"
+                )
+                .unwrap();
+                writeln!(out, "{ind}end").unwrap();
+                let inner_ind = format!("{ind}\t");
+                if let Some(elem_sz) = static_wire_size(elem)
+                    && elem_sz > 0
+                {
+                    Self::emit_nothrow_grow(&format!("(_ac{u} * {elem_sz})"), ind, out);
+                }
+                writeln!(out, "{ind}for _ai{u} = 1, _ac{u} do").unwrap();
+                writeln!(out, "{inner_ind}local _ae{u} = {val_expr}[_ai{u}]").unwrap();
+                self.emit_nothrow_write(elem, &format!("_ae{u}"), &inner_ind, out);
+                writeln!(out, "{ind}end").unwrap();
+            }
+            TypeIR::Map { key, value } => {
+                let u = self.fresh_id();
+                writeln!(
+                    out,
+                    "{ind}if _type({val_expr}) ~= \"table\" then return false, buf, off, cap, \"expected map table\" end"
+                )
+                .unwrap();
+                Self::emit_nothrow_grow("1", ind, out);
+                writeln!(
+                    out,
+                    "{ind}local _mcOff{u} = off; off += 1; local _mc{u} = 0"
+                )
+                .unwrap();
+                let inner_ind = format!("{ind}\t");
+                writeln!(out, "{ind}for _mk{u}, _mv{u} in {val_expr} do").unwrap();
+                writeln!(out, "{inner_ind}_mc{u} += 1").unwrap();
+                self.emit_nothrow_write(key, &format!("_mk{u}"), &inner_ind, out);
+                self.emit_nothrow_write(value, &format!("_mv{u}"), &inner_ind, out);
+                writeln!(out, "{ind}end").unwrap();
+                writeln!(out, "{ind}if _mc{u} < 254 then").unwrap();
+                writeln!(out, "{ind}\t_wU8(buf, _mcOff{u}, _mc{u})").unwrap();
+                writeln!(out, "{ind}elseif _mc{u} < 65536 then").unwrap();
+                writeln!(out, "{ind}\tlocal _mp{u} = off - _mcOff{u} - 1").unwrap();
+                Self::emit_nothrow_grow("2", &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\tif _mp{u} > 0 then _bufCopy(buf, _mcOff{u} + 3, buf, _mcOff{u} + 1, _mp{u}) end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, _mcOff{u}, 254); _wU16(buf, _mcOff{u} + 1, _mc{u}); off += 2"
+                )
+                .unwrap();
+                writeln!(out, "{ind}else").unwrap();
+                writeln!(out, "{ind}\tlocal _mp{u} = off - _mcOff{u} - 1").unwrap();
+                Self::emit_nothrow_grow("4", &format!("{ind}\t"), out);
+                writeln!(
+                    out,
+                    "{ind}\tif _mp{u} > 0 then _bufCopy(buf, _mcOff{u} + 5, buf, _mcOff{u} + 1, _mp{u}) end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{ind}\t_wU8(buf, _mcOff{u}, 255); _wU32(buf, _mcOff{u} + 1, _mc{u}); off += 4"
+                )
+                .unwrap();
+                writeln!(out, "{ind}end").unwrap();
+            }
+            TypeIR::Record(fields) => {
+                let u = self.fresh_id();
+                writeln!(
+                    out,
+                    "{ind}if _type({val_expr}) ~= \"table\" then return false, buf, off, cap, \"expected record table\" end"
+                )
+                .unwrap();
+                let plan = analyze_record_bits(fields);
+                let has_any_optional = fields
+                    .iter()
+                    .any(|f| matches!(f.ty, TypeIR::Optional(_) | TypeIR::Nil));
+                if has_any_optional {
+                    writeln!(out, "{ind}local _exp{u} = 0").unwrap();
+                }
+                if plan.mask_bytes > 0 {
+                    for byte_idx in 0..plan.mask_bytes {
+                        writeln!(out, "{ind}local _bm{u}_{byte_idx} = 0").unwrap();
+                    }
+                    for slot in &plan.slots {
+                        let fkey = luau_string_literal(&fields[slot.field_idx].name);
+                        let sf = format!("_sf{u}_{}", slot.field_idx);
+                        let bm = format!("_bm{u}_{}", slot.byte_idx);
+                        writeln!(out, "{ind}local {sf} = {val_expr}[{fkey}]").unwrap();
+                        match &slot.kind {
+                            BitSlotKind::Bool => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(
+                                    out,
+                                    "{ind}if _type({sf}) ~= \"boolean\" then return false, buf, off, cap, \"expected boolean\" end"
+                                )
+                                .unwrap();
+                                if has_any_optional {
+                                    writeln!(out, "{ind}_exp{u} += 1").unwrap();
+                                }
+                                writeln!(out, "{ind}if {sf} then {bm} += {bit_val} end").unwrap();
+                            }
+                            BitSlotKind::Optional => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(
+                                    out,
+                                    "{ind}if {sf} ~= nil then _exp{u} += 1; {bm} += {bit_val} end"
+                                )
+                                .unwrap();
+                            }
+                            BitSlotKind::SmallStrUnion(lits) => {
+                                self.emit_small_union_bit_pack(
+                                    &sf,
+                                    lits,
+                                    &bm,
+                                    slot.bit_offset,
+                                    EmitStyle::new(FailMode::ReturnNoThrowWrite, ind),
+                                    out,
+                                );
+                                if has_any_optional {
+                                    writeln!(out, "{ind}_exp{u} += 1").unwrap();
+                                }
+                            }
+                        }
+                    }
+                    Self::emit_nothrow_grow(&plan.mask_bytes.to_string(), ind, out);
+                    for byte_idx in 0..plan.mask_bytes {
+                        let off_s = fmt_offset("off", byte_idx);
+                        writeln!(out, "{ind}_wU8(buf, {off_s}, _bm{u}_{byte_idx})").unwrap();
+                    }
+                    writeln!(out, "{ind}off += {}", plan.mask_bytes).unwrap();
+                    for slot in &plan.slots {
+                        if matches!(slot.kind, BitSlotKind::Optional)
+                            && let TypeIR::Optional(inner) = &fields[slot.field_idx].ty
+                        {
+                            let sf = format!("_sf{u}_{}", slot.field_idx);
+                            writeln!(out, "{ind}if {sf} ~= nil then").unwrap();
+                            let inner_ind = format!("{ind}\t");
+                            self.emit_nothrow_write(inner, &sf, &inner_ind, out);
+                            writeln!(out, "{ind}end").unwrap();
+                        }
+                    }
+                }
+                for (i, f) in fields.iter().enumerate() {
+                    if plan.has_slot(i) {
+                        continue;
+                    }
+                    let fkey = luau_string_literal(&f.name);
+                    let fv = format!("_fv{u}_{i}");
+                    writeln!(out, "{ind}local {fv} = {val_expr}[{fkey}]").unwrap();
+                    if has_any_optional {
+                        writeln!(out, "{ind}if {fv} ~= nil then _exp{u} += 1 end").unwrap();
+                    }
+                    self.emit_nothrow_write(&f.ty, &fv, ind, out);
+                }
+                writeln!(
+                    out,
+                    "{ind}local _rs{u} = 0; for _ in {val_expr} do _rs{u} += 1 end"
+                )
+                .unwrap();
+                if has_any_optional {
+                    writeln!(
+                        out,
+                        "{ind}if _rs{u} ~= _exp{u} then return false, buf, off, cap, \"unexpected extra key in record\" end"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "{ind}if _rs{u} ~= {} then return false, buf, off, cap, \"unexpected extra key in record\" end",
+                        fields.len()
+                    )
+                    .unwrap();
+                }
+            }
+            _ => unreachable!("emit_nothrow_write called on ineligible type"),
+        }
+    }
+
+    fn emit_nothrow_read_len(cnt_var: &str, u: usize, ind: &str, out: &mut String) {
+        writeln!(
+            out,
+            "{ind}if off >= len then return false, \"truncated\", off end"
+        )
+        .unwrap();
+        writeln!(out, "{ind}local _lb{u} = _rU8(buf, off)").unwrap();
+        writeln!(out, "{ind}local {cnt_var}: number").unwrap();
+        writeln!(out, "{ind}if _lb{u} < 254 then").unwrap();
+        writeln!(out, "{ind}\t{cnt_var} = _lb{u}; off += 1").unwrap();
+        writeln!(out, "{ind}elseif _lb{u} == 254 then").unwrap();
+        writeln!(
+            out,
+            "{ind}\tif off + 3 > len then return false, \"truncated\", off end"
+        )
+        .unwrap();
+        writeln!(out, "{ind}\t{cnt_var} = _rU16(buf, off + 1); off += 3").unwrap();
+        writeln!(out, "{ind}else").unwrap();
+        writeln!(
+            out,
+            "{ind}\tif off + 5 > len then return false, \"truncated\", off end"
+        )
+        .unwrap();
+        writeln!(out, "{ind}\t{cnt_var} = _rU32(buf, off + 1); off += 5").unwrap();
+        writeln!(out, "{ind}end").unwrap();
+    }
+
+    fn emit_nothrow_read(&mut self, ty: &TypeIR, dst_var: &str, ind: &str, out: &mut String) {
+        self.used_any_codec = true;
+        match ty {
+            TypeIR::Boolean
+            | TypeIR::Number
+            | TypeIR::CompactNumber(_)
+            | TypeIR::RobloxDataType(_)
+            | TypeIR::Union(_) => {
+                let sz = static_wire_size(ty).expect("nothrow primitive must have static size");
+                writeln!(
+                    out,
+                    "{ind}if off + {sz} > len then return false, \"truncated\", off end"
+                )
+                .unwrap();
+                self.emit_inline_read_at(
+                    ty,
+                    "buf",
+                    dst_var,
+                    OffsetPos::new("off", 0),
+                    EmitStyle::new(FailMode::ReturnNoThrowRead, ind),
+                    out,
+                );
+                writeln!(out, "{ind}off += {sz}").unwrap();
+            }
+            TypeIR::String => {
+                let u = self.fresh_id();
+                let sl = format!("_sl{u}");
+                Self::emit_nothrow_read_len(&sl, u, ind, out);
+                writeln!(
+                    out,
+                    "{ind}if off + {sl} > len then return false, \"truncated string\", off end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{ind}local {dst_var} = if {sl} > 0 then _rStr(buf, off, {sl}) else \"\"; off += {sl}"
+                )
+                .unwrap();
+            }
+            TypeIR::Buffer => {
+                let u = self.fresh_id();
+                let bl = format!("_bl{u}");
+                Self::emit_nothrow_read_len(&bl, u, ind, out);
+                writeln!(
+                    out,
+                    "{ind}if off + {bl} > len then return false, \"truncated buffer\", off end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}local {dst_var} = _bufCreate({bl})").unwrap();
+                writeln!(
+                    out,
+                    "{ind}if {bl} > 0 then _bufCopy({dst_var}, 0, buf, off, {bl}); off += {bl} end"
+                )
+                .unwrap();
+            }
+            TypeIR::Optional(inner) => {
+                if let TypeIR::Union(variants) = inner.as_ref()
+                    && is_pure_string_literal_union(variants)
+                    && variants.len() <= 255
+                {
+                    let lits: Vec<&str> = variants
+                        .iter()
+                        .filter_map(|v| match v {
+                            TypeIR::LiteralString(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    let i2s = self.hoist_str_union_i2s(&lits);
+                    let u = self.fresh_id();
+                    writeln!(
+                        out,
+                        "{ind}if off + 1 > len then return false, \"truncated\", off end"
+                    )
+                    .unwrap();
+                    writeln!(out, "{ind}local _ot{u} = _rU8(buf, off); off += 1").unwrap();
+                    writeln!(out, "{ind}local {dst_var}: any = nil").unwrap();
+                    writeln!(out, "{ind}if _ot{u} ~= 0 then").unwrap();
+                    writeln!(
+                        out,
+                        "{ind}\t{dst_var} = {i2s}[_ot{u}]; if {dst_var} == nil then return false, \"invalid union tag\", off end"
+                    )
+                    .unwrap();
+                    writeln!(out, "{ind}end").unwrap();
+                    return;
+                }
+                let u = self.fresh_id();
+                writeln!(
+                    out,
+                    "{ind}if off + 1 > len then return false, \"truncated\", off end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}local _of{u} = _rU8(buf, off); off += 1").unwrap();
+                writeln!(out, "{ind}local {dst_var}: any = nil").unwrap();
+                writeln!(out, "{ind}if _of{u} == 1 then").unwrap();
+                let inner_ind = format!("{ind}\t");
+                let iv = format!("_ov{u}");
+                self.emit_nothrow_read(inner, &iv, &inner_ind, out);
+                writeln!(out, "{inner_ind}{dst_var} = {iv}").unwrap();
+                writeln!(
+                    out,
+                    "{ind}elseif _of{u} ~= 0 then return false, \"invalid optional flag\", off end"
+                )
+                .unwrap();
+            }
+            TypeIR::Array(elem) => {
+                let u = self.fresh_id();
+                let cnt = format!("_ac{u}");
+                let min_b = min_wire_bytes(elem);
+                Self::emit_nothrow_read_len(&cnt, u, ind, out);
+                writeln!(
+                    out,
+                    "{ind}if {cnt} * {min_b} > (len - off) then return false, \"array exceeds remaining bytes\", off end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}local {dst_var} = _tblCreate({cnt})").unwrap();
+                let inner_ind = format!("{ind}\t");
+                let ev = format!("_ae{u}");
+                writeln!(out, "{ind}for _ai{u} = 1, {cnt} do").unwrap();
+                self.emit_nothrow_read(elem, &ev, &inner_ind, out);
+                writeln!(out, "{inner_ind}{dst_var}[_ai{u}] = {ev}").unwrap();
+                writeln!(out, "{ind}end").unwrap();
+            }
+            TypeIR::Map { key, value } => {
+                let u = self.fresh_id();
+                let cnt = format!("_mc{u}");
+                let min_b = min_wire_bytes(key) + min_wire_bytes(value);
+                Self::emit_nothrow_read_len(&cnt, u, ind, out);
+                writeln!(
+                    out,
+                    "{ind}if {cnt} * {min_b} > (len - off) then return false, \"map exceeds remaining bytes\", off end"
+                )
+                .unwrap();
+                writeln!(out, "{ind}local {dst_var}: {{ [any]: any }} = {{}}").unwrap();
+                let inner_ind = format!("{ind}\t");
+                let mk = format!("_mk{u}");
+                let mv = format!("_mv{u}");
+                writeln!(out, "{ind}for _ = 1, {cnt} do").unwrap();
+                self.emit_nothrow_read(key, &mk, &inner_ind, out);
+                self.emit_nothrow_read(value, &mv, &inner_ind, out);
+                writeln!(out, "{inner_ind}{dst_var}[{mk}] = {mv}").unwrap();
+                writeln!(out, "{ind}end").unwrap();
+            }
+            TypeIR::Record(fields) => {
+                let u = self.fresh_id();
+                let plan = analyze_record_bits(fields);
+                if plan.mask_bytes > 0 {
+                    writeln!(
+                        out,
+                        "{ind}if off + {} > len then return false, \"truncated\", off end",
+                        plan.mask_bytes
+                    )
+                    .unwrap();
+                    for byte_idx in 0..plan.mask_bytes {
+                        let off_s = fmt_offset("off", byte_idx);
+                        writeln!(out, "{ind}local _bm{u}_{byte_idx} = _rU8(buf, {off_s})").unwrap();
+                        let used = plan.byte_used_bits[byte_idx];
+                        if used < 8 {
+                            let unused_mask = 255u32 ^ ((1u32 << used) - 1);
+                            writeln!(
+                                out,
+                                "{ind}if _band(_bm{u}_{byte_idx}, {unused_mask}) ~= 0 then return false, \"invalid bitmask\", off end"
+                            )
+                            .unwrap();
+                        }
+                    }
+                    writeln!(out, "{ind}off += {}", plan.mask_bytes).unwrap();
+                    for slot in &plan.slots {
+                        let bm = format!("_bm{u}_{}", slot.byte_idx);
+                        let rf = format!("_rf{u}_{}", slot.field_idx);
+                        match &slot.kind {
+                            BitSlotKind::Bool => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(out, "{ind}local {rf} = (_band({bm}, {bit_val}) ~= 0)")
+                                    .unwrap();
+                            }
+                            BitSlotKind::SmallStrUnion(lits) => {
+                                self.emit_small_union_bit_unpack(
+                                    &rf,
+                                    lits,
+                                    &bm,
+                                    slot,
+                                    EmitStyle::new(FailMode::ReturnNoThrowRead, ind),
+                                    out,
+                                );
+                            }
+                            BitSlotKind::Optional => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(out, "{ind}local {rf}: any = nil").unwrap();
+                                writeln!(out, "{ind}if _band({bm}, {bit_val}) ~= 0 then").unwrap();
+                                if let TypeIR::Optional(inner) = &fields[slot.field_idx].ty {
+                                    let inner_ind = format!("{ind}\t");
+                                    let ov = format!("_ov{u}_{}", slot.field_idx);
+                                    self.emit_nothrow_read(inner, &ov, &inner_ind, out);
+                                    writeln!(out, "{inner_ind}{rf} = {ov}").unwrap();
+                                }
+                                writeln!(out, "{ind}end").unwrap();
+                            }
+                        }
+                    }
+                }
+                for (i, f) in fields.iter().enumerate() {
+                    if plan.has_slot(i) {
+                        continue;
+                    }
+                    let rf = format!("_rf{u}_{i}");
+                    self.emit_nothrow_read(&f.ty, &rf, ind, out);
+                }
+                let entries: Vec<String> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| format!("{} = _rf{u}_{i}", luau_table_field_key(&f.name)))
+                    .collect();
+                writeln!(out, "{ind}local {dst_var} = {{ {} }}", entries.join(", ")).unwrap();
+            }
+            _ => unreachable!("emit_nothrow_read called on ineligible type"),
+        }
+    }
+
+    /// Ensures a deduplicated zero-`pcall` `(writeFn, readFn)` helper pair for normalized `ty`.
+    fn ensure_nothrow_codec(&mut self, ty: &TypeIR) -> (String, String) {
+        let norm = normalize_type(ty);
+        let key = serde_json::to_string(&norm).expect("TypeIR serialization cannot fail");
+        if let Some(pair) = self.nothrow_helpers.get(&key) {
+            return pair.clone();
+        }
+        let id = self.fresh_id();
+        let w_name = format!("_wnt_{id}");
+        let r_name = format!("_rnt_{id}");
+        self.nothrow_helpers
+            .insert(key, (w_name.clone(), r_name.clone()));
+
+        let mut w_body = String::new();
+        self.emit_nothrow_write(&norm, "v", "\t", &mut w_body);
+        writeln!(w_body, "\treturn true, buf, off, cap, nil").unwrap();
+
+        let mut r_body = String::new();
+        self.emit_nothrow_read(&norm, "res", "\t", &mut r_body);
+        writeln!(r_body, "\treturn true, res, off").unwrap();
+
+        writeln!(
+            self.helpers,
+            "local function {w_name}(buf: buffer, off: number, cap: number, v: any, maxB: number): (boolean, buffer, number, number, string?)"
+        )
+        .unwrap();
+        self.helpers.push_str(&w_body);
+        writeln!(self.helpers, "end\n").unwrap();
+
+        writeln!(
+            self.helpers,
+            "local function {r_name}(buf: buffer, off: number, len: number): (boolean, any, number)"
+        )
+        .unwrap();
+        self.helpers.push_str(&r_body);
+        writeln!(self.helpers, "end\n").unwrap();
+
+        (w_name, r_name)
     }
 
     /// Ensures a `(writeFn, readFn)` helper pair exists for normalized `ty` and returns their names.
@@ -1092,25 +2058,32 @@ impl CodecEmitter {
                 if fields.is_empty() {
                     writeln!(
                         out,
-                        "\tif type(v) ~= \"table\" then error(\"expected record table\", 0) end"
+                        "\tif _type(v) ~= \"table\" then error(\"expected record table\", 0) end"
                     )
                     .unwrap();
                     writeln!(
                         out,
-                        "\tfor _ in pairs(v) do error(\"unexpected extra key in record\", 0) end"
+                        "\tfor _ in v do error(\"unexpected extra key in record\", 0) end"
                     )
                     .unwrap();
                     writeln!(out, "\treturn buf, off, rc").unwrap();
                     return;
                 }
                 if is_fast_inlineable_record(fields) {
-                    self.emit_fast_record_write_inline(fields, "v", false, "\t", out);
+                    self.emit_fast_record_write_inline(
+                        fields,
+                        "v",
+                        false,
+                        FailMode::Error,
+                        "\t",
+                        out,
+                    );
                     writeln!(out, "\treturn buf, off, rc").unwrap();
                     return;
                 }
                 writeln!(
                     out,
-                    "\tif type(v) ~= \"table\" then error(\"expected record table\", 0) end"
+                    "\tif _type(v) ~= \"table\" then error(\"expected record table\", 0) end"
                 )
                 .unwrap();
                 let plan = analyze_record_bits(fields);
@@ -1124,43 +2097,59 @@ impl CodecEmitter {
                     for byte_idx in 0..plan.mask_bytes {
                         writeln!(out, "\tlocal _bm{byte_idx} = 0").unwrap();
                     }
-                    for (slot_idx, &(field_idx, is_bool)) in plan.bit_slots.iter().enumerate() {
-                        let fkey = luau_string_literal(&fields[field_idx].name);
-                        let byte_idx = slot_idx / 8;
-                        let bit_val = 1u32 << (slot_idx % 8);
-                        writeln!(out, "\tlocal _sf{field_idx} = v[{fkey}]").unwrap();
-                        if is_bool {
-                            writeln!(
-                                out,
-                                "\tif type(_sf{field_idx}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
-                            )
-                            .unwrap();
-                            if has_any_optional {
-                                writeln!(out, "\texpected += 1").unwrap();
+                    for slot in &plan.slots {
+                        let fkey = luau_string_literal(&fields[slot.field_idx].name);
+                        let sf = format!("_sf{}", slot.field_idx);
+                        let bm = format!("_bm{}", slot.byte_idx);
+                        writeln!(out, "\tlocal {sf} = v[{fkey}]").unwrap();
+                        match &slot.kind {
+                            BitSlotKind::Bool => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(
+                                    out,
+                                    "\tif _type({sf}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
+                                )
+                                .unwrap();
+                                if has_any_optional {
+                                    writeln!(out, "\texpected += 1").unwrap();
+                                }
+                                writeln!(out, "\tif {sf} then {bm} += {bit_val} end").unwrap();
                             }
-                            writeln!(
-                                out,
-                                "\tif _sf{field_idx} then _bm{byte_idx} += {bit_val} end"
-                            )
-                            .unwrap();
-                        } else {
-                            writeln!(
-                                out,
-                                "\tif _sf{field_idx} ~= nil then expected += 1; _bm{byte_idx} += {bit_val} end"
-                            )
-                            .unwrap();
+                            BitSlotKind::Optional => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(
+                                    out,
+                                    "\tif {sf} ~= nil then expected += 1; {bm} += {bit_val} end"
+                                )
+                                .unwrap();
+                            }
+                            BitSlotKind::SmallStrUnion(lits) => {
+                                self.emit_small_union_bit_pack(
+                                    &sf,
+                                    lits,
+                                    &bm,
+                                    slot.bit_offset,
+                                    EmitStyle::new(FailMode::Error, "\t"),
+                                    out,
+                                );
+                                if has_any_optional {
+                                    writeln!(out, "\texpected += 1").unwrap();
+                                }
+                            }
                         }
                     }
                     writeln!(out, "\tbuf = _ensure(buf, off, {}, maxB)", plan.mask_bytes).unwrap();
                     for byte_idx in 0..plan.mask_bytes {
-                        writeln!(out, "\t_wU8(buf, off, _bm{byte_idx}); off += 1").unwrap();
+                        let off_s = fmt_offset("off", byte_idx);
+                        writeln!(out, "\t_wU8(buf, {off_s}, _bm{byte_idx})").unwrap();
                     }
+                    writeln!(out, "\toff += {}", plan.mask_bytes).unwrap();
                     // Write present optional fields (in field order)
-                    for &(field_idx, is_bool) in &plan.bit_slots {
-                        if is_bool {
-                            continue;
-                        }
-                        if let TypeIR::Optional(inner) = &fields[field_idx].ty {
+                    for slot in &plan.slots {
+                        if matches!(slot.kind, BitSlotKind::Optional)
+                            && let TypeIR::Optional(inner) = &fields[slot.field_idx].ty
+                        {
+                            let field_idx = slot.field_idx;
                             writeln!(out, "\tif _sf{field_idx} ~= nil then").unwrap();
                             if is_fast_inlineable(inner) {
                                 self.emit_inline_write(
@@ -1184,7 +2173,7 @@ impl CodecEmitter {
                     }
                 }
                 for (i, f) in fields.iter().enumerate() {
-                    if plan.bit_slots.iter().any(|(idx, _)| *idx == i) {
+                    if plan.has_slot(i) {
                         continue;
                     }
                     let fkey = luau_string_literal(&f.name);
@@ -1203,7 +2192,7 @@ impl CodecEmitter {
                     writeln!(out, "\tend").unwrap();
                 }
                 writeln!(out, "\tlocal seen = 0").unwrap();
-                writeln!(out, "\tfor _ in pairs(v) do seen += 1 end").unwrap();
+                writeln!(out, "\tfor _ in v do seen += 1 end").unwrap();
                 if has_any_optional {
                     writeln!(
                         out,
@@ -1221,14 +2210,20 @@ impl CodecEmitter {
                 writeln!(out, "\treturn buf, off, rc").unwrap();
             }
             TypeIR::Array(elem) => {
+                if matches!(elem.as_ref(), TypeIR::RobloxDataType(dt) if dt == "CFrame") {
+                    self.used_cframe_array = true;
+                    writeln!(out, "\tbuf, off = _writeCFArr(buf, off, v, maxB)").unwrap();
+                    writeln!(out, "\treturn buf, off, rc").unwrap();
+                    return;
+                }
                 writeln!(
                     out,
-                    "\tif type(v) ~= \"table\" then error(\"expected array table\", 0) end"
+                    "\tif _type(v) ~= \"table\" then error(\"expected array table\", 0) end"
                 )
                 .unwrap();
                 writeln!(out, "\tlocal count = #v").unwrap();
                 writeln!(out, "\tlocal seen = 0").unwrap();
-                writeln!(out, "\tfor _ in pairs(v) do seen += 1 end").unwrap();
+                writeln!(out, "\tfor _ in v do seen += 1 end").unwrap();
                 writeln!(
                     out,
                     "\tif seen ~= count then error(\"expected contiguous array\", 0) end"
@@ -1242,7 +2237,14 @@ impl CodecEmitter {
                     writeln!(out, "\tbuf = _ensure(buf, off, count * {elem_sz}, maxB)").unwrap();
                     writeln!(out, "\tfor i = 1, count do").unwrap();
                     writeln!(out, "\t\tlocal _el = v[i]").unwrap();
-                    self.emit_fast_record_write_inline(fields, "_el", true, "\t\t", out);
+                    self.emit_fast_record_write_inline(
+                        fields,
+                        "_el",
+                        true,
+                        FailMode::Error,
+                        "\t\t",
+                        out,
+                    );
                     writeln!(out, "\tend").unwrap();
                     writeln!(out, "\treturn buf, off, rc").unwrap();
                     return;
@@ -1273,39 +2275,52 @@ impl CodecEmitter {
                 let (vw, _) = self.ensure_type_codec(value);
                 writeln!(
                     out,
-                    "\tif type(v) ~= \"table\" then error(\"expected map table\", 0) end"
+                    "\tif _type(v) ~= \"table\" then error(\"expected map table\", 0) end"
                 )
                 .unwrap();
-                writeln!(out, "\tlocal count = 0").unwrap();
-                writeln!(out, "\tfor _ in pairs(v) do count += 1 end").unwrap();
-                writeln!(out, "\tbuf, off = Codec.writeLen(buf, off, count, maxB)").unwrap();
-                writeln!(out, "\tfor mk, mv in pairs(v) do").unwrap();
+                writeln!(out, "\tbuf = _ensure(buf, off, 1, maxB)").unwrap();
+                writeln!(out, "\tlocal cntOff = off; off += 1; local count = 0").unwrap();
+                writeln!(out, "\tfor mk, mv in v do").unwrap();
+                writeln!(out, "\t\tcount += 1").unwrap();
                 writeln!(out, "\t\tbuf, off, rc = {kw}(buf, off, refs, rc, mk, maxB)").unwrap();
                 writeln!(out, "\t\tbuf, off, rc = {vw}(buf, off, refs, rc, mv, maxB)").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\tif count < 254 then").unwrap();
+                writeln!(out, "\t\t_wU8(buf, cntOff, count)").unwrap();
+                writeln!(out, "\telseif count < 65536 then").unwrap();
+                writeln!(out, "\t\tlocal payLen = off - cntOff - 1").unwrap();
+                writeln!(out, "\t\tbuf = _ensure(buf, off, 2, maxB)").unwrap();
+                writeln!(
+                    out,
+                    "\t\tif payLen > 0 then _bufCopy(buf, cntOff + 3, buf, cntOff + 1, payLen) end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\t\t_wU8(buf, cntOff, 254); _wU16(buf, cntOff + 1, count); off += 2"
+                )
+                .unwrap();
+                writeln!(out, "\telse").unwrap();
+                writeln!(out, "\t\tlocal payLen = off - cntOff - 1").unwrap();
+                writeln!(out, "\t\tbuf = _ensure(buf, off, 4, maxB)").unwrap();
+                writeln!(
+                    out,
+                    "\t\tif payLen > 0 then _bufCopy(buf, cntOff + 5, buf, cntOff + 1, payLen) end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\t\t_wU8(buf, cntOff, 255); _wU32(buf, cntOff + 1, count); off += 4"
+                )
+                .unwrap();
                 writeln!(out, "\tend").unwrap();
                 writeln!(out, "\treturn buf, off, rc").unwrap();
             }
             TypeIR::Union(variants) => {
                 let use_u16 = variants.len() > 255;
                 if is_pure_string_literal_union(variants) {
-                    let lits: Vec<&str> = variants
-                        .iter()
-                        .filter_map(|v| match v {
-                            TypeIR::LiteralString(s) => Some(s.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    let (s2i, _) = self.hoist_str_union(&lits);
-                    let w = if use_u16 { 2 } else { 1 };
-                    let write_op = if use_u16 { "writeu16" } else { "writeu8" };
-                    writeln!(
-                        out,
-                        "\tlocal idx = {s2i}[v]; if idx == nil then error(\"invalid union literal\", 0) end"
-                    )
-                    .unwrap();
-                    writeln!(out, "\tbuf = Codec.ensure(buf, off, {w}, maxB)").unwrap();
-                    writeln!(out, "\tbuffer.{write_op}(buf, off, idx)").unwrap();
-                    writeln!(out, "\treturn buf, off + {w}, rc").unwrap();
+                    self.emit_inline_write(ty, "v", false, FailMode::Error, "\t", out);
+                    writeln!(out, "\treturn buf, off, rc").unwrap();
                     return;
                 }
                 self.emit_union_write_branches(variants, 1, use_u16, out);
@@ -1570,84 +2585,106 @@ impl CodecEmitter {
                     return;
                 }
                 if is_fast_inlineable_record(fields) {
-                    self.emit_fast_record_read_inline(fields, "buf", "local res", "\t", out);
+                    self.emit_fast_record_read_inline(
+                        fields,
+                        "buf",
+                        "local res",
+                        FailMode::Error,
+                        "\t",
+                        out,
+                    );
                     writeln!(out, "\treturn res, off, ri, budget").unwrap();
                     return;
                 }
                 let plan = analyze_record_bits(fields);
                 if plan.mask_bytes > 0 {
                     for byte_idx in 0..plan.mask_bytes {
-                        writeln!(out, "\tlocal _bm{byte_idx} = _rU8(buf, off); off += 1").unwrap();
-                    }
-                    let rem = plan.bit_slots.len() % 8;
-                    if rem != 0 {
-                        let last = plan.mask_bytes - 1;
-                        let unused_mask = 255u32 ^ ((1u32 << rem) - 1);
-                        writeln!(
-                            out,
-                            "\tif _band(_bm{last}, {unused_mask}) ~= 0 then error(\"invalid bitmask\", 0) end"
-                        )
-                        .unwrap();
-                    }
-                    for (slot_idx, &(field_idx, is_bool)) in plan.bit_slots.iter().enumerate() {
-                        let byte_idx = slot_idx / 8;
-                        let bit_val = 1u32 << (slot_idx % 8);
-                        if is_bool {
+                        let off_s = fmt_offset("off", byte_idx);
+                        writeln!(out, "\tlocal _bm{byte_idx} = _rU8(buf, {off_s})").unwrap();
+                        let used = plan.byte_used_bits[byte_idx];
+                        if used < 8 {
+                            let unused_mask = 255u32 ^ ((1u32 << used) - 1);
                             writeln!(
                                 out,
-                                "\tlocal _rf{field_idx} = (_band(_bm{byte_idx}, {bit_val}) ~= 0)"
+                                "\tif _band(_bm{byte_idx}, {unused_mask}) ~= 0 then error(\"invalid bitmask\", 0) end"
                             )
                             .unwrap();
-                        } else {
-                            writeln!(out, "\tlocal _rf{field_idx}: any = nil").unwrap();
-                            writeln!(out, "\tif _band(_bm{byte_idx}, {bit_val}) ~= 0 then")
+                        }
+                    }
+                    writeln!(out, "\toff += {}", plan.mask_bytes).unwrap();
+                    for slot in &plan.slots {
+                        let field_idx = slot.field_idx;
+                        let bm = format!("_bm{}", slot.byte_idx);
+                        match &slot.kind {
+                            BitSlotKind::Bool => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(
+                                    out,
+                                    "\tlocal _rf{field_idx} = (_band({bm}, {bit_val}) ~= 0)"
+                                )
                                 .unwrap();
-                            if let TypeIR::Optional(inner) = &fields[field_idx].ty {
-                                if let TypeIR::RobloxInstance(cls) = inner.as_ref() {
-                                    // StreamingEnabled parity: nil ref decodes cleanly as nil.
-                                    let v_var = self.hoist_validator(&format!(
-                                        "Validators.instance({})",
-                                        luau_string_literal(cls)
-                                    ));
-                                    writeln!(out, "\t\tri += 1").unwrap();
-                                    writeln!(
-                                        out,
-                                        "\t\tlocal _inst = if refs ~= nil and ri <= rc then refs[ri] else nil"
-                                    )
-                                    .unwrap();
-                                    writeln!(out, "\t\tif _inst ~= nil then").unwrap();
-                                    writeln!(
-                                        out,
-                                        "\t\t\tlocal ok = {v_var}(_inst); if not ok then error(\"invalid Instance ref\", 0) end"
-                                    )
-                                    .unwrap();
-                                    writeln!(out, "\t\t\t_rf{field_idx} = _inst").unwrap();
-                                    writeln!(out, "\t\tend").unwrap();
-                                } else if is_fast_inlineable(inner) {
-                                    self.emit_inline_read(
-                                        inner,
-                                        "buf",
-                                        "_ov",
-                                        FailMode::Error,
-                                        "\t\t",
-                                        out,
-                                    );
-                                    writeln!(out, "\t\t_rf{field_idx} = _ov").unwrap();
-                                } else {
-                                    let (_, ir) = self.ensure_type_codec(inner);
-                                    writeln!(
-                                        out,
-                                        "\t\t_rf{field_idx}, off, ri, budget = {ir}(buf, off, len, refs, ri, rc, budget)"
-                                    )
-                                    .unwrap();
-                                }
                             }
-                            writeln!(out, "\tend").unwrap();
+                            BitSlotKind::SmallStrUnion(lits) => {
+                                self.emit_small_union_bit_unpack(
+                                    &format!("_rf{field_idx}"),
+                                    lits,
+                                    &bm,
+                                    slot,
+                                    EmitStyle::new(FailMode::Error, "\t"),
+                                    out,
+                                );
+                            }
+                            BitSlotKind::Optional => {
+                                let bit_val = 1u32 << slot.bit_offset;
+                                writeln!(out, "\tlocal _rf{field_idx}: any = nil").unwrap();
+                                writeln!(out, "\tif _band({bm}, {bit_val}) ~= 0 then").unwrap();
+                                if let TypeIR::Optional(inner) = &fields[field_idx].ty {
+                                    if let TypeIR::RobloxInstance(cls) = inner.as_ref() {
+                                        // StreamingEnabled parity: nil ref decodes cleanly as nil.
+                                        let v_var = self.hoist_validator(&format!(
+                                            "Validators.instance({})",
+                                            luau_string_literal(cls)
+                                        ));
+                                        writeln!(out, "\t\tri += 1").unwrap();
+                                        writeln!(
+                                            out,
+                                            "\t\tlocal _inst = if refs ~= nil and ri <= rc then refs[ri] else nil"
+                                        )
+                                        .unwrap();
+                                        writeln!(out, "\t\tif _inst ~= nil then").unwrap();
+                                        writeln!(
+                                            out,
+                                            "\t\t\tlocal ok = {v_var}(_inst); if not ok then error(\"invalid Instance ref\", 0) end"
+                                        )
+                                        .unwrap();
+                                        writeln!(out, "\t\t\t_rf{field_idx} = _inst").unwrap();
+                                        writeln!(out, "\t\tend").unwrap();
+                                    } else if is_fast_inlineable(inner) {
+                                        self.emit_inline_read(
+                                            inner,
+                                            "buf",
+                                            "_ov",
+                                            FailMode::Error,
+                                            "\t\t",
+                                            out,
+                                        );
+                                        writeln!(out, "\t\t_rf{field_idx} = _ov").unwrap();
+                                    } else {
+                                        let (_, ir) = self.ensure_type_codec(inner);
+                                        writeln!(
+                                            out,
+                                            "\t\t_rf{field_idx}, off, ri, budget = {ir}(buf, off, len, refs, ri, rc, budget)"
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                                writeln!(out, "\tend").unwrap();
+                            }
                         }
                     }
                 }
                 for (i, f) in fields.iter().enumerate() {
-                    if plan.bit_slots.iter().any(|(idx, _)| *idx == i) {
+                    if plan.has_slot(i) {
                         continue;
                     }
                     if is_fast_inlineable(&f.ty) {
@@ -1681,6 +2718,12 @@ impl CodecEmitter {
                 .unwrap();
             }
             TypeIR::Array(elem) => {
+                if matches!(elem.as_ref(), TypeIR::RobloxDataType(dt) if dt == "CFrame") {
+                    self.used_cframe_array = true;
+                    writeln!(out, "\tlocal arr; arr, off = _readCFArr(buf, off, len)").unwrap();
+                    writeln!(out, "\treturn arr, off, ri, budget").unwrap();
+                    return;
+                }
                 let min_b = min_wire_bytes(elem);
                 let min_r = min_refs(elem);
                 writeln!(out, "\tlocal count; count, off = Codec.readLen(buf, off)").unwrap();
@@ -1704,12 +2747,19 @@ impl CodecEmitter {
                     .unwrap();
                     writeln!(out, "\tbudget -= count").unwrap();
                 }
-                writeln!(out, "\tlocal arr = table.create(count)").unwrap();
+                writeln!(out, "\tlocal arr = _tblCreate(count)").unwrap();
                 if let TypeIR::Record(fields) = elem.as_ref()
                     && is_fast_inlineable_record(fields)
                 {
                     writeln!(out, "\tfor i = 1, count do").unwrap();
-                    self.emit_fast_record_read_inline(fields, "buf", "arr[i]", "\t\t", out);
+                    self.emit_fast_record_read_inline(
+                        fields,
+                        "buf",
+                        "arr[i]",
+                        FailMode::Error,
+                        "\t\t",
+                        out,
+                    );
                     writeln!(out, "\tend").unwrap();
                     writeln!(out, "\treturn arr, off, ri, budget").unwrap();
                     return;
@@ -1874,13 +2924,17 @@ impl CodecEmitter {
         if is_request && max_reliable != DEFAULT_MAX_PACKET_BYTES {
             writeln!(ep_buf, "\t\t\t\tmaxBytes = {max_reliable},").unwrap();
         }
+        let valid_static_params_size = static_params_size.filter(|&s| s <= max_bytes);
+        if let Some(fixed_n) = valid_static_params_size {
+            writeln!(ep_buf, "\t\t\t\tstaticSize = {fixed_n},").unwrap();
+        }
 
         let n = norm_params.len();
         if n == 0 {
             writeln!(ep_buf, "\t\t\t\tencodeArgs = function(...: any)").unwrap();
             writeln!(
                 ep_buf,
-                "\t\t\t\t\tfor i = 1, select(\"#\", ...) do if select(i, ...) ~= nil then return false, \"expected 0 arguments\", nil, 0 end end"
+                "\t\t\t\t\tlocal _an = _select(\"#\", ...); if _an > 0 then for i = 1, _an do if _select(i, ...) ~= nil then return false, \"expected 0 arguments\", nil, 0 end end end"
             )
             .unwrap();
             writeln!(ep_buf, "\t\t\t\t\treturn true, nil, nil, 0").unwrap();
@@ -1889,17 +2943,50 @@ impl CodecEmitter {
             if is_request {
                 writeln!(
                     ep_buf,
+                    "\t\t\t\tencodeRequest = function(reqId: number, ...: any)"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _an = _select(\"#\", ...); if _an > 0 then for i = 1, _an do if _select(i, ...) ~= nil then return false, \"expected 0 arguments\", nil, 0 end end end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal buf: buffer").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tif reqId < 254 then").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tbuf = _bufCreate(1); _wU8(buf, 0, reqId)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telseif reqId < 65536 then").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tbuf = _bufCreate(3); _wU8(buf, 0, 254); _wU16(buf, 1, reqId)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telse").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tbuf = _bufCreate(5); _wU8(buf, 0, 255); _wU32(buf, 1, reqId)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                writeln!(
+                    ep_buf,
                     "\t\t\t\tdecodeArgs = function(rawBuf: any, startOff: number, ...: any)"
                 )
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif select(\"#\", ...) > 0 then return false, \"extra trailing argument\" end"
+                    "\t\t\t\t\tif _select(\"#\", ...) > 0 then return false, \"extra trailing argument\" end"
                 )
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif type(rawBuf) ~= \"buffer\" or _bufLen(rawBuf) ~= startOff then return false, \"invalid payload length\" end"
+                    "\t\t\t\t\tif _type(rawBuf) ~= \"buffer\" or _bufLen(rawBuf) ~= startOff then return false, \"invalid payload length\" end"
                 )
                 .unwrap();
                 writeln!(ep_buf, "\t\t\t\t\treturn true, nil").unwrap();
@@ -1912,22 +2999,47 @@ impl CodecEmitter {
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif select(\"#\", ...) > 0 then return false, \"extra trailing argument\" end"
+                    "\t\t\t\t\tif _select(\"#\", ...) > 0 then return false, \"extra trailing argument\" end"
                 )
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif rawBuf == nil or (type(rawBuf) == \"buffer\" and _bufLen(rawBuf) == 0) then return true, nil end"
+                    "\t\t\t\t\tif rawBuf == nil or (_type(rawBuf) == \"buffer\" and _bufLen(rawBuf) == 0) then return true, nil end"
                 )
                 .unwrap();
                 writeln!(ep_buf, "\t\t\t\t\treturn false, \"expected empty payload\"").unwrap();
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
             }
         } else {
-            let static_params_size = static_params_size.filter(|&s| s <= max_bytes);
+            let static_params_size = valid_static_params_size;
             let all_fast_inlineable = !params_have_refs
                 && static_params_size.is_some()
                 && norm_params.iter().all(is_fast_inlineable);
+            let is_single_cframe_array = n == 1
+                && matches!(
+                    &norm_params[0],
+                    TypeIR::Array(elem) if matches!(elem.as_ref(), TypeIR::RobloxDataType(dt) if dt == "CFrame")
+                );
+            let single_fast_array: Option<(&TypeIR, usize, bool)> = if n == 1 && !params_have_refs {
+                if let TypeIR::Array(elem) = &norm_params[0] {
+                    if let TypeIR::Record(fields) = elem.as_ref()
+                        && is_fast_inlineable_record(fields)
+                        && let Some(sz) = static_wire_size(elem)
+                    {
+                        Some((elem.as_ref(), sz, true))
+                    } else if is_fast_inlineable(elem)
+                        && let Some(sz) = static_wire_size(elem)
+                    {
+                        Some((elem.as_ref(), sz, false))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             let arg_names: Vec<String> = (1..=n).map(|i| format!("a{i}")).collect();
             let arg_list = arg_names.join(", ");
@@ -1938,62 +3050,117 @@ impl CodecEmitter {
                 .join(", ");
 
             if all_fast_inlineable {
-                // Ultra-fast direct fixed-size encodeArgs & decodeArgs (zero pcall, zero closures!)
+                // Ultra-fast direct fixed-size encodeArgs & decodeArgs (zero pcall, zero closures, constant offsets!)
                 let fixed_n = static_params_size.unwrap();
-                writeln!(ep_buf, "\t\t\t\tencodeArgs = function(...: any)").unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal argN = select(\"#\", ...)").unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tif argN > {n} then").unwrap();
+
+                let emit_fixed_body = |this: &mut Self,
+                                       base_off: &str,
+                                       ind: &str,
+                                       buf_out: &mut String| {
+                    let mut delta = 0usize;
+                    if pack_bools {
+                        for byte_idx in 0..bool_mask_bytes {
+                            writeln!(buf_out, "{ind}local _bm{byte_idx} = 0").unwrap();
+                        }
+                        for (slot_idx, &p_idx) in bool_indices.iter().enumerate() {
+                            let a_var = &arg_names[p_idx];
+                            let byte_idx = slot_idx / 8;
+                            let bit_val = 1u32 << (slot_idx % 8);
+                            writeln!(
+                                    buf_out,
+                                    "{ind}if _type({a_var}) ~= \"boolean\" then return false, \"expected boolean\", nil, 0 end"
+                                )
+                                .unwrap();
+                            writeln!(
+                                buf_out,
+                                "{ind}if {a_var} then _bm{byte_idx} += {bit_val} end"
+                            )
+                            .unwrap();
+                        }
+                        for byte_idx in 0..bool_mask_bytes {
+                            let off_s = fmt_offset(base_off, delta);
+                            writeln!(buf_out, "{ind}_wU8(buf, {off_s}, _bm{byte_idx})").unwrap();
+                            delta += 1;
+                        }
+                    }
+                    for (i, t) in norm_params.iter().enumerate() {
+                        if pack_bools && bool_indices.contains(&i) {
+                            continue;
+                        }
+                        this.emit_inline_write_at(
+                            t,
+                            &arg_names[i],
+                            OffsetPos::new(base_off, delta),
+                            EmitStyle::new(FailMode::ReturnEncodeFalse, ind),
+                            buf_out,
+                        );
+                        delta += static_wire_size(t).unwrap();
+                    }
+                };
+
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\t\tfor i = {}, argN do if select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end",
-                    n + 1
+                    "\t\t\t\tencodeArgs = function({typed_arg_list}, ...: any)"
                 )
                 .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal {arg_list} = ...").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
+                )
+                .unwrap();
                 writeln!(ep_buf, "\t\t\t\t\tlocal buf = _bufCreate({fixed_n})").unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal off = 0").unwrap();
-                if pack_bools {
-                    for byte_idx in 0..bool_mask_bytes {
-                        writeln!(ep_buf, "\t\t\t\t\tlocal _bm{byte_idx} = 0").unwrap();
-                    }
-                    for (slot_idx, &p_idx) in bool_indices.iter().enumerate() {
-                        let a_var = &arg_names[p_idx];
-                        let byte_idx = slot_idx / 8;
-                        let bit_val = 1u32 << (slot_idx % 8);
-                        writeln!(
-                            ep_buf,
-                            "\t\t\t\t\tif type({a_var}) ~= \"boolean\" then return false, \"expected boolean\", nil, 0 end"
-                        )
-                        .unwrap();
-                        writeln!(
-                            ep_buf,
-                            "\t\t\t\t\tif {a_var} then _bm{byte_idx} += {bit_val} end"
-                        )
-                        .unwrap();
-                    }
-                    for byte_idx in 0..bool_mask_bytes {
-                        writeln!(ep_buf, "\t\t\t\t\t_wU8(buf, off, _bm{byte_idx}); off += 1")
-                            .unwrap();
-                    }
-                }
-                for (i, t) in norm_params.iter().enumerate() {
-                    if pack_bools && bool_indices.contains(&i) {
-                        continue;
-                    }
-                    self.emit_inline_write(
-                        t,
-                        &arg_names[i],
-                        true,
-                        FailMode::ReturnEncodeFalse,
-                        "\t\t\t\t\t",
-                        ep_buf,
-                    );
-                }
+                emit_fixed_body(self, "0", "\t\t\t\t\t", ep_buf);
                 writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
 
-                // Direct fixed-size decodeArgs (zero pcall, zero closures!)
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tencodeRequest = function(reqId: number, {typed_arg_list}, ...: any)"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal idLen = if reqId < 254 then 1 elseif reqId < 65536 then 3 else 5"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif idLen + {fixed_n} > {max_bytes} then return false, \"request exceeds maximum wire size\", nil, 0 end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal buf = _bufCreate(idLen + {fixed_n})"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tif idLen == 1 then").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t\t_wU8(buf, 0, reqId)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\telseif idLen == 3 then").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\t\t_wU8(buf, 0, 254); _wU16(buf, 1, reqId)"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\telse").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\t\t_wU8(buf, 0, 255); _wU32(buf, 1, reqId)"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                    emit_fixed_body(self, "idLen", "\t\t\t\t\t", ep_buf);
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+                }
+
+                // Direct fixed-size decodeArgs (zero pcall, zero closures, constant offsets!)
+                let read_base = if is_request { "startOff" } else { "0" };
                 if is_request {
                     writeln!(
                         ep_buf,
@@ -2006,32 +3173,41 @@ impl CodecEmitter {
                         "\t\t\t\tdecodeArgs = function(rawBuf: any, ...: any)"
                     )
                     .unwrap();
-                    writeln!(ep_buf, "\t\t\t\t\tlocal startOff = 0").unwrap();
                 }
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif type(rawBuf) ~= \"buffer\" then return false, \"expected buffer payload\" end"
+                    "\t\t\t\t\tif _type(rawBuf) ~= \"buffer\" then return false, \"expected buffer payload\" end"
                 )
                 .unwrap();
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif (_bufLen(rawBuf) - startOff) ~= {fixed_n} then return false, \"invalid payload length\" end"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif _bufLen(rawBuf) ~= {fixed_n} then return false, \"invalid payload length\" end"
+                    )
+                    .unwrap();
+                }
+                writeln!(ep_buf, "\t\t\t\t\tlocal rc = _select(\"#\", ...)").unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif (_bufLen(rawBuf) - startOff) ~= {fixed_n} then return false, \"invalid payload length\" end"
+                    "\t\t\t\t\tif rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
                 )
                 .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal rc = select(\"#\", ...)").unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif rc > 0 then for i = 1, rc do if select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
-                )
-                .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal off = startOff").unwrap();
+                let mut r_delta = 0usize;
                 if pack_bools {
                     for byte_idx in 0..bool_mask_bytes {
+                        let off_s = fmt_offset(read_base, r_delta);
                         writeln!(
                             ep_buf,
-                            "\t\t\t\t\tlocal _bm{byte_idx} = _rU8(rawBuf, off); off += 1"
+                            "\t\t\t\t\tlocal _bm{byte_idx} = _rU8(rawBuf, {off_s})"
                         )
                         .unwrap();
+                        r_delta += 1;
                     }
                     let rem = bool_indices.len() % 8;
                     if rem != 0 {
@@ -2058,14 +3234,15 @@ impl CodecEmitter {
                     if pack_bools && bool_indices.contains(&i) {
                         continue;
                     }
-                    self.emit_inline_read(
+                    self.emit_inline_read_at(
                         t,
                         "rawBuf",
                         &format!("r{}", i + 1),
-                        FailMode::ReturnDecodeFalse,
-                        "\t\t\t\t\t",
+                        OffsetPos::new(read_base, r_delta),
+                        EmitStyle::new(FailMode::ReturnDecodeFalse, "\t\t\t\t\t"),
                         ep_buf,
                     );
+                    r_delta += static_wire_size(t).unwrap();
                 }
                 let ret_vars: Vec<String> = (1..=n).map(|i| format!("r{i}")).collect();
                 writeln!(
@@ -2074,6 +3251,216 @@ impl CodecEmitter {
                     ret_vars.join(", ")
                 )
                 .unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            } else if is_single_cframe_array {
+                // Ultra-fast dedicated Array<CFrame> packet codec (zero pcall, zero scratch copy, uniform mode!)
+                self.used_cframe_array = true;
+                writeln!(ep_buf, "\t\t\t\tencodeArgs = function(a1: any, ...: any)").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn _encCFArrPkt(a1, {max_bytes})").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tdecodeArgs = function(rawBuf: any, startOff: number, ...: any)"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tdecodeArgs = function(rawBuf: any, ...: any)"
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
+                )
+                .unwrap();
+                let start_expr = if is_request { "startOff" } else { "0" };
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\treturn _decCFArrPkt(rawBuf, {start_expr}, {max_bytes})"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+            } else if let Some((elem_ty, elem_sz, is_rec)) = single_fast_array {
+                // Ultra-fast dedicated Array<FastElem | FastRecord> codec (exact pre-alloc, zero pcall, constant offsets!)
+                writeln!(ep_buf, "\t\t\t\tencodeArgs = function(a1: any, ...: any)").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif _type(a1) ~= \"table\" then return false, \"expected array table\", nil, 0 end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal count = #a1").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _aseen = 0; for _ in a1 do _aseen += 1 end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif _aseen ~= count then return false, \"expected contiguous array\", nil, 0 end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _hdrLen = if count < 254 then 1 elseif count < 65536 then 3 else 5"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _total = _hdrLen + count * {elem_sz}"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif _total > {max_bytes} then return false, \"packet exceeds maximum wire size\", nil, 0 end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal buf = _bufCreate(_total)").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tif count < 254 then").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\t\t_wU8(buf, 0, count)").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telseif count < 65536 then").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\t_wU8(buf, 0, 254); _wU16(buf, 1, count)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telse").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\t_wU8(buf, 0, 255); _wU32(buf, 1, count)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal off = _hdrLen").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tfor i = 1, count do").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\t\tlocal _el = a1[i]").unwrap();
+                if is_rec {
+                    if let TypeIR::Record(fields) = elem_ty {
+                        self.emit_fast_record_write_inline(
+                            fields,
+                            "_el",
+                            true,
+                            FailMode::ReturnEncodeFalse,
+                            "\t\t\t\t\t\t",
+                            ep_buf,
+                        );
+                    }
+                } else {
+                    self.emit_inline_write(
+                        elem_ty,
+                        "_el",
+                        true,
+                        FailMode::ReturnEncodeFalse,
+                        "\t\t\t\t\t\t",
+                        ep_buf,
+                    );
+                }
+                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tdecodeArgs = function(rawBuf: any, startOff: number, ...: any)"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tdecodeArgs = function(rawBuf: any, ...: any)"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal startOff = 0").unwrap();
+                }
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif _type(rawBuf) ~= \"buffer\" then return false, \"expected buffer payload\" end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal len = _bufLen(rawBuf)").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif len > {max_bytes} or startOff >= len then return false, \"invalid payload length\" end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal _b0 = _rU8(rawBuf, startOff)").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal count: number").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal off: number").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tif _b0 < 254 then").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\t\tcount = _b0; off = startOff + 1").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telseif _b0 == 254 then").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tif startOff + 3 > len then return false, \"truncated array length\" end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tcount = _rU16(rawBuf, startOff + 1); off = startOff + 3"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telse").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tif startOff + 5 > len then return false, \"truncated array length\" end"
+                )
+                .unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tcount = _rU32(rawBuf, startOff + 1); off = startOff + 5"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tif (len - off) ~= count * {elem_sz} then return false, \"invalid payload length\" end"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal arr = _tblCreate(count)").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tfor i = 1, count do").unwrap();
+                if is_rec {
+                    if let TypeIR::Record(fields) = elem_ty {
+                        self.emit_fast_record_read_inline(
+                            fields,
+                            "rawBuf",
+                            "arr[i]",
+                            FailMode::ReturnDecodeFalse,
+                            "\t\t\t\t\t\t",
+                            ep_buf,
+                        );
+                    }
+                } else {
+                    self.emit_inline_read(
+                        elem_ty,
+                        "rawBuf",
+                        "_ev",
+                        FailMode::ReturnDecodeFalse,
+                        "\t\t\t\t\t\t",
+                        ep_buf,
+                    );
+                    writeln!(ep_buf, "\t\t\t\t\t\tarr[i] = _ev").unwrap();
+                }
+                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, nil, arr").unwrap();
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
             } else {
                 // Hoist module-level encoder & decoder functions so calls allocate ZERO closures!
@@ -2104,7 +3491,7 @@ impl CodecEmitter {
                             let bit_val = 1u32 << (slot_idx % 8);
                             writeln!(
                                 ew_body,
-                                "\tif type({a_var}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
+                                "\tif _type({a_var}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
                             )
                             .unwrap();
                             writeln!(ew_body, "\tif {a_var} then _bm{byte_idx} += {bit_val} end")
@@ -2158,7 +3545,7 @@ impl CodecEmitter {
                             let bit_val = 1u32 << (slot_idx % 8);
                             writeln!(
                                 ew_body,
-                                "\tif type({a_var}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
+                                "\tif _type({a_var}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
                             )
                             .unwrap();
                             writeln!(ew_body, "\tif {a_var} then _bm{byte_idx} += {bit_val} end")
@@ -2289,17 +3676,16 @@ impl CodecEmitter {
                 writeln!(self.helpers, "end\n").unwrap();
 
                 // Emit compact endpoint encodeArgs delegating to hoisted helper (0 closure allocs)
-                writeln!(ep_buf, "\t\t\t\tencodeArgs = function(...: any)").unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal argN = select(\"#\", ...)").unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tif argN > {n} then").unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\t\tfor i = {}, argN do if select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end",
-                    n + 1
+                    "\t\t\t\tencodeArgs = function({typed_arg_list}, ...: any)"
                 )
                 .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal {arg_list} = ...").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
+                )
+                .unwrap();
                 if let Some(fixed_n) = static_params_size {
                     writeln!(
                         ep_buf,
@@ -2332,7 +3718,7 @@ impl CodecEmitter {
                 }
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif type(rawBuf) ~= \"buffer\" then return false, \"expected buffer payload\" end"
+                    "\t\t\t\t\tif _type(rawBuf) ~= \"buffer\" then return false, \"expected buffer payload\" end"
                 )
                 .unwrap();
                 writeln!(ep_buf, "\t\t\t\t\tlocal len = _bufLen(rawBuf)").unwrap();
@@ -2349,11 +3735,11 @@ impl CodecEmitter {
                     )
                     .unwrap();
                 }
-                writeln!(ep_buf, "\t\t\t\t\tlocal rc = select(\"#\", ...)").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal rc = _select(\"#\", ...)").unwrap();
                 if !params_have_refs {
                     writeln!(
                         ep_buf,
-                        "\t\t\t\t\tif rc > 0 then for i = 1, rc do if select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
+                        "\t\t\t\t\tif rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
                     )
                     .unwrap();
                     writeln!(ep_buf, "\t\t\t\t\tlocal refs: {{ any }}? = nil").unwrap();
@@ -2386,142 +3772,364 @@ impl CodecEmitter {
             }
         }
 
-        // Request return codec (also hoisted for 0 closure allocs!)
-        if is_request && let Some(ret_ty) = &ep.return_type {
-            let norm_ret = normalize_type(ret_ty);
-            let ret_has_refs = has_refs(&norm_ret);
-            let ret_static = static_wire_size(&norm_ret);
-            let (rw, rr) = self.ensure_type_codec(&norm_ret);
+        // Request return codec (fused encodeReplyOk + zero-pcall no-throw codecs where eligible!)
+        if is_request {
+            if let Some(ret_ty) = &ep.return_type {
+                let norm_ret = normalize_type(ret_ty);
+                let ret_has_refs = has_refs(&norm_ret);
+                let ret_static = static_wire_size(&norm_ret);
 
-            let ret_id = self.fresh_id();
-            let rew_name = format!("_rew_{ret_id}");
-            let rdr_name = format!("_rdr_{ret_id}");
+                writeln!(ep_buf, "\t\t\t\treturnHasRefs = {ret_has_refs},").unwrap();
 
-            writeln!(ep_buf, "\t\t\t\treturnHasRefs = {ret_has_refs},").unwrap();
-            writeln!(ep_buf, "\t\t\t\tencodeReturn = function(val: any)").unwrap();
-            if let Some(fixed_n) = ret_static {
-                if fixed_n == 0 && !ret_has_refs {
+                if !ret_has_refs
+                    && is_fast_inlineable(&norm_ret)
+                    && let Some(fixed_n) = ret_static
+                    && fixed_n <= max_reliable
+                {
+                    // Ultra-fast direct fixed-size return codec (zero pcall, zero scratch!)
+                    writeln!(ep_buf, "\t\t\t\tencodeReturn = function(val: any)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal buf = _bufCreate({fixed_n})").unwrap();
+                    self.emit_inline_write_at(
+                        &norm_ret,
+                        "val",
+                        OffsetPos::new("0", 0),
+                        EmitStyle::new(FailMode::ReturnEncodeFalse, "\t\t\t\t\t"),
+                        ep_buf,
+                    );
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
                     writeln!(
                         ep_buf,
-                        "\t\t\t\t\tlocal ok, err = pcall({rw}, _bufCreate(0), 0, nil, 0, val, 0)"
+                        "\t\t\t\tencodeReplyOk = function(reqId: number, val: any)"
                     )
                     .unwrap();
                     writeln!(
                         ep_buf,
-                        "\t\t\t\t\tif not ok then return false, tostring(err), nil, 0 end"
+                        "\t\t\t\t\tlocal hdrLen = if reqId >= 1 and reqId <= 125 then 1 elseif reqId < 65536 then 4 else 6"
                     )
                     .unwrap();
-                    writeln!(ep_buf, "\t\t\t\t\treturn true, nil, nil, 0").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif hdrLen + {fixed_n} > {max_reliable} then return false, \"reply exceeds maximum wire size\", nil, 0 end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal buf = _bufCreate(hdrLen + {fixed_n})"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tif hdrLen == 1 then").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t\t_wU8(buf, 0, 128 + reqId)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\telseif hdrLen == 4 then").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\t\t_wU8(buf, 0, 254); _wU16(buf, 1, reqId); _wU8(buf, 3, 1)"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\telse").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\t\t_wU8(buf, 0, 255); _wU32(buf, 1, reqId); _wU8(buf, 5, 1)"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                    self.emit_inline_write_at(
+                        &norm_ret,
+                        "val",
+                        OffsetPos::new("hdrLen", 0),
+                        EmitStyle::new(FailMode::ReturnEncodeFalse, "\t\t\t\t\t"),
+                        ep_buf,
+                    );
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tdecodeReturn = function(rawBuf: any, startOff: number, ...: any)"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif _type(rawBuf) ~= \"buffer\" then return false, \"expected buffer reply\" end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif (_bufLen(rawBuf) - startOff) ~= {fixed_n} then return false, \"invalid reply length\" end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing reply ref\" end end end"
+                    )
+                    .unwrap();
+                    self.emit_inline_read_at(
+                        &norm_ret,
+                        "rawBuf",
+                        "val",
+                        OffsetPos::new("startOff", 0),
+                        EmitStyle::new(FailMode::ReturnDecodeFalse, "\t\t\t\t\t"),
+                        ep_buf,
+                    );
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, nil, val").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+                } else if is_nothrow_eligible(&norm_ret) {
+                    // Zero-pcall fused return codec with scratch take/return & folded 1B reply header!
+                    let (wnt, rnt) = self.ensure_nothrow_codec(&norm_ret);
+
+                    writeln!(ep_buf, "\t\t\t\tencodeReturn = function(val: any)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal buf, cap = _acqScratch()").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal ok, b2, endOff, _c, err = {wnt}(buf, 0, cap, val, {max_reliable})"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif not ok then _relScratch(b2); return false, err, nil, 0 end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal out = _bufCreate(endOff)").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif endOff > 0 then _bufCopy(out, 0, b2, 0, endOff) end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t_relScratch(b2)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, out, nil, 0").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tencodeReplyOk = function(reqId: number, val: any)"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal buf, cap = _acqScratch()").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal off: number").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tif reqId >= 1 and reqId <= 125 then").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t\t_wU8(buf, 0, 128 + reqId); off = 1").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\telseif reqId < 65536 then").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\t\t_wU8(buf, 0, 254); _wU16(buf, 1, reqId); _wU8(buf, 3, 1); off = 4"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\telse").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\t\t_wU8(buf, 0, 255); _wU32(buf, 1, reqId); _wU8(buf, 5, 1); off = 6"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal ok, b2, endOff, _c, err = {wnt}(buf, off, cap, val, {max_reliable})"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif not ok then _relScratch(b2); return false, err, nil, 0 end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal out = _bufCreate(endOff)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t_bufCopy(out, 0, b2, 0, endOff)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t_relScratch(b2)").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, out, nil, 0").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tdecodeReturn = function(rawBuf: any, startOff: number, ...: any)"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif _type(rawBuf) ~= \"buffer\" then return false, \"expected buffer reply\" end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal len = _bufLen(rawBuf)").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif len > {max_reliable} or startOff > len then return false, \"reply exceeds size limit\" end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing reply ref\" end end end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal ok, val, endOff = {rnt}(rawBuf, startOff, len)"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tif not ok then return false, val end").unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif endOff ~= len then return false, \"trailing bytes in reply\" end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, nil, val").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
                 } else {
+                    let (rw, rr) = self.ensure_type_codec(&norm_ret);
+
+                    let ret_id = self.fresh_id();
+                    let rew_name = format!("_rew_{ret_id}");
+                    let rdr_name = format!("_rdr_{ret_id}");
+
+                    writeln!(ep_buf, "\t\t\t\tencodeReturn = function(val: any)").unwrap();
+                    if let Some(fixed_n) = ret_static {
+                        if fixed_n == 0 && !ret_has_refs {
+                            writeln!(
+                                ep_buf,
+                                "\t\t\t\t\tlocal ok, err = pcall({rw}, _bufCreate(0), 0, nil, 0, val, 0)"
+                            )
+                            .unwrap();
+                            writeln!(
+                                ep_buf,
+                                "\t\t\t\t\tif not ok then return false, tostring(err), nil, 0 end"
+                            )
+                            .unwrap();
+                            writeln!(ep_buf, "\t\t\t\t\treturn true, nil, nil, 0").unwrap();
+                        } else {
+                            writeln!(
+                                self.helpers,
+                                "local function {rew_name}(buf: buffer, refs: {{ any }}?, val: any): number\n\tlocal _, _, rc = {rw}(buf, 0, refs, 0, val, {fixed_n})\n\treturn rc\nend\n"
+                            )
+                            .unwrap();
+                            writeln!(
+                                ep_buf,
+                                "\t\t\t\t\treturn Codec.encodeFixed({fixed_n}, {ret_has_refs}, {rew_name}, val)"
+                            )
+                            .unwrap();
+                        }
+                    } else {
+                        writeln!(
+                            self.helpers,
+                            "local function {rew_name}(buf: buffer, off: number, refs: {{ any }}?, val: any): (buffer, number, number)\n\treturn {rw}(buf, off, refs, 0, val, {max_reliable})\nend\n"
+                        )
+                        .unwrap();
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\treturn Codec.encodeDynamic({max_reliable}, {ret_has_refs}, {rew_name}, val)"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
+
+                    // Hoist reply decoder
+                    let mut rdr_body = String::new();
+                    writeln!(
+                        rdr_body,
+                        "\tlocal r, off, ri, _ = {rr}(rawBuf, startOff, len, refs, 0, rc, {MAX_ZERO_SIZE_BUDGET})"
+                    )
+                    .unwrap();
+                    writeln!(
+                        rdr_body,
+                        "\tif off ~= len then error(\"trailing bytes in reply\", 0) end"
+                    )
+                    .unwrap();
+                    if ret_has_refs {
+                        writeln!(
+                            rdr_body,
+                            "\tif refs ~= nil and ri < rc then for j = ri + 1, rc do if refs[j] ~= nil then error(\"extra trailing reply ref\", 0) end end end"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(rdr_body, "\treturn r").unwrap();
                     writeln!(
                         self.helpers,
-                        "local function {rew_name}(buf: buffer, refs: {{ any }}?, val: any): number\n\tlocal _, _, rc = {rw}(buf, 0, refs, 0, val, {fixed_n})\n\treturn rc\nend\n"
+                        "local function {rdr_name}(rawBuf: buffer, startOff: number, len: number, refs: {{ any }}?, rc: number)"
+                    )
+                    .unwrap();
+                    self.helpers.push_str(&rdr_body);
+                    writeln!(self.helpers, "end\n").unwrap();
+
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\tdecodeReturn = function(rawBuf: any, startOff: number, ...: any)"
                     )
                     .unwrap();
                     writeln!(
                         ep_buf,
-                        "\t\t\t\t\treturn Codec.encodeFixed({fixed_n}, {ret_has_refs}, {rew_name}, val)"
+                        "\t\t\t\t\tif _type(rawBuf) ~= \"buffer\" then return false, \"expected buffer reply\" end"
                     )
                     .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tlocal len = _bufLen(rawBuf)").unwrap();
+                    if let Some(fixed_n) = ret_static {
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tif (len - startOff) ~= {fixed_n} then return false, \"invalid reply length\" end"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tif len > {max_reliable} or startOff > len then return false, \"reply exceeds size limit\" end"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(ep_buf, "\t\t\t\t\tlocal rc = _select(\"#\", ...)").unwrap();
+                    if !ret_has_refs {
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tif rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing reply ref\" end end end"
+                        )
+                        .unwrap();
+                        writeln!(ep_buf, "\t\t\t\t\tlocal refs: {{ any }}? = nil").unwrap();
+                    } else {
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tif rc > {MAX_REFS} then return false, \"too many reply refs\" end"
+                        )
+                        .unwrap();
+                        writeln!(
+                            ep_buf,
+                            "\t\t\t\t\tlocal refs: {{ any }}? = if rc > 0 then table.pack(...) else nil"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tlocal ok, val = pcall({rdr_name}, rawBuf, startOff, len, refs, rc)"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif not ok then return false, tostring(val) end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, nil, val").unwrap();
+                    writeln!(ep_buf, "\t\t\t\tend,").unwrap();
                 }
             } else {
-                writeln!(
-                    self.helpers,
-                    "local function {rew_name}(buf: buffer, off: number, refs: {{ any }}?, val: any): (buffer, number, number)\n\treturn {rw}(buf, off, refs, 0, val, {max_reliable})\nend\n"
-                )
-                .unwrap();
+                // Void-return request: 1-byte folded OK reply with zero pcall!
+                writeln!(ep_buf, "\t\t\t\tencodeReplyOk = function(reqId: number)").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal buf: buffer").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tif reqId >= 1 and reqId <= 125 then").unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\treturn Codec.encodeDynamic({max_reliable}, {ret_has_refs}, {rew_name}, val)"
+                    "\t\t\t\t\t\tbuf = _bufCreate(1); _wU8(buf, 0, 128 + reqId)"
                 )
                 .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telseif reqId < 65536 then").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tbuf = _bufCreate(4); _wU8(buf, 0, 254); _wU16(buf, 1, reqId); _wU8(buf, 3, 1)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\telse").unwrap();
+                writeln!(
+                    ep_buf,
+                    "\t\t\t\t\t\tbuf = _bufCreate(6); _wU8(buf, 0, 255); _wU32(buf, 1, reqId); _wU8(buf, 5, 1)"
+                )
+                .unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
+                writeln!(ep_buf, "\t\t\t\tend,").unwrap();
             }
-            writeln!(ep_buf, "\t\t\t\tend,").unwrap();
-
-            // Hoist reply decoder
-            let mut rdr_body = String::new();
-            writeln!(
-                rdr_body,
-                "\tlocal r, off, ri, _ = {rr}(rawBuf, startOff, len, refs, 0, rc, {MAX_ZERO_SIZE_BUDGET})"
-            )
-            .unwrap();
-            writeln!(
-                rdr_body,
-                "\tif off ~= len then error(\"trailing bytes in reply\", 0) end"
-            )
-            .unwrap();
-            if ret_has_refs {
-                writeln!(
-                    rdr_body,
-                    "\tif refs ~= nil and ri < rc then for j = ri + 1, rc do if refs[j] ~= nil then error(\"extra trailing reply ref\", 0) end end end"
-                )
-                .unwrap();
-            }
-            writeln!(rdr_body, "\treturn r").unwrap();
-            writeln!(
-                self.helpers,
-                "local function {rdr_name}(rawBuf: buffer, startOff: number, len: number, refs: {{ any }}?, rc: number)"
-            )
-            .unwrap();
-            self.helpers.push_str(&rdr_body);
-            writeln!(self.helpers, "end\n").unwrap();
-
-            writeln!(
-                ep_buf,
-                "\t\t\t\tdecodeReturn = function(rawBuf: any, startOff: number, ...: any)"
-            )
-            .unwrap();
-            writeln!(
-                ep_buf,
-                "\t\t\t\t\tif type(rawBuf) ~= \"buffer\" then return false, \"expected buffer reply\" end"
-            )
-            .unwrap();
-            writeln!(ep_buf, "\t\t\t\t\tlocal len = _bufLen(rawBuf)").unwrap();
-            if let Some(fixed_n) = ret_static {
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif (len - startOff) ~= {fixed_n} then return false, \"invalid reply length\" end"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif len > {max_reliable} or startOff > len then return false, \"reply exceeds size limit\" end"
-                )
-                .unwrap();
-            }
-            writeln!(ep_buf, "\t\t\t\t\tlocal rc = select(\"#\", ...)").unwrap();
-            if !ret_has_refs {
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif rc > 0 then for i = 1, rc do if select(i, ...) ~= nil then return false, \"unexpected trailing reply ref\" end end end"
-                )
-                .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal refs: {{ any }}? = nil").unwrap();
-            } else {
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif rc > {MAX_REFS} then return false, \"too many reply refs\" end"
-                )
-                .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tlocal refs: {{ any }}? = if rc > 0 then table.pack(...) else nil"
-                )
-                .unwrap();
-            }
-            writeln!(
-                ep_buf,
-                "\t\t\t\t\tlocal ok, val = pcall({rdr_name}, rawBuf, startOff, len, refs, rc)"
-            )
-            .unwrap();
-            writeln!(
-                ep_buf,
-                "\t\t\t\t\tif not ok then return false, tostring(val) end"
-            )
-            .unwrap();
-            writeln!(ep_buf, "\t\t\t\t\treturn true, nil, val").unwrap();
-            writeln!(ep_buf, "\t\t\t\tend,").unwrap();
         }
     }
 
@@ -2532,6 +4140,7 @@ impl CodecEmitter {
             out.push_str(
                 "local _bufCreate = buffer.create\n\
 local _bufLen = buffer.len\n\
+local _bufCopy = buffer.copy\n\
 local _wU8 = buffer.writeu8\n\
 local _rU8 = buffer.readu8\n\
 local _wU16 = buffer.writeu16\n\
@@ -2548,11 +4157,34 @@ local _wF32 = buffer.writef32\n\
 local _rF32 = buffer.readf32\n\
 local _wF64 = buffer.writef64\n\
 local _rF64 = buffer.readf64\n\
+local _wStr = buffer.writestring\n\
+local _rStr = buffer.readstring\n\
 local _ensure = Codec.ensure\n\
-local _typeof = Codec.typeof\n\
-local _vec3New = Codec.newVector3\n\
-local _band = bit32.band\n\n",
+local _grow = Codec.grow\n\
+local _acqScratch = Codec.acquireScratch\n\
+local _relScratch = Codec.releaseScratch\n\
+local _band = bit32.band\n\
+local _bor = bit32.bor\n\
+local _rshift = bit32.rshift\n\
+local _type = type\n\
+local _select = select\n\
+local _tblCreate = table.create\n\
+local _typeof: any = Codec.typeof\n\
+local _vec3New: any = Codec.newVector3\n\
+Codec._onEnvChange(function(t, v)\n\
+\t_typeof = t\n\
+\t_vec3New = v or Codec.newVector3\n\
+end)\n",
             );
+            if self.used_cframe_array {
+                out.push_str(
+                    "local _writeCFArr = Codec.writeCFrameArray\n\
+local _readCFArr = Codec.readCFrameArray\n\
+local _encCFArrPkt = Codec.encodeCFrameArrayPacket\n\
+local _decCFArrPkt = Codec.decodeCFrameArrayPacket\n",
+                );
+            }
+            out.push('\n');
         }
         if !self.prelude.is_empty() {
             out.push_str(&self.prelude);

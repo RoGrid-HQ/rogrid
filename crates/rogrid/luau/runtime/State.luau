@@ -1,4 +1,5 @@
 --!strict
+--!optimize 2
 
 local State = {}
 
@@ -31,7 +32,7 @@ function State.isArrayTable(value: any): boolean
 		return false
 	end
 	local count = 0
-	for k in pairs(value) do
+	for k in value do
 		if type(k) ~= "number" or k < 1 or k > len or math.floor(k) ~= k then
 			return false
 		end
@@ -58,7 +59,7 @@ function State.deepClone(value: any, seen: { [any]: any }?): any
 
 	local copy: { [any]: any } = {}
 	visited[value] = copy
-	for k, v in pairs(value) do
+	for k, v in value do
 		copy[k] = State.deepClone(v, visited)
 	end
 	visited[value] = nil
@@ -69,7 +70,7 @@ function State.deepFreeze(value: any): any
 	if not isPlainTable(value) then
 		return value
 	end
-	for _, v in pairs(value) do
+	for _, v in value do
 		State.deepFreeze(v)
 	end
 	if not table.isfrozen(value) then
@@ -95,12 +96,12 @@ function State.deepEqual(a: any, b: any): boolean
 		return false
 	end
 
-	for k, av in pairs(a) do
+	for k, av in a do
 		if not State.deepEqual(av, b[k]) then
 			return false
 		end
 	end
-	for k in pairs(b) do
+	for k in b do
 		if a[k] == nil then
 			return false
 		end
@@ -108,41 +109,47 @@ function State.deepEqual(a: any, b: any): boolean
 	return true
 end
 
-local function appendPath(base: { any }, key: any): { any }
-	local nextPath = table.clone(base)
-	table.insert(nextPath, key)
-	return nextPath
+local function snapshotPath(pathBuf: { any }, depth: number, leafKey: any): { any }
+	local out: { any } = table.create(depth + 1)
+	for i = 1, depth do
+		out[i] = pathBuf[i]
+	end
+	out[depth + 1] = leafKey
+	return out
 end
 
 local function diffRecordTables(
 	prev: { [any]: any },
 	nextVal: { [any]: any },
-	path: { any },
+	pathBuf: { any },
+	depth: number,
 	sets: { PatchSetOp },
 	removes: { { any } }
 )
-	for k, nv in pairs(nextVal) do
+	for k, nv in nextVal do
 		local pv = prev[k]
-		local childPath = appendPath(path, k)
+		if pv == nv then
+			continue
+		end
 		if pv == nil then
-			table.insert(sets, { path = childPath, value = State.deepClone(nv) })
+			table.insert(sets, { path = snapshotPath(pathBuf, depth, k), value = State.deepClone(nv) })
+		elseif
+			isPlainTable(pv)
+			and isPlainTable(nv)
+			and not State.isArrayTable(pv)
+			and not State.isArrayTable(nv)
+		then
+			pathBuf[depth + 1] = k
+			diffRecordTables(pv, nv, pathBuf, depth + 1, sets, removes)
+			pathBuf[depth + 1] = nil
 		elseif not State.deepEqual(pv, nv) then
-			if
-				isPlainTable(pv)
-				and isPlainTable(nv)
-				and not State.isArrayTable(pv)
-				and not State.isArrayTable(nv)
-			then
-				diffRecordTables(pv, nv, childPath, sets, removes)
-			else
-				table.insert(sets, { path = childPath, value = State.deepClone(nv) })
-			end
+			table.insert(sets, { path = snapshotPath(pathBuf, depth, k), value = State.deepClone(nv) })
 		end
 	end
 
-	for k in pairs(prev) do
+	for k in prev do
 		if nextVal[k] == nil then
-			table.insert(removes, appendPath(path, k))
+			table.insert(removes, snapshotPath(pathBuf, depth, k))
 		end
 	end
 end
@@ -150,7 +157,7 @@ end
 --- Computes an explicit `{ replace, set, remove }` patch between `prev` and `nextVal`.
 --- Returns `nil` if there is no difference. Arrays and non-tables are replaced atomically.
 function State.computePatch(prev: any, nextVal: any): StatePatch?
-	if State.deepEqual(prev, nextVal) then
+	if prev == nextVal then
 		return nil
 	end
 
@@ -160,6 +167,9 @@ function State.computePatch(prev: any, nextVal: any): StatePatch?
 		or State.isArrayTable(prev)
 		or State.isArrayTable(nextVal)
 	then
+		if State.deepEqual(prev, nextVal) then
+			return nil
+		end
 		return {
 			replace = true,
 			value = State.deepClone(nextVal),
@@ -168,7 +178,8 @@ function State.computePatch(prev: any, nextVal: any): StatePatch?
 
 	local sets: { PatchSetOp } = {}
 	local removes: { { any } } = {}
-	diffRecordTables(prev, nextVal, {}, sets, removes)
+	local pathBuf: { any } = {}
+	diffRecordTables(prev, nextVal, pathBuf, 0, sets, removes)
 
 	if #sets == 0 and #removes == 0 then
 		return nil
@@ -182,12 +193,15 @@ function State.computePatch(prev: any, nextVal: any): StatePatch?
 end
 
 --- Applies an explicit `{ replace, set, remove }` patch to `current` and returns a new deeply frozen snapshot.
+--- Uses structural sharing along modified paths so untouched frozen subtrees are reused in O(1).
 function State.applyPatch(current: any, patch: StatePatch): any
 	if patch.replace then
 		return State.deepFreeze(State.deepClone(patch.value))
 	end
 
-	local nextState: any = if isPlainTable(current) then State.deepClone(current) else {}
+	local currentWasFrozen = not isPlainTable(current) or table.isfrozen(current)
+	local nextState: any = if isPlainTable(current) then table.clone(current) else {}
+	local cloned: { [any]: boolean } = { [nextState] = true }
 
 	if patch.remove ~= nil then
 		for _, path in ipairs(patch.remove) do
@@ -199,7 +213,23 @@ function State.applyPatch(current: any, patch: StatePatch): any
 						cursor = nil
 						break
 					end
-					cursor = cursor[path[i]]
+					local seg = path[i]
+					local child = cursor[seg]
+					if type(child) ~= "table" then
+						cursor = nil
+						break
+					end
+					if not cloned[child] then
+						if isPlainTable(child) then
+							child = table.clone(child)
+							cloned[child] = true
+							cursor[seg] = child
+						else
+							cursor = nil
+							break
+						end
+					end
+					cursor = child
 				end
 				if type(cursor) == "table" then
 					cursor[path[depth]] = nil
@@ -214,21 +244,41 @@ function State.applyPatch(current: any, patch: StatePatch): any
 			local depth = #path
 			if depth == 0 then
 				nextState = State.deepClone(op.value)
+				table.clear(cloned)
+				if isPlainTable(nextState) then
+					cloned[nextState] = true
+				end
+				currentWasFrozen = false
 			else
 				local cursor: any = nextState
 				for i = 1, depth - 1 do
 					local seg = path[i]
-					if type(cursor[seg]) ~= "table" then
-						cursor[seg] = {}
+					local child = cursor[seg]
+					if not isPlainTable(child) then
+						child = {}
+						cloned[child] = true
+						cursor[seg] = child
+					elseif not cloned[child] then
+						child = table.clone(child)
+						cloned[child] = true
+						cursor[seg] = child
 					end
-					cursor = cursor[seg]
+					cursor = child
 				end
-				cursor[path[depth]] = State.deepClone(op.value)
+				cursor[path[depth]] = State.deepFreeze(State.deepClone(op.value))
 			end
 		end
 	end
 
-	return State.deepFreeze(nextState)
+	if not currentWasFrozen then
+		return State.deepFreeze(nextState)
+	end
+	for tbl in cloned do
+		if not table.isfrozen(tbl) then
+			table.freeze(tbl)
+		end
+	end
+	return nextState
 end
 
 --- Runs `fn(...)` synchronously inside a coroutine and throws if it yields or errors.
