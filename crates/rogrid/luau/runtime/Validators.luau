@@ -275,6 +275,37 @@ function Validators.number(v: any): (boolean, string?)
 	return true, nil
 end
 
+local MAX_F32 = 3.4028234663852886e38
+
+local function makeIntValidator(name: string, minVal: number, maxVal: number): Validator
+	return function(v: any): (boolean, string?)
+		if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+			return false, "expected finite " .. name .. ", got " .. formatPreview(v)
+		end
+		if v < minVal or v > maxVal or v % 1 ~= 0 then
+			return false, "expected " .. name .. " integer in [" .. minVal .. ", " .. maxVal .. "], got " .. formatPreview(v)
+		end
+		return true, nil
+	end
+end
+
+Validators.u8 = makeIntValidator("u8", 0, 255)
+Validators.u16 = makeIntValidator("u16", 0, 65535)
+Validators.u32 = makeIntValidator("u32", 0, 4294967295)
+Validators.i8 = makeIntValidator("i8", -128, 127)
+Validators.i16 = makeIntValidator("i16", -32768, 32767)
+Validators.i32 = makeIntValidator("i32", -2147483648, 2147483647)
+
+function Validators.f32(v: any): (boolean, string?)
+	if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+		return false, "expected finite f32, got " .. formatPreview(v)
+	end
+	if v > MAX_F32 or v < -MAX_F32 then
+		return false, "f32 value out of range: " .. formatPreview(v)
+	end
+	return true, nil
+end
+
 function Validators.string(v: any): (boolean, string?)
 	if type(v) ~= "string" then
 		return false, "expected string, got " .. type(v)

@@ -229,6 +229,29 @@ See the complete runnable reference project in [examples/basic](examples/basic/R
 
 ---
 
+## Benchmarks
+
+RoGrid's default `wire = "auto"` mode picks native Roblox arguments for tiny single-value payloads (zero allocation, zero wrapper overhead) and switches to a compile-time generated binary `buffer` codec for structs, arrays, `CFrame`s, and multi-argument calls.
+
+The table below runs actual unmodified generated Luau code from RoGrid, Blink, and Zap through the same mock `RemoteEvent` bridge under Lune (`--!optimize 2`), using interleaved rounds and reporting the median to neutralize background jitter.
+
+<!-- BENCHMARKS:START -->
+| Scenario | `auto` mode | Raw (B) | RoGrid (B) | Blink (B) | Zap (B) | RoGrid CPU | Blink CPU | Zap CPU |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `S1` setReady(boolean) | `standard` | **2 B** | **2 B** | 6 B | 6 B | **0.22 us** | 0.98 us | 0.99 us |
+| `S2` aim(Vector3) | `standard` | **13 B** | **13 B** | 17 B | 16 B | **0.70 us** | 2.06 us | 1.93 us |
+| `S3` moveTick(5 args) | `buffer` | 39 B | **31 B** | 35 B | 33 B | 3.18 us | **3.04 us** | 3.10 us |
+| `S4` syncCFrames(20 CFrames) | `buffer` | 1182 B | 504 B | 488 B | **487 B** | **21.91 us** | 62.13 us | 93.65 us |
+| `S5` snapshot(20 entities) | `buffer` | 1342 B | **384 B** | 388 B | 387 B | **34.21 us** | 37.30 us | 40.53 us |
+| `S6` getLoadout(req + reply) | `buffer` | 161 B | **68 B** | 81 B | 79 B | **9.23 us** | 9.68 us | 9.71 us |
+
+*Measured 2026-12-07 on AMD Ryzen 7 9800X3D 8-Core Processor (windows/x86_64) with Lune 0.10.5 (`--!optimize 2`), RoGrid v0.7.0, Blink 0.18.9, and Zap 0.6.29. CPU timings are the median of 9 interleaved rounds (lower is better; bold marks the lowest value per row).*
+<!-- BENCHMARKS:END -->
+
+See the [Benchmarks docs](https://rogrid.dev/docs/reference/benchmarks/) for full methodology, CPU breakdowns, and [benchmarks/README.md](benchmarks/README.md) to reproduce or refresh these numbers locally with `lune run benchmarks/update_docs.luau`.
+
+---
+
 ## Sync Backends & Package Managers
 
 Configure both in `rogrid.toml`:

@@ -653,3 +653,148 @@ fn configurable_max_packet_bytes_max_refs_and_world_config() {
     assert!(rogrid::companion::parse_live_world_with_limit(payload.clone(), 100).is_err());
     assert!(rogrid::companion::parse_live_world_with_limit(payload, 200).is_ok());
 }
+
+#[test]
+fn compact_numeric_types_and_bitpacking_compile_validate_and_update_revision() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path(), "rogrid.toml", "name = \"CompactWire\"\n");
+    write_file(
+        dir.path(),
+        "src/shared/Types.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+
+export type Entity = {
+	id: RoGrid.u16,
+	pos: Vector3,
+	hp: RoGrid.f32,
+	alive: boolean,
+	shielded: boolean,
+	label: string?,
+}
+
+return {}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/server/Net.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Net = {}
+
+Net.moveTick = RoGrid.unreliable(function(
+	_p: Player,
+	seq: RoGrid.u32,
+	pos: Vector3,
+	jump: boolean,
+	sprint: boolean
+)
+	local _ = { seq, pos, jump, sprint }
+end)
+
+Net.compactAll = RoGrid.event(function(
+	_p: Player,
+	a: RoGrid.u8,
+	b: RoGrid.u16,
+	c: RoGrid.u32,
+	d: RoGrid.i8,
+	e: RoGrid.i16,
+	f: RoGrid.i32,
+	g: RoGrid.f32
+)
+	local _ = { a, b, c, d, e, f, g }
+end)
+
+Net.sync = RoGrid.unreliable(function(_p: Player, list: { Types.Entity })
+	local _ = list
+end)
+
+Net.stdCompact = RoGrid.event(function(_p: Player, level: RoGrid.u8)
+	local _ = level
+end, { wire = "standard" })
+
+return Net
+"#,
+    );
+
+    let res = check_project(dir.path()).expect("compact types check failed");
+    let net_mod = res
+        .ir
+        .modules
+        .iter()
+        .find(|m| m.module_path == "Net")
+        .unwrap();
+    let wire_of = |name: &str| {
+        net_mod
+            .endpoints
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .wire
+    };
+    assert_eq!(wire_of("moveTick"), EndpointWire::Buffer);
+    assert_eq!(wire_of("compactAll"), EndpointWire::Buffer);
+    assert_eq!(wire_of("sync"), EndpointWire::Buffer);
+    assert_eq!(wire_of("stdCompact"), EndpointWire::Standard);
+
+    // 1. `@rogrid` stub exports all 7 compact numeric aliases + validators
+    let rogrid_stub =
+        fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    for ty_name in ["u8", "u16", "u32", "i8", "i16", "i32", "f32"] {
+        assert!(rogrid_stub.contains(&format!("export type {ty_name} = number")));
+        assert!(rogrid_stub.contains(&format!("read {ty_name}: Validator")));
+    }
+
+    // 2. `@net/server/Net` stub preserves `RoGrid.u32` and imports `@rogrid`
+    let net_stub =
+        fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Net.luau")).unwrap();
+    assert!(net_stub.contains("local RoGrid = require(\"@rogrid\")"));
+    assert!(net_stub.contains("seq: RoGrid.u32"));
+    assert!(net_stub.contains("level: RoGrid.u8"));
+
+    // 3. Schema emits range validators in standard mode and bitpacking/compact ops in buffer mode
+    let schema = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(schema.contains("Validators.u8"));
+    assert!(schema.contains("_wU32"));
+    assert!(schema.contains("_wI16"));
+    assert!(schema.contains("_wF32"));
+    assert!(schema.contains("_band(_bm0"));
+
+    // 4. Changing `RoGrid.u8` -> `number` changes Schema.revision
+    let rev_before = res.ir.revision.clone();
+    write_file(
+        dir.path(),
+        "src/server/Net.luau",
+        &fs::read_to_string(dir.path().join("src/server/Net.luau"))
+            .unwrap()
+            .replace("level: RoGrid.u8", "level: number"),
+    );
+    let res2 = check_project(dir.path()).expect("second check failed");
+    assert_ne!(rev_before, res2.ir.revision);
+
+    // 5. Unknown `RoGrid.u64` produces clean `type/unresolved` error
+    let bad = tempdir().unwrap();
+    write_file(bad.path(), "rogrid.toml", "name = \"BadCompact\"\n");
+    write_file(
+        bad.path(),
+        "src/server/Net.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Net = {}
+Net.bad = RoGrid.event(function(_p: Player, x: RoGrid.u64) local _ = x end)
+return Net
+"#,
+    );
+    let errs = match check_project(bad.path()) {
+        Ok(_) => panic!("expected error for unknown RoGrid.u64"),
+        Err(e) => e,
+    };
+    assert!(errs.iter().any(|d| d.code == codes::TYPE_UNRESOLVED));
+}

@@ -14,11 +14,25 @@ local customTypeof: ((value: any) -> string)? = nil
 local customConstructors: { [string]: any }? = nil
 local customEnum: any = nil
 
+local activeTypeof: (value: any) -> string = typeof
+local activeVector3: any = Vector3
+local activeCFrame: any = CFrame
+
+local bufEnsureLen = buffer.len
+local bufCreate = buffer.create
+local bufCopy = buffer.copy
+local bufWriteU8 = buffer.writeu8
+local bufReadU8 = buffer.readu8
+local bufWriteF32 = buffer.writef32
+local bufReadF32 = buffer.readf32
+local mathAbs = math.abs
+local mathSqrt = math.sqrt
+local mathCos = math.cos
+local mathSin = math.sin
+local mathAtan2 = math.atan2
+
 local function getTypeName(v: any): string
-	if customTypeof ~= nil then
-		return customTypeof(v)
-	end
-	return typeof(v)
+	return activeTypeof(v)
 end
 
 local function getCtor(name: string, fallback: any): any
@@ -125,10 +139,17 @@ function Codec._setEnv(
 	customTypeof = typeofFn
 	customConstructors = constructors
 	customEnum = enumRoot
+	activeTypeof = typeofFn or typeof
+	activeVector3 = if constructors ~= nil and constructors.Vector3 ~= nil then constructors.Vector3 else Vector3
+	activeCFrame = if constructors ~= nil and constructors.CFrame ~= nil then constructors.CFrame else CFrame
 end
 
 function Codec.typeof(v: any): string
-	return getTypeName(v)
+	return activeTypeof(v)
+end
+
+function Codec.newVector3(x: number, y: number, z: number): any
+	return activeVector3.new(x, y, z)
 end
 
 function Codec.getEnum(enumName: string): any
@@ -147,7 +168,7 @@ function Codec.ensure(buf: buffer, off: number, needed: number, maxBytes: number
 	if target > maxBytes then
 		error("packet exceeds maximum wire size", 0)
 	end
-	local cap = buffer.len(buf)
+	local cap = bufEnsureLen(buf)
 	if target <= cap then
 		return buf
 	end
@@ -161,9 +182,9 @@ function Codec.ensure(buf: buffer, off: number, needed: number, maxBytes: number
 	if nextCap > maxBytes then
 		nextCap = maxBytes
 	end
-	local grown = buffer.create(nextCap)
+	local grown = bufCreate(nextCap)
 	if off > 0 then
-		buffer.copy(grown, 0, buf, 0, off)
+		bufCopy(grown, 0, buf, 0, off)
 	end
 	if buf == scratchBuf then
 		scratchBuf = grown
@@ -481,29 +502,28 @@ function Codec.readBuffer(buf: buffer, off: number): (buffer, number)
 end
 
 function Codec.writeVector3(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
-	if getTypeName(v) ~= "Vector3" then
+	if activeTypeof(v) ~= "Vector3" then
 		error("expected Vector3", 0)
 	end
 	local x, y, z = v.X, v.Y, v.Z
-	if not (isFinite(x) and isFinite(y) and isFinite(z)) then
+	if (x * 0 + y * 0 + z * 0) ~= 0 then
 		error("Vector3 contains non-finite component", 0)
 	end
 	buf = Codec.ensure(buf, off, 12, maxBytes)
-	buffer.writef32(buf, off, x)
-	buffer.writef32(buf, off + 4, y)
-	buffer.writef32(buf, off + 8, z)
+	bufWriteF32(buf, off, x)
+	bufWriteF32(buf, off + 4, y)
+	bufWriteF32(buf, off + 8, z)
 	return buf, off + 12
 end
 
 function Codec.readVector3(buf: buffer, off: number): (any, number)
-	local x = buffer.readf32(buf, off)
-	local y = buffer.readf32(buf, off + 4)
-	local z = buffer.readf32(buf, off + 8)
-	if not (isFinite(x) and isFinite(y) and isFinite(z)) then
+	local x = bufReadF32(buf, off)
+	local y = bufReadF32(buf, off + 4)
+	local z = bufReadF32(buf, off + 8)
+	if (x * 0 + y * 0 + z * 0) ~= 0 then
 		error("non-finite Vector3", 0)
 	end
-	local ctor = getCtor("Vector3", Vector3)
-	return ctor.new(x, y, z), off + 12
+	return activeVector3.new(x, y, z), off + 12
 end
 
 function Codec.writeVector2(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
@@ -677,46 +697,46 @@ end
 --   2 = orthonormal scaled axis-angle (25 B)
 --   3 = full 12 x f32 matrix for skewed/non-orthonormal CFrames (49 B)
 function Codec.writeCFrame(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
-	if getTypeName(v) ~= "CFrame" then
+	if activeTypeof(v) ~= "CFrame" then
 		error("expected CFrame", 0)
 	end
 	local px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = v:GetComponents()
 	if
-		not (
-			isFinite(px)
-			and isFinite(py)
-			and isFinite(pz)
-			and isFinite(r00)
-			and isFinite(r01)
-			and isFinite(r02)
-			and isFinite(r10)
-			and isFinite(r11)
-			and isFinite(r12)
-			and isFinite(r20)
-			and isFinite(r21)
-			and isFinite(r22)
-		)
+		(
+			px * 0
+			+ py * 0
+			+ pz * 0
+			+ r00 * 0
+			+ r01 * 0
+			+ r02 * 0
+			+ r10 * 0
+			+ r11 * 0
+			+ r12 * 0
+			+ r20 * 0
+			+ r21 * 0
+			+ r22 * 0
+		) ~= 0
 	then
 		error("CFrame contains non-finite component", 0)
 	end
 
 	-- Mode 0: identity rotation
 	if
-		math.abs(r00 - 1) < 1e-5
-		and math.abs(r11 - 1) < 1e-5
-		and math.abs(r22 - 1) < 1e-5
-		and math.abs(r01) < 1e-5
-		and math.abs(r02) < 1e-5
-		and math.abs(r10) < 1e-5
-		and math.abs(r12) < 1e-5
-		and math.abs(r20) < 1e-5
-		and math.abs(r21) < 1e-5
+		mathAbs(r00 - 1) < 1e-5
+		and mathAbs(r11 - 1) < 1e-5
+		and mathAbs(r22 - 1) < 1e-5
+		and mathAbs(r01) < 1e-5
+		and mathAbs(r02) < 1e-5
+		and mathAbs(r10) < 1e-5
+		and mathAbs(r12) < 1e-5
+		and mathAbs(r20) < 1e-5
+		and mathAbs(r21) < 1e-5
 	then
 		buf = Codec.ensure(buf, off, 13, maxBytes)
-		buffer.writeu8(buf, off, 0)
-		buffer.writef32(buf, off + 1, px)
-		buffer.writef32(buf, off + 5, py)
-		buffer.writef32(buf, off + 9, pz)
+		bufWriteU8(buf, off, 0)
+		bufWriteF32(buf, off + 1, px)
+		bufWriteF32(buf, off + 5, py)
+		bufWriteF32(buf, off + 9, pz)
 		return buf, off + 13
 	end
 
@@ -728,16 +748,16 @@ function Codec.writeCFrame(buf: buffer, off: number, v: any, maxBytes: number): 
 		if rotIdx ~= nil then
 			local m = AXIS_ROTATIONS[rotIdx + 1]
 			if
-				math.abs(r02 - m[3]) < 1e-5
-				and math.abs(r12 - m[6]) < 1e-5
-				and math.abs(r22 - m[9]) < 1e-5
+				mathAbs(r02 - m[3]) < 1e-5
+				and mathAbs(r12 - m[6]) < 1e-5
+				and mathAbs(r22 - m[9]) < 1e-5
 			then
 				buf = Codec.ensure(buf, off, 14, maxBytes)
-				buffer.writeu8(buf, off, 1)
-				buffer.writef32(buf, off + 1, px)
-				buffer.writef32(buf, off + 5, py)
-				buffer.writef32(buf, off + 9, pz)
-				buffer.writeu8(buf, off + 13, rotIdx)
+				bufWriteU8(buf, off, 1)
+				bufWriteF32(buf, off + 1, px)
+				bufWriteF32(buf, off + 5, py)
+				bufWriteF32(buf, off + 9, pz)
+				bufWriteU8(buf, off + 13, rotIdx)
 				return buf, off + 14
 			end
 		end
@@ -751,114 +771,140 @@ function Codec.writeCFrame(buf: buffer, off: number, v: any, maxBytes: number): 
 	local dot02 = r00 * r02 + r10 * r12 + r20 * r22
 	local dot12 = r01 * r02 + r11 * r12 + r21 * r22
 	local det = r00 * (r11 * r22 - r12 * r21) - r01 * (r10 * r22 - r12 * r20) + r02 * (r10 * r21 - r11 * r20)
-	local isOrthonormal = math.abs(len0 - 1) < 1e-3
-		and math.abs(len1 - 1) < 1e-3
-		and math.abs(len2 - 1) < 1e-3
-		and math.abs(dot01) < 1e-3
-		and math.abs(dot02) < 1e-3
-		and math.abs(dot12) < 1e-3
+	if
+		mathAbs(len0 - 1) < 1e-3
+		and mathAbs(len1 - 1) < 1e-3
+		and mathAbs(len2 - 1) < 1e-3
+		and mathAbs(dot01) < 1e-3
+		and mathAbs(dot02) < 1e-3
+		and mathAbs(dot12) < 1e-3
 		and det > 0.99
-
-	if isOrthonormal and type(v.ToAxisAngle) == "function" then
-		local axis, angle = v:ToAxisAngle()
-		if axis ~= nil and isFinite(angle) and isFinite(axis.X) and isFinite(axis.Y) and isFinite(axis.Z) then
-			if math.abs(angle) < 1e-6 then
+	then
+		-- Fast allocation-free axis-angle extraction for angles away from 180 degrees.
+		-- Uses the skew-symmetric off-diagonal norm (2*sin(a)) to avoid cancellation at tiny angles.
+		local cosA = (r00 + r11 + r22 - 1) * 0.5
+		if cosA > -0.999 then
+			local sx = r21 - r12
+			local sy = r02 - r20
+			local sz = r10 - r01
+			local twoSinA = mathSqrt(sx * sx + sy * sy + sz * sz)
+			if twoSinA < 2e-6 then
 				buf = Codec.ensure(buf, off, 13, maxBytes)
-				buffer.writeu8(buf, off, 0)
-				buffer.writef32(buf, off + 1, px)
-				buffer.writef32(buf, off + 5, py)
-				buffer.writef32(buf, off + 9, pz)
+				bufWriteU8(buf, off, 0)
+				bufWriteF32(buf, off + 1, px)
+				bufWriteF32(buf, off + 5, py)
+				bufWriteF32(buf, off + 9, pz)
 				return buf, off + 13
 			end
+			local scale = mathAtan2(twoSinA * 0.5, cosA) / twoSinA
 			buf = Codec.ensure(buf, off, 25, maxBytes)
-			buffer.writeu8(buf, off, 2)
-			buffer.writef32(buf, off + 1, px)
-			buffer.writef32(buf, off + 5, py)
-			buffer.writef32(buf, off + 9, pz)
-			buffer.writef32(buf, off + 13, axis.X * angle)
-			buffer.writef32(buf, off + 17, axis.Y * angle)
-			buffer.writef32(buf, off + 21, axis.Z * angle)
+			bufWriteU8(buf, off, 2)
+			bufWriteF32(buf, off + 1, px)
+			bufWriteF32(buf, off + 5, py)
+			bufWriteF32(buf, off + 9, pz)
+			bufWriteF32(buf, off + 13, sx * scale)
+			bufWriteF32(buf, off + 17, sy * scale)
+			bufWriteF32(buf, off + 21, sz * scale)
 			return buf, off + 25
+		elseif type(v.ToAxisAngle) == "function" then
+			local axis, angle = v:ToAxisAngle()
+			if axis ~= nil and (angle * 0 + axis.X * 0 + axis.Y * 0 + axis.Z * 0) == 0 then
+				buf = Codec.ensure(buf, off, 25, maxBytes)
+				bufWriteU8(buf, off, 2)
+				bufWriteF32(buf, off + 1, px)
+				bufWriteF32(buf, off + 5, py)
+				bufWriteF32(buf, off + 9, pz)
+				bufWriteF32(buf, off + 13, axis.X * angle)
+				bufWriteF32(buf, off + 17, axis.Y * angle)
+				bufWriteF32(buf, off + 21, axis.Z * angle)
+				return buf, off + 25
+			end
 		end
 	end
 
 	-- Mode 3: full 12 x f32 matrix (non-orthonormal / skewed / scaled)
 	buf = Codec.ensure(buf, off, 49, maxBytes)
-	buffer.writeu8(buf, off, 3)
-	buffer.writef32(buf, off + 1, px)
-	buffer.writef32(buf, off + 5, py)
-	buffer.writef32(buf, off + 9, pz)
-	buffer.writef32(buf, off + 13, r00)
-	buffer.writef32(buf, off + 17, r01)
-	buffer.writef32(buf, off + 21, r02)
-	buffer.writef32(buf, off + 25, r10)
-	buffer.writef32(buf, off + 29, r11)
-	buffer.writef32(buf, off + 33, r12)
-	buffer.writef32(buf, off + 37, r20)
-	buffer.writef32(buf, off + 41, r21)
-	buffer.writef32(buf, off + 45, r22)
+	bufWriteU8(buf, off, 3)
+	bufWriteF32(buf, off + 1, px)
+	bufWriteF32(buf, off + 5, py)
+	bufWriteF32(buf, off + 9, pz)
+	bufWriteF32(buf, off + 13, r00)
+	bufWriteF32(buf, off + 17, r01)
+	bufWriteF32(buf, off + 21, r02)
+	bufWriteF32(buf, off + 25, r10)
+	bufWriteF32(buf, off + 29, r11)
+	bufWriteF32(buf, off + 33, r12)
+	bufWriteF32(buf, off + 37, r20)
+	bufWriteF32(buf, off + 41, r21)
+	bufWriteF32(buf, off + 45, r22)
 	return buf, off + 49
 end
 
 function Codec.readCFrame(buf: buffer, off: number): (any, number)
-	local mode = buffer.readu8(buf, off)
-	local px = buffer.readf32(buf, off + 1)
-	local py = buffer.readf32(buf, off + 5)
-	local pz = buffer.readf32(buf, off + 9)
-	if not (isFinite(px) and isFinite(py) and isFinite(pz)) then
+	local mode = bufReadU8(buf, off)
+	local px = bufReadF32(buf, off + 1)
+	local py = bufReadF32(buf, off + 5)
+	local pz = bufReadF32(buf, off + 9)
+	if (px * 0 + py * 0 + pz * 0) ~= 0 then
 		error("non-finite CFrame position", 0)
 	end
-	local cfCtor = getCtor("CFrame", CFrame)
 	if mode == 0 then
-		return cfCtor.new(px, py, pz), off + 13
+		return activeCFrame.new(px, py, pz), off + 13
 	elseif mode == 1 then
-		local rotIdx = buffer.readu8(buf, off + 13)
+		local rotIdx = bufReadU8(buf, off + 13)
 		local m = AXIS_ROTATIONS[rotIdx + 1]
 		if m == nil then
 			error("invalid CFrame rotation index", 0)
 		end
-		return cfCtor.new(px, py, pz, m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9]), off + 14
+		return activeCFrame.new(px, py, pz, m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9]), off + 14
 	elseif mode == 2 then
-		local rx = buffer.readf32(buf, off + 13)
-		local ry = buffer.readf32(buf, off + 17)
-		local rz = buffer.readf32(buf, off + 21)
-		if not (isFinite(rx) and isFinite(ry) and isFinite(rz)) then
+		local rx = bufReadF32(buf, off + 13)
+		local ry = bufReadF32(buf, off + 17)
+		local rz = bufReadF32(buf, off + 21)
+		if (rx * 0 + ry * 0 + rz * 0) ~= 0 then
 			error("non-finite CFrame rotation", 0)
 		end
-		local angle = math.sqrt(rx * rx + ry * ry + rz * rz)
+		local angle = mathSqrt(rx * rx + ry * ry + rz * rz)
 		if angle < 1e-6 then
-			return cfCtor.new(px, py, pz), off + 25
+			return activeCFrame.new(px, py, pz), off + 25
 		end
-		local v3Ctor = getCtor("Vector3", Vector3)
-		local rot = cfCtor.fromAxisAngle(v3Ctor.new(rx / angle, ry / angle, rz / angle), angle)
-		local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = rot:GetComponents()
-		return cfCtor.new(px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22), off + 25
+		local inv = 1 / angle
+		local ux = rx * inv
+		local uy = ry * inv
+		local uz = rz * inv
+		local c = mathCos(angle)
+		local s = mathSin(angle)
+		local t = 1 - c
+		local tx, ty = t * ux, t * uy
+		return activeCFrame.new(
+			px,
+			py,
+			pz,
+			tx * ux + c,
+			tx * uy - s * uz,
+			tx * uz + s * uy,
+			tx * uy + s * uz,
+			ty * uy + c,
+			ty * uz - s * ux,
+			tx * uz - s * uy,
+			ty * uz + s * ux,
+			t * uz * uz + c
+		),
+			off + 25
 	elseif mode == 3 then
-		local r00 = buffer.readf32(buf, off + 13)
-		local r01 = buffer.readf32(buf, off + 17)
-		local r02 = buffer.readf32(buf, off + 21)
-		local r10 = buffer.readf32(buf, off + 25)
-		local r11 = buffer.readf32(buf, off + 29)
-		local r12 = buffer.readf32(buf, off + 33)
-		local r20 = buffer.readf32(buf, off + 37)
-		local r21 = buffer.readf32(buf, off + 41)
-		local r22 = buffer.readf32(buf, off + 45)
-		if
-			not (
-				isFinite(r00)
-				and isFinite(r01)
-				and isFinite(r02)
-				and isFinite(r10)
-				and isFinite(r11)
-				and isFinite(r12)
-				and isFinite(r20)
-				and isFinite(r21)
-				and isFinite(r22)
-			)
-		then
+		local r00 = bufReadF32(buf, off + 13)
+		local r01 = bufReadF32(buf, off + 17)
+		local r02 = bufReadF32(buf, off + 21)
+		local r10 = bufReadF32(buf, off + 25)
+		local r11 = bufReadF32(buf, off + 29)
+		local r12 = bufReadF32(buf, off + 33)
+		local r20 = bufReadF32(buf, off + 37)
+		local r21 = bufReadF32(buf, off + 41)
+		local r22 = bufReadF32(buf, off + 45)
+		if (r00 * 0 + r01 * 0 + r02 * 0 + r10 * 0 + r11 * 0 + r12 * 0 + r20 * 0 + r21 * 0 + r22 * 0) ~= 0 then
 			error("non-finite CFrame matrix", 0)
 		end
-		return cfCtor.new(px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22), off + 49
+		return activeCFrame.new(px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22), off + 49
 	end
 	error("invalid CFrame mode", 0)
 end

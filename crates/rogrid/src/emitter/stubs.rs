@@ -88,6 +88,14 @@ export type Check = (player: Player, endpoint: Endpoint, ...any) -> (boolean, ..
 
 export type WireEncoding = "standard" | "buffer"
 
+export type u8 = number
+export type u16 = number
+export type u32 = number
+export type i8 = number
+export type i16 = number
+export type i32 = number
+export type f32 = number
+
 export type EndpointOptions = {{
 	read checks: {{ read Check }}?,
 	read wire: WireEncoding?,
@@ -122,6 +130,13 @@ export type TupleValidator = (...any) -> (boolean, string?)
 export type ValidatorsApi = {{
 	read boolean: Validator,
 	read number: Validator,
+	read u8: Validator,
+	read u16: Validator,
+	read u32: Validator,
+	read i8: Validator,
+	read i16: Validator,
+	read i32: Validator,
+	read f32: Validator,
 	read string: Validator,
 	read buffer: Validator,
 	read nilType: Validator,

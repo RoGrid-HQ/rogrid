@@ -1,0 +1,66 @@
+-- Equivalent Blink IDL schema for RoGrid's 6 benchmark scenarios.
+-- Compile with `blink benchmarks/blink/bench.blink --yes` (pinned via benchmarks/rokit.toml).
+-- Field widths match RoGrid's `RoGrid.u16`/`u32`/`f32` and Zap's schema 1-to-1.
+
+option ClientOutput = "out/client.luau"
+option ServerOutput = "out/server.luau"
+
+enum EntityState = { Idle, Run, Jump }
+enum Rarity = { Common, Rare, Epic }
+
+struct EntitySnapshot {
+    id: u16,
+    pos: vector,
+    hp: f32,
+    state: EntityState,
+}
+
+struct Loadout {
+    id: u16,
+    name: string,
+    rarity: Rarity,
+    icon: string?,
+    tags: string[],
+    stats: map { [string]: f64 },
+}
+
+event SetReady {
+    From: Client,
+    Type: Reliable,
+    Call: SingleSync,
+    Data: boolean,
+}
+
+event Aim {
+    From: Client,
+    Type: Unreliable,
+    Call: SingleSync,
+    Data: vector,
+}
+
+event MoveTick {
+    From: Client,
+    Type: Unreliable,
+    Call: SingleSync,
+    Data: (u32, vector, vector, boolean, boolean),
+}
+
+event SyncCFrames {
+    From: Client,
+    Type: Unreliable,
+    Call: SingleSync,
+    Data: CFrame[],
+}
+
+event Snapshot {
+    From: Client,
+    Type: Unreliable,
+    Call: SingleSync,
+    Data: EntitySnapshot[],
+}
+
+function GetLoadout {
+    Yield: Coroutine,
+    Data: u16,
+    Return: Loadout,
+}

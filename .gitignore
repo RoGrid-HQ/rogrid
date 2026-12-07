@@ -11,3 +11,6 @@ website/node_modules/
 website/dist/
 website/.astro/
 website/.wrangler/
+benchmarks/blink/out/
+benchmarks/zap/out/
+benchmarks/rogrid_project/.luaurc

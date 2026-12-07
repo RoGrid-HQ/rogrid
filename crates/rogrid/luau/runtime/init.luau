@@ -6,6 +6,13 @@ local Codec = require("@self/Codec")
 local State = require("@self/State")
 
 export type WireEncoding = Types.WireEncoding
+export type u8 = Types.u8
+export type u16 = Types.u16
+export type u32 = Types.u32
+export type i8 = Types.i8
+export type i16 = Types.i16
+export type i32 = Types.i32
+export type f32 = Types.f32
 
 export type Validator = Types.Validator
 export type TupleValidator = Types.TupleValidator

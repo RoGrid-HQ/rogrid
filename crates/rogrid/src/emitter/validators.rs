@@ -34,6 +34,7 @@ pub fn render_validator_expr(ty: &TypeIR) -> String {
     match ty {
         TypeIR::Boolean => "Validators.boolean".to_string(),
         TypeIR::Number => "Validators.number".to_string(),
+        TypeIR::CompactNumber(k) => format!("Validators.{}", k.as_str()),
         TypeIR::String => "Validators.string".to_string(),
         TypeIR::Buffer => "Validators.buffer".to_string(),
         TypeIR::Nil => "Validators.nilType".to_string(),
