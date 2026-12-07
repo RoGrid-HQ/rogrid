@@ -66,12 +66,15 @@ enum Command {
         /// Run a single build cycle (including Studio error overlay on failure) and exit
         #[arg(long)]
         once: bool,
-        /// Debounce window in milliseconds for filesystem events
-        #[arg(long, default_value_t = 150)]
-        debounce_ms: u64,
-        /// Localhost port for the Roblox Studio companion plugin server
-        #[arg(long, default_value_t = DEFAULT_COMPANION_PORT)]
-        plugin_port: u16,
+        /// Debounce window in milliseconds for filesystem events (env: ROGRID_DEBOUNCE_MS, default: 150)
+        #[arg(long)]
+        debounce_ms: Option<u64>,
+        /// Port for Rojo/Argon live sync server (env: ROGRID_SYNC_PORT)
+        #[arg(long)]
+        sync_port: Option<u16>,
+        /// Localhost port for the Roblox Studio companion plugin server (env: ROGRID_COMPANION_PORT, default: 34873)
+        #[arg(long)]
+        plugin_port: Option<u16>,
         /// Disable the localhost Roblox Studio companion plugin server
         #[arg(long)]
         no_plugin: bool,
@@ -109,6 +112,9 @@ enum Command {
         /// Overwrite existing `ejected/` directory or `default.project.json`
         #[arg(short = 'f', long)]
         force: bool,
+        /// Override wire encoding for the ejected project (`standard` emits readable validators)
+        #[arg(long, value_enum)]
+        wire: Option<rogrid::config::WireEncoding>,
     },
 }
 
@@ -305,15 +311,41 @@ fn main() -> ExitCode {
             no_sync,
             once,
             debounce_ms,
+            sync_port,
             plugin_port,
             no_plugin,
         } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
+            let resolved_debounce_ms = match resolve_env_u64(debounce_ms, "ROGRID_DEBOUNCE_MS", 150)
+            {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let resolved_sync_port = match resolve_optional_env_u16(sync_port, "ROGRID_SYNC_PORT") {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let resolved_plugin_port =
+                match resolve_env_u16(plugin_port, "ROGRID_COMPANION_PORT", DEFAULT_COMPANION_PORT)
+                {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return ExitCode::FAILURE;
+                    }
+                };
             let options = DevOptions {
                 no_sync,
                 once,
-                debounce_ms,
-                plugin_port,
+                debounce_ms: resolved_debounce_ms,
+                sync_port: resolved_sync_port,
+                plugin_port: resolved_plugin_port,
                 no_plugin,
             };
             match run_dev(&root, options) {
@@ -575,9 +607,9 @@ fn main() -> ExitCode {
             }
         },
 
-        Command::Eject { path, force } => {
+        Command::Eject { path, force, wire } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
-            match eject_project(&root, EjectOptions { force }) {
+            match eject_project(&root, EjectOptions { force, wire }) {
                 Ok(res) => {
                     println!(
                         "Ejected standalone Rojo project `{}` ({} files):",
@@ -585,6 +617,11 @@ fn main() -> ExitCode {
                     );
                     println!("  output directory : {}", res.ejected_dir.display());
                     println!("  Rojo project file: {}", res.project_json.display());
+                    if res.has_buffer_endpoints {
+                        println!(
+                            "  note: ejected with binary buffer codecs on packed endpoints; re-run with `--wire standard` for hand-editable validators"
+                        );
+                    }
                     println!(
                         "\nYou can now build or serve directly with Rojo (zero RoGrid dependency):"
                     );
@@ -601,6 +638,46 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+fn resolve_env_u64(cli: Option<u64>, var: &str, default: u64) -> Result<u64, String> {
+    if let Some(v) = cli {
+        return Ok(v);
+    }
+    match std::env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid `{var}` value `{raw}` (expected positive integer)")),
+        _ => Ok(default),
+    }
+}
+
+fn resolve_env_u16(cli: Option<u16>, var: &str, default: u16) -> Result<u16, String> {
+    if let Some(v) = cli {
+        return Ok(v);
+    }
+    match std::env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid `{var}` value `{raw}` (expected port 1..=65535)")),
+        _ => Ok(default),
+    }
+}
+
+fn resolve_optional_env_u16(cli: Option<u16>, var: &str) -> Result<Option<u16>, String> {
+    if let Some(v) = cli {
+        return Ok(Some(v));
+    }
+    match std::env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u16>()
+            .map(Some)
+            .map_err(|_| format!("invalid `{var}` value `{raw}` (expected port 1..=65535)")),
+        _ => Ok(None),
     }
 }
 

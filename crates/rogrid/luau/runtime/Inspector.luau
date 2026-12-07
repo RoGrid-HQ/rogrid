@@ -14,7 +14,7 @@ local MAX_MUTATIONS = 256
 local MAX_DIFFS_PER_MUTATION = 16
 local RATE_WINDOW_SECONDS = 0.25
 local RATE_DISCRETE_LIMIT = 4
-local UNRELIABLE_SIZE_WARN_BYTES = 800
+local UNRELIABLE_SIZE_WARN_BYTES = 850
 
 type InspectorEnv = {
 	clock: () -> number,
@@ -815,6 +815,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		remoteName: string,
 		kind: "event" | "unreliable" | "request",
 		startedAt: number?,
+		exactBytes: number?,
 		...: any
 	): boolean
 		local bucket = rateBuckets[remoteName .. "|ok"]
@@ -835,9 +836,13 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		end
 		if kind == "unreliable" then
 			local approxBytes = 0
-			local n = select("#", ...)
-			for i = 1, n do
-				approxBytes += estimateValueBytes((select(i, ...)), 0)
+			if exactBytes ~= nil then
+				approxBytes = exactBytes
+			else
+				local n = select("#", ...)
+				for i = 1, n do
+					approxBytes += estimateValueBytes((select(i, ...)), 0)
+				end
 			end
 			if approxBytes > bucket.maxBytes then
 				bucket.maxBytes = approxBytes
@@ -856,7 +861,8 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		kind: "event" | "unreliable" | "request",
 		player: any,
 		packedArgs: any,
-		remoteName: string?
+		remoteName: string?,
+		exactBytes: number?
 	): { [string]: any }
 		return {
 			startedAt = clock(),
@@ -868,6 +874,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			kind = kind,
 			rawPlayer = player,
 			packedArgs = packedArgs,
+			exactBytes = exactBytes,
 			checks = nil,
 		}
 	end
@@ -924,7 +931,9 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 				bucket.maxMs = durationMs
 			end
 			if trace.kind == "unreliable" then
-				local approxBytes = estimateArgsBytes(trace.packedArgs)
+				local approxBytes = if trace.exactBytes ~= nil
+					then trace.exactBytes
+					else estimateArgsBytes(trace.packedArgs)
 				if approxBytes > bucket.maxBytes then
 					bucket.maxBytes = approxBytes
 				end
@@ -935,7 +944,8 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			return
 		end
 
-		local argsPreview, approxBytes = encodeArgsList(trace.packedArgs)
+		local argsPreview, estimatedBytes = encodeArgsList(trace.packedArgs)
+		local approxBytes = if trace.exactBytes ~= nil then trace.exactBytes else estimatedBytes
 		local sizeWarn = trace.kind == "unreliable" and approxBytes >= UNRELIABLE_SIZE_WARN_BYTES
 		local safeDetail: string? = nil
 		if type(detail) == "string" then
@@ -975,7 +985,8 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		targetLabel: string,
 		player: any,
 		packedArgs: any,
-		remoteName: string?
+		remoteName: string?,
+		exactBytes: number?
 	)
 		local now = clock()
 		flushExpiredBuckets(now, false)
@@ -985,7 +996,9 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		if bucket.discreteSent >= RATE_DISCRETE_LIMIT and bucket.sample ~= nil then
 			bucket.aggCount += 1
 			if kind == "unreliable" then
-				local approxBytes = estimateArgsBytes(packedArgs)
+				local approxBytes = if exactBytes ~= nil
+					then exactBytes
+					else estimateArgsBytes(packedArgs)
 				if approxBytes > bucket.maxBytes then
 					bucket.maxBytes = approxBytes
 				end
@@ -996,7 +1009,8 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			return
 		end
 
-		local argsPreview, approxBytes = encodeArgsList(packedArgs)
+		local argsPreview, estimatedBytes = encodeArgsList(packedArgs)
+		local approxBytes = if exactBytes ~= nil then exactBytes else estimatedBytes
 		local sizeWarn = kind == "unreliable" and approxBytes >= UNRELIABLE_SIZE_WARN_BYTES
 		local pInfo = if player ~= nil
 			then extractPlayerInfo(player)

@@ -1,0 +1,49 @@
+# Single source of truth for shared defaults and protocol constants across
+# RoGrid's Rust compiler/CLI and bundled Luau runtime/Studio plugin.
+# Unit tests in `src/defaults.rs` fail CI if any Rust or Luau file drifts from this file.
+
+[network]
+default_max_packet_bytes = 65536
+min_max_packet_bytes = 1024
+max_max_packet_bytes = 1048576
+max_unreliable_bytes = 1024
+unreliable_warn_bytes = 850
+max_zero_size_budget = 4096
+max_refs = 2048
+
+[dev]
+default_companion_port = 34873
+default_debounce_ms = 150
+
+[world]
+default_max_nodes = 25000
+min_max_nodes = 100
+max_depth = 64
+place_synced_services = [
+    "Workspace",
+    "ReplicatedStorage",
+    "ReplicatedFirst",
+    "ServerStorage",
+    "ServerScriptService",
+    "StarterGui",
+    "StarterPack",
+    "StarterPlayer",
+    "Lighting",
+    "SoundService",
+    "Teams",
+    "TextChatService",
+    "MaterialService",
+    "Chat",
+]
+live_synced_services = [
+    "Workspace",
+    "StarterGui",
+    "ServerStorage",
+    "Lighting",
+    "SoundService",
+    "ReplicatedFirst",
+    "ReplicatedStorage",
+]
+
+[inspector]
+bindable_name = "__RoGridInspector"

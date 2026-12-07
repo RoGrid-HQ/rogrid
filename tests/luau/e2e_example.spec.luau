@@ -44,20 +44,32 @@ test("Generated Schema.luau loads and contains all examples/basic endpoints", fu
 	expect((Schema :: any).serverTags == nil, "serverTags must not be exposed in ReplicatedStorage Schema")
 end)
 
-test("Generated Schema.luau validators enforce strict runtime rules", function()
-	-- Lobby.setReady(ready: boolean)
+test("Generated Schema.luau enforces strict runtime rules across auto-selected standard & buffer endpoints", function()
+	-- Auto mode picks standard for simple 1-arg endpoints: setReady, aim, show
+	expect(Schema.server["Lobby"]["setReady"].wire == nil, "setReady should auto-select standard")
+	expect(Schema.server["Lobby"]["aim"].wire == nil, "aim should auto-select standard")
+	expect(Schema.client["ui/Notifications"]["show"].wire == nil, "show should auto-select standard")
+
+	-- Auto mode picks buffer for requests, enums/3+ args, and unions: getLoadout, uploadBadge, toast
+	expect(Schema.server["Lobby"]["getLoadout"].wire == "buffer", "getLoadout should auto-select buffer")
+	expect(Schema.server["Lobby"]["uploadBadge"].wire == "buffer", "uploadBadge should auto-select buffer")
+	expect(Schema.client["ui/Notifications"]["toast"].wire == "buffer", "toast should auto-select buffer")
+
+	-- Lobby.setReady(ready: boolean) [standard]
 	local ok1 = Schema.server["Lobby"]["setReady"].validateArgs(true)
 	local ok2 = Schema.server["Lobby"]["setReady"].validateArgs("not-a-bool")
 	expect(ok1 == true, "expected boolean true to pass")
 	expect(ok2 == false, "expected string to fail boolean validator")
 
-	-- Lobby.getLoadout(slot: number): Types.Loadout
-	local okNum = Schema.server["Lobby"]["getLoadout"].validateArgs(1)
-	local okNaN = Schema.server["Lobby"]["getLoadout"].validateArgs(0 / 0)
-	local okInf = Schema.server["Lobby"]["getLoadout"].validateArgs(math.huge)
-	expect(okNum == true, "expected finite number to pass")
-	expect(okNaN == false, "expected NaN to fail number validator")
-	expect(okInf == false, "expected inf to fail number validator")
+	-- Lobby.getLoadout(slot: number): Types.Loadout [buffer]
+	local okNum, slotBuf = Schema.server["Lobby"]["getLoadout"].encodeArgs(1)
+	local okNaN = Schema.server["Lobby"]["getLoadout"].encodeArgs(0 / 0)
+	local okInf = Schema.server["Lobby"]["getLoadout"].encodeArgs(math.huge)
+	expect(okNum == true and type(slotBuf) == "buffer", "expected finite number to encode")
+	expect(okNaN == false, "expected NaN to fail number codec")
+	expect(okInf == false, "expected inf to fail number codec")
+	local decSlotOk, _, decSlot = Schema.server["Lobby"]["getLoadout"].decodeArgs(slotBuf, 0)
+	expect(decSlotOk == true and decSlot == 1, "expected slot 1 to decode")
 
 	local validLoadout = {
 		id = 1,
@@ -67,8 +79,10 @@ test("Generated Schema.luau validators enforce strict runtime rules", function()
 		tags = { "default" },
 		stats = { damage = 10 },
 	}
-	local okRet = Schema.server["Lobby"]["getLoadout"].validateReturn(validLoadout)
-	expect(okRet == true, "expected valid Loadout to pass")
+	local okRet, retBuf = Schema.server["Lobby"]["getLoadout"].encodeReturn(validLoadout)
+	expect(okRet == true and type(retBuf) == "buffer", "expected valid Loadout to encode")
+	local decRetOk, _, decRet = Schema.server["Lobby"]["getLoadout"].decodeReturn(retBuf, 0)
+	expect(decRetOk == true and decRet.name == "Starter Kit" and decRet.rarity == "common", "expected Loadout to decode")
 
 	local extraKeyLoadout = {
 		id = 1,
@@ -79,7 +93,7 @@ test("Generated Schema.luau validators enforce strict runtime rules", function()
 		stats = { damage = 10 },
 		hacked = true,
 	}
-	local okExtra = Schema.server["Lobby"]["getLoadout"].validateReturn(extraKeyLoadout)
+	local okExtra = Schema.server["Lobby"]["getLoadout"].encodeReturn(extraKeyLoadout)
 	expect(okExtra == false, "expected extra key on Loadout record to fail")
 
 	local badRarityLoadout = {
@@ -90,10 +104,10 @@ test("Generated Schema.luau validators enforce strict runtime rules", function()
 		tags = { "default" },
 		stats = { damage = 10 },
 	}
-	local okRarity = Schema.server["Lobby"]["getLoadout"].validateReturn(badRarityLoadout)
+	local okRarity = Schema.server["Lobby"]["getLoadout"].encodeReturn(badRarityLoadout)
 	expect(okRarity == false, "expected invalid union literal to fail")
 
-	-- Lobby.uploadBadge(icon: Content, payload: buffer, hotkey: Enum.KeyCode)
+	-- Lobby.uploadBadge(icon: Content, payload: buffer, hotkey: Enum.KeyCode) [buffer]
 	RoGrid._internal.setEnv({
 		typeof = function(v: any): string
 			if type(v) == "table" and v.__mockType then
@@ -101,19 +115,28 @@ test("Generated Schema.luau validators enforce strict runtime rules", function()
 			end
 			return typeof(v)
 		end,
+		Enum = roblox.Enum,
 	})
 	local mockContent = { __mockType = "Content" }
-	local mockKeyCode = { __mockType = "EnumItem", EnumType = "KeyCode", Name = "E" }
 	local buf = buffer.create(8)
-	local okBadge = Schema.server["Lobby"]["uploadBadge"].validateArgs(mockContent, buf, mockKeyCode)
-	local okBadBadge = Schema.server["Lobby"]["uploadBadge"].validateArgs("not-content", buf, mockKeyCode)
+	local okBadge, badgeBuf, badgeRefs, badgeRc =
+		Schema.server["Lobby"]["uploadBadge"].encodeArgs(mockContent, buf, roblox.Enum.KeyCode.E)
+	local okBadBadge =
+		Schema.server["Lobby"]["uploadBadge"].encodeArgs("not-content", buf, roblox.Enum.KeyCode.E)
+	expect(okBadge == true and badgeRc == 1, "expected Content + buffer + Enum.KeyCode to encode")
+	local decBadgeOk, _, decContent, decBuf, decKey =
+		Schema.server["Lobby"]["uploadBadge"].decodeArgs(badgeBuf, badgeRefs[1])
 	RoGrid._internal.resetEnv()
-	expect(okBadge == true, "expected Content + buffer + Enum.KeyCode to pass")
+	expect(decBadgeOk == true and decContent == mockContent and buffer.len(decBuf) == 8 and decKey == roblox.Enum.KeyCode.E, "expected uploadBadge round-trip")
 	expect(okBadBadge == false, "expected string instead of Content to fail")
 
-	-- ui/Notifications.toast(title: string, priority: "low" | "high")
-	expect(Schema.client["ui/Notifications"]["toast"].validateArgs("Hi", "high") == true, "expected valid toast")
-	expect(Schema.client["ui/Notifications"]["toast"].validateArgs("Hi", "urgent") == false, "expected invalid priority to fail")
+	-- ui/Notifications.toast(title: string, priority: "low" | "high") [buffer]
+	local okToast, toastBuf = Schema.client["ui/Notifications"]["toast"].encodeArgs("Hi", "high")
+	local okBadToast = Schema.client["ui/Notifications"]["toast"].encodeArgs("Hi", "urgent")
+	expect(okToast == true and type(toastBuf) == "buffer", "expected valid toast to encode")
+	local decToastOk, _, decTitle, decPrio = Schema.client["ui/Notifications"]["toast"].decodeArgs(toastBuf)
+	expect(decToastOk == true and decTitle == "Hi" and decPrio == "high", "expected toast round-trip")
+	expect(okBadToast == false, "expected invalid priority to fail")
 end)
 
 test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataModel tree", function()
@@ -126,6 +149,7 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 	local rogridMod = repStorage:FindFirstChild("RoGrid")
 	expect(rogridMod ~= nil and rogridMod.ClassName == "ModuleScript", "missing ReplicatedStorage.RoGrid ModuleScript")
 	expect(rogridMod:FindFirstChild("Validators") ~= nil, "missing RoGrid.Validators")
+	expect(rogridMod:FindFirstChild("Codec") ~= nil, "missing RoGrid.Codec")
 	expect(rogridMod:FindFirstChild("Types") ~= nil, "missing RoGrid.Types")
 	expect(rogridMod:FindFirstChild("State") ~= nil, "missing RoGrid.State")
 	expect(rogridMod:FindFirstChild("Schema") ~= nil, "missing RoGrid.Schema")

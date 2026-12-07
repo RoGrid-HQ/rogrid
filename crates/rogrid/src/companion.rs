@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::assets;
-use crate::config::RoGridConfig;
+use crate::config::{DEFAULT_MAX_WORLD_NODES, RoGridConfig};
+use crate::defaults;
 use crate::diagnostics::sanitize_terminal_text;
 use crate::emitter::{project as emit_project, stubs as emit_stubs};
 use crate::inspector::{
@@ -19,12 +20,12 @@ use crate::inspector::{
     generate_session_token, now_unix_ms,
 };
 use crate::ir::{ProjectIR, Realm};
-use crate::world::{MAX_UNIQUE_TAGS, MAX_WORLD_DEPTH, WorldData, WorldNode};
+use crate::world::{MAX_WORLD_DEPTH, WorldData, WorldNode};
 
 pub const DEFAULT_COMPANION_PORT: u16 = 34873;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
-pub const MAX_WORLD_NODES: usize = 25_000;
+pub const MAX_WORLD_NODES: usize = DEFAULT_MAX_WORLD_NODES;
 pub const MAX_LOG_ENTRIES_PER_REQUEST: usize = 500;
 pub const MAX_LOG_ENTRY_BYTES: usize = 16 * 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 8;
@@ -300,26 +301,27 @@ impl Drop for CompanionServer {
 }
 
 /// Validates and converts an incoming Studio live world payload into `WorldData`,
-/// enforcing the same `MAX_WORLD_DEPTH` (64), `MAX_UNIQUE_TAGS` (4,096), and node limits.
+/// enforcing the `MAX_WORLD_DEPTH` (64) and default node limits.
 pub fn parse_live_world(payload: LiveWorldPayload) -> Result<WorldData, String> {
+    parse_live_world_with_limit(payload, MAX_WORLD_NODES)
+}
+
+/// Validates and converts an incoming Studio live world payload into `WorldData`
+/// using the project's configured `world.max_nodes` limit.
+pub fn parse_live_world_with_limit(
+    payload: LiveWorldPayload,
+    max_world_nodes: usize,
+) -> Result<WorldData, String> {
     let mut node_count = 0usize;
     let mut services = Vec::with_capacity(payload.services.len());
     for svc in payload.services {
-        services.push(convert_live_node(svc, 1, &mut node_count)?);
+        services.push(convert_live_node(svc, 1, &mut node_count, max_world_nodes)?);
     }
 
     let mut tag_set: BTreeSet<String> = BTreeSet::new();
     for raw_tag in payload.tags {
         let trimmed = raw_tag.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !tag_set.contains(trimmed) {
-            if tag_set.len() >= MAX_UNIQUE_TAGS {
-                return Err(format!(
-                    "live world snapshot exceeds maximum unique tag count ({MAX_UNIQUE_TAGS})"
-                ));
-            }
+        if !trimmed.is_empty() {
             tag_set.insert(trimmed.to_string());
         }
     }
@@ -335,6 +337,7 @@ fn convert_live_node(
     node: LiveWorldNode,
     depth: usize,
     node_count: &mut usize,
+    max_world_nodes: usize,
 ) -> Result<WorldNode, String> {
     if depth > MAX_WORLD_DEPTH {
         return Err(format!(
@@ -342,15 +345,20 @@ fn convert_live_node(
         ));
     }
     *node_count += 1;
-    if *node_count > MAX_WORLD_NODES {
+    if *node_count > max_world_nodes {
         return Err(format!(
-            "live world snapshot exceeds maximum node count ({MAX_WORLD_NODES})"
+            "live world snapshot exceeds maximum node count ({max_world_nodes})"
         ));
     }
 
     let mut children = Vec::with_capacity(node.children.len());
     for child in node.children {
-        children.push(convert_live_node(child, depth + 1, node_count)?);
+        children.push(convert_live_node(
+            child,
+            depth + 1,
+            node_count,
+            max_world_nodes,
+        )?);
     }
 
     Ok(WorldNode {
@@ -361,25 +369,19 @@ fn convert_live_node(
 }
 
 /// Merges a live Studio `WorldData` snapshot into a project's `WorldData`, combining live tags
-/// with any configured `project.extra_tags` (respecting `MAX_UNIQUE_TAGS`).
+/// with any configured `project.extra_tags`.
 pub fn merge_live_world(base: &mut WorldData, live: &WorldData, extra_tags: &[String]) {
     base.services = live.services.clone();
     base.warnings.clear();
 
     let mut tag_set: BTreeSet<String> = BTreeSet::new();
     for tag in &live.tags {
-        if tag_set.len() >= MAX_UNIQUE_TAGS {
-            break;
-        }
         let trimmed = tag.trim();
         if !trimmed.is_empty() {
             tag_set.insert(trimmed.to_string());
         }
     }
     for extra in extra_tags {
-        if tag_set.len() >= MAX_UNIQUE_TAGS {
-            break;
-        }
         let trimmed = extra.trim();
         if !trimmed.is_empty() {
             tag_set.insert(trimmed.to_string());
@@ -1008,10 +1010,22 @@ fn handle_connection(
                 write_method_not_allowed(&mut stream);
                 return;
             }
-            let project_name = shared
+            let (project_name, world_max_nodes, synced_services) = shared
                 .lock()
-                .map(|s| s.project_name.clone())
-                .unwrap_or_else(|_| "RoGrid".to_string());
+                .map(|s| {
+                    let services: Vec<String> = match &s.config.world.services {
+                        Some(custom) => custom.iter().map(|v| v.trim().to_string()).collect(),
+                        None => defaults::get().world.live_synced_services.clone(),
+                    };
+                    (s.project_name.clone(), s.config.world.max_nodes, services)
+                })
+                .unwrap_or_else(|_| {
+                    (
+                        "RoGrid".to_string(),
+                        MAX_WORLD_NODES,
+                        defaults::get().world.live_synced_services.clone(),
+                    )
+                });
             write_json_response(
                 &mut stream,
                 200,
@@ -1020,6 +1034,8 @@ fn handle_connection(
                     "ok": true,
                     "projectName": project_name,
                     "version": env!("CARGO_PKG_VERSION"),
+                    "worldMaxNodes": world_max_nodes,
+                    "syncedServices": synced_services,
                 }),
             );
         }
@@ -1042,7 +1058,11 @@ fn handle_connection(
                 }
             };
 
-            let live_world = match parse_live_world(payload) {
+            let max_world_nodes = shared
+                .lock()
+                .map(|s| s.config.world.max_nodes)
+                .unwrap_or(MAX_WORLD_NODES);
+            let live_world = match parse_live_world_with_limit(payload, max_world_nodes) {
                 Ok(w) => w,
                 Err(msg) => {
                     write_json_response(

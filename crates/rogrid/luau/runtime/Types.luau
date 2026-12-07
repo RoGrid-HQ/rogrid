@@ -16,8 +16,11 @@ export type Endpoint = {
 
 export type Check = (player: any, endpoint: Endpoint, ...any) -> (boolean, ...string?)
 
+export type WireEncoding = "standard" | "buffer"
+
 export type EndpointOptions = {
 	read checks: { read Check }?,
+	read wire: WireEncoding?,
 }
 
 export type ServerModuleCheckMeta = {
@@ -55,15 +58,32 @@ export type RequestMarker<T = (...any) -> any> = {
 
 export type EndpointMarker = EventMarker<any> | UnreliableMarker<any> | RequestMarker<any>
 
+export type EncodeArgsFn = (...any) -> (boolean, any, { any }?, number?)
+export type DecodeArgsFn = (rawBuf: any, ...any) -> (boolean, any, ...any)
+export type EncodeReturnFn = (value: any) -> (boolean, any, { any }?, number?)
+export type DecodeReturnFn = (rawBuf: any, offset: number, ...any) -> (boolean, any, any?)
+
 export type ServerEndpointSchema = {
 	kind: EndpointKind,
+	wire: WireEncoding?,
+	maxBytes: number?,
+	hasRefs: boolean?,
+	returnHasRefs: boolean?,
 	validateArgs: TupleValidator?,
 	validateReturn: Validator?,
+	encodeArgs: EncodeArgsFn?,
+	decodeArgs: DecodeArgsFn?,
+	encodeReturn: EncodeReturnFn?,
+	decodeReturn: DecodeReturnFn?,
 }
 
 export type ClientEndpointSchema = {
 	kind: EventKind,
+	wire: WireEncoding?,
+	hasRefs: boolean?,
 	validateArgs: TupleValidator?,
+	encodeArgs: EncodeArgsFn?,
+	decodeArgs: DecodeArgsFn?,
 }
 
 export type StateSchema = {
@@ -144,6 +164,8 @@ export type RuntimeEnv = {
 	isServer: boolean?,
 	isClient: boolean?,
 	isStudio: boolean?,
+	constructors: { [string]: any }?,
+	Enum: any?,
 }
 
 return {}

@@ -1,0 +1,1241 @@
+--!strict
+-- Comprehensive unit, end-to-end (real compiler-generated Schema.luau),
+-- runtime/Inspector integration, and adversarial fuzz tests for RoGrid
+-- buffer-packed wire codecs (`[network] wire = "buffer"`).
+
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local process = require("@lune/process")
+local roblox = require("@lune/roblox")
+
+local RoGrid = require("../../crates/rogrid/luau/runtime")
+local Validators = require("../../crates/rogrid/luau/runtime/Validators")
+local Codec = require("../../crates/rogrid/luau/runtime/Codec")
+local Inspector = require("../../crates/rogrid/luau/runtime/Inspector")
+
+local passed = 0
+local failed = 0
+local failures: { string } = {}
+
+local function test(name: string, fn: () -> ())
+	local ok, err = pcall(fn)
+	if ok then
+		passed += 1
+		print(`[PASS] {name}`)
+	else
+		failed += 1
+		table.insert(failures, `{name}: {err}`)
+		print(`[FAIL] {name}\n       {err}`)
+	end
+end
+
+local function expect(cond: boolean, msg: string)
+	if not cond then
+		error(msg, 2)
+	end
+end
+
+local function expectEq(actual: any, expected: any, label: string)
+	if actual ~= expected then
+		error(`{label}: expected {tostring(expected)}, got {tostring(actual)}`, 2)
+	end
+end
+
+local function expectNear(actual: number, expected: number, eps: number, label: string)
+	if math.abs(actual - expected) > eps then
+		error(`{label}: expected {expected} (+/- {eps}), got {actual}`, 2)
+	end
+end
+
+-- Mock DateTime since @lune/roblox does not expose DateTime
+local MockDateTime = {}
+function MockDateTime.fromUnixTimestampMillis(ms: number)
+	return {
+		__mockType = "DateTime",
+		UnixTimestampMillis = ms,
+	}
+end
+
+local ROBLOX_CTORS: { [string]: any } = {
+	Vector3 = roblox.Vector3,
+	Vector2 = roblox.Vector2,
+	Vector3int16 = roblox.Vector3int16,
+	Vector2int16 = roblox.Vector2int16,
+	Color3 = roblox.Color3,
+	BrickColor = roblox.BrickColor,
+	UDim = roblox.UDim,
+	UDim2 = roblox.UDim2,
+	CFrame = roblox.CFrame,
+	DateTime = MockDateTime,
+	Faces = roblox.Faces,
+	Axes = roblox.Axes,
+	Region3int16 = roblox.Region3int16,
+}
+
+local function codecTypeof(v: any): string
+	if type(v) == "table" and type(v.__mockType) == "string" then
+		return v.__mockType
+	end
+	return typeof(v)
+end
+
+local function installCodecEnv()
+	Validators._setTypeof(codecTypeof)
+	Codec._setEnv(codecTypeof, ROBLOX_CTORS, roblox.Enum)
+end
+
+-- Helper to create lightweight mock Roblox network & runtime environment
+local function createMockEnv()
+	local warnings: { string } = {}
+	local now = 100.0
+	local playersList: { any } = {}
+	local localPlayer: any = nil
+
+	local function makeSignal()
+		local listeners: { (...any) -> () } = {}
+		local sig = {}
+		function sig:Connect(fn: (...any) -> ())
+			table.insert(listeners, fn)
+			local active = true
+			return {
+				Disconnect = function()
+					if not active then
+						return
+					end
+					active = false
+					local idx = table.find(listeners, fn)
+					if idx then
+						table.remove(listeners, idx)
+					end
+				end,
+			}
+		end
+		function sig:_fire(...: any)
+			local snap = table.clone(listeners)
+			for _, fn in ipairs(snap) do
+				fn(...)
+			end
+		end
+		return sig
+	end
+
+	local function makeInstance(className: string)
+		local children: { any } = {}
+		local attrs: { [string]: any } = {}
+		local attrSignals: { [string]: any } = {}
+		local inst: any = {
+			__mockType = "Instance",
+			ClassName = className,
+			Name = className,
+			Parent = nil,
+		}
+		function inst:IsA(target: string): boolean
+			if self.ClassName == target or target == "Instance" then
+				return true
+			end
+			if self.ClassName == "Part" and target == "BasePart" then
+				return true
+			end
+			return false
+		end
+		function inst:GetFullName(): string
+			return self.Name
+		end
+		function inst:FindFirstChild(name: string): any
+			for _, c in ipairs(children) do
+				if c.Name == name then
+					return c
+				end
+			end
+			return nil
+		end
+		function inst:WaitForChild(name: string): any
+			local found = self:FindFirstChild(name)
+			if found == nil then
+				error("WaitForChild missing: " .. name, 2)
+			end
+			return found
+		end
+		function inst:GetChildren(): { any }
+			return table.clone(children)
+		end
+		function inst:SetAttribute(k: string, v: any)
+			attrs[k] = v
+			if attrSignals[k] ~= nil then
+				attrSignals[k]:_fire()
+			end
+		end
+		function inst:GetAttribute(k: string): any
+			return attrs[k]
+		end
+		function inst:GetAttributeChangedSignal(k: string): any
+			if attrSignals[k] == nil then
+				attrSignals[k] = makeSignal()
+			end
+			return attrSignals[k]
+		end
+		function inst:Destroy()
+			self.Parent = nil
+		end
+
+		if className == "RemoteEvent" or className == "UnreliableRemoteEvent" then
+			inst.OnServerEvent = makeSignal()
+			inst.OnClientEvent = makeSignal()
+			inst._s2cCount = 0
+			inst._lastServerArgs = nil
+			inst._lastClientArgs = nil
+			function inst:FireServer(...: any)
+				inst._lastServerArgs = table.pack(...)
+				inst.OnServerEvent:_fire(localPlayer, ...)
+			end
+			function inst:FireClient(player: any, ...: any)
+				inst._s2cCount += 1
+				inst._lastClientArgs = table.pack(...)
+				if player == localPlayer then
+					inst.OnClientEvent:_fire(...)
+				end
+			end
+			function inst:FireAllClients(...: any)
+				inst._s2cCount += #playersList
+				inst._lastClientArgs = table.pack(...)
+				inst.OnClientEvent:_fire(...)
+			end
+		end
+
+		local mt = {
+			__newindex = function(t: any, k: any, v: any)
+				if k == "Parent" then
+					local oldParent = rawget(t, "Parent")
+					if oldParent ~= nil and oldParent._children ~= nil then
+						local idx = table.find(oldParent._children, t)
+						if idx then
+							table.remove(oldParent._children, idx)
+						end
+					end
+					rawset(t, "Parent", v)
+					if v ~= nil and v._children ~= nil then
+						table.insert(v._children, t)
+					end
+				else
+					rawset(t, k, v)
+				end
+			end,
+		}
+		inst._children = children
+		return setmetatable(inst, mt)
+	end
+
+	local replicatedStorage = makeInstance("ReplicatedStorage")
+	local serverStorage = makeInstance("ServerStorage")
+	local playerAdded = makeSignal()
+	local playerRemoving = makeSignal()
+	local heartbeat = makeSignal()
+
+	local playersSvc = {
+		PlayerAdded = playerAdded,
+		PlayerRemoving = playerRemoving,
+		GetPlayers = function()
+			return table.clone(playersList)
+		end,
+	}
+
+	local env: any = {
+		ReplicatedStorage = replicatedStorage,
+		ServerStorage = serverStorage,
+		Players = playersSvc,
+		Heartbeat = heartbeat,
+		isStudio = true,
+		clock = function()
+			return now
+		end,
+		advanceClock = function(dt: number)
+			now += dt
+		end,
+		InstanceNew = makeInstance,
+		typeof = codecTypeof,
+		constructors = ROBLOX_CTORS,
+		Enum = roblox.Enum,
+		warn = function(...: any)
+			local parts = {}
+			for i = 1, select("#", ...) do
+				parts[i] = tostring(select(i, ...))
+			end
+			table.insert(warnings, table.concat(parts, " "))
+		end,
+		task = {
+			spawn = function(fnOrThread: any, ...: any): thread
+				if type(fnOrThread) == "thread" then
+					local ok, err = coroutine.resume(fnOrThread, ...)
+					if not ok then
+						error(err, 0)
+					end
+					return fnOrThread
+				end
+				local co = coroutine.create(fnOrThread)
+				local ok, err = coroutine.resume(co, ...)
+				if not ok then
+					error(err, 0)
+				end
+				return co
+			end,
+			delay = function(_dur: number, fn: any, ...: any): thread
+				return coroutine.create(fn)
+			end,
+			cancel = function(_co: thread) end,
+		},
+		warnings = warnings,
+		addPlayer = function(name: string, userId: number?)
+			local p = makeInstance("Player")
+			p.Name = name
+			p.UserId = userId or (#playersList + 1)
+			table.insert(playersList, p)
+			return p
+		end,
+		setLocalPlayer = function(p: any)
+			localPlayer = p
+		end,
+	}
+	return env
+end
+
+-- ============================================================================
+-- PART 1: Direct Codec.luau Unit Tests
+-- ============================================================================
+
+test("Codec.writeLen / readLen and writeU32Compact / readU32Compact boundary values", function()
+	installCodecEnv()
+	for _, n in ipairs({ 0, 1, 127, 253, 254, 255, 256, 1024, 65535, 65536, 200000 }) do
+		local ok, buf = Codec.encodeDynamic(262144, false, function(b, off)
+			return Codec.writeLen(b, off, n, 262144)
+		end)
+		expect(ok == true, `writeLen({n}) failed`)
+		local expectedLen = if n < 254 then 1 elseif n < 65536 then 3 else 5
+		expectEq(buffer.len(buf), expectedLen, `writeLen({n}) byte length`)
+		local got, nextOff = Codec.readLen(buf, 0)
+		expectEq(got, n, `readLen({n})`)
+		expectEq(nextOff, expectedLen, `readLen({n}) nextOff`)
+	end
+
+	local okBadNeg = Codec.encodeDynamic(64, false, function(b, off)
+		return Codec.writeLen(b, off, -1, 64)
+	end)
+	local okBadBig = Codec.encodeDynamic(64, false, function(b, off)
+		return Codec.writeLen(b, off, 65, 64)
+	end)
+	expect(okBadNeg == false and okBadBig == false, "out-of-range writeLen must fail")
+
+	-- >64 KiB string round-trip when max_packet_bytes is raised
+	local bigStr = string.rep("Z", 70000)
+	local okBig, bigBuf = Codec.encodeDynamic(131072, false, function(b, off)
+		return Codec.writeString(b, off, bigStr, 131072)
+	end)
+	expect(okBig == true, ">64 KiB string encode must succeed when maxBytes allows")
+	local decBig, decBigOff = Codec.readString(bigBuf, 0)
+	expectEq(#decBig, 70000, ">64 KiB string length")
+	expectEq(decBigOff, buffer.len(bigBuf), ">64 KiB string exact offset")
+
+	for _, n in ipairs({ 0, 1, 253, 254, 255, 65535, 65536, 1000000, 4294967295 }) do
+		local ok, buf = Codec.encodeDynamic(64, false, function(b, off)
+			return Codec.writeU32Compact(b, off, n, 64)
+		end)
+		expect(ok == true, `writeU32Compact({n}) failed`)
+		local expectedLen = if n < 254 then 1 elseif n < 65536 then 3 else 5
+		expectEq(buffer.len(buf), expectedLen, `writeU32Compact({n}) byte length`)
+		local got, nextOff = Codec.readU32Compact(buf, 0)
+		expectEq(got, n, `readU32Compact({n})`)
+		expectEq(nextOff, expectedLen, `readU32Compact({n}) nextOff`)
+	end
+end)
+
+test("Codec: request & reply envelope round-trip and malformed header rejection", function()
+	installCodecEnv()
+	local payload = buffer.create(4)
+	buffer.writeu32(payload, 0, 0xDEADBEEF)
+
+	for _, reqId in ipairs({ 1, 253, 254, 70000 }) do
+		local reqBuf = Codec.encodeRequestEnvelope(reqId, payload, Codec.MAX_RELIABLE_BYTES)
+		local ok, gotId, startOff = Codec.readRequestHeader(reqBuf, Codec.MAX_RELIABLE_BYTES)
+		expect(ok == true, `readRequestHeader({reqId}) failed`)
+		expectEq(gotId, reqId, "requestId")
+		expectEq(buffer.readu32(reqBuf, startOff), 0xDEADBEEF, "request payload")
+
+		local okReply = Codec.encodeReplyOk(reqId, payload)
+		local valid, rId, statusOk, payOff, errMsg = Codec.readReplyHeader(okReply)
+		expect(valid == true and statusOk == true and errMsg == nil, "readReplyHeader ok failed")
+		expectEq(rId, reqId, "reply ok reqId")
+		expectEq(buffer.readu32(okReply, payOff), 0xDEADBEEF, "reply ok payload")
+
+		local errReply = Codec.encodeReplyErr(reqId, "Not authorized")
+		local validE, rIdE, statusOkE, _, errMsgE = Codec.readReplyHeader(errReply)
+		expect(validE == true and statusOkE == false, "readReplyHeader err failed")
+		expectEq(rIdE, reqId, "reply err reqId")
+		expectEq(errMsgE, "Not authorized", "reply err message")
+	end
+
+	-- Corrupt headers
+	local h0 = Codec.readRequestHeader(buffer.create(0), Codec.MAX_RELIABLE_BYTES)
+	expect(h0 == false, "empty request header must fail")
+	local hZeroId = buffer.create(1)
+	buffer.writeu8(hZeroId, 0, 0)
+	local hZ = Codec.readRequestHeader(hZeroId, Codec.MAX_RELIABLE_BYTES)
+	expect(hZ == false, "requestId 0 must fail")
+	local hNotBuf = Codec.readRequestHeader("not-a-buffer", Codec.MAX_RELIABLE_BYTES)
+	expect(hNotBuf == false, "non-buffer request header must fail")
+	local rBadStatus = buffer.create(2)
+	buffer.writeu8(rBadStatus, 0, 1)
+	buffer.writeu8(rBadStatus, 1, 99)
+	local rValid = Codec.readReplyHeader(rBadStatus)
+	expect(rValid == false, "invalid reply status byte must fail")
+end)
+
+test("Codec: CFrame 4-mode lossless encoding (identity, all 24 axis-aligned, arbitrary orthonormal, skewed)", function()
+	installCodecEnv()
+	local CFrame = roblox.CFrame
+
+	local function roundTripCFrame(cf: any): (any, number)
+		local ok, buf = Codec.encodeDynamic(64, false, function(b, off)
+			return Codec.writeCFrame(b, off, cf, 64)
+		end)
+		expect(ok == true, "writeCFrame failed: " .. tostring(buf))
+		local decoded, nextOff = Codec.readCFrame(buf, 0)
+		expectEq(nextOff, buffer.len(buf), "readCFrame consumed exact bytes")
+		return decoded, buffer.len(buf)
+	end
+
+	local function assertCFrameClose(a: any, b: any, eps: number, label: string)
+		local ax, ay, az, ar00, ar01, ar02, ar10, ar11, ar12, ar20, ar21, ar22 = a:GetComponents()
+		local bx, by, bz, br00, br01, br02, br10, br11, br12, br20, br21, br22 = b:GetComponents()
+		local ac = { ax, ay, az, ar00, ar01, ar02, ar10, ar11, ar12, ar20, ar21, ar22 }
+		local bc = { bx, by, bz, br00, br01, br02, br10, br11, br12, br20, br21, br22 }
+		for i = 1, 12 do
+			expectNear(ac[i], bc[i], eps, `{label}[{i}]`)
+		end
+	end
+
+	-- Mode 0: Identity rotation (13 bytes)
+	local cfId = CFrame.new(12.5, -4.25, 100.75)
+	local decId, lenId = roundTripCFrame(cfId)
+	expectEq(lenId, 13, "identity CFrame byte size")
+	assertCFrameClose(decId, cfId, 1e-5, "identity")
+
+	-- Mode 1: All 24 axis-aligned orthogonal rotations (14 bytes each, except identity which is 13)
+	local halfPi = math.pi / 2
+	local axisCount = 0
+	local seenMatrices: { [string]: boolean } = {}
+	for rx = 0, 3 do
+		for ry = 0, 3 do
+			for rz = 0, 3 do
+				local cf = CFrame.new(1, 2, 3) * CFrame.fromEulerAnglesXYZ(rx * halfPi, ry * halfPi, rz * halfPi)
+				local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+				local key = string.format(
+					"%d,%d,%d,%d,%d,%d,%d,%d,%d",
+					math.round(r00),
+					math.round(r01),
+					math.round(r02),
+					math.round(r10),
+					math.round(r11),
+					math.round(r12),
+					math.round(r20),
+					math.round(r21),
+					math.round(r22)
+				)
+				if not seenMatrices[key] then
+					seenMatrices[key] = true
+					axisCount += 1
+					local dec, len = roundTripCFrame(cf)
+					expect(len == 13 or len == 14, `axis-aligned CFrame #{axisCount} should be 13 or 14 bytes, got {len}`)
+					assertCFrameClose(dec, cf, 1e-5, `axis-aligned #{axisCount}`)
+				end
+			end
+		end
+	end
+	expectEq(axisCount, 24, "tested all 24 axis-aligned rotation matrices")
+
+	-- Mode 2: Arbitrary orthonormal rotations (25 bytes), including near-pi and exact-pi
+	local arbitraryCases = {
+		CFrame.new(3, -7, 19) * CFrame.fromEulerAnglesXYZ(0.37, -1.23, 2.41),
+		CFrame.new(-50, 0, 25) * CFrame.fromAxisAngle(roblox.Vector3.new(1, 2, 3).Unit, math.pi),
+		CFrame.new(0, 10, 0) * CFrame.fromAxisAngle(roblox.Vector3.new(0, 1, 0), math.pi - 1e-4),
+		CFrame.new(4, 5, 6) * CFrame.fromAxisAngle(roblox.Vector3.new(1, 0, 0), 1e-4),
+	}
+	for idx, cf in ipairs(arbitraryCases) do
+		local dec, len = roundTripCFrame(cf)
+		expectEq(len, 25, `arbitrary CFrame #{idx} byte size`)
+		assertCFrameClose(dec, cf, 2e-4, `arbitrary #{idx}`)
+	end
+
+	-- Mode 3: Non-orthonormal / skewed / scaled CFrame (49 bytes, lossless fallback)
+	local skewed = CFrame.new(5, 6, 7, 2, 0.5, 0, 0, 3, 0.25, 0.1, 0, 1.5)
+	local decSkew, lenSkew = roundTripCFrame(skewed)
+	expectEq(lenSkew, 49, "skewed CFrame byte size")
+	assertCFrameClose(decSkew, skewed, 1e-5, "skewed")
+
+	-- NaN CFrame rejected
+	local okNaN = Codec.encodeDynamic(64, false, function(b, off)
+		return Codec.writeCFrame(b, off, CFrame.new(0 / 0, 0, 0), 64)
+	end)
+	expect(okNaN == false, "CFrame with NaN must be rejected")
+end)
+
+test("Codec: all native Roblox datatypes, BrickColor/Enum validation, and scratch exception safety", function()
+	installCodecEnv()
+
+	local function rt(writeFn: any, readFn: any, val: any, expectedBytes: number?)
+		local ok, buf = Codec.encodeDynamic(128, false, function(b, off)
+			return writeFn(b, off, val, 128)
+		end)
+		expect(ok == true, "encode failed: " .. tostring(buf))
+		if expectedBytes ~= nil then
+			expectEq(buffer.len(buf), expectedBytes, "encoded byte size")
+		end
+		local dec, nextOff = readFn(buf, 0)
+		expectEq(nextOff, buffer.len(buf), "exact read offset")
+		return dec
+	end
+
+	local v3 = roblox.Vector3.new(1.5, -2.25, 3.75)
+	local dv3 = rt(Codec.writeVector3, Codec.readVector3, v3, 12)
+	expect(dv3 == v3, "Vector3 round-trip")
+
+	local v2 = roblox.Vector2.new(-10.5, 42.25)
+	local dv2 = rt(Codec.writeVector2, Codec.readVector2, v2, 8)
+	expect(dv2 == v2, "Vector2 round-trip")
+
+	local v3i = roblox.Vector3int16.new(-32000, 0, 32000)
+	local dv3i = rt(Codec.writeVector3int16, Codec.readVector3int16, v3i, 6)
+	expect(dv3i == v3i, "Vector3int16 round-trip")
+
+	local v2i = roblox.Vector2int16.new(-1234, 5678)
+	local dv2i = rt(Codec.writeVector2int16, Codec.readVector2int16, v2i, 4)
+	expect(dv2i == v2i, "Vector2int16 round-trip")
+
+	local c3 = roblox.Color3.new(0.25, 0.5, 0.75)
+	local dc3 = rt(Codec.writeColor3, Codec.readColor3, c3, 12)
+	expectNear(dc3.R, c3.R, 1e-6, "Color3.R")
+	expectNear(dc3.G, c3.G, 1e-6, "Color3.G")
+	expectNear(dc3.B, c3.B, 1e-6, "Color3.B")
+
+	local bc = roblox.BrickColor.new(21) -- Bright red
+	local dbc = rt(Codec.writeBrickColor, Codec.readBrickColor, bc, 2)
+	expectEq(dbc.Number, 21, "BrickColor round-trip")
+
+	-- Invalid BrickColor number (9999 silently falls back to 194 in Roblox -> Codec.readBrickColor must reject!)
+	local badBcBuf = buffer.create(2)
+	buffer.writeu16(badBcBuf, 0, 9999)
+	local okBadBc = pcall(Codec.readBrickColor, badBcBuf, 0)
+	expect(okBadBc == false, "invalid BrickColor number 9999 must be rejected")
+
+	local u1 = roblox.UDim.new(0.5, -12)
+	local du1 = rt(Codec.writeUDim, Codec.readUDim, u1, 8)
+	expectNear(du1.Scale, 0.5, 1e-6, "UDim.Scale")
+	expectEq(du1.Offset, -12, "UDim.Offset")
+
+	local u2 = roblox.UDim2.new(0.25, 10, 0.75, -20)
+	local du2 = rt(Codec.writeUDim2, Codec.readUDim2, u2, 16)
+	expectNear(du2.X.Scale, 0.25, 1e-6, "UDim2.X.Scale")
+	expectEq(du2.Y.Offset, -20, "UDim2.Y.Offset")
+
+	local dt = MockDateTime.fromUnixTimestampMillis(1700000000123)
+	local ddt = rt(Codec.writeDateTime, Codec.readDateTime, dt, 8)
+	expectEq(ddt.UnixTimestampMillis, 1700000000123, "DateTime round-trip")
+
+	local fc = roblox.Faces.new(roblox.Enum.NormalId.Top, roblox.Enum.NormalId.Front, roblox.Enum.NormalId.Right)
+	local dfc = rt(Codec.writeFaces, Codec.readFaces, fc, 1)
+	expect(dfc.Top and dfc.Front and dfc.Right and not dfc.Bottom and not dfc.Back and not dfc.Left, "Faces round-trip")
+
+	local ax = roblox.Axes.new(roblox.Enum.Axis.X, roblox.Enum.Axis.Z)
+	local dax = rt(Codec.writeAxes, Codec.readAxes, ax, 1)
+	expect(dax.X and not dax.Y and dax.Z, "Axes round-trip")
+
+	local r3i = roblox.Region3int16.new(roblox.Vector3int16.new(-10, -20, -30), roblox.Vector3int16.new(10, 20, 30))
+	local dr3i = rt(Codec.writeRegion3int16, Codec.readRegion3int16, r3i, 12)
+	expect(dr3i.Min == r3i.Min and dr3i.Max == r3i.Max, "Region3int16 round-trip")
+
+	-- Enum valid + invalid value + wrong EnumType
+	local okEnum, enumBuf = Codec.encodeDynamic(64, false, function(b, off)
+		return Codec.writeEnum(b, off, roblox.Enum.KeyCode.E, roblox.Enum.KeyCode, "KeyCode", 64)
+	end)
+	expect(okEnum == true, "writeEnum KeyCode.E failed")
+	local decEnum, eOff = Codec.readEnum(enumBuf, 0, roblox.Enum.KeyCode, "KeyCode")
+	expect(decEnum == roblox.Enum.KeyCode.E and eOff == buffer.len(enumBuf), "readEnum KeyCode.E round-trip")
+
+	local okWrongEnum = Codec.encodeDynamic(64, false, function(b, off)
+		return Codec.writeEnum(b, off, roblox.Enum.Material.Neon, roblox.Enum.KeyCode, "KeyCode", 64)
+	end)
+	expect(okWrongEnum == false, "mismatched EnumType must fail")
+
+	local badEnumBuf = buffer.create(5)
+	buffer.writeu8(badEnumBuf, 0, 255)
+	buffer.writeu32(badEnumBuf, 1, 999999)
+	local okBadEnum = pcall(Codec.readEnum, badEnumBuf, 0, roblox.Enum.KeyCode, "KeyCode")
+	expect(okBadEnum == false, "unknown Enum value must fail")
+
+	-- Scratch buffer exception safety: throwing __index must NOT wedge scratchInUse
+	local bomb = setmetatable({}, {
+		__index = function()
+			error("boom from __index")
+		end,
+	})
+	local okBomb, errBomb = Codec.encodeDynamic(64, false, function(b, off)
+		local _ = bomb.x
+		return b, off
+	end)
+	expect(okBomb == false and string.find(tostring(errBomb), "boom from __index", 1, true) ~= nil, "throwing __index must return error")
+	local okAfter, bufAfter = Codec.encodeDynamic(64, false, function(b, off)
+		return Codec.writeString(b, off, "recovered", 64)
+	end)
+	expect(okAfter == true, "scratch buffer must recover cleanly after throw")
+	local decAfter = Codec.readString(bufAfter, 0)
+	expectEq(decAfter, "recovered", "post-throw round-trip")
+end)
+
+-- ============================================================================
+-- PART 2: Real Compiler-Generated Schema.luau End-to-End & Fuzz Suite
+-- ============================================================================
+
+local TMP_DIR = ".rogrid-codec-spec-tmp"
+
+local function removeDirRecursive(path: string)
+	if fs.isDir(path) then
+		fs.removeDir(path)
+	elseif fs.isFile(path) then
+		fs.removeFile(path)
+	end
+end
+
+local function writeText(path: string, content: string)
+	local parts = string.split(path, "/")
+	local cur = ""
+	for i = 1, #parts - 1 do
+		cur = if cur == "" then parts[i] else (cur .. "/" .. parts[i])
+		if not fs.isDir(cur) then
+			fs.writeDir(cur)
+		end
+	end
+	fs.writeFile(path, content)
+end
+
+local function compileTempBufferSchema(): any
+	removeDirRecursive(TMP_DIR)
+	writeText(
+		`{TMP_DIR}/rogrid.toml`,
+		[[
+name = "CodecE2E"
+[network]
+wire = "buffer"
+]]
+	)
+	writeText(
+		`{TMP_DIR}/src/shared/Types.luau`,
+		[[--!strict
+export type Rarity = "common" | "rare" | "epic"
+
+export type Loadout = {
+	id: number,
+	name: string,
+	rarity: Rarity,
+	icon: string?,
+	tags: { string },
+	stats: { [string]: number },
+}
+
+export type ArrFirstUnion = { number } | { x: number? }
+export type RecFirstUnion = { x: number? } | { number }
+
+return {}
+]]
+	)
+	writeText(
+		`{TMP_DIR}/src/server/Lab.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Lab = {}
+
+Lab.ping = RoGrid.event(function(_player: Player) end)
+
+Lab.aim = RoGrid.unreliable(function(_player: Player, dir: Vector3, cf: CoordinateFrame)
+	local _ = dir
+	local _2 = cf
+end)
+
+Lab.bigUnreliable = RoGrid.unreliable(function(_player: Player, data: string)
+	local _ = data
+end)
+
+Lab.sendAll = RoGrid.event(function(
+	_player: Player,
+	b: boolean,
+	n: number,
+	s: string,
+	buf: buffer,
+	kc: Enum.KeyCode,
+	part: BasePart?,
+	icon: Content,
+	optRarity: Types.Rarity?
+)
+	local _ = { b, n, s, buf, kc, part, icon, optRarity }
+end)
+
+Lab.zeroSizeArr = RoGrid.event(function(_player: Player, items: { nil })
+	local _ = items
+end)
+
+Lab.unionOrder = RoGrid.event(function(_player: Player, a: Types.ArrFirstUnion, b: Types.RecFirstUnion)
+	local _ = a
+	local _2 = b
+end)
+
+Lab.getLoadout = RoGrid.request(function(_player: Player, slot: number): Types.Loadout
+	return {
+		id = slot,
+		name = "Kit",
+		rarity = "rare",
+		icon = nil,
+		tags = { "a", "b" },
+		stats = { dmg = 42 },
+	}
+end)
+
+Lab.zeroArgReq = RoGrid.request(function(_player: Player): boolean
+	return true
+end)
+
+Lab.getPart = RoGrid.request(function(_player: Player, target: BasePart): BasePart
+	return target
+end)
+
+Lab.arrayAndMap = RoGrid.event(function(_player: Player, nums: { number }, strs: { string }, m: { [string]: number })
+	local _ = { nums, strs, m }
+end)
+
+return Lab
+]]
+	)
+	writeText(
+		`{TMP_DIR}/src/client/Notice.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Notice = {}
+
+Notice.show = RoGrid.event(function(title: string, loadout: Types.Loadout, part: BasePart?)
+	local _ = { title, loadout, part }
+end)
+
+Notice.pulse = RoGrid.unreliable(function(pos: Vector3)
+	local _ = pos
+end)
+
+return Notice
+]]
+	)
+
+	-- Prefer already-built debug binary for speed; fallback to `cargo run`
+	local exePath = if process.os == "windows" then "target/debug/rogrid.exe" else "target/debug/rogrid"
+	local res
+	if fs.isFile(exePath) then
+		res = process.exec(exePath, { "check", TMP_DIR })
+	else
+		res = process.exec("cargo", { "run", "-q", "-p", "rogrid", "--", "check", TMP_DIR })
+	end
+	if not res.ok then
+		error(`rogrid check failed on temp buffer fixture:\nstdout: {res.stdout}\nstderr: {res.stderr}`)
+	end
+
+	local schemaSrc = fs.readFile(`{TMP_DIR}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
+	local env = setmetatable({
+		require = function(path: string): any
+			if path == "./Validators" then
+				return Validators
+			elseif path == "./Codec" then
+				return Codec
+			end
+			error("unexpected require in Schema.luau: " .. tostring(path))
+		end,
+	}, { __index = _G })
+	local chunk = luau.load(bytecode, { debugName = "GeneratedBufferSchema", environment = env })
+	return chunk()
+end
+
+local okCompile, generatedSchemaOrErr = pcall(compileTempBufferSchema)
+if not okCompile then
+	removeDirRecursive(TMP_DIR)
+	error("Failed to compile generated buffer schema fixture: " .. tostring(generatedSchemaOrErr))
+end
+local GeneratedSchema = generatedSchemaOrErr
+
+test("Generated Schema.luau: end-to-end C->S event, unreliable, refs, StreamingEnabled nil, and union parity", function()
+	local mock = createMockEnv()
+	local alice = mock.addPlayer("Alice", 101)
+	mock.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(mock)
+
+	RoGrid._internal.initServer(GeneratedSchema)
+
+	local pingCount = 0
+	local lastAim: { dir: any, cf: any }? = nil
+	local lastAll: { any }? = nil
+	local lastUnion: { any }? = nil
+
+	RoGrid._internal.registerServerModule("Lab", {
+		ping = RoGrid.event(function(_p: any)
+			pingCount += 1
+		end),
+		aim = RoGrid.unreliable(function(_p: any, dir: any, cf: any)
+			lastAim = { dir = dir, cf = cf }
+		end),
+		bigUnreliable = RoGrid.unreliable(function(_p: any, _data: string) end),
+		sendAll = RoGrid.event(function(_p: any, ...: any)
+			lastAll = table.pack(...)
+		end),
+		zeroSizeArr = RoGrid.event(function(_p: any, _items: any) end),
+		unionOrder = RoGrid.event(function(_p: any, a: any, b: any)
+			lastUnion = { a, b }
+		end),
+		getLoadout = RoGrid.request(function(_p: any, slot: number)
+			return {
+				id = slot,
+				name = "Starter",
+				rarity = "epic",
+				icon = "rbxassetid://1",
+				tags = { "pvp", "fast" },
+				stats = { dmg = 25, crit = 0.5 },
+			}
+		end),
+		zeroArgReq = RoGrid.request(function(_p: any)
+			return true
+		end),
+		getPart = RoGrid.request(function(_p: any, target: any)
+			return target
+		end),
+		arrayAndMap = RoGrid.event(function(_p: any, _nums: any, _strs: any, _m: any) end),
+	}, GeneratedSchema)
+
+	-- Zero-arg event
+	local pingProxy = RoGrid._internal.createServerEventProxy("Lab", "ping", "event", GeneratedSchema.server.Lab.ping)
+	pingProxy.fire()
+	expectEq(pingCount, 1, "zero-arg event delivered")
+
+	-- Unreliable with Vector3 + CFrame
+	local aimProxy = RoGrid._internal.createServerEventProxy("Lab", "aim", "unreliable", GeneratedSchema.server.Lab.aim)
+	local dir = roblox.Vector3.new(0, 1, 0)
+	local cf = roblox.CFrame.new(10, 20, 30) * roblox.CFrame.fromEulerAnglesXYZ(0.2, 0.5, -0.3)
+	aimProxy.fire(dir, cf)
+	expect(lastAim ~= nil and lastAim.dir == dir, "aim Vector3 delivered")
+	local aimRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("Server"):FindFirstChild("Lab::aim")
+	expectEq(buffer.len(aimRemote._lastServerArgs[1]), 12 + 25, "Vector3(12) + orthonormal CFrame(25) = 37 bytes")
+
+	-- Mixed types + refs + optional Instance + Content + Enum + optional string-literal union
+	local sendAllProxy = RoGrid._internal.createServerEventProxy("Lab", "sendAll", "event", GeneratedSchema.server.Lab.sendAll)
+	local part = mock.InstanceNew("Part")
+	local contentRef = { __mockType = "Content", Uri = "rbxassetid://99" }
+	local payloadBuf = buffer.fromstring("hello-buf")
+	sendAllProxy.fire(true, 123.5, "hi", payloadBuf, roblox.Enum.KeyCode.Space, part, contentRef, "rare")
+	expect(lastAll ~= nil, "sendAll delivered")
+	expectEq(lastAll[1], true, "bool")
+	expectEq(lastAll[2], 123.5, "number")
+	expectEq(lastAll[3], "hi", "string")
+	expectEq(buffer.tostring(lastAll[4]), "hello-buf", "buffer")
+	expect(lastAll[5] == roblox.Enum.KeyCode.Space, "Enum.KeyCode")
+	expect(lastAll[6] == part, "BasePart ref")
+	expect(lastAll[7] == contentRef, "Content ref")
+	expectEq(lastAll[8], "rare", "optional union")
+
+	-- Optional Instance = nil AND Optional(Union) = nil
+	sendAllProxy.fire(false, -1, "", buffer.create(0), roblox.Enum.KeyCode.E, nil, contentRef, nil)
+	expect(lastAll[6] == nil and lastAll[8] == nil, "nil optionals round-trip")
+
+	-- StreamingEnabled parity: Optional(Instance) wire flag=1 with streamed-out nil ref decodes cleanly as nil!
+	local okEnc, encodedBuf, encodedRefs, encodedRc = GeneratedSchema.server.Lab.sendAll.encodeArgs(
+		true,
+		7,
+		"streamed",
+		buffer.create(0),
+		roblox.Enum.KeyCode.E,
+		part,
+		contentRef,
+		nil
+	)
+	expect(okEnc == true and encodedRc == 2, "expected 2 trailing refs (part, contentRef)")
+	local decOk, decErr, _, _, _, _, _, decPart, decContent =
+		GeneratedSchema.server.Lab.sendAll.decodeArgs(encodedBuf, nil, encodedRefs[2])
+	expect(decOk == true, "streamed-out Optional(Instance) nil ref must decode cleanly: " .. tostring(decErr))
+	expect(decPart == nil and decContent == contentRef, "streamed-out part decoded as nil while Content preserved")
+
+	-- Union declaration-order parity for `{}`
+	local unionProxy = RoGrid._internal.createServerEventProxy("Lab", "unionOrder", "event", GeneratedSchema.server.Lab.unionOrder)
+	unionProxy.fire({}, {})
+	expect(lastUnion ~= nil and type(lastUnion[1]) == "table" and type(lastUnion[2]) == "table", "empty table union parity")
+
+	-- Unreliable Studio send warning when payload >= 850 bytes
+	local warnsBefore = #mock.warnings
+	local bigUnrel = RoGrid._internal.createServerEventProxy("Lab", "bigUnreliable", "unreliable", GeneratedSchema.server.Lab.bigUnreliable)
+	bigUnrel.fire(string.rep("x", 900))
+	expect(#mock.warnings > warnsBefore, "expected Studio warning for >=850B unreliable send")
+
+	-- Oversized >1024B unreliable send throws cleanly on client proxy
+	local okOver = pcall(bigUnrel.fire, string.rep("x", 1100))
+	expect(okOver == false, "oversized unreliable send must error")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Generated Schema.luau: buffer requests (ok, zero-arg, Instance ref reply, checks, errors, corrupt reply)", function()
+	local mock = createMockEnv()
+	local alice = mock.addPlayer("Alice", 201)
+	mock.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(mock)
+
+	RoGrid._internal.initServer(GeneratedSchema)
+
+	local rejectNext = false
+	local throwNext = false
+	local badReturnNext = false
+
+	RoGrid._internal.registerServerModule("Lab", {
+		ping = RoGrid.event(function() end),
+		aim = RoGrid.unreliable(function() end),
+		bigUnreliable = RoGrid.unreliable(function() end),
+		sendAll = RoGrid.event(function() end),
+		zeroSizeArr = RoGrid.event(function() end),
+		unionOrder = RoGrid.event(function() end),
+		getLoadout = RoGrid.request(function(_p: any, slot: number)
+			if throwNext then
+				error("secret db password")
+			end
+			if badReturnNext then
+				return { id = "wrong-type" } :: any
+			end
+			return {
+				id = slot,
+				name = "Kit-" .. tostring(slot),
+				rarity = "rare",
+				icon = nil,
+				tags = { "t1" },
+				stats = { atk = 99 },
+			}
+		end, {
+			checks = {
+				function(_p: any, _ep: any)
+					if rejectNext then
+						return false, "Cooldown active"
+					end
+					return true
+				end,
+			},
+		}),
+		zeroArgReq = RoGrid.request(function(_p: any)
+			return true
+		end),
+		getPart = RoGrid.request(function(_p: any, target: any)
+			return target
+		end),
+		arrayAndMap = RoGrid.event(function() end),
+	}, GeneratedSchema)
+
+	local loadoutProxy = RoGrid._internal.createServerRequestProxy("Lab", "getLoadout", GeneratedSchema.server.Lab.getLoadout)
+	local zeroProxy = RoGrid._internal.createServerRequestProxy("Lab", "zeroArgReq", GeneratedSchema.server.Lab.zeroArgReq)
+	local partProxy = RoGrid._internal.createServerRequestProxy("Lab", "getPart", GeneratedSchema.server.Lab.getPart)
+
+	-- Normal struct request + reply
+	local res = loadoutProxy.invoke(3)
+	expectEq(res.id, 3, "loadout.id")
+	expectEq(res.name, "Kit-3", "loadout.name")
+	expectEq(res.rarity, "rare", "loadout.rarity")
+	expectEq(res.tags[1], "t1", "loadout.tags[1]")
+	expectEq(res.stats.atk, 99, "loadout.stats.atk")
+
+	-- Zero-arg request
+	expectEq(zeroProxy.invoke(), true, "zeroArgReq reply")
+
+	-- Instance ref in both request args AND reply!
+	local p1 = mock.InstanceNew("Part")
+	p1.Name = "HeroPart"
+	local gotPart = partProxy.invoke(p1)
+	expect(gotPart == p1, "getPart returned same Instance ref")
+
+	-- Check rejection
+	rejectNext = true
+	local okRej, errRej = pcall(loadoutProxy.invoke, 1)
+	rejectNext = false
+	expect(okRej == false and string.find(tostring(errRej), "Cooldown active", 1, true) ~= nil, "check rejection reason")
+
+	-- Handler error -> sanitized "Internal server error"
+	throwNext = true
+	local okThrow, errThrow = pcall(loadoutProxy.invoke, 1)
+	throwNext = false
+	expect(okThrow == false and string.find(tostring(errThrow), "Internal server error", 1, true) ~= nil, "handler throw sanitized")
+	expect(string.find(tostring(errThrow), "secret", 1, true) == nil, "no error leak")
+
+	-- Invalid return -> sanitized "Internal server error"
+	badReturnNext = true
+	local okBadRet, errBadRet = pcall(loadoutProxy.invoke, 1)
+	badReturnNext = false
+	expect(okBadRet == false and string.find(tostring(errBadRet), "Internal server error", 1, true) ~= nil, "bad return sanitized")
+
+	-- Client-side encode failure throws synchronously
+	local okBadArg = pcall(loadoutProxy.invoke, "not-a-number" :: any)
+	expect(okBadArg == false, "bad request arg must fail synchronously on client")
+
+	-- Corrupt server reply must reject `invoke()` cleanly (never hang!)
+	local zeroRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("Server"):FindFirstChild("Lab::zeroArgReq")
+	local origFireServer = zeroRemote.FireServer
+	zeroRemote.FireServer = function(self: any, rawBuf: any)
+		local okH, reqId = Codec.readRequestHeader(rawBuf, Codec.MAX_RELIABLE_BYTES)
+		expect(okH == true, "client sent valid request header")
+		-- Send corrupt status=1 reply with invalid bool byte (99)
+		local badPayload = buffer.create(1)
+		buffer.writeu8(badPayload, 0, 99)
+		local corruptReply = Codec.encodeReplyOk(reqId, badPayload)
+		self.OnClientEvent:_fire(corruptReply)
+	end
+	local okCorrupt, errCorrupt = pcall(zeroProxy.invoke)
+	zeroRemote.FireServer = origFireServer
+	expect(okCorrupt == false and string.find(tostring(errCorrupt), "invalid response", 1, true) ~= nil, "corrupt reply must reject invoke cleanly: " .. tostring(errCorrupt))
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Generated Schema.luau: S->C encode-once broadcasts & Inspector exact byte reporting", function()
+	local mock = createMockEnv()
+	local alice = mock.addPlayer("Alice", 301)
+	local bob = mock.addPlayer("Bob", 302)
+	mock.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(mock)
+
+	RoGrid._internal.initServer(GeneratedSchema)
+	local inspector = RoGrid._internal.attachInspector(Inspector, {
+		projectName = "CodecE2E",
+		buildId = 1,
+		revision = GeneratedSchema.revision,
+	})
+	expect(inspector ~= nil, "inspector attached")
+
+	RoGrid._internal.registerServerModule("Lab", {
+		ping = RoGrid.event(function() end),
+		aim = RoGrid.unreliable(function() end),
+		bigUnreliable = RoGrid.unreliable(function() end),
+		sendAll = RoGrid.event(function() end),
+		zeroSizeArr = RoGrid.event(function() end),
+		unionOrder = RoGrid.event(function() end),
+		getLoadout = RoGrid.request(function(_p: any, slot: number)
+			return { id = slot, name = "A", rarity = "common", icon = nil, tags = {}, stats = {} }
+		end),
+		zeroArgReq = RoGrid.request(function()
+			return true
+		end),
+		getPart = RoGrid.request(function(_p: any, target: any)
+			return target
+		end),
+		arrayAndMap = RoGrid.event(function() end),
+	}, GeneratedSchema)
+
+	local receivedShow: { any }? = nil
+	local receivedPulse: any = nil
+	RoGrid._internal.registerClientModule("Notice", {
+		show = RoGrid.event(function(title: string, loadout: any, part: any)
+			receivedShow = { title, loadout, part }
+		end),
+		pulse = RoGrid.unreliable(function(pos: any)
+			receivedPulse = pos
+		end),
+	}, GeneratedSchema)
+
+	local showProxy = RoGrid._internal.createClientEventProxy("Notice", "show", "event", GeneratedSchema.client.Notice.show)
+	local pulseProxy = RoGrid._internal.createClientEventProxy("Notice", "pulse", "unreliable", GeneratedSchema.client.Notice.pulse)
+
+	local loadout = {
+		id = 7,
+		name = "Gold",
+		rarity = "epic",
+		icon = nil,
+		tags = { "vip" },
+		stats = { power = 50 },
+	}
+	local part = mock.InstanceNew("Part")
+	showProxy.fireAll("Hello", loadout, part)
+	expect(receivedShow ~= nil and receivedShow[1] == "Hello" and receivedShow[2].id == 7 and receivedShow[3] == part, "S->C fireAll decoded")
+
+	-- Encode-once guarantee: invalid broadcast payload throws BEFORE any player is sent a packet!
+	local showRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("Client"):FindFirstChild("Notice::show")
+	local countBefore = showRemote._s2cCount
+	local okBadList = pcall(showProxy.fireList, { alice, bob }, 12345 :: any, loadout, nil)
+	expect(okBadList == false, "invalid fireList payload must throw")
+	expectEq(showRemote._s2cCount, countBefore, "zero FireClient calls on encode error")
+
+	-- S->C unreliable exact wire bytes (Vector3 = 12 bytes)
+	pulseProxy.fire(alice, roblox.Vector3.new(1, 2, 3))
+	expect(receivedPulse == roblox.Vector3.new(1, 2, 3), "S->C pulse decoded")
+
+	-- C->S unreliable burst + exact wire bytes (Vector3 12 + identity CFrame 13 = 25 bytes)
+	local aimProxy = RoGrid._internal.createServerEventProxy("Lab", "aim", "unreliable", GeneratedSchema.server.Lab.aim)
+	for _ = 1, 10 do
+		aimProxy.fire(roblox.Vector3.new(1, 0, 0), roblox.CFrame.new(0, 5, 0))
+	end
+
+	-- C->S corrupt buffer arrives -> Inspector records "invalid" with raw buffer preview & exact bytes
+	local aimRemote = mock.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("Server"):FindFirstChild("Lab::aim")
+	local corrupt = buffer.fromstring("BAD!")
+	aimRemote.OnServerEvent:_fire(alice, corrupt)
+
+	local drained = inspector.drain(0)
+	local sawPulse12 = false
+	local sawAim25 = false
+	local sawAimAgg25 = false
+	local sawAimInvalid = false
+	for _, ev in ipairs(drained.events) do
+		if ev.endpoint == "Notice::pulse" and ev.approxBytes == 12 then
+			sawPulse12 = true
+		elseif ev.endpoint == "Lab::aim" and ev.outcome == "ok" and not ev.aggregated and ev.approxBytes == 25 then
+			sawAim25 = true
+		elseif ev.endpoint == "Lab::aim" and ev.outcome == "ok" and ev.aggregated and ev.approxBytes == 25 then
+			sawAimAgg25 = true
+		elseif ev.endpoint == "Lab::aim" and ev.outcome == "invalid" and ev.approxBytes == 4 then
+			expect(type(ev.args) == "table" and type(ev.args[1]) == "table" and ev.args[1].t == "buffer", "invalid event should log raw buffer preview")
+			sawAimInvalid = true
+		end
+	end
+	expect(sawPulse12, "Inspector must report exact 12 wire bytes for Notice::pulse")
+	expect(sawAim25, "Inspector must report exact 25 wire bytes for discrete Lab::aim")
+	expect(sawAimAgg25, "Inspector must report exact 25 wire bytes for burst-aggregated Lab::aim")
+	expect(sawAimInvalid, "Inspector must report invalid Lab::aim with 4 exact bytes and buffer preview")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Adversarial & fuzz testing on real generated decodeArgs / decodeReturn", function()
+	installCodecEnv()
+
+	-- 1. Truncated prefixes & trailing garbage on real encoded packets
+	local loadout = {
+		id = 42,
+		name = "Shield",
+		rarity = "epic",
+		icon = "icon",
+		tags = { "heavy", "armor" },
+		stats = { def = 100, wt = 12.5 },
+	}
+	local okS, showBuf = GeneratedSchema.client.Notice.show.encodeArgs("Title", loadout, nil)
+	expect(okS == true, "encode Notice.show failed")
+	local fullLen = buffer.len(showBuf)
+	for cut = 0, fullLen - 1 do
+		local trunc = buffer.create(cut)
+		if cut > 0 then
+			buffer.copy(trunc, 0, showBuf, 0, cut)
+		end
+		local ok = GeneratedSchema.client.Notice.show.decodeArgs(trunc)
+		expect(ok == false, `truncated prefix {cut}/{fullLen} must be rejected`)
+	end
+	local trailing = buffer.create(fullLen + 1)
+	buffer.copy(trailing, 0, showBuf, 0, fullLen)
+	buffer.writeu8(trailing, fullLen, 0)
+	local okTrail = GeneratedSchema.client.Notice.show.decodeArgs(trailing)
+	expect(okTrail == false, "trailing extra byte must be rejected")
+
+	-- 2. Allocation-bomb counts (65535 & 1M elements on Array<number>, Array<string>, Map, and Array<nil> zero-size budget!)
+	local bombBuf = buffer.create(3)
+	buffer.writeu8(bombBuf, 0, 254)
+	buffer.writeu16(bombBuf, 1, 65535)
+	local okBombArr = GeneratedSchema.server.Lab.arrayAndMap.decodeArgs(bombBuf)
+	expect(okBombArr == false, "65535-element array bomb must be rejected")
+
+	local okBombZero = GeneratedSchema.server.Lab.zeroSizeArr.decodeArgs(bombBuf)
+	expect(okBombZero == false, "65535-element zero-size Array<nil> bomb must be rejected by budget")
+
+	local bomb32 = buffer.create(5)
+	buffer.writeu8(bomb32, 0, 255)
+	buffer.writeu32(bomb32, 1, 1000000)
+	expect(GeneratedSchema.server.Lab.arrayAndMap.decodeArgs(bomb32) == false, "1M-element u32 array bomb must be rejected")
+	expect(GeneratedSchema.server.Lab.zeroSizeArr.decodeArgs(bomb32) == false, "1M-element u32 zero-size bomb must be rejected")
+
+	-- 3. NaN / +Inf / -Inf injected into f64 slot
+	local nanBuf = buffer.create(8)
+	buffer.writef64(nanBuf, 0, 0 / 0)
+	local okNaN = GeneratedSchema.server.Lab.getLoadout.decodeArgs(nanBuf, 0)
+	expect(okNaN == false, "NaN in f64 must be rejected")
+	buffer.writef64(nanBuf, 0, math.huge)
+	local okInf = GeneratedSchema.server.Lab.getLoadout.decodeArgs(nanBuf, 0)
+	expect(okInf == false, "+Inf in f64 must be rejected")
+
+	-- 4. Wrong Instance class & extra trailing non-nil refs
+	local okPart, partBuf = GeneratedSchema.server.Lab.getPart.encodeArgs({
+		__mockType = "Instance",
+		ClassName = "Part",
+		IsA = function(_self: any, c: string)
+			return c == "BasePart" or c == "Instance"
+		end,
+	})
+	expect(okPart == true, "encode getPart failed")
+	local wrongInst = {
+		__mockType = "Instance",
+		ClassName = "Folder",
+		IsA = function(_self: any, c: string)
+			return c == "Folder" or c == "Instance"
+		end,
+	}
+	local okWrongCls = GeneratedSchema.server.Lab.getPart.decodeArgs(partBuf, 0, wrongInst)
+	expect(okWrongCls == false, "wrong Instance class ref must be rejected")
+	local okExtraRef = GeneratedSchema.server.Lab.getPart.decodeArgs(partBuf, 0, {
+		__mockType = "Instance",
+		ClassName = "Part",
+		IsA = function()
+			return true
+		end,
+	}, "unexpected-extra")
+	expect(okExtraRef == false, "extra trailing non-nil ref must be rejected")
+
+	-- 5. 500 deterministic PRNG fuzz buffers across multiple generated decoders
+	local seed = 0x5EED1234
+	local function nextByte(): number
+		seed = bit32.band(seed * 1664525 + 1013904223, 0xFFFFFFFF)
+		return bit32.rshift(seed, 24)
+	end
+
+	local decoders = {
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.aim.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.arrayAndMap.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.zeroSizeArr.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.unionOrder.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.client.Notice.show.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.getLoadout.decodeReturn(b, 0)
+		end,
+	}
+
+	for iter = 1, 500 do
+		local sz = nextByte() % 48
+		local b = buffer.create(sz)
+		for i = 0, sz - 1 do
+			buffer.writeu8(b, i, nextByte())
+		end
+		local dec = decoders[(iter % #decoders) + 1]
+		local callOk, resOk = pcall(dec, b)
+		expect(callOk == true, `fuzz iter {iter} threw uncaught error`)
+		expect(type(resOk) == "boolean", `fuzz iter {iter} must return boolean status`)
+	end
+end)
+
+-- Cleanup temp fixture dir
+removeDirRecursive(TMP_DIR)
+
+print(`\nRoGrid Codec Test Summary: {passed} passed, {failed} failed`)
+if failed > 0 then
+	for _, f in ipairs(failures) do
+		print("  - " .. f)
+	end
+	process.exit(1)
+end

@@ -36,6 +36,7 @@ pub struct DevOptions {
     pub no_sync: bool,
     pub once: bool,
     pub debounce_ms: u64,
+    pub sync_port: Option<u16>,
     pub plugin_port: u16,
     pub no_plugin: bool,
 }
@@ -46,6 +47,7 @@ impl Default for DevOptions {
             no_sync: false,
             once: false,
             debounce_ms: 150,
+            sync_port: None,
             plugin_port: DEFAULT_COMPANION_PORT,
             no_plugin: false,
         }
@@ -442,7 +444,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         SyncProcess::none("none")
     } else {
         let backend = create_sync_backend(initial_config.sync);
-        match backend.start_dev(&project_json, &out_dir) {
+        match backend.start_dev(&project_json, &out_dir, options.sync_port) {
             Ok((proc_handle, banner)) => {
                 println!("\n{banner}\n");
                 proc_handle

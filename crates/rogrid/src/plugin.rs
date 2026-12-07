@@ -11,7 +11,6 @@ use crate::fs_util;
 
 pub const PLUGIN_SOURCE: &str = assets::PLUGIN_SOURCE;
 pub const PLUGIN_FILENAME: &str = "RoGrid.rbxm";
-pub const MAX_PLUGIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const PLUGIN_INSTALL_TIP: &str = "tip: run 'rogrid plugin install' for live Workspace autocomplete & Studio Output in your terminal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,16 +209,6 @@ pub fn plugin_status(custom_dir: Option<&Path>) -> Result<PluginStatus, Diagnost
                 fs_util::to_posix(&dest)
             ),
         ));
-    }
-
-    if meta.len() > MAX_PLUGIN_FILE_BYTES {
-        return Ok(PluginStatus::Invalid {
-            path: dest,
-            reason: format!(
-                "installed `.rbxm` ({} bytes) exceeds maximum supported size ({MAX_PLUGIN_FILE_BYTES} bytes)",
-                meta.len()
-            ),
-        });
     }
 
     let file = File::open(&dest).map_err(|e| {

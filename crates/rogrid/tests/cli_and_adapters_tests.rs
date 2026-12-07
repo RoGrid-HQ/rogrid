@@ -92,8 +92,14 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
     })
     .unwrap();
 
-    let ejected =
-        eject_project(&target, EjectOptions { force: false }).expect("eject should succeed");
+    let ejected = eject_project(
+        &target,
+        EjectOptions {
+            force: false,
+            wire: None,
+        },
+    )
+    .expect("eject should succeed");
     assert!(ejected.files_copied >= 10);
     assert!(target.join("default.project.json").exists());
     assert!(
@@ -108,9 +114,27 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
     );
 
     // Without --force, second eject refuses to overwrite
-    assert!(eject_project(&target, EjectOptions { force: false }).is_err());
+    assert!(
+        eject_project(
+            &target,
+            EjectOptions {
+                force: false,
+                wire: None
+            }
+        )
+        .is_err()
+    );
     // With --force, overwrites cleanly
-    assert!(eject_project(&target, EjectOptions { force: true }).is_ok());
+    assert!(
+        eject_project(
+            &target,
+            EjectOptions {
+                force: true,
+                wire: None
+            }
+        )
+        .is_ok()
+    );
 
     // Delete `.rogrid/` completely and verify standalone `rojo build` STILL succeeds!
     fs::remove_dir_all(target.join(".rogrid")).unwrap();
@@ -395,7 +419,7 @@ fn studio_sync_adapter_and_semver_parsing() {
 
     let studio = create_sync_backend(SyncBackendKind::Studio);
     let (mut proc_handle, _banner) = studio
-        .start_dev(&proj_json, &out_dir)
+        .start_dev(&proj_json, &out_dir, None)
         .expect("studio start_dev should succeed");
     assert!(!proc_handle.is_running());
     assert!(out_dir.join("ReplicatedStorage").exists());
