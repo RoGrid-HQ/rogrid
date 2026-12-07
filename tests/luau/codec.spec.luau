@@ -1319,6 +1319,9 @@ test("Compact numeric types (u8..f32), boolean/optional bitpacking, and inlined 
 	expect((Validators.i16(-32768)) == true and (Validators.i16(32767)) == true and (Validators.i16(-32769)) == false, "Validators.i16 bounds")
 	expect((Validators.i32(-2147483648)) == true and (Validators.i32(2147483647)) == true, "Validators.i32 bounds")
 	expect((Validators.f32(1.5)) == true and (Validators.f32(0 / 0)) == false and (Validators.f32(1e39)) == false, "Validators.f32 bounds")
+	for _, k in { "u8", "u16", "u32", "i8", "i16", "i32", "f32" } do
+		expect((RoGrid.Validators :: any)[k] == (Validators :: any)[k], `RoGrid.Validators.{k} must be exported`)
+	end
 
 	-- 2. Compact numeric codec exact wire size (1+2+4+1+2+4+4 = 18 B) & round-trip
 	local okC, bufC = GeneratedSchema.server.Lab.compactNums.encodeArgs(255, 65535, 4294967295, -128, -32768, -2147483648, 12.5)
