@@ -92,11 +92,96 @@ pub struct RecordField {
     pub access: PropertyAccess,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactNumberKind {
+    U8,
+    U16,
+    U32,
+    I8,
+    I16,
+    I32,
+    F32,
+}
+
+impl CompactNumberKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "u8" => Some(Self::U8),
+            "u16" => Some(Self::U16),
+            "u32" => Some(Self::U32),
+            "i8" => Some(Self::I8),
+            "i16" => Some(Self::I16),
+            "i32" => Some(Self::I32),
+            "f32" => Some(Self::F32),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::F32 => "f32",
+        }
+    }
+
+    pub fn byte_size(self) -> usize {
+        match self {
+            Self::U8 | Self::I8 => 1,
+            Self::U16 | Self::I16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+        }
+    }
+
+    pub fn write_op(self) -> &'static str {
+        match self {
+            Self::U8 => "_wU8",
+            Self::U16 => "_wU16",
+            Self::U32 => "_wU32",
+            Self::I8 => "_wI8",
+            Self::I16 => "_wI16",
+            Self::I32 => "_wI32",
+            Self::F32 => "_wF32",
+        }
+    }
+
+    pub fn read_op(self) -> &'static str {
+        match self {
+            Self::U8 => "_rU8",
+            Self::U16 => "_rU16",
+            Self::U32 => "_rU32",
+            Self::I8 => "_rI8",
+            Self::I16 => "_rI16",
+            Self::I32 => "_rI32",
+            Self::F32 => "_rF32",
+        }
+    }
+
+    /// Inclusive integer range `(min, max)` for integer kinds, or `None` for `f32`.
+    pub fn int_bounds(self) -> Option<(i64, i64)> {
+        match self {
+            Self::U8 => Some((0, 255)),
+            Self::U16 => Some((0, 65_535)),
+            Self::U32 => Some((0, 4_294_967_295)),
+            Self::I8 => Some((-128, 127)),
+            Self::I16 => Some((-32_768, 32_767)),
+            Self::I32 => Some((-2_147_483_648, 2_147_483_647)),
+            Self::F32 => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
 pub enum TypeIR {
     Boolean,
     Number,
+    CompactNumber(CompactNumberKind),
     String,
     Buffer,
     Nil,
@@ -125,7 +210,7 @@ impl TypeIR {
     pub fn to_luau_type(&self) -> String {
         match self {
             TypeIR::Boolean => "boolean".to_string(),
-            TypeIR::Number => "number".to_string(),
+            TypeIR::Number | TypeIR::CompactNumber(_) => "number".to_string(),
             TypeIR::String => "string".to_string(),
             TypeIR::Buffer => "buffer".to_string(),
             TypeIR::Nil => "nil".to_string(),
@@ -176,7 +261,7 @@ impl TypeIR {
     pub fn to_readonly_luau_type(&self) -> String {
         match self {
             TypeIR::Boolean => "boolean".to_string(),
-            TypeIR::Number => "number".to_string(),
+            TypeIR::Number | TypeIR::CompactNumber(_) => "number".to_string(),
             TypeIR::String => "string".to_string(),
             TypeIR::Buffer => "buffer".to_string(),
             TypeIR::Nil => "nil".to_string(),

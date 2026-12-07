@@ -628,6 +628,8 @@ wire = "buffer"
 	writeText(
 		`{TMP_DIR}/src/shared/Types.luau`,
 		[[--!strict
+local RoGrid = require("@rogrid")
+
 export type Rarity = "common" | "rare" | "epic"
 
 export type Loadout = {
@@ -637,6 +639,22 @@ export type Loadout = {
 	icon: string?,
 	tags: { string },
 	stats: { [string]: number },
+}
+
+export type FastEntity = {
+	id: RoGrid.u16,
+	pos: Vector3,
+	hp: RoGrid.f32,
+	state: "idle" | "run" | "jump",
+}
+
+export type PackedState = {
+	id: RoGrid.u16,
+	alive: boolean,
+	crouching: boolean,
+	sprinting: boolean,
+	note: string?,
+	target: BasePart?,
 }
 
 export type ArrFirstUnion = { number } | { x: number? }
@@ -708,6 +726,41 @@ end)
 
 Lab.arrayAndMap = RoGrid.event(function(_player: Player, nums: { number }, strs: { string }, m: { [string]: number })
 	local _ = { nums, strs, m }
+end)
+
+Lab.compactNums = RoGrid.event(function(
+	_player: Player,
+	a: RoGrid.u8,
+	b: RoGrid.u16,
+	c: RoGrid.u32,
+	d: RoGrid.i8,
+	e: RoGrid.i16,
+	f: RoGrid.i32,
+	g: RoGrid.f32
+)
+	local _ = { a, b, c, d, e, f, g }
+end)
+
+Lab.bitpackArgs = RoGrid.unreliable(function(
+	_player: Player,
+	seq: RoGrid.u32,
+	pos: Vector3,
+	jump: boolean,
+	sprint: boolean
+)
+	local _ = { seq, pos, jump, sprint }
+end)
+
+Lab.bitpackRecord = RoGrid.event(function(_player: Player, state: Types.PackedState)
+	local _ = state
+end)
+
+Lab.fastArray = RoGrid.unreliable(function(_player: Player, items: { Types.FastEntity })
+	local _ = items
+end)
+
+Lab.syncCFrames = RoGrid.unreliable(function(_player: Player, frames: { CFrame })
+	local _ = frames
 end)
 
 return Lab
@@ -813,6 +866,11 @@ test("Generated Schema.luau: end-to-end C->S event, unreliable, refs, StreamingE
 			return target
 		end),
 		arrayAndMap = RoGrid.event(function(_p: any, _nums: any, _strs: any, _m: any) end),
+		compactNums = RoGrid.event(function() end),
+		bitpackArgs = RoGrid.unreliable(function() end),
+		bitpackRecord = RoGrid.event(function() end),
+		fastArray = RoGrid.unreliable(function() end),
+		syncCFrames = RoGrid.unreliable(function() end),
 	}, GeneratedSchema)
 
 	-- Zero-arg event
@@ -935,6 +993,11 @@ test("Generated Schema.luau: buffer requests (ok, zero-arg, Instance ref reply, 
 			return target
 		end),
 		arrayAndMap = RoGrid.event(function() end),
+		compactNums = RoGrid.event(function() end),
+		bitpackArgs = RoGrid.unreliable(function() end),
+		bitpackRecord = RoGrid.event(function() end),
+		fastArray = RoGrid.unreliable(function() end),
+		syncCFrames = RoGrid.unreliable(function() end),
 	}, GeneratedSchema)
 
 	local loadoutProxy = RoGrid._internal.createServerRequestProxy("Lab", "getLoadout", GeneratedSchema.server.Lab.getLoadout)
@@ -1032,6 +1095,11 @@ test("Generated Schema.luau: S->C encode-once broadcasts & Inspector exact byte 
 			return target
 		end),
 		arrayAndMap = RoGrid.event(function() end),
+		compactNums = RoGrid.event(function() end),
+		bitpackArgs = RoGrid.unreliable(function() end),
+		bitpackRecord = RoGrid.event(function() end),
+		fastArray = RoGrid.unreliable(function() end),
+		syncCFrames = RoGrid.unreliable(function() end),
 	}, GeneratedSchema)
 
 	local receivedShow: { any }? = nil
@@ -1214,6 +1282,18 @@ test("Adversarial & fuzz testing on real generated decodeArgs / decodeReturn", f
 		function(b: buffer)
 			return GeneratedSchema.server.Lab.getLoadout.decodeReturn(b, 0)
 		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.compactNums.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.bitpackArgs.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.bitpackRecord.decodeArgs(b)
+		end,
+		function(b: buffer)
+			return GeneratedSchema.server.Lab.fastArray.decodeArgs(b)
+		end,
 	}
 
 	for iter = 1, 500 do
@@ -1227,6 +1307,313 @@ test("Adversarial & fuzz testing on real generated decodeArgs / decodeReturn", f
 		expect(callOk == true, `fuzz iter {iter} threw uncaught error`)
 		expect(type(resOk) == "boolean", `fuzz iter {iter} must return boolean status`)
 	end
+end)
+
+test("Compact numeric types (u8..f32), boolean/optional bitpacking, and inlined fixed-record arrays", function()
+	-- 1. Standard Validators.u8..f32 exact boundary checks
+	expect((Validators.u8(0)) == true and (Validators.u8(255)) == true, "Validators.u8 bounds")
+	expect((Validators.u8(-1)) == false and (Validators.u8(256)) == false and (Validators.u8(1.5)) == false, "Validators.u8 rejects out of range/fractional")
+	expect((Validators.u16(0)) == true and (Validators.u16(65535)) == true and (Validators.u16(65536)) == false, "Validators.u16 bounds")
+	expect((Validators.u32(0)) == true and (Validators.u32(4294967295)) == true and (Validators.u32(-1)) == false, "Validators.u32 bounds")
+	expect((Validators.i8(-128)) == true and (Validators.i8(127)) == true and (Validators.i8(128)) == false, "Validators.i8 bounds")
+	expect((Validators.i16(-32768)) == true and (Validators.i16(32767)) == true and (Validators.i16(-32769)) == false, "Validators.i16 bounds")
+	expect((Validators.i32(-2147483648)) == true and (Validators.i32(2147483647)) == true, "Validators.i32 bounds")
+	expect((Validators.f32(1.5)) == true and (Validators.f32(0 / 0)) == false and (Validators.f32(1e39)) == false, "Validators.f32 bounds")
+	for _, k in { "u8", "u16", "u32", "i8", "i16", "i32", "f32" } do
+		expect((RoGrid.Validators :: any)[k] == (Validators :: any)[k], `RoGrid.Validators.{k} must be exported`)
+	end
+
+	-- 2. Compact numeric codec exact wire size (1+2+4+1+2+4+4 = 18 B) & round-trip
+	local okC, bufC = GeneratedSchema.server.Lab.compactNums.encodeArgs(255, 65535, 4294967295, -128, -32768, -2147483648, 12.5)
+	expect(okC == true, "compactNums encode failed")
+	expectEq(buffer.len(bufC), 18, "compactNums exact wire bytes")
+	local okD, _, d1, d2, d3, d4, d5, d6, d7 = GeneratedSchema.server.Lab.compactNums.decodeArgs(bufC)
+	expect(okD == true, "compactNums decode failed")
+	expectEq(d1, 255, "u8 round-trip")
+	expectEq(d2, 65535, "u16 round-trip")
+	expectEq(d3, 4294967295, "u32 round-trip")
+	expectEq(d4, -128, "i8 round-trip")
+	expectEq(d5, -32768, "i16 round-trip")
+	expectEq(d6, -2147483648, "i32 round-trip")
+	expectEq(d7, 12.5, "f32 round-trip")
+
+	-- Out-of-range / fractional rejected on encode
+	expect((GeneratedSchema.server.Lab.compactNums.encodeArgs(256, 0, 0, 0, 0, 0, 0)) == false, "u8 > 255 rejected")
+	expect((GeneratedSchema.server.Lab.compactNums.encodeArgs(1.25, 0, 0, 0, 0, 0, 0)) == false, "u8 fractional rejected")
+	expect((GeneratedSchema.server.Lab.compactNums.encodeArgs(0, 0, 0, -129, 0, 0, 0)) == false, "i8 < -128 rejected")
+	expect((GeneratedSchema.server.Lab.compactNums.encodeArgs(0, 0, 0, 0, 0, 0, 1e39)) == false, "f32 overflow rejected")
+
+	-- Forged NaN f32 rejected on decode
+	local nanBuf = buffer.create(18)
+	buffer.copy(nanBuf, 0, bufC, 0, 18)
+	buffer.writeu32(nanBuf, 14, 0x7FC00000) -- quiet NaN
+	expect((GeneratedSchema.server.Lab.compactNums.decodeArgs(nanBuf)) == false, "forged f32 NaN rejected on decode")
+
+	-- 3. Bitpacked top-level booleans (1B mask + 4B u32 + 12B Vector3 = 17 B)
+	local pos = roblox.Vector3.new(10, 5, -3)
+	local okBp, bufBp = GeneratedSchema.server.Lab.bitpackArgs.encodeArgs(42, pos, true, false)
+	expect(okBp == true, "bitpackArgs encode failed")
+	expectEq(buffer.len(bufBp), 17, "bitpackArgs exact wire bytes (booleans packed into 1 byte)")
+	local okBpD, _, seqD, posD, jD, sD = GeneratedSchema.server.Lab.bitpackArgs.decodeArgs(bufBp)
+	expect(okBpD == true, "bitpackArgs decode failed")
+	expectEq(seqD, 42, "bitpackArgs seq")
+	expect(posD == pos, "bitpackArgs pos")
+	expectEq(jD, true, "bitpackArgs jump")
+	expectEq(sD, false, "bitpackArgs sprint")
+
+	-- Tampered unused high bits in boolean bitmask rejected
+	local badMask = buffer.create(17)
+	buffer.copy(badMask, 0, bufBp, 0, 17)
+	buffer.writeu8(badMask, 0, bit32.bor(buffer.readu8(badMask, 0), 0x80))
+	expect((GeneratedSchema.server.Lab.bitpackArgs.decodeArgs(badMask)) == false, "tampered unused boolean mask bit rejected")
+
+	-- 4. Bitpacked record (3 bools + 2 optionals packed into 1 mask byte + 2B u16 = 3B when optionals are nil!)
+	local okPr, bufPr, refsPr, rcPr = GeneratedSchema.server.Lab.bitpackRecord.encodeArgs({
+		id = 7,
+		alive = true,
+		crouching = false,
+		sprinting = true,
+		note = nil,
+		target = nil,
+	})
+	expect(okPr == true, "bitpackRecord encode (nil optionals) failed")
+	expectEq(buffer.len(bufPr), 3, "bitpackRecord exact bytes (1B mask + 2B u16)")
+	expectEq(rcPr, 0, "bitpackRecord 0 refs when target nil")
+	local okPrD, _, recD = GeneratedSchema.server.Lab.bitpackRecord.decodeArgs(bufPr)
+	expect(okPrD == true, "bitpackRecord decode failed")
+	expectEq(recD.id, 7, "bitpackRecord id")
+	expectEq(recD.alive, true, "bitpackRecord alive")
+	expectEq(recD.crouching, false, "bitpackRecord crouching")
+	expectEq(recD.sprinting, true, "bitpackRecord sprinting")
+	expectEq(recD.note, nil, "bitpackRecord note nil")
+	expectEq(recD.target, nil, "bitpackRecord target nil")
+
+	-- StreamingEnabled parity on bitpacked Optional(BasePart): flag bit = 1 + nil ref decodes cleanly as nil
+	local mockPart = {
+		__mockType = "Instance",
+		ClassName = "Part",
+		IsA = function(_self: any, c: string)
+			return c == "BasePart" or c == "Instance"
+		end,
+	}
+	local okPr2, bufPr2, refsPr2, rcPr2 = GeneratedSchema.server.Lab.bitpackRecord.encodeArgs({
+		id = 9,
+		alive = false,
+		crouching = true,
+		sprinting = false,
+		note = "hi",
+		target = mockPart,
+	})
+	expect(okPr2 == true and rcPr2 == 1 and refsPr2 ~= nil and refsPr2[1] == mockPart, "bitpackRecord encode with ref")
+	local okStreamD, _, recStream = GeneratedSchema.server.Lab.bitpackRecord.decodeArgs(bufPr2, nil)
+	expect(okStreamD == true and recStream.note == "hi" and recStream.target == nil, "bitpackRecord StreamingEnabled nil ref parity")
+
+	-- Extra key rejected on bitpacked record
+	expect(
+		(GeneratedSchema.server.Lab.bitpackRecord.encodeArgs({
+			id = 1,
+			alive = true,
+			crouching = false,
+			sprinting = false,
+			rogue = 123,
+		})) == false,
+		"extra key rejected on bitpacked record"
+	)
+
+	-- 5. Fast inlined fixed-record array (1B count + 2 * 19B = 39 B)
+	local okFa, bufFa = GeneratedSchema.server.Lab.fastArray.encodeArgs({
+		{ id = 10, pos = roblox.Vector3.new(1, 2, 3), hp = 99.5, state = "run" },
+		{ id = 11, pos = roblox.Vector3.new(-4, 5, 6), hp = 50.0, state = "jump" },
+	})
+	expect(okFa == true, "fastArray encode failed")
+	expectEq(buffer.len(bufFa), 1 + 2 * 19, "fastArray exact wire size")
+	local okFaD, _, arrD = GeneratedSchema.server.Lab.fastArray.decodeArgs(bufFa)
+	expect(okFaD == true and #arrD == 2, "fastArray decode failed")
+	expectEq(arrD[1].id, 10, "fastArray[1].id")
+	expectEq(arrD[1].hp, 99.5, "fastArray[1].hp")
+	expectEq(arrD[1].state, "run", "fastArray[1].state")
+	expectEq(arrD[2].id, 11, "fastArray[2].id")
+	expectEq(arrD[2].state, "jump", "fastArray[2].state")
+
+	-- Extra key inside array element rejected
+	expect(
+		(GeneratedSchema.server.Lab.fastArray.encodeArgs({
+			{ id = 10, pos = roblox.Vector3.new(1, 2, 3), hp = 99.5, state = "run", extra = true },
+		})) == false,
+		"extra key inside fastArray element rejected"
+	)
+end)
+
+test("Codec & Schema: uniform CFrame arrays, folded reply headers, 1-pass >=254 maps, and small-union bitpacking", function()
+	installCodecEnv()
+	local CFrame = roblox.CFrame
+	local Vector3 = roblox.Vector3
+
+	local function assertCFClose(a: any, b: any, eps: number, label: string)
+		local ax, ay, az, ar00, ar01, ar02, ar10, ar11, ar12, ar20, ar21, ar22 = a:GetComponents()
+		local bx, by, bz, br00, br01, br02, br10, br11, br12, br20, br21, br22 = b:GetComponents()
+		local ac = { ax, ay, az, ar00, ar01, ar02, ar10, ar11, ar12, ar20, ar21, ar22 }
+		local bc = { bx, by, bz, br00, br01, br02, br10, br11, br12, br20, br21, br22 }
+		for i = 1, 12 do
+			expectNear(ac[i], bc[i], eps, `{label}[{i}]`)
+		end
+	end
+
+	-- 1. Uniform Mode 2 CFrame array (5 rotated CFrames -> 1B len + 1B mode + 5 * 24B = 122B)
+	local rotFrames = {}
+	for i = 1, 5 do
+		rotFrames[i] = CFrame.new(i * 3, -i * 2, i * 0.5) * CFrame.Angles(i * 0.4, i * 0.7, -i * 0.3)
+	end
+	local okR, bufR = GeneratedSchema.server.Lab.syncCFrames.encodeArgs(rotFrames)
+	expect(okR == true, "syncCFrames rotated encode failed: " .. tostring(bufR))
+	expectEq(buffer.len(bufR), 1 + 1 + 5 * 24, "syncCFrames uniform Mode 2 exact bytes")
+	local okRD, _, decRot = GeneratedSchema.server.Lab.syncCFrames.decodeArgs(bufR)
+	expect(okRD == true and #decRot == 5, "syncCFrames rotated decode failed")
+	for i = 1, 5 do
+		assertCFClose(rotFrames[i], decRot[i], 2e-4, `rotFrames[{i}]`)
+	end
+
+	-- 2. Uniform Mode 0 CFrame array (4 identity CFrames -> 1B len + 1B mode + 4 * 12B = 50B)
+	local idFrames = {
+		CFrame.new(1, 2, 3),
+		CFrame.new(-4, 5, -6),
+		CFrame.new(0, 0, 0),
+		CFrame.new(100, 200, 300),
+	}
+	local okI, bufI = GeneratedSchema.server.Lab.syncCFrames.encodeArgs(idFrames)
+	expect(okI == true, "syncCFrames identity encode failed")
+	expectEq(buffer.len(bufI), 1 + 1 + 4 * 12, "syncCFrames uniform Mode 0 exact bytes")
+	local okID, _, decId = GeneratedSchema.server.Lab.syncCFrames.decodeArgs(bufI)
+	expect(okID == true and #decId == 4, "syncCFrames identity decode failed")
+	for i = 1, 4 do
+		assertCFClose(idFrames[i], decId[i], 1e-4, `idFrames[{i}]`)
+	end
+
+	-- 3. Mixed Mode 255 CFrame array (identity + axis-aligned + rotated + oblique 180 deg + skewed)
+	local mixedFrames = {
+		CFrame.new(1, 2, 3),
+		CFrame.new(4, 5, 6) * CFrame.Angles(0, math.pi / 2, 0),
+		CFrame.new(7, 8, 9) * CFrame.Angles(0.3, 0.9, -0.5),
+		CFrame.new(-2, 3, -4) * CFrame.fromAxisAngle(Vector3.new(1, 2, -3).Unit, math.pi),
+		CFrame.new(10, 20, 30, 2, 0.1, 0, 0, 3, 0.2, 0, 0, 4),
+	}
+	local okM, bufM = GeneratedSchema.server.Lab.syncCFrames.encodeArgs(mixedFrames)
+	expect(okM == true, "syncCFrames mixed encode failed: " .. tostring(bufM))
+	local okMD, _, decMix = GeneratedSchema.server.Lab.syncCFrames.decodeArgs(bufM)
+	expect(okMD == true and #decMix == 5, "syncCFrames mixed decode failed")
+	for i = 1, 5 do
+		assertCFClose(mixedFrames[i], decMix[i], 2e-4, `mixedFrames[{i}]`)
+	end
+
+	-- 4. Empty CFrame array & adversarial buffers
+	local okE, bufE = GeneratedSchema.server.Lab.syncCFrames.encodeArgs({})
+	expect(okE == true and buffer.len(bufE) == 1, "syncCFrames empty encode")
+	local okED, _, decEmpty = GeneratedSchema.server.Lab.syncCFrames.decodeArgs(bufE)
+	expect(okED == true and #decEmpty == 0, "syncCFrames empty decode")
+
+	local badMode = buffer.create(2)
+	buffer.writeu8(badMode, 0, 1)
+	buffer.writeu8(badMode, 1, 7)
+	expect((GeneratedSchema.server.Lab.syncCFrames.decodeArgs(badMode)) == false, "invalid CFrame array mode rejected")
+
+	local badTrunc = buffer.create(10)
+	buffer.writeu8(badTrunc, 0, 1)
+	buffer.writeu8(badTrunc, 1, 2)
+	expect((GeneratedSchema.server.Lab.syncCFrames.decodeArgs(badTrunc)) == false, "truncated Mode 2 CFrame array rejected")
+
+	local badNaN = buffer.create(26)
+	buffer.writeu8(badNaN, 0, 1)
+	buffer.writeu8(badNaN, 1, 2)
+	buffer.writef32(badNaN, 14, 0 / 0)
+	expect((GeneratedSchema.server.Lab.syncCFrames.decodeArgs(badNaN)) == false, "NaN in Mode 2 CFrame array rejected")
+
+	-- 5. Folded 1-byte OK reply header (1..125) vs extended (126+) & malformed reqId 0
+	local foldedVoid = Codec.encodeReplyOk(1, nil)
+	expectEq(buffer.len(foldedVoid), 1, "folded void OK reply for reqId=1 must be 1 byte")
+	expectEq(buffer.readu8(foldedVoid, 0), 129, "folded OK reply byte 0 = 0x80 + 1")
+
+	local pay4 = buffer.create(4)
+	buffer.writeu32(pay4, 0, 0x12345678)
+	local folded125 = Codec.encodeReplyOk(125, pay4)
+	expectEq(buffer.len(folded125), 5, "folded OK reply for reqId=125 must be 1 + 4 bytes")
+	local v125, id125, ok125, off125 = Codec.readReplyHeader(folded125)
+	expect(v125 == true and id125 == 125 and ok125 == true and off125 == 1, "readReplyHeader folded 125")
+
+	local ext126 = Codec.encodeReplyOk(126, pay4)
+	expectEq(buffer.len(ext126), 8, "extended OK reply for reqId=126 must be 4 + 4 bytes")
+	local v126, id126, ok126, off126 = Codec.readReplyHeader(ext126)
+	expect(v126 == true and id126 == 126 and ok126 == true and off126 == 4, "readReplyHeader extended 126")
+
+	local badZeroExt = buffer.create(4)
+	buffer.writeu8(badZeroExt, 0, 254)
+	buffer.writeu16(badZeroExt, 1, 0)
+	buffer.writeu8(badZeroExt, 3, 1)
+	expect((Codec.readReplyHeader(badZeroExt)) == false, "extended reply reqId=0 rejected")
+
+	-- 6. Small-union + optional bitpacking & invalid bit-pattern rejection on Loadout reply
+	local loadout = {
+		id = 42,
+		name = "Blade",
+		rarity = "epic",
+		icon = nil,
+		tags = { "fire" },
+		stats = { atk = 99 },
+	}
+	local okL, replyBuf = GeneratedSchema.server.Lab.getLoadout.encodeReplyOk(7, loadout)
+	expect(okL == true, "getLoadout.encodeReplyOk failed: " .. tostring(replyBuf))
+	local validL, rIdL, statusL, payOffL = Codec.readReplyHeader(replyBuf)
+	expect(validL == true and rIdL == 7 and statusL == true and payOffL == 1, "getLoadout folded 1B reply header")
+	local okLD, _, decL = GeneratedSchema.server.Lab.getLoadout.decodeReturn(replyBuf, payOffL)
+	expect(okLD == true and decL.rarity == "epic" and decL.icon == nil and decL.stats.atk == 99, "getLoadout decodeReturn")
+
+	-- Tamper 2-bit rarity slot to invalid index 3 (bits 1..2 = 0b11 = 6; only 3 variants: 0, 1, 2)
+	local badRarityBuf = buffer.create(buffer.len(replyBuf))
+	buffer.copy(badRarityBuf, 0, replyBuf, 0, buffer.len(replyBuf))
+	buffer.writeu8(badRarityBuf, payOffL, bit32.bor(buffer.readu8(badRarityBuf, payOffL), 6))
+	expect((GeneratedSchema.server.Lab.getLoadout.decodeReturn(badRarityBuf, payOffL)) == false, "invalid packed 2-bit union tag rejected")
+
+	-- Tamper unused high mask bit (bit 3 = 8)
+	local badUnusedBit = buffer.create(buffer.len(replyBuf))
+	buffer.copy(badUnusedBit, 0, replyBuf, 0, buffer.len(replyBuf))
+	buffer.writeu8(badUnusedBit, payOffL, bit32.bor(buffer.readu8(badUnusedBit, payOffL), 8))
+	expect((GeneratedSchema.server.Lab.getLoadout.decodeReturn(badUnusedBit, payOffL)) == false, "unused mask bit on union-packed record rejected")
+
+	-- 7. 1-pass backpatch Map writer across >= 254 threshold (260 entries in both _w_* and _wnt_*)
+	local bigMap: { [string]: number } = {}
+	for i = 1, 260 do
+		bigMap[`k{i}`] = i * 3
+	end
+	local okBm, bufBm = GeneratedSchema.server.Lab.arrayAndMap.encodeArgs({ 1 }, { "a" }, bigMap)
+	expect(okBm == true, "260-entry map encodeArgs failed: " .. tostring(bufBm))
+	local okBmD, _, _, _, decBm = GeneratedSchema.server.Lab.arrayAndMap.decodeArgs(bufBm)
+	expect(okBmD == true, "260-entry map decodeArgs failed")
+	local cntBm = 0
+	for k, v in decBm do
+		cntBm += 1
+		expectEq(v, bigMap[k], `bigMap[{k}]`)
+	end
+	expectEq(cntBm, 260, "260-entry map exact key count (_w_*)")
+
+	local bigLoadout = {
+		id = 1,
+		name = "Mega",
+		rarity = "common",
+		icon = "ico",
+		tags = { "t1" },
+		stats = bigMap,
+	}
+	local okBl, bufBl = GeneratedSchema.server.Lab.getLoadout.encodeReplyOk(2, bigLoadout)
+	expect(okBl == true, "260-entry map encodeReplyOk failed: " .. tostring(bufBl))
+	local vBl, _, sBl, offBl = Codec.readReplyHeader(bufBl)
+	expect(vBl == true and sBl == true, "260-entry map reply header")
+	local okBlD, _, decBl = GeneratedSchema.server.Lab.getLoadout.decodeReturn(bufBl, offBl)
+	expect(okBlD == true, "260-entry map decodeReturn failed")
+	local cntBl = 0
+	for k, v in decBl.stats do
+		cntBl += 1
+		expectEq(v, bigMap[k], `bigLoadout.stats[{k}]`)
+	end
+	expectEq(cntBl, 260, "260-entry map exact key count (_wnt_*)")
 end)
 
 -- Cleanup temp fixture dir

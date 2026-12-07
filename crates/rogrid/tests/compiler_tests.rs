@@ -178,7 +178,7 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     assert!(schema.contains(&res.ir.revision));
     assert!(schema.contains("Validators.boolean"));
     assert!(schema.contains("Validators.string"));
-    assert!(schema.contains("Codec.writeVector3"));
+    assert!(schema.contains("_vec3New"));
     assert!(schema.contains("Codec.writeEnum"));
     assert!(schema.contains("Codec.writeBuffer"));
     assert!(schema.contains("Validators.datatype(\"Content\")"));

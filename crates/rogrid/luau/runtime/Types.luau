@@ -18,6 +18,14 @@ export type Check = (player: any, endpoint: Endpoint, ...any) -> (boolean, ...st
 
 export type WireEncoding = "standard" | "buffer"
 
+export type u8 = number
+export type u16 = number
+export type u32 = number
+export type i8 = number
+export type i16 = number
+export type i32 = number
+export type f32 = number
+
 export type EndpointOptions = {
 	read checks: { read Check }?,
 	read wire: WireEncoding?,
@@ -60,26 +68,32 @@ export type EndpointMarker = EventMarker<any> | UnreliableMarker<any> | RequestM
 
 export type EncodeArgsFn = (...any) -> (boolean, any, { any }?, number?)
 export type DecodeArgsFn = (rawBuf: any, ...any) -> (boolean, any, ...any)
+export type EncodeRequestFn = (requestId: number, ...any) -> (boolean, any, { any }?, number?)
 export type EncodeReturnFn = (value: any) -> (boolean, any, { any }?, number?)
+export type EncodeReplyOkFn = (requestId: number, value: any) -> (boolean, any, { any }?, number?)
 export type DecodeReturnFn = (rawBuf: any, offset: number, ...any) -> (boolean, any, any?)
 
 export type ServerEndpointSchema = {
 	kind: EndpointKind,
 	wire: WireEncoding?,
 	maxBytes: number?,
+	staticSize: number?,
 	hasRefs: boolean?,
 	returnHasRefs: boolean?,
 	validateArgs: TupleValidator?,
 	validateReturn: Validator?,
 	encodeArgs: EncodeArgsFn?,
+	encodeRequest: EncodeRequestFn?,
 	decodeArgs: DecodeArgsFn?,
 	encodeReturn: EncodeReturnFn?,
+	encodeReplyOk: EncodeReplyOkFn?,
 	decodeReturn: DecodeReturnFn?,
 }
 
 export type ClientEndpointSchema = {
 	kind: EventKind,
 	wire: WireEncoding?,
+	staticSize: number?,
 	hasRefs: boolean?,
 	validateArgs: TupleValidator?,
 	encodeArgs: EncodeArgsFn?,

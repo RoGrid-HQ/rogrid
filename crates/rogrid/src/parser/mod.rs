@@ -161,6 +161,7 @@ pub fn parse_project_with_wire_override(
 
             let mut mod_types = ModuleTypeTable {
                 file: file.clone(),
+                rogrid_alias: rogrid_alias.clone(),
                 types: BTreeMap::new(),
                 imports,
             };

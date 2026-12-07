@@ -158,6 +158,7 @@ export default defineConfig({
             { label: 'Configuration (rogrid.toml)', slug: 'reference/config' },
             { label: 'Error Codes', slug: 'reference/error-codes' },
             { label: 'How RoGrid Works', slug: 'reference/how-rogrid-works' },
+            { label: 'Benchmarks', slug: 'reference/benchmarks' },
           ],
         },
       ],

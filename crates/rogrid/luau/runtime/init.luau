@@ -1,4 +1,5 @@
 --!strict
+--!optimize 2
 
 local Types = require("@self/Types")
 local Validators = require("@self/Validators")
@@ -6,6 +7,13 @@ local Codec = require("@self/Codec")
 local State = require("@self/State")
 
 export type WireEncoding = Types.WireEncoding
+export type u8 = Types.u8
+export type u16 = Types.u16
+export type u32 = Types.u32
+export type i8 = Types.i8
+export type i16 = Types.i16
+export type i32 = Types.i32
+export type f32 = Types.f32
 
 export type Validator = Types.Validator
 export type TupleValidator = Types.TupleValidator
@@ -43,14 +51,20 @@ local WARN_RATE_MAX = 5
 local HYDRATION_RETRY_INTERVAL = 4
 local HYDRATION_WARN_TIMEOUT = 5
 
-type PendingResolver = (ok: boolean, payload: any) -> ()
-
 type RequestRemoteState = {
-	pending: { [number]: PendingResolver },
+	pendingThreads: { [number]: thread },
+	pendingTimeouts: { [number]: thread },
+	syncDone: { [number]: boolean },
+	syncOk: { [number]: boolean },
+	syncPayload: { [number]: any },
+	nextId: number,
+	spillId: number,
 	connection: any,
 }
 
 local injectedEnv: RuntimeEnv? = nil
+local envGeneration = 0
+local cachedIsStudio: boolean? = nil
 local playerRemovingConnection: any = nil
 local heartbeatConnection: any = nil
 local stateServerConnection: any = nil
@@ -61,12 +75,13 @@ local activeTagClasses: { [string]: string }? = nil
 local activeServerChecks: { [string]: ServerModuleCheckMeta }? = nil
 local activeInspector: any = nil
 local moduleChecksBySource: { [string]: { Check } } = {}
-local nextRequestId = 0
 
 -- Server replicated state registries
 local serverStateRemote: any = nil
 local globalStates: { [string]: any } = {}
 local playerStates: { [string]: any } = {}
+local anyGlobalDirty = false
+local anyPlayerDirty = false
 local playerLifecycle: { [any]: "active" | "leaving" } = {}
 local hydratedPlayers: { [any]: boolean } = {}
 local hydratedAtByPlayer: { [any]: number } = {}
@@ -128,11 +143,14 @@ local function clearRuntimeState()
 		activeInspector = nil
 	end
 	table.clear(moduleChecksBySource)
-	nextRequestId = 0
+	envGeneration += 1
+	cachedIsStudio = nil
 
 	serverStateRemote = nil
 	table.clear(globalStates)
 	table.clear(playerStates)
+	anyGlobalDirty = false
+	anyPlayerDirty = false
 	table.clear(playerLifecycle)
 	table.clear(hydratedPlayers)
 	table.clear(hydratedAtByPlayer)
@@ -191,8 +209,13 @@ local function getServerStorage(): any
 end
 
 local function isStudioEnv(): boolean
+	if cachedIsStudio ~= nil then
+		return cachedIsStudio
+	end
 	if injectedEnv ~= nil and injectedEnv.isStudio ~= nil then
-		return injectedEnv.isStudio == true
+		local res = injectedEnv.isStudio == true
+		cachedIsStudio = res
+		return res
 	end
 	if game ~= nil then
 		local ok, runService = pcall(function()
@@ -202,9 +225,12 @@ local function isStudioEnv(): boolean
 			local okStudio, isStudio = pcall(function()
 				return runService:IsStudio()
 			end)
-			return okStudio and isStudio == true
+			local res = okStudio and isStudio == true
+			cachedIsStudio = res
+			return res
 		end
 	end
+	cachedIsStudio = false
 	return false
 end
 
@@ -368,33 +394,94 @@ local function fireAllClientsPacked(remote: any, buf: buffer?, refs: { any }?, r
 	end
 end
 
+local function allocRequestId(state: RequestRemoteState): number
+	local pending = state.pendingThreads
+	local id = state.nextId
+	if id > 125 then
+		id = 1
+	end
+	if pending[id] == nil then
+		state.nextId = id + 1
+		return id
+	end
+	for offset = 1, 124 do
+		local cand = ((id - 1 + offset) % 125) + 1
+		if pending[cand] == nil then
+			state.nextId = cand + 1
+			return cand
+		end
+	end
+	local sp = state.spillId
+	while pending[sp] ~= nil do
+		sp += 1
+	end
+	state.spillId = sp + 1
+	return sp
+end
+
+local function resolvePendingRequest(
+	state: RequestRemoteState,
+	requestId: number,
+	ok: boolean,
+	payload: any
+)
+	local th = state.pendingThreads[requestId]
+	if th == nil then
+		return
+	end
+	state.pendingThreads[requestId] = nil
+
+	local timeoutThread = state.pendingTimeouts[requestId]
+	if timeoutThread ~= nil then
+		state.pendingTimeouts[requestId] = nil
+		pcall(getTask().cancel, timeoutThread)
+	end
+
+	if coroutine.status(th) == "suspended" then
+		getTask().spawn(th, ok, payload)
+	else
+		state.syncDone[requestId] = true
+		state.syncOk[requestId] = ok
+		state.syncPayload[requestId] = payload
+	end
+end
+
 local function getOrCreateRequestState(remote: any, epSchema: ServerEndpointSchema?): RequestRemoteState
 	local existing = requestRemoteStates[remote]
 	if existing ~= nil then
 		return existing
 	end
 
-	local pending: { [number]: PendingResolver } = {}
-	local connection: any
+	local state: RequestRemoteState = {
+		pendingThreads = {},
+		pendingTimeouts = {},
+		syncDone = {},
+		syncOk = {},
+		syncPayload = {},
+		nextId = 1,
+		spillId = 126,
+		connection = nil,
+	}
+
 	if epSchema ~= nil and epSchema.wire == "buffer" then
 		local decodeReturn = epSchema.decodeReturn
 		local maxReplyBytes = epSchema.maxBytes or Codec.MAX_RELIABLE_BYTES
-		connection = remote.OnClientEvent:Connect(function(rawBuf: any, ...: any)
+		local readReplyHeader = Codec.readReplyHeader
+		state.connection = remote.OnClientEvent:Connect(function(rawBuf: any, ...: any)
 			local valid, requestId, statusOk, payloadOff, errMsg =
-				Codec.readReplyHeader(rawBuf, maxReplyBytes)
+				readReplyHeader(rawBuf, maxReplyBytes)
 			if not valid then
 				return
 			end
-			local resolver = pending[requestId]
-			if resolver == nil then
+			if state.pendingThreads[requestId] == nil then
 				return
 			end
 			if not statusOk then
-				resolver(false, errMsg or "Request failed")
+				resolvePendingRequest(state, requestId, false, errMsg or "Request failed")
 				return
 			end
 			if decodeReturn == nil then
-				resolver(true, nil)
+				resolvePendingRequest(state, requestId, true, nil)
 				return
 			end
 			local decOk, decErr, val = decodeReturn(rawBuf, payloadOff, ...)
@@ -402,27 +489,22 @@ local function getOrCreateRequestState(remote: any, epSchema: ServerEndpointSche
 				logWarn(
 					string.format("[RoGrid] Failed to decode request reply: %s", tostring(decErr))
 				)
-				resolver(false, "RoGrid: invalid response")
+				resolvePendingRequest(state, requestId, false, "RoGrid: invalid response")
 				return
 			end
-			resolver(true, val)
+			resolvePendingRequest(state, requestId, true, val)
 		end)
 	else
-		connection = remote.OnClientEvent:Connect(function(requestId: any, ok: any, payload: any)
+		state.connection = remote.OnClientEvent:Connect(function(requestId: any, ok: any, payload: any)
 			if type(requestId) ~= "number" then
 				return
 			end
-			local resolver = pending[requestId]
-			if resolver ~= nil then
-				resolver(ok == true, payload)
+			if state.pendingThreads[requestId] ~= nil then
+				resolvePendingRequest(state, requestId, ok == true, payload)
 			end
 		end)
 	end
 
-	local state: RequestRemoteState = {
-		pending = pending,
-		connection = connection,
-	}
 	requestRemoteStates[remote] = state
 	return state
 end
@@ -436,6 +518,13 @@ local ENDPOINT_METATABLE = table.freeze({
 local PUBLIC_VALIDATORS = table.freeze({
 	boolean = Validators.boolean,
 	number = Validators.number,
+	u8 = Validators.u8,
+	u16 = Validators.u16,
+	u32 = Validators.u32,
+	i8 = Validators.i8,
+	i16 = Validators.i16,
+	i32 = Validators.i32,
+	f32 = Validators.f32,
 	string = Validators.string,
 	buffer = Validators.buffer,
 	nilType = Validators.nilType,
@@ -757,46 +846,63 @@ end
 --- Flushes all pending global and per-player state deltas to hydrated clients.
 --- Automatically called on Heartbeat and synchronously before any reliable RoGrid event/request send.
 local function flushStates()
+	if not anyGlobalDirty and not anyPlayerDirty then
+		return
+	end
 	local remote = serverStateRemote
 	if remote == nil then
 		return
 	end
 
 	-- 1. Flush global states
-	local globalBatch: { any } = {}
-	for key, record in pairs(globalStates) do
-		if record._isDirty() then
-			local patch = record._consumePatch()
-			if patch ~= nil then
-				table.insert(globalBatch, {
-					scope = "global",
-					key = key,
-					replace = patch.replace,
-					value = patch.value,
-					set = patch.set,
-					remove = patch.remove,
-				})
+	if anyGlobalDirty then
+		anyGlobalDirty = false
+		local globalBatch: { any }? = nil
+		for key, record in globalStates do
+			if record._isDirty() then
+				local patch = record._consumePatch()
+				if patch ~= nil then
+					if globalBatch == nil then
+						globalBatch = {}
+					end
+					table.insert(globalBatch :: { any }, {
+						scope = "global",
+						key = key,
+						replace = patch.replace,
+						value = patch.value,
+						set = patch.set,
+						remove = patch.remove,
+					})
+				end
 			end
 		end
-	end
 
-	if #globalBatch > 0 then
-		for player in pairs(hydratedPlayers) do
-			if playerLifecycle[player] ~= "leaving" then
-				remote:FireClient(player, "delta", globalBatch)
+		if globalBatch ~= nil then
+			for player in hydratedPlayers do
+				if playerLifecycle[player] ~= "leaving" then
+					remote:FireClient(player, "delta", globalBatch)
+				end
 			end
 		end
 	end
 
 	-- 2. Flush private per-player states (ONLY to each player's own client!)
-	local perPlayerBatches: { [any]: { any } } = {}
-	for key, record in pairs(playerStates) do
-		record._collectDirtyPatches(key, hydratedPlayers, perPlayerBatches)
-	end
+	if anyPlayerDirty then
+		anyPlayerDirty = false
+		local perPlayerBatches: { [any]: { any } }? = nil
+		for key, record in playerStates do
+			if perPlayerBatches == nil then
+				perPlayerBatches = {}
+			end
+			record._collectDirtyPatches(key, hydratedPlayers, perPlayerBatches)
+		end
 
-	for player, batch in pairs(perPlayerBatches) do
-		if #batch > 0 and hydratedPlayers[player] and playerLifecycle[player] ~= "leaving" then
-			remote:FireClient(player, "delta", batch)
+		if perPlayerBatches ~= nil then
+			for player, batch in perPlayerBatches do
+				if #batch > 0 and hydratedPlayers[player] and playerLifecycle[player] ~= "leaving" then
+					remote:FireClient(player, "delta", batch)
+				end
+			end
 		end
 	end
 end
@@ -846,6 +952,7 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 		local prev = current
 		current = State.deepFreeze(State.deepClone(nextState))
 		dirty = true
+		anyGlobalDirty = true
 		if activeInspector ~= nil then
 			activeInspector.recordStateMutation("global", stateLabel, nil, prev, current)
 		end
@@ -891,6 +998,7 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 		local prev = current
 		current = State.deepFreeze(draft)
 		dirty = true
+		anyGlobalDirty = true
 		if activeInspector ~= nil then
 			activeInspector.recordStateMutation("global", stateLabel, nil, prev, current)
 		end
@@ -1085,6 +1193,7 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		local prev = entry.current
 		entry.current = State.deepFreeze(State.deepClone(nextState))
 		entry.dirty = true
+		anyPlayerDirty = true
 		if activeInspector ~= nil then
 			activeInspector.recordStateMutation("player", stateLabel, player, prev, entry.current)
 		end
@@ -1153,6 +1262,7 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		local prev = entry.current
 		entry.current = State.deepFreeze(draft)
 		entry.dirty = true
+		anyPlayerDirty = true
 		if activeInspector ~= nil then
 			activeInspector.recordStateMutation("player", stateLabel, player, prev, entry.current)
 		end
@@ -1535,6 +1645,80 @@ function internal.registerServerModule(
 	local t = getTask()
 	local moduleCheckMeta = if activeServerChecks ~= nil then activeServerChecks[modulePath] else nil
 
+	local SYNC_CHECK_DONE = table.freeze({})
+	local pooledCheckWorker: { co: thread, failedIndex: number }? = nil
+
+	local function createSyncCheckWorker(): { co: thread, failedIndex: number }
+		local worker: { co: thread, failedIndex: number }
+		local function runOnePass(
+			checks: { Check },
+			endpointInfo: Endpoint,
+			player: any,
+			trace: any?,
+			checkLabels: { string }?,
+			...: any
+		): (any, boolean, number, "reject" | "error" | "non-bool", string, string?)
+			local failedIndex = 0
+			for i = 1, #checks do
+				failedIndex = i
+				worker.failedIndex = i
+				local stepStart = if trace ~= nil then getClock() else 0
+				local ok, allowed, reason = pcall(checks[i], player, endpointInfo, ...)
+				if not ok then
+					local detail = sanitizeControlText(safeToString(allowed))
+					if trace ~= nil and activeInspector ~= nil then
+						local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+						local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+							then checkLabels[i]
+							else string.format("#%d", i)
+						activeInspector.recordCheckStep(trace, i, label, "error", stepMs, detail)
+					end
+					return SYNC_CHECK_DONE, false, failedIndex, "error", detail, nil
+				end
+				if type(allowed) ~= "boolean" then
+					local gotType = typeof(allowed)
+					if trace ~= nil and activeInspector ~= nil then
+						local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+						local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+							then checkLabels[i]
+							else string.format("#%d", i)
+						activeInspector.recordCheckStep(trace, i, label, "non-bool", stepMs, gotType)
+					end
+					return SYNC_CHECK_DONE, false, failedIndex, "non-bool", gotType, nil
+				end
+				if not allowed then
+					local rsn = if type(reason) == "string" then reason else nil
+					if trace ~= nil and activeInspector ~= nil then
+						local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+						local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+							then checkLabels[i]
+							else string.format("#%d", i)
+						activeInspector.recordCheckStep(trace, i, label, "reject", stepMs, rsn)
+					end
+					return SYNC_CHECK_DONE, false, failedIndex, "reject", "", rsn
+				end
+				if trace ~= nil and activeInspector ~= nil then
+					local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+					local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+						then checkLabels[i]
+						else string.format("#%d", i)
+					activeInspector.recordCheckStep(trace, i, label, "pass", stepMs, nil)
+				end
+			end
+			return SYNC_CHECK_DONE, true, 0, "reject", "", nil
+		end
+
+		local co = coroutine.create(function(...: any)
+			local tok, passed, fIdx, fKind, fDetail, fReason = runOnePass(...)
+			while true do
+				tok, passed, fIdx, fKind, fDetail, fReason =
+					runOnePass(coroutine.yield(tok, passed, fIdx, fKind, fDetail, fReason))
+			end
+		end)
+		worker = { co = co, failedIndex = 0 }
+		return worker
+	end
+
 	local function runChecksSync(
 		checks: { Check },
 		remoteName: string,
@@ -1544,86 +1728,57 @@ function internal.registerServerModule(
 		checkLabels: { string }?,
 		...: any
 	): (boolean, string?, string?)
-		local failedIndex = 0
-		local failedKind: "reject" | "error" | "non-bool" = "reject"
-		local failedDetail = ""
-		local failedReason: string? = nil
-
-		local co = coroutine.create(function(...: any)
-			for i, checkFn in ipairs(checks) do
-				failedIndex = i
-				local stepStart = if trace ~= nil then getClock() else 0
-				local ok, allowed, reason = pcall(checkFn, player, endpointInfo, ...)
-				local stepMs = if trace ~= nil then math.max(0, (getClock() - stepStart) * 1000) else 0
-				local label = if checkLabels ~= nil and checkLabels[i] ~= nil
-					then checkLabels[i]
-					else string.format("#%d", i)
-				if not ok then
-					failedKind = "error"
-					failedDetail = sanitizeControlText(safeToString(allowed))
-					if trace ~= nil and activeInspector ~= nil then
-						activeInspector.recordCheckStep(trace, i, label, "error", stepMs, failedDetail)
-					end
-					return false
-				end
-				if type(allowed) ~= "boolean" then
-					failedKind = "non-bool"
-					failedDetail = typeof(allowed)
-					if trace ~= nil and activeInspector ~= nil then
-						activeInspector.recordCheckStep(trace, i, label, "non-bool", stepMs, failedDetail)
-					end
-					return false
-				end
-				if not allowed then
-					failedKind = "reject"
-					failedReason = if type(reason) == "string" then reason else nil
-					if trace ~= nil and activeInspector ~= nil then
-						activeInspector.recordCheckStep(trace, i, label, "reject", stepMs, failedReason)
-					end
-					return false
-				end
-				if trace ~= nil and activeInspector ~= nil then
-					activeInspector.recordCheckStep(trace, i, label, "pass", stepMs, nil)
-				end
-			end
-			return true
-		end)
-
-		local resumeOk, result = coroutine.resume(co, ...)
-		if coroutine.status(co) ~= "dead" then
-			local cancelFn = (t :: any).cancel
-			if type(cancelFn) == "function" then
-				pcall(cancelFn, co)
-			end
-			if trace ~= nil and activeInspector ~= nil then
-				local label = if checkLabels ~= nil and checkLabels[failedIndex] ~= nil
-					then checkLabels[failedIndex]
-					else string.format("#%d", failedIndex)
-				activeInspector.recordCheckStep(trace, failedIndex, label, "yield", 0, "check yielded")
-			end
-			logWarnForPlayer(
-				player,
-				string.format(
-					"[RoGrid] Check #%d on unreliable endpoint '%s' must not yield; cache async checks in memory or use RoGrid.event",
-					failedIndex,
-					remoteName
-				)
-			)
-			return false, "error", "check yielded"
+		local worker = pooledCheckWorker
+		if worker ~= nil then
+			pooledCheckWorker = nil
+		else
+			worker = createSyncCheckWorker()
 		end
+		worker.failedIndex = 0
+
+		local resumeOk, tok, result, failedIndex, failedKind, failedDetail, failedReason =
+			coroutine.resume(worker.co, checks, endpointInfo, player, trace, checkLabels, ...)
+
 		if not resumeOk then
-			local detail = sanitizeControlText(safeToString(result))
+			local detail = sanitizeControlText(safeToString(tok))
 			logWarnForPlayer(
 				player,
 				string.format(
 					"[RoGrid] Error in check #%d on unreliable endpoint '%s': %s",
-					failedIndex,
+					worker.failedIndex,
 					remoteName,
 					detail
 				)
 			)
 			return false, "error", detail
 		end
+
+		if tok ~= SYNC_CHECK_DONE then
+			local fIdx = worker.failedIndex
+			local cancelFn = (t :: any).cancel
+			if type(cancelFn) == "function" then
+				pcall(cancelFn, worker.co)
+			end
+			if trace ~= nil and activeInspector ~= nil then
+				local label = if checkLabels ~= nil and checkLabels[fIdx] ~= nil
+					then checkLabels[fIdx]
+					else string.format("#%d", fIdx)
+				activeInspector.recordCheckStep(trace, fIdx, label, "yield", 0, "check yielded")
+			end
+			logWarnForPlayer(
+				player,
+				string.format(
+					"[RoGrid] Check #%d on unreliable endpoint '%s' must not yield; cache async checks in memory or use RoGrid.event",
+					fIdx,
+					remoteName
+				)
+			)
+			return false, "error", "check yielded"
+		end
+
+		-- Return healthy worker to pool for zero-alloc reuse
+		pooledCheckWorker = worker
+
 		if result == true then
 			return true, "ok", nil
 		end
@@ -1663,18 +1818,18 @@ function internal.registerServerModule(
 		checkLabels: { string }?,
 		...: any
 	): ("pass" | "reject" | "error" | "left", string?)
-		for i, checkFn in ipairs(checks) do
+		for i = 1, #checks do
 			if not isPlayerCurrentlyInGame(player) then
 				return "left", nil
 			end
 			local stepStart = if trace ~= nil then getClock() else 0
-			local ok, allowed, reason = pcall(checkFn, player, endpointInfo, ...)
-			local stepMs = if trace ~= nil then math.max(0, (getClock() - stepStart) * 1000) else 0
-			local label = if checkLabels ~= nil and checkLabels[i] ~= nil
-				then checkLabels[i]
-				else string.format("#%d", i)
+			local ok, allowed, reason = pcall(checks[i], player, endpointInfo, ...)
 			if not isPlayerCurrentlyInGame(player) then
 				if trace ~= nil and activeInspector ~= nil then
+					local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+					local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+						then checkLabels[i]
+						else string.format("#%d", i)
 					activeInspector.recordCheckStep(trace, i, label, "left", stepMs, nil)
 				end
 				return "left", nil
@@ -1682,6 +1837,10 @@ function internal.registerServerModule(
 			if not ok then
 				local detail = sanitizeControlText(safeToString(allowed))
 				if trace ~= nil and activeInspector ~= nil then
+					local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+					local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+						then checkLabels[i]
+						else string.format("#%d", i)
 					activeInspector.recordCheckStep(trace, i, label, "error", stepMs, detail)
 				end
 				logWarnForPlayer(
@@ -1699,6 +1858,10 @@ function internal.registerServerModule(
 			if type(allowed) ~= "boolean" then
 				local gotType = typeof(allowed)
 				if trace ~= nil and activeInspector ~= nil then
+					local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+					local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+						then checkLabels[i]
+						else string.format("#%d", i)
 					activeInspector.recordCheckStep(trace, i, label, "non-bool", stepMs, gotType)
 				end
 				logWarnForPlayer(
@@ -1716,11 +1879,19 @@ function internal.registerServerModule(
 			if not allowed then
 				local rejectReason = if type(reason) == "string" then reason else nil
 				if trace ~= nil and activeInspector ~= nil then
+					local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+					local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+						then checkLabels[i]
+						else string.format("#%d", i)
 					activeInspector.recordCheckStep(trace, i, label, "reject", stepMs, rejectReason)
 				end
 				return "reject", rejectReason
 			end
 			if trace ~= nil and activeInspector ~= nil then
+				local stepMs = math.max(0, (getClock() - stepStart) * 1000)
+				local label = if checkLabels ~= nil and checkLabels[i] ~= nil
+					then checkLabels[i]
+					else string.format("#%d", i)
 				activeInspector.recordCheckStep(trace, i, label, "pass", stepMs, nil)
 			end
 		end
@@ -1845,17 +2016,29 @@ function internal.registerServerModule(
 		local handler: (...any) -> any = marker.handler
 		local isBufferWire = epSchema.wire == "buffer"
 		local validateArgs = epSchema.validateArgs
+		local isSafeValidator = validateArgs ~= nil and Validators._isSafe(validateArgs)
 		local decodeArgs = epSchema.decodeArgs
 
 		local function validateEventArgs(inspector: any, trace: any, player: any, ...: any): boolean
 			if validateArgs == nil then
 				return true
 			end
-			local callOk, argsOk, argsErr = pcall(validateArgs, ...)
-			if callOk and argsOk then
+			local argsOk: boolean
+			local argsErr: any
+			if isSafeValidator then
+				argsOk, argsErr = validateArgs(...)
+			else
+				local callOk
+				callOk, argsOk, argsErr = pcall(validateArgs, ...)
+				if not callOk then
+					argsOk = false
+					argsErr = "validator error"
+				end
+			end
+			if argsOk then
 				return true
 			end
-			local errText = if callOk then tostring(argsErr) else "validator error"
+			local errText = tostring(argsErr)
 			logWarnForPlayer(
 				player,
 				string.format(
@@ -1895,6 +2078,33 @@ function internal.registerServerModule(
 				end
 			elseif trace ~= nil then
 				inspector.finishTrace(trace, "ok", nil, nil, false)
+			end
+		end
+
+		local function dispatchBufferEventFast(player: any, ok: boolean, err: any, ...: any)
+			if not ok then
+				logWarnForPlayer(
+					player,
+					string.format(
+						"[RoGrid] Dropped invalid %s '%s' from %s: %s",
+						epSchema.kind,
+						remoteName,
+						tostring(player),
+						tostring(err)
+					)
+				)
+				return
+			end
+			local callOk, callErr = pcall(handler, player, ...)
+			if not callOk then
+				logWarn(
+					string.format(
+						"[RoGrid] Error in %s handler '%s': %s",
+						epSchema.kind,
+						remoteName,
+						sanitizeControlText(safeToString(callErr))
+					)
+				)
 			end
 		end
 
@@ -2001,21 +2211,24 @@ function internal.registerServerModule(
 		end
 
 		if epSchema.kind == "event" then
-			remote.OnServerEvent:Connect(function(player: any, ...: any)
-				local inspector = activeInspector
-				if inspector ~= nil and combinedChecks == nil and inspector.isBurstAggregating(remoteName, "ok") then
-					runBurstFastPath(inspector, "event", player, ...)
-					return
-				end
-
-				if isBufferWire and decodeArgs ~= nil then
-					local firstArg = (select(1, ...))
-					local exactBytes: number? = if type(firstArg) == "buffer"
-						then buffer.len(firstArg)
-						elseif select("#", ...) == 0 then 0
-						else nil
-					local trace = if inspector ~= nil
-						then inspector.beginTrace(
+			if isBufferWire and decodeArgs ~= nil then
+				if combinedChecks == nil then
+					remote.OnServerEvent:Connect(function(player: any, ...: any)
+						local inspector = activeInspector
+						if inspector == nil then
+							dispatchBufferEventFast(player, decodeArgs(...))
+							return
+						end
+						if inspector.isBurstAggregating(remoteName, "ok") then
+							runBurstFastPath(inspector, "event", player, ...)
+							return
+						end
+						local firstArg = (select(1, ...))
+						local exactBytes: number? = if type(firstArg) == "buffer"
+							then buffer.len(firstArg)
+							elseif select("#", ...) == 0 then 0
+							else nil
+						local trace = inspector.beginTrace(
 							"c2s",
 							modulePath,
 							endpointName,
@@ -2025,48 +2238,188 @@ function internal.registerServerModule(
 							remoteName,
 							exactBytes
 						)
-						else nil
-
-					local decPack = table.pack(decodeArgs(...))
-					if not decPack[1] then
-						local errText = tostring(decPack[2])
-						logWarnForPlayer(
-							player,
-							string.format(
-								"[RoGrid] Dropped invalid %s '%s' from %s: %s",
-								epSchema.kind,
-								remoteName,
-								tostring(player),
-								errText
+						local decPack = table.pack(decodeArgs(...))
+						if not decPack[1] then
+							local errText = tostring(decPack[2])
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Dropped invalid event '%s' from %s: %s",
+									remoteName,
+									tostring(player),
+									errText
+								)
 							)
-						)
-						if trace ~= nil then
 							trace.packedArgs = table.pack(...)
 							inspector.finishTrace(trace, "invalid", errText, nil, false)
+							return
 						end
-						return
-					end
-
-					local decodedPacked: any = nil
-					if trace ~= nil or combinedChecks ~= nil then
-						decodedPacked = sliceDecodedArgs(decPack)
+						trace.packedArgs = sliceDecodedArgs(decPack)
+						callEventHandler(inspector, trace, player, table.unpack(decPack, 3, decPack.n))
+					end)
+				else
+					remote.OnServerEvent:Connect(function(player: any, ...: any)
+						local inspector = activeInspector
+						local trace: any = nil
+						if inspector ~= nil then
+							local firstArg = (select(1, ...))
+							local exactBytes: number? = if type(firstArg) == "buffer"
+								then buffer.len(firstArg)
+								elseif select("#", ...) == 0 then 0
+								else nil
+							trace = inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"event",
+								player,
+								nil,
+								remoteName,
+								exactBytes
+							)
+						end
+						local decPack = table.pack(decodeArgs(...))
+						if not decPack[1] then
+							local errText = tostring(decPack[2])
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Dropped invalid event '%s' from %s: %s",
+									remoteName,
+									tostring(player),
+									errText
+								)
+							)
+							if trace ~= nil then
+								trace.packedArgs = table.pack(...)
+								inspector.finishTrace(trace, "invalid", errText, nil, false)
+							end
+							return
+						end
+						local decodedPacked = sliceDecodedArgs(decPack)
 						if trace ~= nil then
 							trace.packedArgs = decodedPacked
 						end
-					end
-
-					if combinedChecks == nil then
-						callEventHandler(inspector, trace, player, table.unpack(decPack, 3, decPack.n))
+						if not isPlayerCurrentlyInGame(player) then
+							if trace ~= nil then
+								inspector.finishTrace(trace, "left", "player left", nil, false)
+							end
+							return
+						end
+						t.spawn(function()
+							local status, detail = runChecksAsync(
+								combinedChecks,
+								"event",
+								remoteName,
+								endpointInfo,
+								player,
+								trace,
+								checkLabels,
+								table.unpack(decodedPacked, 1, decodedPacked.n)
+							)
+							if status ~= "pass" then
+								if trace ~= nil then
+									local mappedOutcome: "rejected" | "error" | "left" = if status == "reject"
+										then "rejected"
+										elseif status == "left" then "left"
+										else "error"
+									inspector.finishTrace(trace, mappedOutcome, detail, nil, false)
+								end
+								return
+							end
+							callEventHandler(inspector, trace, player, table.unpack(decodedPacked, 1, decodedPacked.n))
+						end)
+					end)
+				end
+			elseif combinedChecks == nil then
+				remote.OnServerEvent:Connect(function(player: any, ...: any)
+					local inspector = activeInspector
+					if inspector == nil then
+						if validateArgs ~= nil then
+							local argsOk: boolean
+							local argsErr: any
+							if isSafeValidator then
+								argsOk, argsErr = validateArgs(...)
+							else
+								local callOk
+								callOk, argsOk, argsErr = pcall(validateArgs, ...)
+								if not callOk then
+									argsOk = false
+									argsErr = "validator error"
+								end
+							end
+							if not argsOk then
+								logWarnForPlayer(
+									player,
+									string.format(
+										"[RoGrid] Dropped invalid event '%s' from %s: %s",
+										remoteName,
+										tostring(player),
+										tostring(argsErr)
+									)
+								)
+								return
+							end
+						end
+						local ok, err = pcall(handler, player, ...)
+						if not ok then
+							logWarn(
+								string.format(
+									"[RoGrid] Error in event handler '%s': %s",
+									remoteName,
+									sanitizeControlText(safeToString(err))
+								)
+							)
+						end
 						return
 					end
-
+					if inspector.isBurstAggregating(remoteName, "ok") then
+						runBurstFastPath(inspector, "event", player, ...)
+						return
+					end
+					local trace = inspector.beginTrace(
+						"c2s",
+						modulePath,
+						endpointName,
+						"event",
+						player,
+						table.pack(...),
+						remoteName
+					)
+					if not validateEventArgs(inspector, trace, player, ...) then
+						return
+					end
+					callEventHandler(inspector, trace, player, ...)
+				end)
+			else
+				remote.OnServerEvent:Connect(function(player: any, ...: any)
+					local inspector = activeInspector
+					local packedArgs: any = nil
+					local trace: any = nil
+					if inspector ~= nil then
+						packedArgs = table.pack(...)
+						trace = inspector.beginTrace(
+							"c2s",
+							modulePath,
+							endpointName,
+							"event",
+							player,
+							packedArgs,
+							remoteName
+						)
+					end
+					if not validateEventArgs(inspector, trace, player, ...) then
+						return
+					end
 					if not isPlayerCurrentlyInGame(player) then
 						if trace ~= nil then
 							inspector.finishTrace(trace, "left", "player left", nil, false)
 						end
 						return
 					end
-
+					if packedArgs == nil then
+						packedArgs = table.pack(...)
+					end
 					t.spawn(function()
 						local status, detail = runChecksAsync(
 							combinedChecks,
@@ -2076,7 +2429,7 @@ function internal.registerServerModule(
 							player,
 							trace,
 							checkLabels,
-							table.unpack(decodedPacked, 1, decodedPacked.n)
+							table.unpack(packedArgs, 1, packedArgs.n)
 						)
 						if status ~= "pass" then
 							if trace ~= nil then
@@ -2088,85 +2441,29 @@ function internal.registerServerModule(
 							end
 							return
 						end
-						callEventHandler(inspector, trace, player, table.unpack(decodedPacked, 1, decodedPacked.n))
+						callEventHandler(inspector, trace, player, table.unpack(packedArgs, 1, packedArgs.n))
 					end)
-					return
-				end
-
-				local packedArgs: any = nil
-				local trace: any = nil
-				if inspector ~= nil then
-					packedArgs = table.pack(...)
-					trace = inspector.beginTrace(
-						"c2s",
-						modulePath,
-						endpointName,
-						"event",
-						player,
-						packedArgs,
-						remoteName
-					)
-				end
-
-				if not validateEventArgs(inspector, trace, player, ...) then
-					return
-				end
-
-				if combinedChecks == nil then
-					callEventHandler(inspector, trace, player, ...)
-					return
-				end
-
-				if not isPlayerCurrentlyInGame(player) then
-					if trace ~= nil then
-						inspector.finishTrace(trace, "left", "player left", nil, false)
-					end
-					return
-				end
-
-				if packedArgs == nil then
-					packedArgs = table.pack(...)
-				end
-				t.spawn(function()
-					local status, detail = runChecksAsync(
-						combinedChecks,
-						"event",
-						remoteName,
-						endpointInfo,
-						player,
-						trace,
-						checkLabels,
-						table.unpack(packedArgs, 1, packedArgs.n)
-					)
-					if status ~= "pass" then
-						if trace ~= nil then
-							local mappedOutcome: "rejected" | "error" | "left" = if status == "reject"
-								then "rejected"
-								elseif status == "left" then "left"
-								else "error"
-							inspector.finishTrace(trace, mappedOutcome, detail, nil, false)
-						end
-						return
-					end
-					callEventHandler(inspector, trace, player, table.unpack(packedArgs, 1, packedArgs.n))
 				end)
-			end)
+			end
 		elseif epSchema.kind == "unreliable" then
-			remote.OnServerEvent:Connect(function(player: any, ...: any)
-				local inspector = activeInspector
-				if inspector ~= nil and combinedChecks == nil and inspector.isBurstAggregating(remoteName, "ok") then
-					runBurstFastPath(inspector, "unreliable", player, ...)
-					return
-				end
-
-				if isBufferWire and decodeArgs ~= nil then
-					local firstArg = (select(1, ...))
-					local exactBytes: number? = if type(firstArg) == "buffer"
-						then buffer.len(firstArg)
-						elseif select("#", ...) == 0 then 0
-						else nil
-					local trace = if inspector ~= nil
-						then inspector.beginTrace(
+			if isBufferWire and decodeArgs ~= nil then
+				if combinedChecks == nil then
+					remote.OnServerEvent:Connect(function(player: any, ...: any)
+						local inspector = activeInspector
+						if inspector == nil then
+							dispatchBufferEventFast(player, decodeArgs(...))
+							return
+						end
+						if inspector.isBurstAggregating(remoteName, "ok") then
+							runBurstFastPath(inspector, "unreliable", player, ...)
+							return
+						end
+						local firstArg = (select(1, ...))
+						local exactBytes: number? = if type(firstArg) == "buffer"
+							then buffer.len(firstArg)
+							elseif select("#", ...) == 0 then 0
+							else nil
+						local trace = inspector.beginTrace(
 							"c2s",
 							modulePath,
 							endpointName,
@@ -2176,33 +2473,67 @@ function internal.registerServerModule(
 							remoteName,
 							exactBytes
 						)
-						else nil
-
-					local decPack = table.pack(decodeArgs(...))
-					if not decPack[1] then
-						local errText = tostring(decPack[2])
-						logWarnForPlayer(
-							player,
-							string.format(
-								"[RoGrid] Dropped invalid %s '%s' from %s: %s",
-								epSchema.kind,
-								remoteName,
-								tostring(player),
-								errText
+						local decPack = table.pack(decodeArgs(...))
+						if not decPack[1] then
+							local errText = tostring(decPack[2])
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Dropped invalid unreliable '%s' from %s: %s",
+									remoteName,
+									tostring(player),
+									errText
+								)
 							)
-						)
-						if trace ~= nil then
 							trace.packedArgs = table.pack(...)
 							inspector.finishTrace(trace, "invalid", errText, nil, false)
+							return
 						end
-						return
-					end
-
-					if trace ~= nil then
 						trace.packedArgs = sliceDecodedArgs(decPack)
-					end
-
-					if combinedChecks ~= nil then
+						callEventHandler(inspector, trace, player, table.unpack(decPack, 3, decPack.n))
+					end)
+				else
+					remote.OnServerEvent:Connect(function(player: any, ...: any)
+						local inspector = activeInspector
+						local trace: any = nil
+						if inspector ~= nil then
+							local firstArg = (select(1, ...))
+							local exactBytes: number? = if type(firstArg) == "buffer"
+								then buffer.len(firstArg)
+								elseif select("#", ...) == 0 then 0
+								else nil
+							trace = inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"unreliable",
+								player,
+								nil,
+								remoteName,
+								exactBytes
+							)
+						end
+						local decPack = table.pack(decodeArgs(...))
+						if not decPack[1] then
+							local errText = tostring(decPack[2])
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Dropped invalid unreliable '%s' from %s: %s",
+									remoteName,
+									tostring(player),
+									errText
+								)
+							)
+							if trace ~= nil then
+								trace.packedArgs = table.pack(...)
+								inspector.finishTrace(trace, "invalid", errText, nil, false)
+							end
+							return
+						end
+						if trace ~= nil then
+							trace.packedArgs = sliceDecodedArgs(decPack)
+						end
 						if not isPlayerCurrentlyInGame(player) then
 							if trace ~= nil then
 								inspector.finishTrace(trace, "left", "player left", nil, false)
@@ -2230,14 +2561,56 @@ function internal.registerServerModule(
 							end
 							return
 						end
-					end
-
-					callEventHandler(inspector, trace, player, table.unpack(decPack, 3, decPack.n))
-					return
+						callEventHandler(inspector, trace, player, table.unpack(decPack, 3, decPack.n))
+					end)
 				end
-
-				local trace = if inspector ~= nil
-					then inspector.beginTrace(
+			elseif combinedChecks == nil then
+				remote.OnServerEvent:Connect(function(player: any, ...: any)
+					local inspector = activeInspector
+					if inspector == nil then
+						if validateArgs ~= nil then
+							local argsOk: boolean
+							local argsErr: any
+							if isSafeValidator then
+								argsOk, argsErr = validateArgs(...)
+							else
+								local callOk
+								callOk, argsOk, argsErr = pcall(validateArgs, ...)
+								if not callOk then
+									argsOk = false
+									argsErr = "validator error"
+								end
+							end
+							if not argsOk then
+								logWarnForPlayer(
+									player,
+									string.format(
+										"[RoGrid] Dropped invalid unreliable '%s' from %s: %s",
+										remoteName,
+										tostring(player),
+										tostring(argsErr)
+									)
+								)
+								return
+							end
+						end
+						local ok, err = pcall(handler, player, ...)
+						if not ok then
+							logWarn(
+								string.format(
+									"[RoGrid] Error in unreliable handler '%s': %s",
+									remoteName,
+									sanitizeControlText(safeToString(err))
+								)
+							)
+						end
+						return
+					end
+					if inspector.isBurstAggregating(remoteName, "ok") then
+						runBurstFastPath(inspector, "unreliable", player, ...)
+						return
+					end
+					local trace = inspector.beginTrace(
 						"c2s",
 						modulePath,
 						endpointName,
@@ -2246,13 +2619,28 @@ function internal.registerServerModule(
 						table.pack(...),
 						remoteName
 					)
-					else nil
-
-				if not validateEventArgs(inspector, trace, player, ...) then
-					return
-				end
-
-				if combinedChecks ~= nil then
+					if not validateEventArgs(inspector, trace, player, ...) then
+						return
+					end
+					callEventHandler(inspector, trace, player, ...)
+				end)
+			else
+				remote.OnServerEvent:Connect(function(player: any, ...: any)
+					local inspector = activeInspector
+					local trace = if inspector ~= nil
+						then inspector.beginTrace(
+							"c2s",
+							modulePath,
+							endpointName,
+							"unreliable",
+							player,
+							table.pack(...),
+							remoteName
+						)
+						else nil
+					if not validateEventArgs(inspector, trace, player, ...) then
+						return
+					end
 					if not isPlayerCurrentlyInGame(player) then
 						if trace ~= nil then
 							inspector.finishTrace(trace, "left", "player left", nil, false)
@@ -2273,84 +2661,69 @@ function internal.registerServerModule(
 						end
 						return
 					end
-				end
-
-				callEventHandler(inspector, trace, player, ...)
-			end)
+					callEventHandler(inspector, trace, player, ...)
+				end)
+			end
 		elseif epSchema.kind == "request" then
 			local validateReturn = epSchema.validateReturn
 			local encodeReturn = epSchema.encodeReturn
+			local encodeReplyOk = epSchema.encodeReplyOk
 			local maxReqBytes = epSchema.maxBytes or Codec.MAX_RELIABLE_BYTES
 
-			remote.OnServerEvent:Connect(function(player: any, ...: any)
-				local inspector = activeInspector
-				if isBufferWire then
-					local rawBuf = (select(1, ...))
-					local exactBytes: number? = if type(rawBuf) == "buffer" then buffer.len(rawBuf) else nil
-					local hOk, requestId, startOff = Codec.readRequestHeader(rawBuf, maxReqBytes)
-					if not hOk then
-						logWarnForPlayer(
-							player,
-							string.format(
-								"[RoGrid] Dropped request '%s' from %s: invalid request header",
-								remoteName,
-								tostring(player)
-							)
-						)
-						if inspector ~= nil then
-							local tDrop = inspector.beginTrace(
-								"c2s",
-								modulePath,
-								endpointName,
-								"request",
-								player,
-								table.pack(...),
-								remoteName,
-								exactBytes
-							)
-							inspector.finishTrace(tDrop, "invalid", "invalid request header", nil, false)
-						end
-						return
-					end
+			if isBufferWire then
+				local readRequestHeader = Codec.readRequestHeader
+				local encodeReplyErr = Codec.encodeReplyErr
+				local codecEncodeReplyOk = Codec.encodeReplyOk
 
-					local trace = if inspector ~= nil
-						then inspector.beginTrace(
-							"c2s",
-							modulePath,
-							endpointName,
+				local function runBufferRequest(
+					player: any,
+					requestId: number,
+					inspector: any,
+					trace: any,
+					...: any
+				)
+					if combinedChecks ~= nil then
+						local status, rejectReason = runChecksAsync(
+							combinedChecks,
 							"request",
-							player,
-							nil,
 							remoteName,
-							exactBytes
+							endpointInfo,
+							player,
+							trace,
+							checkLabels,
+							...
 						)
-						else nil
-
-					local packedArgs: any = EMPTY_PACKED
-					if decodeArgs ~= nil then
-						local decPack = table.pack(decodeArgs(rawBuf, startOff, select(2, ...)))
-						if not decPack[1] then
-							local errText = tostring(decPack[2])
-							logWarnForPlayer(
-								player,
-								string.format(
-									"[RoGrid] Rejected invalid request args for '%s' from %s: %s",
-									remoteName,
-									tostring(player),
-									errText
-								)
-							)
-							remote:FireClient(player, Codec.encodeReplyErr(requestId, "Invalid request arguments"))
-							if trace ~= nil then
-								trace.packedArgs = table.pack(...)
-								inspector.finishTrace(trace, "invalid", errText, "Invalid request arguments", true)
+						if status ~= "pass" then
+							if status == "reject" then
+								local safeReason = sanitizeRejectReason(rejectReason)
+								remote:FireClient(player, encodeReplyErr(requestId, safeReason))
+								if trace ~= nil then
+									inspector.finishTrace(trace, "rejected", safeReason, safeReason, true)
+								end
+							elseif status == "error" then
+								remote:FireClient(player, encodeReplyErr(requestId, "Internal server error"))
+								if trace ~= nil then
+									inspector.finishTrace(
+										trace,
+										"error",
+										rejectReason or "check error",
+										"Internal server error",
+										true
+									)
+								end
+							elseif trace ~= nil then
+								inspector.finishTrace(trace, "left", "player left", nil, false)
 							end
 							return
 						end
-						packedArgs = sliceDecodedArgs(decPack)
 					end
-					if trace ~= nil then
-						trace.packedArgs = packedArgs
+
+					if inspector ~= nil then
+						inspector.enterHandler(remoteName)
+					end
+					local ok, result = pcall(handler, player, ...)
+					if inspector ~= nil then
+						inspector.leaveHandler()
 					end
 
 					if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
@@ -2360,78 +2733,53 @@ function internal.registerServerModule(
 						return
 					end
 
-					t.spawn(function()
-						if combinedChecks ~= nil then
-							local status, rejectReason = runChecksAsync(
-								combinedChecks,
-								"request",
+					if not ok then
+						local errStr = sanitizeControlText(safeToString(result))
+						logWarn(
+							string.format(
+								"[RoGrid] Error in request handler '%s': %s",
 								remoteName,
-								endpointInfo,
-								player,
-								trace,
-								checkLabels,
-								table.unpack(packedArgs, 1, packedArgs.n)
+								errStr
 							)
-							if status ~= "pass" then
-								if status == "reject" then
-									local safeReason = sanitizeRejectReason(rejectReason)
-									remote:FireClient(player, Codec.encodeReplyErr(requestId, safeReason))
-									if trace ~= nil then
-										inspector.finishTrace(trace, "rejected", safeReason, safeReason, true)
-									end
-								elseif status == "error" then
-									remote:FireClient(player, Codec.encodeReplyErr(requestId, "Internal server error"))
-									if trace ~= nil then
-										inspector.finishTrace(
-											trace,
-											"error",
-											rejectReason or "check error",
-											"Internal server error",
-											true
-										)
-									end
-								elseif trace ~= nil then
-									inspector.finishTrace(trace, "left", "player left", nil, false)
-								end
-								return
-							end
+						)
+						remote:FireClient(player, encodeReplyErr(requestId, "Internal server error"))
+						if trace ~= nil then
+							inspector.finishTrace(trace, "error", errStr, "Internal server error", true)
 						end
+						return
+					end
 
-						if inspector ~= nil then
-							inspector.enterHandler(remoteName)
-						end
-						local ok, result =
-							pcall(handler, player, table.unpack(packedArgs, 1, packedArgs.n))
-						if inspector ~= nil then
-							inspector.leaveHandler()
-						end
-
-						if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
-							if trace ~= nil then
-								inspector.finishTrace(trace, "left", "player left", nil, false)
-							end
-							return
-						end
-
-						if not ok then
-							local errStr = sanitizeControlText(safeToString(result))
+					local replyBuf: buffer
+					local retRefs: { any }? = nil
+					local retRefCount: number? = 0
+					if encodeReplyOk ~= nil then
+						local encOk, bufOrErr, refs, rc = encodeReplyOk(requestId, result)
+						if not encOk then
+							local errStr = tostring(bufOrErr)
 							logWarn(
 								string.format(
-									"[RoGrid] Error in request handler '%s': %s",
+									"[RoGrid] Invalid return value from request handler '%s': %s",
 									remoteName,
 									errStr
 								)
 							)
-							remote:FireClient(player, Codec.encodeReplyErr(requestId, "Internal server error"))
+							remote:FireClient(player, encodeReplyErr(requestId, "Internal server error"))
 							if trace ~= nil then
-								inspector.finishTrace(trace, "error", errStr, "Internal server error", true)
+								inspector.finishTrace(
+									trace,
+									"error",
+									"invalid return: " .. errStr,
+									"Internal server error",
+									true
+								)
 							end
 							return
 						end
-
+						replyBuf = bufOrErr :: buffer
+						retRefs = refs
+						retRefCount = rc
+					else
 						local retBuf: buffer? = nil
-						local retRefs: { any }? = nil
-						local retRefCount: number? = 0
 						if encodeReturn ~= nil then
 							local encOk, bufOrErr, refs, rc = encodeReturn(result)
 							if not encOk then
@@ -2443,7 +2791,7 @@ function internal.registerServerModule(
 										errStr
 									)
 								)
-								remote:FireClient(player, Codec.encodeReplyErr(requestId, "Internal server error"))
+								remote:FireClient(player, encodeReplyErr(requestId, "Internal server error"))
 								if trace ~= nil then
 									inspector.finishTrace(
 										trace,
@@ -2460,137 +2808,212 @@ function internal.registerServerModule(
 							retRefCount = rc
 						end
 
-						local envOk, replyBuf = pcall(Codec.encodeReplyOk, requestId, retBuf, maxReqBytes)
+						local envOk, envOrErr = pcall(codecEncodeReplyOk, requestId, retBuf, maxReqBytes)
 						if not envOk then
 							logWarn(
 								string.format(
 									"[RoGrid] Reply envelope error for request '%s': %s",
 									remoteName,
-									tostring(replyBuf)
+									tostring(envOrErr)
 								)
 							)
-							remote:FireClient(player, Codec.encodeReplyErr(requestId, "Internal server error"))
+							remote:FireClient(player, encodeReplyErr(requestId, "Internal server error"))
 							if trace ~= nil then
 								inspector.finishTrace(
 									trace,
 									"error",
-									tostring(replyBuf),
+									tostring(envOrErr),
 									"Internal server error",
 									true
 								)
 							end
 							return
 						end
+						replyBuf = envOrErr :: buffer
+					end
 
+					if anyGlobalDirty or anyPlayerDirty then
 						flushStates()
+					end
+					if retRefCount == nil or retRefCount == 0 or retRefs == nil then
+						remote:FireClient(player, replyBuf)
+					else
 						fireClientPacked(remote, player, replyBuf, retRefs, retRefCount)
-						if trace ~= nil then
-							inspector.finishTrace(trace, "ok", nil, result, true)
-						end
-					end)
-					return
-				end
-
-				local argCount = select("#", ...)
-				if argCount < 1 then
-					logWarnForPlayer(
-						player,
-						string.format(
-							"[RoGrid] Dropped request '%s' from %s: missing requestId",
-							remoteName,
-							tostring(player)
-						)
-					)
-					if inspector ~= nil then
-						local tDrop = inspector.beginTrace(
-							"c2s",
-							modulePath,
-							endpointName,
-							"request",
-							player,
-							nil,
-							remoteName
-						)
-						inspector.finishTrace(tDrop, "invalid", "missing requestId", nil, false)
 					end
-					return
-				end
-
-				local requestId = (select(1, ...))
-				if
-					type(requestId) ~= "number"
-					or requestId ~= requestId
-					or requestId == math.huge
-					or requestId == -math.huge
-					or requestId < 1
-					or requestId % 1 ~= 0
-				then
-					logWarnForPlayer(
-						player,
-						string.format(
-							"[RoGrid] Dropped request '%s' from %s: invalid requestId",
-							remoteName,
-							tostring(player)
-						)
-					)
-					if inspector ~= nil then
-						local tDrop = inspector.beginTrace(
-							"c2s",
-							modulePath,
-							endpointName,
-							"request",
-							player,
-							nil,
-							remoteName
-						)
-						inspector.finishTrace(tDrop, "invalid", "invalid requestId", nil, false)
-					end
-					return
-				end
-
-				local packedArgs = table.pack(select(2, ...))
-				local trace = if inspector ~= nil
-					then inspector.beginTrace(
-						"c2s",
-						modulePath,
-						endpointName,
-						"request",
-						player,
-						packedArgs,
-						remoteName
-					)
-					else nil
-
-				if validateArgs ~= nil then
-					local callOk, argsOk, argsErr =
-						pcall(validateArgs, table.unpack(packedArgs, 1, packedArgs.n))
-					if not callOk or not argsOk then
-						local errText = if callOk then tostring(argsErr) else "validator error"
-						logWarnForPlayer(
-							player,
-							string.format(
-								"[RoGrid] Rejected invalid request args for '%s' from %s: %s",
-								remoteName,
-								tostring(player),
-								errText
-							)
-						)
-						remote:FireClient(player, requestId, false, "Invalid request arguments")
-						if trace ~= nil then
-							inspector.finishTrace(trace, "invalid", errText, "Invalid request arguments", true)
-						end
-						return
-					end
-				end
-
-				if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
 					if trace ~= nil then
-						inspector.finishTrace(trace, "left", "player left", nil, false)
+						inspector.finishTrace(trace, "ok", nil, result, true)
 					end
-					return
 				end
 
-				t.spawn(function()
+				if decodeArgs ~= nil then
+					local function dispatchBufferReq(
+						player: any,
+						requestId: number,
+						inspector: any,
+						trace: any,
+						rawPack: any,
+						decOk: boolean,
+						decErr: any,
+						...: any
+					)
+						if not decOk then
+							local errText = tostring(decErr)
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Rejected invalid request args for '%s' from %s: %s",
+									remoteName,
+									tostring(player),
+									errText
+								)
+							)
+							remote:FireClient(player, encodeReplyErr(requestId, "Invalid request arguments"))
+							if trace ~= nil then
+								trace.packedArgs = rawPack
+								inspector.finishTrace(trace, "invalid", errText, "Invalid request arguments", true)
+							end
+							return
+						end
+						if trace ~= nil then
+							trace.packedArgs = table.pack(...)
+						end
+						if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
+							if trace ~= nil then
+								inspector.finishTrace(trace, "left", "player left", nil, false)
+							end
+							return
+						end
+						t.spawn(runBufferRequest, player, requestId, inspector, trace, ...)
+					end
+
+					remote.OnServerEvent:Connect(function(player: any, rawBuf: any, ...: any)
+						local inspector = activeInspector
+						local hOk, requestId, startOff = readRequestHeader(rawBuf, maxReqBytes)
+						if not hOk then
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Dropped request '%s' from %s: invalid request header",
+									remoteName,
+									tostring(player)
+								)
+							)
+							if inspector ~= nil then
+								local exactBytes: number? = if type(rawBuf) == "buffer"
+									then buffer.len(rawBuf)
+									else nil
+								local rawPack = if rawBuf == nil and select("#", ...) == 0
+									then EMPTY_PACKED
+									else table.pack(rawBuf, ...)
+								local tDrop = inspector.beginTrace(
+									"c2s",
+									modulePath,
+									endpointName,
+									"request",
+									player,
+									rawPack,
+									remoteName,
+									exactBytes
+								)
+								inspector.finishTrace(tDrop, "invalid", "invalid request header", nil, false)
+							end
+							return
+						end
+
+						local trace: any = nil
+						local rawPack: any = nil
+						if inspector ~= nil then
+							local exactBytes: number? = buffer.len(rawBuf)
+							rawPack = table.pack(rawBuf, ...)
+							trace = inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"request",
+								player,
+								nil,
+								remoteName,
+								exactBytes
+							)
+						end
+
+						dispatchBufferReq(
+							player,
+							requestId,
+							inspector,
+							trace,
+							rawPack,
+							decodeArgs(rawBuf, startOff, ...)
+						)
+					end)
+				else
+					remote.OnServerEvent:Connect(function(player: any, rawBuf: any, ...: any)
+						local inspector = activeInspector
+						local hOk, requestId = readRequestHeader(rawBuf, maxReqBytes)
+						if not hOk then
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Dropped request '%s' from %s: invalid request header",
+									remoteName,
+									tostring(player)
+								)
+							)
+							if inspector ~= nil then
+								local exactBytes: number? = if type(rawBuf) == "buffer"
+									then buffer.len(rawBuf)
+									else nil
+								local rawPack = if rawBuf == nil and select("#", ...) == 0
+									then EMPTY_PACKED
+									else table.pack(rawBuf, ...)
+								local tDrop = inspector.beginTrace(
+									"c2s",
+									modulePath,
+									endpointName,
+									"request",
+									player,
+									rawPack,
+									remoteName,
+									exactBytes
+								)
+								inspector.finishTrace(tDrop, "invalid", "invalid request header", nil, false)
+							end
+							return
+						end
+
+						local trace: any = nil
+						if inspector ~= nil then
+							local exactBytes: number? = buffer.len(rawBuf)
+							trace = inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"request",
+								player,
+								EMPTY_PACKED,
+								remoteName,
+								exactBytes
+							)
+						end
+
+						if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
+							if trace ~= nil then
+								inspector.finishTrace(trace, "left", "player left", nil, false)
+							end
+							return
+						end
+
+						t.spawn(runBufferRequest, player, requestId, inspector, trace)
+					end)
+				end
+			else
+				local function runStandardRequest(
+					player: any,
+					requestId: number,
+					inspector: any,
+					trace: any,
+					...: any
+				)
 					if combinedChecks ~= nil then
 						local status, rejectReason = runChecksAsync(
 							combinedChecks,
@@ -2600,7 +3023,7 @@ function internal.registerServerModule(
 							player,
 							trace,
 							checkLabels,
-							table.unpack(packedArgs, 1, packedArgs.n)
+							...
 						)
 						if status ~= "pass" then
 							if status == "reject" then
@@ -2612,7 +3035,13 @@ function internal.registerServerModule(
 							elseif status == "error" then
 								remote:FireClient(player, requestId, false, "Internal server error")
 								if trace ~= nil then
-									inspector.finishTrace(trace, "error", rejectReason or "check error", "Internal server error", true)
+									inspector.finishTrace(
+										trace,
+										"error",
+										rejectReason or "check error",
+										"Internal server error",
+										true
+									)
 								end
 							elseif trace ~= nil then
 								inspector.finishTrace(trace, "left", "player left", nil, false)
@@ -2624,8 +3053,7 @@ function internal.registerServerModule(
 					if inspector ~= nil then
 						inspector.enterHandler(remoteName)
 					end
-					local ok, result =
-						pcall(handler, player, table.unpack(packedArgs, 1, packedArgs.n))
+					local ok, result = pcall(handler, player, ...)
 					if inspector ~= nil then
 						inspector.leaveHandler()
 					end
@@ -2678,13 +3106,132 @@ function internal.registerServerModule(
 						end
 					end
 
-					flushStates()
+					if anyGlobalDirty or anyPlayerDirty then
+						flushStates()
+					end
 					remote:FireClient(player, requestId, true, result)
 					if trace ~= nil then
 						inspector.finishTrace(trace, "ok", nil, result, true)
 					end
+				end
+
+				local function dispatchStandardReq(
+					player: any,
+					requestId: number,
+					inspector: any,
+					...: any
+				)
+					local trace = if inspector ~= nil
+						then inspector.beginTrace(
+							"c2s",
+							modulePath,
+							endpointName,
+							"request",
+							player,
+							table.pack(...),
+							remoteName
+						)
+						else nil
+
+					if validateArgs ~= nil then
+						local callOk: boolean
+						local argsOk: any
+						local argsErr: any
+						if isSafeValidator then
+							callOk = true
+							argsOk, argsErr = validateArgs(...)
+						else
+							callOk, argsOk, argsErr = pcall(validateArgs, ...)
+						end
+						if not callOk or not argsOk then
+							local errText = if callOk then tostring(argsErr) else "validator error"
+							logWarnForPlayer(
+								player,
+								string.format(
+									"[RoGrid] Rejected invalid request args for '%s' from %s: %s",
+									remoteName,
+									tostring(player),
+									errText
+								)
+							)
+							remote:FireClient(player, requestId, false, "Invalid request arguments")
+							if trace ~= nil then
+								inspector.finishTrace(trace, "invalid", errText, "Invalid request arguments", true)
+							end
+							return
+						end
+					end
+
+					if combinedChecks ~= nil and not isPlayerCurrentlyInGame(player) then
+						if trace ~= nil then
+							inspector.finishTrace(trace, "left", "player left", nil, false)
+						end
+						return
+					end
+
+					t.spawn(runStandardRequest, player, requestId, inspector, trace, ...)
+				end
+
+				remote.OnServerEvent:Connect(function(player: any, ...: any)
+					local inspector = activeInspector
+					local argCount = select("#", ...)
+					if argCount < 1 then
+						logWarnForPlayer(
+							player,
+							string.format(
+								"[RoGrid] Dropped request '%s' from %s: missing requestId",
+								remoteName,
+								tostring(player)
+							)
+						)
+						if inspector ~= nil then
+							local tDrop = inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"request",
+								player,
+								nil,
+								remoteName
+							)
+							inspector.finishTrace(tDrop, "invalid", "missing requestId", nil, false)
+						end
+						return
+					end
+
+					local requestId = (select(1, ...))
+					if
+						type(requestId) ~= "number"
+						or requestId * 0 ~= 0
+						or requestId < 1
+						or requestId % 1 ~= 0
+					then
+						logWarnForPlayer(
+							player,
+							string.format(
+								"[RoGrid] Dropped request '%s' from %s: invalid requestId",
+								remoteName,
+								tostring(player)
+							)
+						)
+						if inspector ~= nil then
+							local tDrop = inspector.beginTrace(
+								"c2s",
+								modulePath,
+								endpointName,
+								"request",
+								player,
+								nil,
+								remoteName
+							)
+							inspector.finishTrace(tDrop, "invalid", "invalid requestId", nil, false)
+						end
+						return
+					end
+
+					dispatchStandardReq(player, requestId, inspector, select(2, ...))
 				end)
-			end)
+			end
 		else
 			error("Unsupported RoGrid server endpoint kind: " .. tostring(epSchema.kind), 2)
 		end
@@ -2928,62 +3475,79 @@ function internal.registerClientModule(
 		local isBufferWire = epSchema.wire == "buffer"
 		local validateArgs = epSchema.validateArgs
 		local decodeArgs = epSchema.decodeArgs
+		local epKind = epSchema.kind
 
-		remote.OnClientEvent:Connect(function(...: any)
-			if isBufferWire and decodeArgs ~= nil then
-				local decPack = table.pack(decodeArgs(...))
-				if not decPack[1] then
+		if isBufferWire and decodeArgs ~= nil then
+			local function dispatchClientDecoded(decOk: boolean, decErr: any, ...: any)
+				if not decOk then
 					logWarn(
 						string.format(
 							"[RoGrid] Dropped invalid client %s '%s': %s",
-							epSchema.kind,
+							epKind,
 							remoteName,
-							tostring(decPack[2])
+							tostring(decErr)
 						)
 					)
 					return
 				end
-				local ok, err = pcall(handler, table.unpack(decPack, 3, decPack.n))
+				local ok, err = pcall(handler, ...)
 				if not ok then
 					logWarn(
 						string.format(
 							"[RoGrid] Error in client %s handler '%s': %s",
-							epSchema.kind,
+							epKind,
 							remoteName,
 							tostring(err)
 						)
 					)
 				end
-				return
 			end
 
-			if validateArgs ~= nil then
+			remote.OnClientEvent:Connect(function(...: any)
+				dispatchClientDecoded(decodeArgs(...))
+			end)
+		elseif validateArgs ~= nil then
+			remote.OnClientEvent:Connect(function(...: any)
 				local argsOk, argsErr = validateArgs(...)
 				if not argsOk then
 					logWarn(
 						string.format(
 							"[RoGrid] Dropped invalid client %s '%s': %s",
-							epSchema.kind,
+							epKind,
 							remoteName,
 							tostring(argsErr)
 						)
 					)
 					return
 				end
-			end
 
-			local ok, err = pcall(handler, ...)
-			if not ok then
-				logWarn(
-					string.format(
-						"[RoGrid] Error in client %s handler '%s': %s",
-						epSchema.kind,
-						remoteName,
-						tostring(err)
+				local ok, err = pcall(handler, ...)
+				if not ok then
+					logWarn(
+						string.format(
+							"[RoGrid] Error in client %s handler '%s': %s",
+							epKind,
+							remoteName,
+							tostring(err)
+						)
 					)
-				)
-			end
-		end)
+				end
+			end)
+		else
+			remote.OnClientEvent:Connect(function(...: any)
+				local ok, err = pcall(handler, ...)
+				if not ok then
+					logWarn(
+						string.format(
+							"[RoGrid] Error in client %s handler '%s': %s",
+							epKind,
+							remoteName,
+							tostring(err)
+						)
+					)
+				end
+			end)
+		end
 	end
 end
 
@@ -2999,21 +3563,36 @@ function internal.createServerEventProxy(
 	)
 	local remoteName = makeRemoteName(modulePath, endpointName)
 	local encodeArgs = if epSchema ~= nil and epSchema.wire == "buffer" then epSchema.encodeArgs else nil
+	local staticSize = if epSchema ~= nil then epSchema.staticSize else nil
+	local checkUnreliableSize = kind == "unreliable"
+		and (staticSize == nil or staticSize >= Codec.UNRELIABLE_SEND_WARN_BYTES)
 	local cachedRemote: any = nil
+	local cachedGen = -1
 
 	local function resolveRemote(): any
-		if cachedRemote ~= nil and cachedRemote.Parent ~= nil then
+		if cachedRemote ~= nil and cachedGen == envGeneration then
 			return cachedRemote
 		end
 		local root = getReplicatedStorage():WaitForChild(ROOT_FOLDER_NAME)
 		local serverFolder = root:WaitForChild(SERVER_FOLDER_NAME)
-		cachedRemote = serverFolder:WaitForChild(remoteName)
-		return cachedRemote
+		local r = serverFolder:WaitForChild(remoteName)
+		cachedRemote = r
+		cachedGen = envGeneration
+		if injectedEnv == nil then
+			pcall(function()
+				r.Destroying:Once(function()
+					if cachedRemote == r then
+						cachedRemote = nil
+					end
+				end)
+			end)
+		end
+		return r
 	end
 
-	return table.freeze({
-		fire = function(...: any)
-			if encodeArgs ~= nil then
+	if encodeArgs ~= nil then
+		return table.freeze({
+			fire = function(...: any)
 				local ok, bufOrErr, refs, refCount = encodeArgs(...)
 				if not ok then
 					error(
@@ -3025,13 +3604,29 @@ function internal.createServerEventProxy(
 						2
 					)
 				end
-				if kind == "unreliable" then
+				if checkUnreliableSize then
 					warnUnreliableSize(remoteName, bufOrErr)
 				end
-				fireServerPacked(resolveRemote(), bufOrErr, refs, refCount)
-				return
-			end
-			resolveRemote():FireServer(...)
+				local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+					then cachedRemote
+					else resolveRemote()
+				if bufOrErr == nil then
+					remote:FireServer()
+				elseif refCount == nil or refCount == 0 or refs == nil then
+					remote:FireServer(bufOrErr)
+				else
+					remote:FireServer(bufOrErr, table.unpack(refs, 1, refCount))
+				end
+			end,
+		})
+	end
+
+	return table.freeze({
+		fire = function(...: any)
+			local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+				then cachedRemote
+				else resolveRemote()
+			remote:FireServer(...)
 		end,
 	})
 end
@@ -3044,122 +3639,177 @@ function internal.createServerRequestProxy(
 	local remoteName = makeRemoteName(modulePath, endpointName)
 	local isBufferWire = epSchema ~= nil and epSchema.wire == "buffer"
 	local encodeArgs = if isBufferWire then (epSchema :: any).encodeArgs else nil
+	local encodeRequest = if isBufferWire then (epSchema :: any).encodeRequest else nil
 	local maxReqBytes = if epSchema ~= nil and epSchema.maxBytes ~= nil
 		then epSchema.maxBytes
 		else Codec.MAX_RELIABLE_BYTES
 	local cachedRemote: any = nil
+	local cachedState: RequestRemoteState? = nil
+	local cachedGen = -1
 
-	local function resolveRemote(): any
-		if cachedRemote ~= nil and cachedRemote.Parent ~= nil then
-			return cachedRemote
+	local function resolveRemoteAndState(): (any, RequestRemoteState)
+		if cachedRemote ~= nil and cachedState ~= nil and cachedGen == envGeneration then
+			return cachedRemote, cachedState
 		end
 		local root = getReplicatedStorage():WaitForChild(ROOT_FOLDER_NAME)
 		local serverFolder = root:WaitForChild(SERVER_FOLDER_NAME)
-		cachedRemote = serverFolder:WaitForChild(remoteName)
-		return cachedRemote
-	end
-
-	local function invokeInternal(timeoutSeconds: number?, ...: any): any
-		local encBuf: buffer? = nil
-		local encRefs: { any }? = nil
-		local encRefCount: number? = 0
-		if isBufferWire and encodeArgs ~= nil then
-			local okEnc, bufOrErr, refs, rc = encodeArgs(...)
-			if not okEnc then
-				error(
-					string.format(
-						"RoGrid: failed to encode request '%s': %s",
-						remoteName,
-						tostring(bufOrErr)
-					),
-					3
-				)
-			end
-			encBuf = bufOrErr
-			encRefs = refs
-			encRefCount = rc
-		end
-
-		local remote = resolveRemote()
-		local state = getOrCreateRequestState(remote, epSchema)
-		local t = getTask()
-
-		nextRequestId += 1
-		local requestId = nextRequestId
-
-		local envBuf: buffer? = nil
-		if isBufferWire then
-			local envOk, envOrErr = pcall(Codec.encodeRequestEnvelope, requestId, encBuf, maxReqBytes)
-			if not envOk then
-				error(
-					string.format(
-						"RoGrid: failed to encode request '%s': %s",
-						remoteName,
-						tostring(envOrErr)
-					),
-					3
-				)
-			end
-			envBuf = envOrErr
-		end
-
-		local running = coroutine.running()
-
-		local settled = false
-		local doneOk = false
-		local donePayload: any = nil
-		local timeoutThread: thread? = nil
-
-		state.pending[requestId] = function(ok: boolean, payload: any)
-			if settled then
-				return
-			end
-			settled = true
-			state.pending[requestId] = nil
-
-			if timeoutThread ~= nil then
-				local threadToCancel = timeoutThread
-				timeoutThread = nil
-				pcall(t.cancel, threadToCancel)
-			end
-
-			if coroutine.status(running) == "suspended" then
-				t.spawn(running, ok, payload)
-			else
-				doneOk = ok
-				donePayload = payload
-			end
-		end
-
-		if timeoutSeconds ~= nil then
-			timeoutThread = t.delay(timeoutSeconds, function()
-				timeoutThread = nil
-				local resolver = state.pending[requestId]
-				if resolver ~= nil then
-					resolver(false, "RoGrid request timed out")
-				end
+		local r = serverFolder:WaitForChild(remoteName)
+		local st = getOrCreateRequestState(r, epSchema)
+		cachedRemote = r
+		cachedState = st
+		cachedGen = envGeneration
+		if injectedEnv == nil then
+			pcall(function()
+				r.Destroying:Once(function()
+					if cachedRemote == r then
+						cachedRemote = nil
+						cachedState = nil
+					end
+				end)
 			end)
 		end
+		return r, st
+	end
 
-		if isBufferWire then
-			fireServerPacked(remote, envBuf, encRefs, encRefCount)
-		else
+	local invokeInternal: (timeoutSeconds: number?, ...any) -> any
+	if isBufferWire then
+		local codecEncodeRequestEnvelope = Codec.encodeRequestEnvelope
+		invokeInternal = function(timeoutSeconds: number?, ...: any): any
+			local remote: any
+			local state: RequestRemoteState
+			if cachedRemote ~= nil and cachedState ~= nil and cachedGen == envGeneration then
+				remote = cachedRemote
+				state = cachedState
+			else
+				remote, state = resolveRemoteAndState()
+			end
+
+			local requestId = allocRequestId(state)
+			local envBuf: buffer
+			local encRefs: { any }? = nil
+			local encRefCount: number? = 0
+
+			if encodeRequest ~= nil then
+				local okEnc, bufOrErr, refs, rc = encodeRequest(requestId, ...)
+				if not okEnc then
+					error(
+						string.format(
+							"RoGrid: failed to encode request '%s': %s",
+							remoteName,
+							tostring(bufOrErr)
+						),
+						3
+					)
+				end
+				envBuf = bufOrErr :: buffer
+				encRefs = refs
+				encRefCount = rc
+			else
+				local encBuf: buffer? = nil
+				if encodeArgs ~= nil then
+					local okEnc, bufOrErr, refs, rc = encodeArgs(...)
+					if not okEnc then
+						error(
+							string.format(
+								"RoGrid: failed to encode request '%s': %s",
+								remoteName,
+								tostring(bufOrErr)
+							),
+							3
+						)
+					end
+					encBuf = bufOrErr
+					encRefs = refs
+					encRefCount = rc
+				end
+				local envOk, envOrErr = pcall(codecEncodeRequestEnvelope, requestId, encBuf, maxReqBytes)
+				if not envOk then
+					error(
+						string.format(
+							"RoGrid: failed to encode request '%s': %s",
+							remoteName,
+							tostring(envOrErr)
+						),
+						3
+					)
+				end
+				envBuf = envOrErr :: buffer
+			end
+
+			state.pendingThreads[requestId] = coroutine.running()
+
+			if timeoutSeconds ~= nil then
+				local t = getTask()
+				state.pendingTimeouts[requestId] = t.delay(timeoutSeconds, function()
+					state.pendingTimeouts[requestId] = nil
+					resolvePendingRequest(state, requestId, false, "RoGrid request timed out")
+				end)
+			end
+
+			if encRefCount == nil or encRefCount == 0 or encRefs == nil then
+				remote:FireServer(envBuf)
+			else
+				remote:FireServer(envBuf, table.unpack(encRefs, 1, encRefCount))
+			end
+
+			local ok: boolean
+			local payload: any
+			if state.syncDone[requestId] then
+				ok = state.syncOk[requestId]
+				payload = state.syncPayload[requestId]
+				state.syncDone[requestId] = nil
+				state.syncOk[requestId] = nil
+				state.syncPayload[requestId] = nil
+			else
+				ok, payload = coroutine.yield()
+			end
+
+			if not ok then
+				error(payload, 3)
+			end
+			return payload
+		end
+	else
+		invokeInternal = function(timeoutSeconds: number?, ...: any): any
+			local remote: any
+			local state: RequestRemoteState
+			if cachedRemote ~= nil and cachedState ~= nil and cachedGen == envGeneration then
+				remote = cachedRemote
+				state = cachedState
+			else
+				remote, state = resolveRemoteAndState()
+			end
+
+			local requestId = allocRequestId(state)
+			state.pendingThreads[requestId] = coroutine.running()
+
+			if timeoutSeconds ~= nil then
+				local t = getTask()
+				state.pendingTimeouts[requestId] = t.delay(timeoutSeconds, function()
+					state.pendingTimeouts[requestId] = nil
+					resolvePendingRequest(state, requestId, false, "RoGrid request timed out")
+				end)
+			end
+
 			remote:FireServer(requestId, ...)
-		end
 
-		local ok: boolean
-		local payload: any
-		if settled then
-			ok = doneOk
-			payload = donePayload
-		else
-			ok, payload = coroutine.yield()
-		end
+			local ok: boolean
+			local payload: any
+			if state.syncDone[requestId] then
+				ok = state.syncOk[requestId]
+				payload = state.syncPayload[requestId]
+				state.syncDone[requestId] = nil
+				state.syncOk[requestId] = nil
+				state.syncPayload[requestId] = nil
+			else
+				ok, payload = coroutine.yield()
+			end
 
-		if not ok then
-			error(payload, 3)
+			if not ok then
+				error(payload, 3)
+			end
+			return payload
 		end
-		return payload
 	end
 
 	return table.freeze({
@@ -3169,8 +3819,7 @@ function internal.createServerRequestProxy(
 		invokeWithTimeout = function(timeout: number, ...: any): any
 			if
 				type(timeout) ~= "number"
-				or timeout ~= timeout
-				or timeout == math.huge
+				or timeout * 0 ~= 0
 				or timeout <= 0
 			then
 				error("invokeWithTimeout expects a positive finite timeout in seconds", 2)
@@ -3192,41 +3841,61 @@ function internal.createClientEventProxy(
 	)
 	local remoteName = makeRemoteName(modulePath, endpointName)
 	local encodeArgs = if epSchema ~= nil and epSchema.wire == "buffer" then epSchema.encodeArgs else nil
+	local staticSize = if epSchema ~= nil then epSchema.staticSize else nil
+	local checkUnreliableSize = kind == "unreliable"
+		and (staticSize == nil or staticSize >= Codec.UNRELIABLE_SEND_WARN_BYTES)
+	local isReliable = kind == "event"
+	local cachedRemote: any = nil
+	local cachedGen = -1
 
 	local function resolveRemote(): any
+		if cachedRemote ~= nil and cachedGen == envGeneration then
+			return cachedRemote
+		end
 		local root = getReplicatedStorage():FindFirstChild(ROOT_FOLDER_NAME)
 		assert(root ~= nil, "RoGrid server not initialized: __RoGridNet not found")
 		local clientFolder = root:FindFirstChild(CLIENT_FOLDER_NAME)
 		assert(clientFolder ~= nil, "RoGrid server not initialized: __RoGridNet.Client not found")
 		local remote = clientFolder:FindFirstChild(remoteName)
 		assert(remote ~= nil, "RoGrid client remote not found: " .. remoteName)
+		cachedRemote = remote
+		cachedGen = envGeneration
+		if injectedEnv == nil then
+			pcall(function()
+				remote.Destroying:Once(function()
+					if cachedRemote == remote then
+						cachedRemote = nil
+					end
+				end)
+			end)
+		end
 		return remote
 	end
 
-	local function encodeS2COrThrow(...: any): (buffer?, { any }?, number?, number)
-		local ok, bufOrErr, refs, refCount = (encodeArgs :: any)(...)
-		if not ok then
-			error(
-				string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(bufOrErr)),
-				3
-			)
+	if encodeArgs ~= nil then
+		local function encodeS2COrThrow(...: any): (buffer?, { any }?, number?)
+			local ok, bufOrErr, refs, refCount = encodeArgs(...)
+			if not ok then
+				error(
+					string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(bufOrErr)),
+					3
+				)
+			end
+			if checkUnreliableSize then
+				warnUnreliableSize(remoteName, bufOrErr)
+			end
+			return bufOrErr, refs, refCount
 		end
-		if kind == "unreliable" then
-			warnUnreliableSize(remoteName, bufOrErr)
-		end
-		local exactBytes = if bufOrErr ~= nil then buffer.len(bufOrErr) else 0
-		return bufOrErr, refs, refCount, exactBytes
-	end
 
-	return table.freeze({
-		fire = function(player: any, ...: any)
-			if encodeArgs ~= nil then
-				local buf, refs, refCount, exactBytes = encodeS2COrThrow(...)
-				if kind == "event" then
+		return table.freeze({
+			fire = function(player: any, ...: any)
+				local buf, refs, refCount = encodeS2COrThrow(...)
+				if isReliable and (anyGlobalDirty or anyPlayerDirty) then
 					flushStates()
 				end
 				local inspector = activeInspector
 				if inspector ~= nil then
+					local exactBytes = if buf ~= nil then buffer.len(buf) else 0
 					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes) then
 						inspector.recordS2C(
 							modulePath,
@@ -3240,28 +3909,25 @@ function internal.createClientEventProxy(
 						)
 					end
 				end
-				fireClientPacked(resolveRemote(), player, buf, refs, refCount)
-				return
-			end
-			if kind == "event" then
-				flushStates()
-			end
-			local inspector = activeInspector
-			if inspector ~= nil then
-				if not inspector.recordBurstOk(remoteName, kind, nil, nil, ...) then
-					inspector.recordS2C(modulePath, endpointName, kind, "fire", player, table.pack(...), remoteName)
+				local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+					then cachedRemote
+					else resolveRemote()
+				if buf == nil then
+					remote:FireClient(player)
+				elseif refCount == nil or refCount == 0 or refs == nil then
+					remote:FireClient(player, buf)
+				else
+					remote:FireClient(player, buf, table.unpack(refs, 1, refCount))
 				end
-			end
-			resolveRemote():FireClient(player, ...)
-		end,
-		fireAll = function(...: any)
-			if encodeArgs ~= nil then
-				local buf, refs, refCount, exactBytes = encodeS2COrThrow(...)
-				if kind == "event" then
+			end,
+			fireAll = function(...: any)
+				local buf, refs, refCount = encodeS2COrThrow(...)
+				if isReliable and (anyGlobalDirty or anyPlayerDirty) then
 					flushStates()
 				end
 				local inspector = activeInspector
 				if inspector ~= nil then
+					local exactBytes = if buf ~= nil then buffer.len(buf) else 0
 					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes) then
 						local count = 0
 						pcall(function()
@@ -3279,10 +3945,100 @@ function internal.createClientEventProxy(
 						)
 					end
 				end
-				fireAllClientsPacked(resolveRemote(), buf, refs, refCount)
-				return
+				local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+					then cachedRemote
+					else resolveRemote()
+				if buf == nil then
+					remote:FireAllClients()
+				elseif refCount == nil or refCount == 0 or refs == nil then
+					remote:FireAllClients(buf)
+				else
+					remote:FireAllClients(buf, table.unpack(refs, 1, refCount))
+				end
+			end,
+			fireExcept = function(excludedPlayer: any, ...: any)
+				local buf, refs, refCount = encodeS2COrThrow(...)
+				if isReliable and (anyGlobalDirty or anyPlayerDirty) then
+					flushStates()
+				end
+				local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+					then cachedRemote
+					else resolveRemote()
+				local players = getPlayers():GetPlayers()
+				local sentCount = 0
+				for i = 1, #players do
+					local player = players[i]
+					if player ~= excludedPlayer then
+						sentCount += 1
+						fireClientPacked(remote, player, buf, refs, refCount)
+					end
+				end
+				local inspector = activeInspector
+				if inspector ~= nil then
+					local exactBytes = if buf ~= nil then buffer.len(buf) else 0
+					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes) then
+						inspector.recordS2C(
+							modulePath,
+							endpointName,
+							kind,
+							string.format("Except (%d)", sentCount),
+							nil,
+							table.pack(...),
+							remoteName,
+							exactBytes
+						)
+					end
+				end
+			end,
+			fireList = function(players: { any }, ...: any)
+				local buf, refs, refCount = encodeS2COrThrow(...)
+				if isReliable and (anyGlobalDirty or anyPlayerDirty) then
+					flushStates()
+				end
+				local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+					then cachedRemote
+					else resolveRemote()
+				for i = 1, #players do
+					fireClientPacked(remote, players[i], buf, refs, refCount)
+				end
+				local inspector = activeInspector
+				if inspector ~= nil then
+					local exactBytes = if buf ~= nil then buffer.len(buf) else 0
+					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes) then
+						inspector.recordS2C(
+							modulePath,
+							endpointName,
+							kind,
+							string.format("List (%d)", #players),
+							nil,
+							table.pack(...),
+							remoteName,
+							exactBytes
+						)
+					end
+				end
+			end,
+		})
+	end
+
+	return table.freeze({
+		fire = function(player: any, ...: any)
+			if isReliable and (anyGlobalDirty or anyPlayerDirty) then
+				flushStates()
 			end
-			if kind == "event" then
+			local inspector = activeInspector
+			if inspector ~= nil then
+				if not inspector.recordBurstOk(remoteName, kind, nil, nil, ...) then
+					inspector.recordS2C(modulePath, endpointName, kind, "fire", player, table.pack(...), remoteName)
+				end
+			end
+			local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+				then cachedRemote
+				else resolveRemote()
+			remote:FireClient(player, ...)
+		end,
+		fireAll = function(...: any)
+			if isReliable and (anyGlobalDirty or anyPlayerDirty) then
 				flushStates()
 			end
 			local inspector = activeInspector
@@ -3303,47 +4059,22 @@ function internal.createClientEventProxy(
 					)
 				end
 			end
-			resolveRemote():FireAllClients(...)
+			local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+				then cachedRemote
+				else resolveRemote()
+			remote:FireAllClients(...)
 		end,
 		fireExcept = function(excludedPlayer: any, ...: any)
-			if encodeArgs ~= nil then
-				local buf, refs, refCount, exactBytes = encodeS2COrThrow(...)
-				if kind == "event" then
-					flushStates()
-				end
-				local remote = resolveRemote()
-				local players = getPlayers():GetPlayers()
-				local sentCount = 0
-				for _, player in ipairs(players) do
-					if player ~= excludedPlayer then
-						sentCount += 1
-						fireClientPacked(remote, player, buf, refs, refCount)
-					end
-				end
-				local inspector = activeInspector
-				if inspector ~= nil then
-					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes) then
-						inspector.recordS2C(
-							modulePath,
-							endpointName,
-							kind,
-							string.format("Except (%d)", sentCount),
-							nil,
-							table.pack(...),
-							remoteName,
-							exactBytes
-						)
-					end
-				end
-				return
-			end
-			if kind == "event" then
+			if isReliable and (anyGlobalDirty or anyPlayerDirty) then
 				flushStates()
 			end
-			local remote = resolveRemote()
+			local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+				then cachedRemote
+				else resolveRemote()
 			local players = getPlayers():GetPlayers()
 			local sentCount = 0
-			for _, player in ipairs(players) do
+			for i = 1, #players do
+				local player = players[i]
 				if player ~= excludedPlayer then
 					sentCount += 1
 					remote:FireClient(player, ...)
@@ -3365,38 +4096,14 @@ function internal.createClientEventProxy(
 			end
 		end,
 		fireList = function(players: { any }, ...: any)
-			if encodeArgs ~= nil then
-				local buf, refs, refCount, exactBytes = encodeS2COrThrow(...)
-				if kind == "event" then
-					flushStates()
-				end
-				local remote = resolveRemote()
-				for _, player in ipairs(players) do
-					fireClientPacked(remote, player, buf, refs, refCount)
-				end
-				local inspector = activeInspector
-				if inspector ~= nil then
-					if not inspector.recordBurstOk(remoteName, kind, nil, exactBytes) then
-						inspector.recordS2C(
-							modulePath,
-							endpointName,
-							kind,
-							string.format("List (%d)", #players),
-							nil,
-							table.pack(...),
-							remoteName,
-							exactBytes
-						)
-					end
-				end
-				return
-			end
-			if kind == "event" then
+			if isReliable and (anyGlobalDirty or anyPlayerDirty) then
 				flushStates()
 			end
-			local remote = resolveRemote()
-			for _, player in ipairs(players) do
-				remote:FireClient(player, ...)
+			local remote = if cachedRemote ~= nil and cachedGen == envGeneration
+				then cachedRemote
+				else resolveRemote()
+			for i = 1, #players do
+				remote:FireClient(players[i], ...)
 			end
 			local inspector = activeInspector
 			if inspector ~= nil then

@@ -6,7 +6,7 @@ use full_moon::node::Node;
 use full_moon::tokenizer::{TokenReference, TokenType};
 
 use crate::diagnostics::{Diagnostic, SourceSpan, codes};
-use crate::ir::{PropertyAccess, Realm, RecordField, TypeIR};
+use crate::ir::{CompactNumberKind, PropertyAccess, Realm, RecordField, TypeIR};
 use crate::roblox_api;
 
 #[derive(Debug, Clone)]
@@ -19,6 +19,7 @@ pub struct StoredTypeDecl {
 #[derive(Debug, Clone)]
 pub struct ModuleTypeTable {
     pub file: PathBuf,
+    pub rogrid_alias: Option<String>,
     pub types: BTreeMap<String, StoredTypeDecl>,
     /// Local variable name -> (target_realm, target_module_path, original_alias_str)
     pub imports: BTreeMap<String, (Realm, String, String)>,
@@ -466,6 +467,21 @@ fn resolve_inner(
                     None,
                 )
             })?;
+
+            // Built-in RoGrid compact numeric type aliases (`RoGrid.u8`..`f32`)
+            if mod_table.rogrid_alias.as_deref() == Some(mod_name.as_str()) {
+                if let Some(kind) = CompactNumberKind::from_name(&item_name) {
+                    if record_imports {
+                        used_shared_imports.insert(mod_name, "@rogrid".to_string());
+                    }
+                    return Ok(TypeIR::CompactNumber(kind));
+                }
+                return Err(make_err(
+                    codes::TYPE_UNRESOLVED,
+                    format!("unknown RoGrid wire type `{mod_name}.{item_name}`"),
+                    Some("supported compact numeric types are u8, u16, u32, i8, i16, i32, and f32"),
+                ));
+            }
 
             let (target_realm, target_path, raw_alias) =
                 mod_table.imports.get(&mod_name).ok_or_else(|| {

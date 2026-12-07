@@ -3338,6 +3338,169 @@ test("Inspector: S->C tracing, mid-burst errors, encoder edge cases, global stat
 	RoGrid._internal.resetEnv()
 end)
 
+test("RoGrid.request: rolling 1..125 requestId reuse and >125 concurrent spillover", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local held: { { th: thread, val: number } } = {}
+	local Api = {
+		echo = RoGrid.request(function(_player: any, n: number): number
+			return n * 2
+		end),
+		hold = RoGrid.request(function(_player: any, n: number): number
+			table.insert(held, { th = coroutine.running(), val = n })
+			coroutine.yield()
+			return n + 1000
+		end),
+	}
+
+	local schema = {
+		revision = "rev-rolling-id",
+		server = {
+			["Roll"] = {
+				echo = {
+					kind = "request" :: "request",
+					wire = "buffer" :: "buffer",
+					hasRefs = false,
+					encodeRequest = function(reqId: number, n: number)
+						local idLen = if reqId < 254 then 1 elseif reqId < 65536 then 3 else 5
+						local b = buffer.create(idLen + 2)
+						if idLen == 1 then
+							buffer.writeu8(b, 0, reqId)
+						elseif idLen == 3 then
+							buffer.writeu8(b, 0, 254)
+							buffer.writeu16(b, 1, reqId)
+						else
+							buffer.writeu8(b, 0, 255)
+							buffer.writeu32(b, 1, reqId)
+						end
+						buffer.writeu16(b, idLen, n)
+						return true, b, nil, 0
+					end,
+					decodeArgs = function(rawBuf: buffer, startOff: number)
+						return true, nil, buffer.readu16(rawBuf, startOff)
+					end,
+					encodeReplyOk = function(reqId: number, val: number)
+						local hdrLen = if reqId >= 1 and reqId <= 125 then 1 elseif reqId < 65536 then 4 else 6
+						local b = buffer.create(hdrLen + 2)
+						if hdrLen == 1 then
+							buffer.writeu8(b, 0, 128 + reqId)
+						elseif hdrLen == 4 then
+							buffer.writeu8(b, 0, 254)
+							buffer.writeu16(b, 1, reqId)
+							buffer.writeu8(b, 3, 1)
+						else
+							buffer.writeu8(b, 0, 255)
+							buffer.writeu32(b, 1, reqId)
+							buffer.writeu8(b, 5, 1)
+						end
+						buffer.writeu16(b, hdrLen, val)
+						return true, b, nil, 0
+					end,
+					decodeReturn = function(rawBuf: buffer, startOff: number)
+						return true, nil, buffer.readu16(rawBuf, startOff)
+					end,
+				},
+				hold = {
+					kind = "request" :: "request",
+					validateArgs = Validators.tuple({ Validators.number }),
+					validateReturn = Validators.number,
+				},
+			},
+		},
+		client = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	RoGrid._internal.registerServerModule("Roll", Api, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local echoProxy = RoGrid._internal.createServerRequestProxy("Roll", "echo", schema.server.Roll.echo)
+	local echoRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("Server"):FindFirstChild("Roll::echo")
+	local lastReqBytes = 0
+	echoRemote.OnServerEvent:Connect(function(_p: any, rawBuf: any)
+		if type(rawBuf) == "buffer" then
+			lastReqBytes = buffer.len(rawBuf)
+		end
+	end)
+
+	-- 140 sequential calls wrap cleanly in 1..125 so request & reply buffers ALWAYS remain 3 bytes (1B hdr + 2B u16)
+	for i = 1, 140 do
+		local res = echoProxy.invoke(i)
+		assertEqual(res, i * 2)
+	end
+	assertEqual(lastReqBytes, 3, "rolling requestId must stay 1 byte after >125 sequential calls")
+	local lastReplyBuf = echoRemote._deliveries[#echoRemote._deliveries].args[1]
+	assertEqual(buffer.len(lastReplyBuf), 3, "folded OK reply must stay 1 byte header after >125 sequential calls")
+
+	-- 130 simultaneous yielding requests spill past 125 into 126..130 and all resolve accurately
+	local holdProxy = RoGrid._internal.createServerRequestProxy("Roll", "hold", schema.server.Roll.hold)
+	local results: { [number]: number } = {}
+	for i = 1, 130 do
+		task.spawn(function()
+			results[i] = holdProxy.invoke(i)
+		end)
+	end
+	task.wait()
+	assertEqual(#held, 130, "all 130 concurrent requests must be in flight")
+
+	-- Resume in reverse order to stress out-of-order resolution across ring + spill IDs
+	for i = #held, 1, -1 do
+		task.spawn(held[i].th)
+	end
+	task.wait()
+	for i = 1, 130 do
+		assertEqual(results[i], i + 1000, "concurrent spilled request #" .. tostring(i))
+	end
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("State: structural sharing in applyPatch preserves untouched frozen subtrees and immutability", function()
+	local State = require("../../crates/rogrid/luau/runtime/State")
+
+	local prev = State.deepFreeze({
+		a = { x = 1, y = 2 },
+		b = { k = 10, m = { p = 99 } },
+		arr = { 1, 2, 3 },
+	})
+	local nextState = {
+		a = { x = 42, y = 2 },
+		b = { k = 10, m = { p = 99 } },
+		arr = { 1, 2, 3 },
+	}
+
+	local patch = State.computePatch(prev, nextState)
+	assertTrue(patch ~= nil and patch.replace == false, "record diff must produce incremental patch")
+	local applied = State.applyPatch(prev, patch)
+
+	assertEqual(applied.a.x, 42)
+	assertEqual(applied.a.y, 2)
+	assertEqual(applied.b, prev.b, "untouched sibling subtree b must be shared by reference")
+	assertEqual(applied.b.m, prev.b.m, "untouched deep subtree b.m must be shared by reference")
+	assertEqual(applied.arr, prev.arr, "untouched array subtree must be shared by reference")
+	assertTrue(table.isfrozen(applied), "applied root must be frozen")
+	assertTrue(table.isfrozen(applied.a), "modified subtree a must be frozen")
+	assertTrue(table.isfrozen(applied.b), "shared subtree b must remain frozen")
+
+	-- Removal patch preserves untouched subtrees too
+	local nextRemoved = {
+		a = { x = 42 },
+		b = { k = 10, m = { p = 99 } },
+		arr = { 1, 2, 3 },
+	}
+	local patch2 = State.computePatch(applied, nextRemoved)
+	assertTrue(patch2 ~= nil and patch2.remove ~= nil and #patch2.remove == 1)
+	local applied2 = State.applyPatch(applied, patch2)
+	assertEqual(applied2.a.y, nil)
+	assertEqual(applied2.a.x, 42)
+	assertEqual(applied2.b, prev.b, "untouched subtree b remains shared after key removal")
+	assertTrue(table.isfrozen(applied2) and table.isfrozen(applied2.a))
+end)
+
 --------------------------------------------------------------------------------
 -- Summary
 --------------------------------------------------------------------------------
