@@ -50,6 +50,14 @@ local WARN_RATE_WINDOW = 10
 local WARN_RATE_MAX = 5
 local HYDRATION_RETRY_INTERVAL = 4
 local HYDRATION_WARN_TIMEOUT = 5
+local STATE_DEFAULT_CHUNK_BYTES = 56_000
+local STATE_MAX_BUFFER_BYTES = 16 * 1024 * 1024
+local STATE_DECODE_BUDGET = 1_000_000
+local STATE_OP_SNAPSHOT = 1
+local STATE_OP_DELTA_SINGLE = 2
+local STATE_OP_DELTA_BATCH = 3
+local STATE_OP_SNAPSHOT_CHUNK = 4
+local STATE_OP_DELTA_CHUNK = 5
 
 type RequestRemoteState = {
 	pendingThreads: { [number]: thread },
@@ -78,6 +86,11 @@ local moduleChecksBySource: { [string]: { Check } } = {}
 
 -- Server replicated state registries
 local serverStateRemote: any = nil
+local serverBinaryStateMode = false
+local serverBinaryStatesById: { StateSchema } = {}
+local serverBinaryGlobalCount = 0
+local serverBinaryHasRefs = false
+local stateChunkSeq = 0
 local globalStates: { [string]: any } = {}
 local playerStates: { [string]: any } = {}
 local anyGlobalDirty = false
@@ -147,6 +160,11 @@ local function clearRuntimeState()
 	cachedIsStudio = nil
 
 	serverStateRemote = nil
+	serverBinaryStateMode = false
+	table.clear(serverBinaryStatesById)
+	serverBinaryGlobalCount = 0
+	serverBinaryHasRefs = false
+	stateChunkSeq = 0
 	table.clear(globalStates)
 	table.clear(playerStates)
 	anyGlobalDirty = false
@@ -843,6 +861,112 @@ local function isPlayerCurrentlyInGame(player: any): boolean
 	return false
 end
 
+local function getStateChunkBytes(): number
+	if injectedEnv ~= nil and injectedEnv.stateChunkBytes ~= nil then
+		local n = injectedEnv.stateChunkBytes
+		if type(n) == "number" and n >= 16 then
+			return math.floor(n)
+		end
+	end
+	return STATE_DEFAULT_CHUNK_BYTES
+end
+
+local function buildBinaryStateTable(schema: RuntimeSchema): (boolean, { StateSchema }, number, boolean)
+	if schema.stateWire ~= "buffer" then
+		return false, {}, 0, false
+	end
+	local list: { StateSchema } = {}
+	local globalCount = 0
+	local anyRefs = false
+	if schema.state ~= nil then
+		for _, states in pairs(schema.state) do
+			for _, st in pairs(states) do
+				if type(st.id) == "number" then
+					list[st.id] = st
+					globalCount += 1
+					if st.hasRefs then
+						anyRefs = true
+					end
+				end
+			end
+		end
+	end
+	if schema.playerState ~= nil then
+		for _, states in pairs(schema.playerState) do
+			for _, st in pairs(states) do
+				if type(st.id) == "number" then
+					list[st.id] = st
+					if st.hasRefs then
+						anyRefs = true
+					end
+				end
+			end
+		end
+	end
+	if #list == 0 then
+		return false, {}, 0, false
+	end
+	return true, list, schema.globalStateCount or globalCount, anyRefs
+end
+
+local function buildBinaryStateFrames(
+	srcBuf: buffer,
+	startOff: number,
+	payloadLen: number,
+	isSnapshot: boolean
+): (buffer?, { buffer }?)
+	local chunkLimit = getStateChunkBytes()
+	if payloadLen <= chunkLimit then
+		local out = buffer.create(payloadLen)
+		if payloadLen > 0 then
+			buffer.copy(out, 0, srcBuf, startOff, payloadLen)
+		end
+		return out, nil
+	end
+
+	stateChunkSeq = (stateChunkSeq % 255) + 1
+	local seqId = stateChunkSeq
+	local chunkOp = if isSnapshot then STATE_OP_SNAPSHOT_CHUNK else STATE_OP_DELTA_CHUNK
+	local chunks: { buffer } = {}
+	local offset = 0
+	while offset < payloadLen do
+		local sliceLen = payloadLen - offset
+		if sliceLen > chunkLimit then
+			sliceLen = chunkLimit
+		end
+		local chunk = buffer.create(10 + sliceLen)
+		buffer.writeu8(chunk, 0, chunkOp)
+		buffer.writeu8(chunk, 1, seqId)
+		buffer.writeu32(chunk, 2, payloadLen)
+		buffer.writeu32(chunk, 6, offset)
+		buffer.copy(chunk, 10, srcBuf, startOff + offset, sliceLen)
+		table.insert(chunks, chunk)
+		offset += sliceLen
+	end
+	return nil, chunks
+end
+
+local function sendBinaryStateFrames(
+	remote: any,
+	player: any,
+	singleBuf: buffer?,
+	chunks: { buffer }?,
+	refs: { any }?,
+	rc: number
+)
+	if singleBuf ~= nil then
+		fireClientPacked(remote, player, singleBuf, refs, rc)
+		return
+	end
+	if chunks ~= nil then
+		local count = #chunks
+		for i = 1, count - 1 do
+			remote:FireClient(player, chunks[i])
+		end
+		fireClientPacked(remote, player, chunks[count], refs, rc)
+	end
+end
+
 --- Flushes all pending global and per-player state deltas to hydrated clients.
 --- Automatically called on Heartbeat and synchronously before any reliable RoGrid event/request send.
 local function flushStates()
@@ -854,6 +978,168 @@ local function flushStates()
 		return
 	end
 
+	if serverBinaryStateMode then
+		-- 1. Binary global deltas: encode ONCE, broadcast same buffer to all hydrated players
+		if anyGlobalDirty then
+			anyGlobalDirty = false
+			local scratchBuf = Codec.acquireScratch()
+			local refs: { any }? = if serverBinaryHasRefs then {} else nil
+			local rc = 0
+			local singleBuf: buffer? = nil
+			local chunks: { buffer }? = nil
+			local encOk, encErr = pcall(function()
+				local buf = scratchBuf
+				local off = 2 -- reserve 2B header: [0x02] at off=1 for single, or [0x03][count] at off=0..1 for batch
+				local changedCount = 0
+				for id = 1, serverBinaryGlobalCount do
+					local st = serverBinaryStatesById[id]
+					if st ~= nil and st.key ~= nil and st.writeDelta ~= nil then
+						local record = globalStates[st.key]
+						if record ~= nil and record._isDirty() then
+							local prevVal, curVal = record._consumePair()
+							local entryOff = off
+							buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
+							local ch: boolean
+							ch, buf, off, rc =
+								(st.writeDelta :: any)(buf, off, refs, rc, prevVal, curVal, STATE_MAX_BUFFER_BYTES)
+							if ch then
+								changedCount += 1
+							else
+								off = entryOff
+							end
+						end
+					end
+				end
+				scratchBuf = buf
+				if changedCount == 1 then
+					buffer.writeu8(buf, 1, STATE_OP_DELTA_SINGLE)
+					singleBuf, chunks = buildBinaryStateFrames(buf, 1, off - 1, false)
+				elseif changedCount >= 2 then
+					if changedCount < 254 then
+						buffer.writeu8(buf, 0, STATE_OP_DELTA_BATCH)
+						buffer.writeu8(buf, 1, changedCount)
+						singleBuf, chunks = buildBinaryStateFrames(buf, 0, off, false)
+					else
+						local payLen = off - 2
+						buf = Codec.ensure(buf, off, 2, STATE_MAX_BUFFER_BYTES)
+						scratchBuf = buf
+						if payLen > 0 then
+							buffer.copy(buf, 4, buf, 2, payLen)
+						end
+						buffer.writeu8(buf, 0, STATE_OP_DELTA_BATCH)
+						buffer.writeu8(buf, 1, 254)
+						buffer.writeu16(buf, 2, changedCount)
+						singleBuf, chunks = buildBinaryStateFrames(buf, 0, off + 2, false)
+					end
+				end
+			end)
+			Codec.releaseScratch(scratchBuf)
+			if not encOk then
+				logWarn("[RoGrid] Failed to encode global state delta: " .. tostring(encErr))
+			elseif singleBuf ~= nil or chunks ~= nil then
+				for player in hydratedPlayers do
+					if playerLifecycle[player] ~= "leaving" then
+						sendBinaryStateFrames(remote, player, singleBuf, chunks, refs, rc)
+					end
+				end
+			end
+		end
+
+		-- 2. Binary per-player deltas: encode privately per dirty player (strict per-player isolation)
+		if anyPlayerDirty then
+			anyPlayerDirty = false
+			local dirtyPlayers: { [any]: boolean } = {}
+			local hasAnyDirtyPlayer = false
+			for _, record in playerStates do
+				record._collectDirtyPlayers(hydratedPlayers, dirtyPlayers)
+			end
+			for _ in dirtyPlayers do
+				hasAnyDirtyPlayer = true
+				break
+			end
+			if hasAnyDirtyPlayer then
+				local totalStates = #serverBinaryStatesById
+				for player in dirtyPlayers do
+					if hydratedPlayers[player] and playerLifecycle[player] ~= "leaving" then
+						local scratchBuf = Codec.acquireScratch()
+						local refs: { any }? = if serverBinaryHasRefs then {} else nil
+						local rc = 0
+						local singleBuf: buffer? = nil
+						local chunks: { buffer }? = nil
+						local encOk, encErr = pcall(function()
+							local buf = scratchBuf
+							local off = 2
+							local changedCount = 0
+							for id = serverBinaryGlobalCount + 1, totalStates do
+								local st = serverBinaryStatesById[id]
+								if st ~= nil and st.key ~= nil and st.writeDelta ~= nil then
+									local record = playerStates[st.key]
+									if record ~= nil then
+										local wasDirty, prevVal, curVal = record._consumePairForPlayer(player)
+										if wasDirty then
+											local entryOff = off
+											buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
+											local ch: boolean
+											ch, buf, off, rc = (st.writeDelta :: any)(
+												buf,
+												off,
+												refs,
+												rc,
+												prevVal,
+												curVal,
+												STATE_MAX_BUFFER_BYTES
+											)
+											if ch then
+												changedCount += 1
+											else
+												off = entryOff
+											end
+										end
+									end
+								end
+							end
+							scratchBuf = buf
+							if changedCount == 1 then
+								buffer.writeu8(buf, 1, STATE_OP_DELTA_SINGLE)
+								singleBuf, chunks = buildBinaryStateFrames(buf, 1, off - 1, false)
+							elseif changedCount >= 2 then
+								if changedCount < 254 then
+									buffer.writeu8(buf, 0, STATE_OP_DELTA_BATCH)
+									buffer.writeu8(buf, 1, changedCount)
+									singleBuf, chunks = buildBinaryStateFrames(buf, 0, off, false)
+								else
+									local payLen = off - 2
+									buf = Codec.ensure(buf, off, 2, STATE_MAX_BUFFER_BYTES)
+									scratchBuf = buf
+									if payLen > 0 then
+										buffer.copy(buf, 4, buf, 2, payLen)
+									end
+									buffer.writeu8(buf, 0, STATE_OP_DELTA_BATCH)
+									buffer.writeu8(buf, 1, 254)
+									buffer.writeu16(buf, 2, changedCount)
+									singleBuf, chunks = buildBinaryStateFrames(buf, 0, off + 2, false)
+								end
+							end
+						end)
+						Codec.releaseScratch(scratchBuf)
+						if not encOk then
+							logWarn(
+								"[RoGrid] Failed to encode player state delta for "
+									.. tostring(player)
+									.. ": "
+									.. tostring(encErr)
+							)
+						elseif singleBuf ~= nil or chunks ~= nil then
+							sendBinaryStateFrames(remote, player, singleBuf, chunks, refs, rc)
+						end
+					end
+				end
+			end
+		end
+		return
+	end
+
+	-- Standard Lua table state wire fallback (`wire = "standard"` or hand-written test schemas)
 	-- 1. Flush global states
 	if anyGlobalDirty then
 		anyGlobalDirty = false
@@ -1045,6 +1331,13 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 		local patch = State.computePatch(lastSent, current)
 		lastSent = current
 		return patch
+	end
+
+	function handle._consumePair(): (any, any)
+		dirty = false
+		local prev = lastSent
+		lastSent = current
+		return prev, current
 	end
 
 	return table.freeze(handle) :: StateHandle<T>
@@ -1326,6 +1619,28 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		end
 	end
 
+	function handle._collectDirtyPlayers(
+		hydrated: { [any]: boolean },
+		outSet: { [any]: boolean }
+	)
+		for player, entry in pairs(entries) do
+			if entry.dirty and hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				outSet[player] = true
+			end
+		end
+	end
+
+	function handle._consumePairForPlayer(player: any): (boolean, any, any)
+		local entry = entries[player]
+		if entry == nil or not entry.dirty then
+			return false, nil, nil
+		end
+		entry.dirty = false
+		local prev = entry.lastSent
+		entry.lastSent = entry.current
+		return true, prev, entry.current
+	end
+
 	function handle._dropPlayer(player: any)
 		entries[player] = nil
 	end
@@ -1430,6 +1745,8 @@ function internal.initServer(
 	clearRuntimeState()
 	activeTagClasses = serverTags or schema.serverTags
 	activeServerChecks = serverChecks
+	serverBinaryStateMode, serverBinaryStatesById, serverBinaryGlobalCount, serverBinaryHasRefs =
+		buildBinaryStateTable(schema)
 
 	local replicatedStorage = getReplicatedStorage()
 	local existing = replicatedStorage:FindFirstChild(ROOT_FOLDER_NAME)
@@ -1516,6 +1833,52 @@ function internal.initServer(
 		-- so the joiner receives a clean snapshot without a duplicate delta on the next flush.
 		local snapOk, snapErr = pcall(function()
 			flushStates()
+			if serverBinaryStateMode then
+				local scratchBuf = Codec.acquireScratch()
+				local refs: { any }? = if serverBinaryHasRefs then {} else nil
+				local rc = 0
+				local singleBuf: buffer? = nil
+				local chunks: { buffer }? = nil
+				local encOk, encErr = pcall(function()
+					local buf = scratchBuf
+					buf = Codec.ensure(buf, 0, 1, STATE_MAX_BUFFER_BYTES)
+					buffer.writeu8(buf, 0, STATE_OP_SNAPSHOT)
+					local off = 1
+					local totalStates = #serverBinaryStatesById
+					for id = 1, totalStates do
+						local st = serverBinaryStatesById[id]
+						if st ~= nil and st.key ~= nil and st.writeValue ~= nil then
+							local val: any
+							if id <= serverBinaryGlobalCount then
+								local gs = globalStates[st.key]
+								val = if gs ~= nil then gs._getSnapshot() else nil
+							else
+								local ps = playerStates[st.key]
+								val = if ps ~= nil then ps._getSnapshotForPlayer(player) else nil
+							end
+							buf, off, rc =
+								(st.writeValue :: any)(buf, off, refs, rc, val, STATE_MAX_BUFFER_BYTES)
+						end
+					end
+					scratchBuf = buf
+					singleBuf, chunks = buildBinaryStateFrames(buf, 0, off, true)
+				end)
+				Codec.releaseScratch(scratchBuf)
+				if not encOk then
+					error(encErr, 0)
+				end
+				hydratedPlayers[player] = true
+				hydratedAtByPlayer[player] = getClock()
+				if activeInspector ~= nil then
+					activeInspector.markStateDirty()
+				end
+				if playerLifecycle[player] == nil then
+					playerLifecycle[player] = "active"
+				end
+				sendBinaryStateFrames(stateRemote, player, singleBuf, chunks, refs, rc)
+				return
+			end
+
 			local globalSnap: { [string]: any } = {}
 			for key, gs in pairs(globalStates) do
 				globalSnap[key] = State.deepClone(gs._getSnapshot())
@@ -3338,50 +3701,242 @@ function internal.initClient(schema: RuntimeSchema)
 		end
 	end
 
-	stateClientConnection = stateRemote.OnClientEvent:Connect(function(msgType: any, payload: any)
-		if msgType == "snapshot" and type(payload) == "table" then
-			if type(payload.global) == "table" then
-				for key, val in pairs(payload.global) do
-					clientGlobalStore[key] = State.deepFreeze(State.deepClone(val))
-				end
-			end
-			if type(payload.player) == "table" then
-				for key, val in pairs(payload.player) do
-					clientPlayerStore[key] = State.deepFreeze(State.deepClone(val))
-				end
-			end
-			if not clientHydrated then
-				clientHydrated = true
-				local waiters = table.clone(clientHydrationWaiters)
-				table.clear(clientHydrationWaiters)
-				local t = getTask()
-				for _, waiter in ipairs(waiters) do
-					if coroutine.status(waiter) == "suspended" then
-						t.spawn(waiter)
+	local isBinaryState, clientStatesById, clientGlobalCount = buildBinaryStateTable(schema)
+	if isBinaryState then
+		local totalStates = #clientStatesById
+		local pendingSnapId: number? = nil
+		local pendingSnapBuf: buffer? = nil
+		local pendingSnapTotal = 0
+		local pendingSnapOff = 0
+		local pendingDeltaId: number? = nil
+		local pendingDeltaBuf: buffer? = nil
+		local pendingDeltaTotal = 0
+		local pendingDeltaOff = 0
+
+		local function applyBinarySnapshot(buf: buffer, startOff: number, len: number, refs: { any }?, rc: number)
+			local ok, err = pcall(function()
+				local off = startOff
+				local ri = 0
+				local budget = STATE_DECODE_BUDGET
+				local alreadyHydrated = clientHydrated
+				for id = 1, totalStates do
+					local st = clientStatesById[id]
+					if st ~= nil and st.key ~= nil and st.readValue ~= nil then
+						local val: any
+						val, off, ri, budget =
+							(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
+						local frozen = Codec.deepFreeze(val)
+						if id <= clientGlobalCount then
+							local prevVal = clientGlobalStore[st.key]
+							clientGlobalStore[st.key] = frozen
+							if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
+								notifyWatchers("global:" .. st.key, frozen, prevVal)
+							end
+						else
+							local prevVal = clientPlayerStore[st.key]
+							clientPlayerStore[st.key] = frozen
+							if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
+								notifyWatchers("player:" .. st.key, frozen, prevVal)
+							end
+						end
 					end
 				end
+				if off ~= len then
+					error("trailing bytes in state snapshot", 0)
+				end
+				if not clientHydrated then
+					clientHydrated = true
+					local waiters = table.clone(clientHydrationWaiters)
+					table.clear(clientHydrationWaiters)
+					local tWait = getTask()
+					for _, waiter in ipairs(waiters) do
+						if coroutine.status(waiter) == "suspended" then
+							tWait.spawn(waiter)
+						end
+					end
+				end
+			end)
+			if not ok then
+				logWarn("[RoGrid] Failed to decode binary state snapshot: " .. tostring(err))
 			end
-		elseif msgType == "delta" and type(payload) == "table" then
-			-- Strictly ignore deltas arriving before initial snapshot hydration
+		end
+
+		local function applyBinaryDelta(buf: buffer, startOff: number, len: number, refs: { any }?, rc: number)
 			if not clientHydrated then
 				return
 			end
-			for _, entry in ipairs(payload) do
-				if type(entry) == "table" and type(entry.key) == "string" then
-					local store = if entry.scope == "player"
-						then clientPlayerStore
-						else clientGlobalStore
-					local prevVal = store[entry.key]
-					local nextVal = State.applyPatch(prevVal, entry)
-					store[entry.key] = nextVal
-					if not State.deepEqual(prevVal, nextVal) then
-						local watchKey = tostring(entry.scope) .. ":" .. entry.key
-						notifyWatchers(watchKey, nextVal, prevVal)
+			local ok, err = pcall(function()
+				if startOff >= len then
+					error("empty state delta", 0)
+				end
+				local op = buffer.readu8(buf, startOff)
+				local off = startOff + 1
+				local count: number
+				if op == STATE_OP_DELTA_SINGLE then
+					count = 1
+				elseif op == STATE_OP_DELTA_BATCH then
+					count, off = Codec.readLen(buf, off)
+				else
+					error("invalid state delta opcode", 0)
+				end
+				local ri = 0
+				local budget = STATE_DECODE_BUDGET
+				for _ = 1, count do
+					local id: number
+					id, off = Codec.readU32Compact(buf, off)
+					local st = clientStatesById[id]
+					if st == nil or st.key == nil or st.applyDelta == nil then
+						error("unknown binary state id " .. tostring(id), 0)
+					end
+					local isGlobal = id <= clientGlobalCount
+					local store = if isGlobal then clientGlobalStore else clientPlayerStore
+					local prevVal = store[st.key]
+					local nextVal: any
+					nextVal, off, ri, budget =
+						(st.applyDelta :: any)(buf, off, len, refs, ri, rc, budget, prevVal)
+					store[st.key] = nextVal
+					local watchKey = (if isGlobal then "global:" else "player:") .. st.key
+					notifyWatchers(watchKey, nextVal, prevVal)
+				end
+				if off ~= len then
+					error("trailing bytes in state delta", 0)
+				end
+			end)
+			if not ok then
+				logWarn("[RoGrid] Failed to apply binary state delta: " .. tostring(err))
+			end
+		end
+
+		stateClientConnection = stateRemote.OnClientEvent:Connect(function(rawBuf: any, ...: any)
+			if type(rawBuf) ~= "buffer" then
+				return
+			end
+			local len = buffer.len(rawBuf)
+			if len < 1 then
+				return
+			end
+			local op = buffer.readu8(rawBuf, 0)
+			local rc = select("#", ...)
+			local refs: { any }? = if rc > 0 then table.pack(...) else nil
+
+			if op == STATE_OP_SNAPSHOT then
+				pendingSnapBuf = nil
+				pendingSnapId = nil
+				pendingSnapTotal = 0
+				pendingSnapOff = 0
+				applyBinarySnapshot(rawBuf, 1, len, refs, rc)
+			elseif op == STATE_OP_DELTA_SINGLE or op == STATE_OP_DELTA_BATCH then
+				applyBinaryDelta(rawBuf, 0, len, refs, rc)
+			elseif op == STATE_OP_SNAPSHOT_CHUNK then
+				if len < 10 then
+					return
+				end
+				local snapId = buffer.readu8(rawBuf, 1)
+				local totalBytes = buffer.readu32(rawBuf, 2)
+				local chunkOff = buffer.readu32(rawBuf, 6)
+				local sliceLen = len - 10
+				if totalBytes < 1 or totalBytes > STATE_MAX_BUFFER_BYTES or chunkOff + sliceLen > totalBytes then
+					return
+				end
+				if chunkOff == 0 then
+					pendingSnapId = snapId
+					pendingSnapTotal = totalBytes
+					pendingSnapOff = 0
+					pendingSnapBuf = buffer.create(totalBytes)
+				elseif pendingSnapBuf == nil or pendingSnapId ~= snapId or pendingSnapOff ~= chunkOff or pendingSnapTotal ~= totalBytes then
+					return
+				end
+				buffer.copy(pendingSnapBuf :: buffer, chunkOff, rawBuf, 10, sliceLen)
+				pendingSnapOff += sliceLen
+				if pendingSnapOff == pendingSnapTotal then
+					local fullBuf = pendingSnapBuf :: buffer
+					local fullLen = pendingSnapTotal
+					pendingSnapBuf = nil
+					pendingSnapId = nil
+					pendingSnapTotal = 0
+					pendingSnapOff = 0
+					if buffer.readu8(fullBuf, 0) == STATE_OP_SNAPSHOT then
+						applyBinarySnapshot(fullBuf, 1, fullLen, refs, rc)
+					end
+				end
+			elseif op == STATE_OP_DELTA_CHUNK then
+				if not clientHydrated or len < 10 then
+					return
+				end
+				local deltaId = buffer.readu8(rawBuf, 1)
+				local totalBytes = buffer.readu32(rawBuf, 2)
+				local chunkOff = buffer.readu32(rawBuf, 6)
+				local sliceLen = len - 10
+				if totalBytes < 1 or totalBytes > STATE_MAX_BUFFER_BYTES or chunkOff + sliceLen > totalBytes then
+					return
+				end
+				if chunkOff == 0 then
+					pendingDeltaId = deltaId
+					pendingDeltaTotal = totalBytes
+					pendingDeltaOff = 0
+					pendingDeltaBuf = buffer.create(totalBytes)
+				elseif pendingDeltaBuf == nil or pendingDeltaId ~= deltaId or pendingDeltaOff ~= chunkOff or pendingDeltaTotal ~= totalBytes then
+					return
+				end
+				buffer.copy(pendingDeltaBuf :: buffer, chunkOff, rawBuf, 10, sliceLen)
+				pendingDeltaOff += sliceLen
+				if pendingDeltaOff == pendingDeltaTotal then
+					local fullBuf = pendingDeltaBuf :: buffer
+					local fullLen = pendingDeltaTotal
+					pendingDeltaBuf = nil
+					pendingDeltaId = nil
+					pendingDeltaTotal = 0
+					pendingDeltaOff = 0
+					applyBinaryDelta(fullBuf, 0, fullLen, refs, rc)
+				end
+			end
+		end)
+	else
+		stateClientConnection = stateRemote.OnClientEvent:Connect(function(msgType: any, payload: any)
+			if msgType == "snapshot" and type(payload) == "table" then
+				if type(payload.global) == "table" then
+					for key, val in pairs(payload.global) do
+						clientGlobalStore[key] = State.deepFreeze(State.deepClone(val))
+					end
+				end
+				if type(payload.player) == "table" then
+					for key, val in pairs(payload.player) do
+						clientPlayerStore[key] = State.deepFreeze(State.deepClone(val))
+					end
+				end
+				if not clientHydrated then
+					clientHydrated = true
+					local waiters = table.clone(clientHydrationWaiters)
+					table.clear(clientHydrationWaiters)
+					local t = getTask()
+					for _, waiter in ipairs(waiters) do
+						if coroutine.status(waiter) == "suspended" then
+							t.spawn(waiter)
+						end
+					end
+				end
+			elseif msgType == "delta" and type(payload) == "table" then
+				-- Strictly ignore deltas arriving before initial snapshot hydration
+				if not clientHydrated then
+					return
+				end
+				for _, entry in ipairs(payload) do
+					if type(entry) == "table" and type(entry.key) == "string" then
+						local store = if entry.scope == "player"
+							then clientPlayerStore
+							else clientGlobalStore
+						local prevVal = store[entry.key]
+						local nextVal = State.applyPatch(prevVal, entry)
+						store[entry.key] = nextVal
+						if not State.deepEqual(prevVal, nextVal) then
+							local watchKey = tostring(entry.scope) .. ":" .. entry.key
+							notifyWatchers(watchKey, nextVal, prevVal)
+						end
 					end
 				end
 			end
-		end
-	end)
+		end)
+	end
 
 	-- Pull initial snapshot with retry & visible warning if server doesn't respond
 	local t = getTask()

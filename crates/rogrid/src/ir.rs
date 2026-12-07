@@ -412,12 +412,20 @@ fn default_max_packet_bytes() -> usize {
 
 impl ProjectIR {
     pub fn compute_revision(modules: &[ModuleIR]) -> String {
-        Self::compute_revision_with_max_packet_bytes(modules, DEFAULT_MAX_PACKET_BYTES)
+        Self::compute_revision_full(modules, DEFAULT_MAX_PACKET_BYTES, false)
     }
 
     pub fn compute_revision_with_max_packet_bytes(
         modules: &[ModuleIR],
         max_packet_bytes: usize,
+    ) -> String {
+        Self::compute_revision_full(modules, max_packet_bytes, false)
+    }
+
+    pub fn compute_revision_full(
+        modules: &[ModuleIR],
+        max_packet_bytes: usize,
+        binary_state_wire: bool,
     ) -> String {
         #[derive(Serialize)]
         struct CanonicalEndpoint<'a> {
@@ -444,6 +452,8 @@ impl ProjectIR {
         struct CanonicalSchema<'a> {
             endpoints: Vec<CanonicalEndpoint<'a>>,
             states: Vec<CanonicalState<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            state_wire: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             max_packet_bytes: Option<usize>,
         }
@@ -489,6 +499,11 @@ impl ProjectIR {
                 .then_with(|| a.name.cmp(b.name))
         });
 
+        let state_wire_tag = if binary_state_wire && !states.is_empty() {
+            Some("buffer-v1")
+        } else {
+            None
+        };
         let max_bytes_tag = if max_packet_bytes == DEFAULT_MAX_PACKET_BYTES {
             None
         } else {
@@ -497,6 +512,7 @@ impl ProjectIR {
         let canonical_json = serde_json::to_string(&CanonicalSchema {
             endpoints,
             states,
+            state_wire: state_wire_tag,
             max_packet_bytes: max_bytes_tag,
         })
         .expect("canonical schema serialization cannot fail");
@@ -514,6 +530,16 @@ impl ProjectIR {
         self.modules
             .iter()
             .any(|m| m.endpoints.iter().any(|ep| ep.wire == EndpointWire::Buffer))
+    }
+
+    /// Returns true if replicated state should use the compiled binary state wire protocol.
+    pub fn uses_binary_state_wire(&self) -> bool {
+        self.wire != WireEncoding::Standard && self.total_states() > 0
+    }
+
+    /// Returns true if `Schema.luau` needs `Codec.luau` (for buffer endpoints or binary state wire).
+    pub fn has_any_buffer_codec(&self) -> bool {
+        self.has_any_buffer_endpoint() || self.uses_binary_state_wire()
     }
 
     pub fn server_endpoint_modules(&self) -> Vec<&ModuleIR> {

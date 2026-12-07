@@ -355,7 +355,8 @@ pub fn parse_project_with_wire_override(
 
     let wire = force_wire_override.unwrap_or(config.network.wire);
     let max_packet_bytes = config.network.max_packet_bytes;
-    let revision = ProjectIR::compute_revision_with_max_packet_bytes(&modules, max_packet_bytes);
+    let binary_state_wire = wire != WireEncoding::Standard;
+    let revision = ProjectIR::compute_revision_full(&modules, max_packet_bytes, binary_state_wire);
     Ok(ProjectIR {
         project_name: config.project.name.clone(),
         project_root: project_root.to_path_buf(),

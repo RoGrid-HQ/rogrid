@@ -100,9 +100,53 @@ export type ClientEndpointSchema = {
 	decodeArgs: DecodeArgsFn?,
 }
 
+export type StateWriteValueFn = (
+	buf: buffer,
+	off: number,
+	refs: { any }?,
+	rc: number,
+	val: any,
+	maxB: number
+) -> (buffer, number, number)
+export type StateReadValueFn = (
+	buf: buffer,
+	off: number,
+	len: number,
+	refs: { any }?,
+	ri: number,
+	rc: number,
+	budget: number
+) -> (any, number, number, number)
+export type StateWriteDeltaFn = (
+	buf: buffer,
+	off: number,
+	refs: { any }?,
+	rc: number,
+	prev: any,
+	cur: any,
+	maxB: number
+) -> (boolean, buffer, number, number)
+export type StateApplyDeltaFn = (
+	buf: buffer,
+	off: number,
+	len: number,
+	refs: { any }?,
+	ri: number,
+	rc: number,
+	budget: number,
+	cur: any
+) -> (any, number, number, number)
+
 export type StateSchema = {
 	kind: "state" | "playerState",
+	id: number?,
+	key: string?,
+	hasRefs: boolean?,
 	validateValue: Validator,
+	writeValue: StateWriteValueFn?,
+	readValue: StateReadValueFn?,
+	writeDelta: StateWriteDeltaFn?,
+	applyDelta: StateApplyDeltaFn?,
 }
 
 export type StateHandle<T = any> = {
@@ -132,6 +176,8 @@ export type ClientStateProxy<T = any> = {
 
 export type RuntimeSchema = {
 	revision: string,
+	stateWire: WireEncoding?,
+	globalStateCount: number?,
 	server: { [string]: { [string]: ServerEndpointSchema } },
 	client: { [string]: { [string]: ClientEndpointSchema } },
 	state: { [string]: { [string]: StateSchema } }?,
@@ -180,6 +226,7 @@ export type RuntimeEnv = {
 	isStudio: boolean?,
 	constructors: { [string]: any }?,
 	Enum: any?,
+	stateChunkBytes: number?,
 }
 
 return {}

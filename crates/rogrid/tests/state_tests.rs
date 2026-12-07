@@ -186,14 +186,59 @@ local _ = current
             .unwrap();
     assert!(profile_proxy.contains("createPlayerStateProxy(\"Profile\", \"data\")"));
 
-    // 4. Schema.luau includes `state` and `playerState` validators
+    // 4. Schema.luau includes `state` and `playerState` validators and binary state codecs by default (`wire = "auto"`)
     let schema =
         fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")).unwrap();
+    assert!(full_moon::parse(&schema).is_ok());
+    assert!(schema.contains("stateWire = \"buffer\","));
+    assert!(schema.contains("globalStateCount = 1,"));
     assert!(schema.contains("\tstate = {"));
     assert!(schema.contains("\tplayerState = {"));
     assert!(schema.contains("[\"Match\"]"));
     assert!(schema.contains("[\"Profile\"]"));
     assert!(schema.contains("validateValue = Validators.record("));
+    assert!(schema.contains("writeValue = "));
+    assert!(schema.contains("readValue = "));
+    assert!(schema.contains("writeDelta = "));
+    assert!(schema.contains("applyDelta = "));
+
+    // 4b. Explicit `[network] wire = "standard"` omits binary state codecs and changes revision
+    let std_dir = TempDir::new().unwrap();
+    write_file(
+        std_dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"state-game\"\n[network]\nwire = \"standard\"\n",
+    );
+    write_file(
+        std_dir.path(),
+        "src/shared/Types.luau",
+        &fs::read_to_string(root.join("src/shared/Types.luau")).unwrap(),
+    );
+    write_file(
+        std_dir.path(),
+        "src/server/Match.luau",
+        &fs::read_to_string(root.join("src/server/Match.luau")).unwrap(),
+    );
+    write_file(
+        std_dir.path(),
+        "src/server/Profile.luau",
+        &fs::read_to_string(root.join("src/server/Profile.luau")).unwrap(),
+    );
+    let std_res = check_project(std_dir.path()).expect("standard state project should compile");
+    assert_ne!(
+        res.ir.revision, std_res.ir.revision,
+        "switching state wire mode between auto/buffer and standard must change Schema.revision"
+    );
+    let std_schema = fs::read_to_string(
+        std_dir
+            .path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(full_moon::parse(&std_schema).is_ok());
+    assert!(!std_schema.contains("stateWire = \"buffer\""));
+    assert!(!std_schema.contains("writeDelta = "));
+    assert!(std_schema.contains("validateValue = Validators.record("));
 
     // 5. RoGridBoot.server.luau registers both state-only modules before markServerReady()
     let server_boot =

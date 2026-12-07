@@ -139,16 +139,50 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         .join("RoGrid")
         .join("Schema.luau");
 
-    let any_buffer = ir.has_any_buffer_endpoint();
+    let any_buffer = ir.has_any_buffer_codec();
+    let binary_state = ir.uses_binary_state_wire();
     let mut codec_emitter = if any_buffer {
         Some(CodecEmitter::new(ir.max_packet_bytes))
     } else {
         None
     };
 
+    // Assign deterministic 1-based binary state IDs: globals 1..=G, player states G+1..=G+P.
+    let mut global_state_ids: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut player_state_ids: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    if binary_state {
+        for m in ir.server_state_modules() {
+            for st in &m.states {
+                match st.kind {
+                    StateKind::Global => {
+                        global_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
+                    }
+                    StateKind::Player => {
+                        player_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
+                    }
+                }
+            }
+        }
+        let mut next_state_id = 1usize;
+        for id in global_state_ids.values_mut() {
+            *id = next_state_id;
+            next_state_id += 1;
+        }
+        for id in player_state_ids.values_mut() {
+            *id = next_state_id;
+            next_state_id += 1;
+        }
+    }
+
     let mut body = String::new();
     writeln!(body, "return table.freeze({{").unwrap();
     writeln!(body, "\trevision = {},", luau_string_literal(&ir.revision)).unwrap();
+    if binary_state {
+        writeln!(body, "\tstateWire = \"buffer\",").unwrap();
+        writeln!(body, "\tglobalStateCount = {},", global_state_ids.len()).unwrap();
+    }
 
     writeln!(body, "\tserver = {{").unwrap();
     for m in ir.server_endpoint_modules() {
@@ -199,6 +233,16 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
                 render_validator_expr(&st.value_type)
             )
             .unwrap();
+            if binary_state {
+                let state_id = global_state_ids[&(m.module_path.clone(), st.name.clone())];
+                let state_key = format!("{}::{}", m.module_path, st.name);
+                codec_emitter.as_mut().unwrap().render_state_codecs(
+                    &mut body,
+                    state_id,
+                    &state_key,
+                    &st.value_type,
+                );
+            }
             writeln!(body, "\t\t\t}},").unwrap();
         }
         writeln!(body, "\t\t}},").unwrap();
@@ -226,6 +270,16 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
                 render_validator_expr(&st.value_type)
             )
             .unwrap();
+            if binary_state {
+                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
+                let state_key = format!("{}::{}", m.module_path, st.name);
+                codec_emitter.as_mut().unwrap().render_state_codecs(
+                    &mut body,
+                    state_id,
+                    &state_key,
+                    &st.value_type,
+                );
+            }
             writeln!(body, "\t\t\t}},").unwrap();
         }
         writeln!(body, "\t\t}},").unwrap();

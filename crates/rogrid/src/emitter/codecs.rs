@@ -469,6 +469,37 @@ impl<'a> EmitStyle<'a> {
     }
 }
 
+fn is_recursive_delta_type(ty: &TypeIR) -> bool {
+    match ty {
+        TypeIR::Record(fields) => !fields.is_empty(),
+        TypeIR::Map { key, .. } => *key.as_ref() == TypeIR::String,
+        TypeIR::Optional(inner) => match inner.as_ref() {
+            TypeIR::Record(fields) => !fields.is_empty(),
+            TypeIR::Map { key, .. } => *key.as_ref() == TypeIR::String,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn may_need_deep_eq(ty: &TypeIR) -> bool {
+    match ty {
+        TypeIR::Buffer | TypeIR::Array(_) | TypeIR::Map { .. } | TypeIR::Record(_) => true,
+        TypeIR::Optional(inner) => may_need_deep_eq(inner),
+        TypeIR::Union(variants) => variants.iter().any(may_need_deep_eq),
+        _ => false,
+    }
+}
+
+fn may_contain_table(ty: &TypeIR) -> bool {
+    match ty {
+        TypeIR::Array(_) | TypeIR::Map { .. } | TypeIR::Record(_) => true,
+        TypeIR::Optional(inner) => may_contain_table(inner),
+        TypeIR::Union(variants) => variants.iter().any(may_contain_table),
+        _ => false,
+    }
+}
+
 fn fmt_offset(base: &str, delta: usize) -> String {
     if base == "0" {
         delta.to_string()
@@ -702,6 +733,7 @@ pub struct CodecEmitter {
     helpers: String,
     type_helpers: BTreeMap<String, (String, String)>,
     nothrow_helpers: BTreeMap<String, (String, String)>,
+    state_delta_helpers: BTreeMap<String, (String, String)>,
     validator_hoists: BTreeMap<String, String>,
     enum_hoists: BTreeMap<String, String>,
     str_union_hoists: BTreeMap<String, (String, String)>,
@@ -709,6 +741,7 @@ pub struct CodecEmitter {
     next_id: usize,
     used_any_codec: bool,
     used_cframe_array: bool,
+    used_state_delta: bool,
 }
 
 impl Default for CodecEmitter {
@@ -725,6 +758,7 @@ impl CodecEmitter {
             helpers: String::new(),
             type_helpers: BTreeMap::new(),
             nothrow_helpers: BTreeMap::new(),
+            state_delta_helpers: BTreeMap::new(),
             validator_hoists: BTreeMap::new(),
             enum_hoists: BTreeMap::new(),
             str_union_hoists: BTreeMap::new(),
@@ -732,6 +766,7 @@ impl CodecEmitter {
             next_id: 0,
             used_any_codec: false,
             used_cframe_array: false,
+            used_state_delta: false,
         }
     }
 
@@ -1862,6 +1897,551 @@ impl CodecEmitter {
         writeln!(self.helpers, "end\n").unwrap();
 
         (w_name, r_name)
+    }
+
+    /// Ensures a deduplicated `(writeDeltaFn, applyDeltaFn)` pair for binary replicated state.
+    pub fn ensure_state_delta_codec(&mut self, ty: &TypeIR) -> (String, String) {
+        let norm = normalize_type(ty);
+        let key = serde_json::to_string(&norm).expect("TypeIR serialization cannot fail");
+        if let Some(pair) = self.state_delta_helpers.get(&key) {
+            return pair.clone();
+        }
+        self.used_any_codec = true;
+        self.used_state_delta = true;
+
+        let id = self.fresh_id();
+        let dw_name = format!("_sdw_{id}");
+        let da_name = format!("_sda_{id}");
+        self.state_delta_helpers
+            .insert(key, (dw_name.clone(), da_name.clone()));
+
+        let mut dw_body = String::new();
+        let mut da_body = String::new();
+        self.emit_state_delta_write_body(&norm, &mut dw_body);
+        self.emit_state_delta_apply_body(&norm, &mut da_body);
+
+        writeln!(
+            self.helpers,
+            "local function {dw_name}(buf: buffer, off: number, refs: {{ any }}?, rc: number, prev: any, cur: any, maxB: number): (boolean, buffer, number, number)"
+        )
+        .unwrap();
+        self.helpers.push_str(&dw_body);
+        writeln!(self.helpers, "end\n").unwrap();
+
+        writeln!(
+            self.helpers,
+            "local function {da_name}(buf: buffer, off: number, len: number, refs: {{ any }}?, ri: number, rc: number, budget: number, cur: any): (any, number, number, number)"
+        )
+        .unwrap();
+        self.helpers.push_str(&da_body);
+        writeln!(self.helpers, "end\n").unwrap();
+
+        (dw_name, da_name)
+    }
+
+    fn emit_state_delta_write_body(&mut self, ty: &TypeIR, out: &mut String) {
+        match ty {
+            TypeIR::Record(fields) => {
+                if fields.is_empty() {
+                    writeln!(out, "\treturn false, buf, off, rc").unwrap();
+                    return;
+                }
+                let mask_bytes = fields.len().div_ceil(8);
+                writeln!(out, "\tif prev == cur then return false, buf, off, rc end").unwrap();
+                writeln!(out, "\tlocal _hasPrev = (_type(prev) == \"table\")").unwrap();
+                writeln!(out, "\tlocal maskOff = off").unwrap();
+                writeln!(out, "\tbuf = _ensure(buf, off, {mask_bytes}, maxB)").unwrap();
+                writeln!(out, "\toff += {mask_bytes}").unwrap();
+                for b in 0..mask_bytes {
+                    writeln!(out, "\tlocal _dm{b} = 0").unwrap();
+                }
+                for (i, f) in fields.iter().enumerate() {
+                    let fkey = luau_string_literal(&f.name);
+                    let byte_idx = i / 8;
+                    let bit_val = 1u32 << (i % 8);
+                    writeln!(out, "\tdo").unwrap();
+                    writeln!(
+                        out,
+                        "\t\tlocal _pf = if _hasPrev then prev[{fkey}] else nil"
+                    )
+                    .unwrap();
+                    writeln!(out, "\t\tlocal _cf = cur[{fkey}]").unwrap();
+                    writeln!(out, "\t\tif _pf ~= _cf then").unwrap();
+                    if is_recursive_delta_type(&f.ty) {
+                        let (child_dw, _) = self.ensure_state_delta_codec(&f.ty);
+                        writeln!(
+                            out,
+                            "\t\t\tlocal _ch; _ch, buf, off, rc = {child_dw}(buf, off, refs, rc, _pf, _cf, maxB)"
+                        )
+                        .unwrap();
+                        writeln!(out, "\t\t\tif _ch then _dm{byte_idx} += {bit_val} end").unwrap();
+                    } else if matches!(f.ty, TypeIR::Buffer) {
+                        writeln!(out, "\t\t\tif not _bufEq(_pf, _cf) then").unwrap();
+                        writeln!(out, "\t\t\t\t_dm{byte_idx} += {bit_val}").unwrap();
+                        writeln!(
+                            out,
+                            "\t\t\t\tbuf, off = Codec.writeBuffer(buf, off, _cf, maxB)"
+                        )
+                        .unwrap();
+                        writeln!(out, "\t\t\tend").unwrap();
+                    } else if is_fast_inlineable(&f.ty) {
+                        writeln!(out, "\t\t\t_dm{byte_idx} += {bit_val}").unwrap();
+                        self.emit_inline_write(&f.ty, "_cf", false, FailMode::Error, "\t\t\t", out);
+                    } else if may_need_deep_eq(&f.ty) {
+                        let (fw, _) = self.ensure_type_codec(&f.ty);
+                        writeln!(
+                            out,
+                            "\t\t\tif _pf == nil or _cf == nil or not _deepEq(_pf, _cf) then"
+                        )
+                        .unwrap();
+                        writeln!(out, "\t\t\t\t_dm{byte_idx} += {bit_val}").unwrap();
+                        writeln!(
+                            out,
+                            "\t\t\t\tbuf, off, rc = {fw}(buf, off, refs, rc, _cf, maxB)"
+                        )
+                        .unwrap();
+                        writeln!(out, "\t\t\tend").unwrap();
+                    } else {
+                        let (fw, _) = self.ensure_type_codec(&f.ty);
+                        writeln!(out, "\t\t\t_dm{byte_idx} += {bit_val}").unwrap();
+                        writeln!(
+                            out,
+                            "\t\t\tbuf, off, rc = {fw}(buf, off, refs, rc, _cf, maxB)"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(out, "\t\tend").unwrap();
+                    writeln!(out, "\tend").unwrap();
+                }
+                let zero_cond: String = (0..mask_bytes)
+                    .map(|b| format!("_dm{b} == 0"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                writeln!(
+                    out,
+                    "\tif {zero_cond} then return false, buf, maskOff, rc end"
+                )
+                .unwrap();
+                for b in 0..mask_bytes {
+                    let pos = fmt_offset("maskOff", b);
+                    writeln!(out, "\t_wU8(buf, {pos}, _dm{b})").unwrap();
+                }
+                writeln!(out, "\treturn true, buf, off, rc").unwrap();
+            }
+            TypeIR::Optional(inner)
+                if matches!(inner.as_ref(), TypeIR::Record(f) if !f.is_empty())
+                    || matches!(inner.as_ref(), TypeIR::Map { key, .. } if *key.as_ref() == TypeIR::String) =>
+            {
+                let (iw, _) = self.ensure_type_codec(inner);
+                let (idw, _) = self.ensure_state_delta_codec(inner);
+                writeln!(out, "\tif prev == cur then return false, buf, off, rc end").unwrap();
+                writeln!(out, "\tif cur == nil then").unwrap();
+                writeln!(out, "\t\tbuf = _ensure(buf, off, 1, maxB)").unwrap();
+                writeln!(out, "\t\t_wU8(buf, off, 0)").unwrap();
+                writeln!(out, "\t\treturn true, buf, off + 1, rc").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\tif prev == nil then").unwrap();
+                writeln!(out, "\t\tbuf = _ensure(buf, off, 1, maxB)").unwrap();
+                writeln!(out, "\t\t_wU8(buf, off, 1)").unwrap();
+                writeln!(
+                    out,
+                    "\t\tbuf, off, rc = {iw}(buf, off + 1, refs, rc, cur, maxB)"
+                )
+                .unwrap();
+                writeln!(out, "\t\treturn true, buf, off, rc").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\tlocal savedOff = off").unwrap();
+                writeln!(out, "\tbuf = _ensure(buf, off, 1, maxB)").unwrap();
+                writeln!(out, "\t_wU8(buf, off, 2)").unwrap();
+                writeln!(
+                    out,
+                    "\tlocal ch; ch, buf, off, rc = {idw}(buf, off + 1, refs, rc, prev, cur, maxB)"
+                )
+                .unwrap();
+                writeln!(out, "\tif not ch then return false, buf, savedOff, rc end").unwrap();
+                writeln!(out, "\treturn true, buf, off, rc").unwrap();
+            }
+            TypeIR::Map { key, value } if *key.as_ref() == TypeIR::String => {
+                let (mw, _) = self.ensure_type_codec(ty);
+                let (vw, _) = self.ensure_type_codec(value);
+                let rec_val = is_recursive_delta_type(value);
+                let val_dw = if rec_val {
+                    Some(self.ensure_state_delta_codec(value).0)
+                } else {
+                    None
+                };
+                writeln!(out, "\tif prev == cur then return false, buf, off, rc end").unwrap();
+                writeln!(out, "\tif _type(prev) ~= \"table\" then").unwrap();
+                writeln!(out, "\t\tbuf = _ensure(buf, off, 1, maxB)").unwrap();
+                writeln!(out, "\t\t_wU8(buf, off, 0)").unwrap();
+                writeln!(
+                    out,
+                    "\t\tbuf, off, rc = {mw}(buf, off + 1, refs, rc, cur, maxB)"
+                )
+                .unwrap();
+                writeln!(out, "\t\treturn true, buf, off, rc").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\tlocal startOff = off").unwrap();
+                writeln!(out, "\tbuf = _ensure(buf, off, 2, maxB)").unwrap();
+                writeln!(out, "\t_wU8(buf, off, 1)").unwrap();
+                writeln!(out, "\tlocal cntOff = off + 1; off += 2; local ops = 0").unwrap();
+                writeln!(out, "\tfor mk, cv in cur do").unwrap();
+                writeln!(out, "\t\tlocal pv = prev[mk]").unwrap();
+                writeln!(out, "\t\tif pv == cv then continue end").unwrap();
+                writeln!(out, "\t\tif pv == nil then").unwrap();
+                writeln!(out, "\t\t\tops += 1").unwrap();
+                writeln!(
+                    out,
+                    "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 1); off += 1"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\t\t\tbuf, off, rc = {vw}(buf, off, refs, rc, cv, maxB)"
+                )
+                .unwrap();
+                if let Some(vdw) = val_dw {
+                    writeln!(out, "\t\telse").unwrap();
+                    writeln!(out, "\t\t\tlocal entryOff = off").unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 2); off += 1"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tlocal ch; ch, buf, off, rc = {vdw}(buf, off, refs, rc, pv, cv, maxB)"
+                    )
+                    .unwrap();
+                    writeln!(out, "\t\t\tif ch then ops += 1 else off = entryOff end").unwrap();
+                } else if may_need_deep_eq(value) {
+                    writeln!(out, "\t\telseif not _deepEq(pv, cv) then").unwrap();
+                    writeln!(out, "\t\t\tops += 1").unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 1); off += 1"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf, off, rc = {vw}(buf, off, refs, rc, cv, maxB)"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "\t\telse").unwrap();
+                    writeln!(out, "\t\t\tops += 1").unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 1); off += 1"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tbuf, off, rc = {vw}(buf, off, refs, rc, cv, maxB)"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "\t\tend").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\tfor mk in prev do").unwrap();
+                writeln!(out, "\t\tif cur[mk] == nil then").unwrap();
+                writeln!(out, "\t\t\tops += 1").unwrap();
+                writeln!(
+                    out,
+                    "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 0); off += 1"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
+                )
+                .unwrap();
+                writeln!(out, "\t\tend").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(
+                    out,
+                    "\tif ops == 0 then return false, buf, startOff, rc end"
+                )
+                .unwrap();
+                writeln!(out, "\tif ops < 254 then").unwrap();
+                writeln!(out, "\t\t_wU8(buf, cntOff, ops)").unwrap();
+                writeln!(out, "\telseif ops < 65536 then").unwrap();
+                writeln!(out, "\t\tlocal payLen = off - cntOff - 1").unwrap();
+                writeln!(out, "\t\tbuf = _ensure(buf, off, 2, maxB)").unwrap();
+                writeln!(
+                    out,
+                    "\t\tif payLen > 0 then _bufCopy(buf, cntOff + 3, buf, cntOff + 1, payLen) end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\t\t_wU8(buf, cntOff, 254); _wU16(buf, cntOff + 1, ops); off += 2"
+                )
+                .unwrap();
+                writeln!(out, "\telse").unwrap();
+                writeln!(out, "\t\tlocal payLen = off - cntOff - 1").unwrap();
+                writeln!(out, "\t\tbuf = _ensure(buf, off, 4, maxB)").unwrap();
+                writeln!(
+                    out,
+                    "\t\tif payLen > 0 then _bufCopy(buf, cntOff + 5, buf, cntOff + 1, payLen) end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\t\t_wU8(buf, cntOff, 255); _wU32(buf, cntOff + 1, ops); off += 4"
+                )
+                .unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\treturn true, buf, off, rc").unwrap();
+            }
+            _ => {
+                let (vw, _) = self.ensure_type_codec(ty);
+                writeln!(out, "\tif prev == cur then return false, buf, off, rc end").unwrap();
+                if may_need_deep_eq(ty) {
+                    writeln!(
+                        out,
+                        "\tif prev ~= nil and cur ~= nil and _deepEq(prev, cur) then return false, buf, off, rc end"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "\tbuf, off, rc = {vw}(buf, off, refs, rc, cur, maxB)").unwrap();
+                writeln!(out, "\treturn true, buf, off, rc").unwrap();
+            }
+        }
+    }
+
+    fn emit_state_delta_apply_body(&mut self, ty: &TypeIR, out: &mut String) {
+        match ty {
+            TypeIR::Record(fields) => {
+                if fields.is_empty() {
+                    writeln!(out, "\treturn cur, off, ri, budget").unwrap();
+                    return;
+                }
+                let mask_bytes = fields.len().div_ceil(8);
+                writeln!(
+                    out,
+                    "\tif off + {mask_bytes} > len then error(\"truncated state delta\", 0) end"
+                )
+                .unwrap();
+                for b in 0..mask_bytes {
+                    let pos = fmt_offset("off", b);
+                    writeln!(out, "\tlocal _dm{b} = _rU8(buf, {pos})").unwrap();
+                }
+                let rem = fields.len() % 8;
+                if rem != 0 {
+                    let last = mask_bytes - 1;
+                    let unused_mask = 255u32 ^ ((1u32 << rem) - 1);
+                    writeln!(
+                        out,
+                        "\tif _band(_dm{last}, {unused_mask}) ~= 0 then error(\"invalid state delta bitmask\", 0) end"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "\toff += {mask_bytes}").unwrap();
+                writeln!(
+                    out,
+                    "\tlocal res: {{ [any]: any }} = if _type(cur) == \"table\" then table.clone(cur) else {{}}"
+                )
+                .unwrap();
+                for (i, f) in fields.iter().enumerate() {
+                    let fkey = luau_string_literal(&f.name);
+                    let byte_idx = i / 8;
+                    let bit_val = 1u32 << (i % 8);
+                    writeln!(out, "\tif _band(_dm{byte_idx}, {bit_val}) ~= 0 then").unwrap();
+                    if is_recursive_delta_type(&f.ty) {
+                        let (_, child_da) = self.ensure_state_delta_codec(&f.ty);
+                        writeln!(
+                            out,
+                            "\t\tres[{fkey}], off, ri, budget = {child_da}(buf, off, len, refs, ri, rc, budget, res[{fkey}])"
+                        )
+                        .unwrap();
+                    } else if is_fast_inlineable(&f.ty) {
+                        let sz = static_wire_size(&f.ty).unwrap();
+                        writeln!(
+                            out,
+                            "\t\tif off + {sz} > len then error(\"truncated state delta\", 0) end"
+                        )
+                        .unwrap();
+                        self.emit_inline_read(&f.ty, "buf", "_fv", FailMode::Error, "\t\t", out);
+                        writeln!(out, "\t\tres[{fkey}] = _fv").unwrap();
+                    } else {
+                        let (_, fr) = self.ensure_type_codec(&f.ty);
+                        writeln!(
+                            out,
+                            "\t\tlocal _fv; _fv, off, ri, budget = {fr}(buf, off, len, refs, ri, rc, budget)"
+                        )
+                        .unwrap();
+                        if may_contain_table(&f.ty) {
+                            writeln!(out, "\t\tres[{fkey}] = _deepFreeze(_fv)").unwrap();
+                        } else {
+                            writeln!(out, "\t\tres[{fkey}] = _fv").unwrap();
+                        }
+                    }
+                    writeln!(out, "\tend").unwrap();
+                }
+                writeln!(out, "\ttable.freeze(res)").unwrap();
+                writeln!(out, "\treturn res, off, ri, budget").unwrap();
+            }
+            TypeIR::Optional(inner)
+                if matches!(inner.as_ref(), TypeIR::Record(f) if !f.is_empty())
+                    || matches!(inner.as_ref(), TypeIR::Map { key, .. } if *key.as_ref() == TypeIR::String) =>
+            {
+                let (_, ir) = self.ensure_type_codec(inner);
+                let (_, ida) = self.ensure_state_delta_codec(inner);
+                writeln!(
+                    out,
+                    "\tif off >= len then error(\"truncated optional state delta\", 0) end"
+                )
+                .unwrap();
+                writeln!(out, "\tlocal tag = _rU8(buf, off); off += 1").unwrap();
+                writeln!(out, "\tif tag == 0 then return nil, off, ri, budget end").unwrap();
+                writeln!(out, "\tif tag == 1 then").unwrap();
+                writeln!(
+                    out,
+                    "\t\tlocal nv; nv, off, ri, budget = {ir}(buf, off, len, refs, ri, rc, budget)"
+                )
+                .unwrap();
+                writeln!(out, "\t\treturn _deepFreeze(nv), off, ri, budget").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\tif tag == 2 then").unwrap();
+                writeln!(
+                    out,
+                    "\t\treturn {ida}(buf, off, len, refs, ri, rc, budget, cur)"
+                )
+                .unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\terror(\"invalid optional state delta tag\", 0)").unwrap();
+            }
+            TypeIR::Map { key, value } if *key.as_ref() == TypeIR::String => {
+                let (_, mr) = self.ensure_type_codec(ty);
+                let (_, vr) = self.ensure_type_codec(value);
+                let rec_val = is_recursive_delta_type(value);
+                let val_da = if rec_val {
+                    Some(self.ensure_state_delta_codec(value).1)
+                } else {
+                    None
+                };
+                writeln!(
+                    out,
+                    "\tif off >= len then error(\"truncated map state delta\", 0) end"
+                )
+                .unwrap();
+                writeln!(out, "\tlocal mode = _rU8(buf, off); off += 1").unwrap();
+                writeln!(out, "\tif mode == 0 then").unwrap();
+                writeln!(
+                    out,
+                    "\t\tlocal nv; nv, off, ri, budget = {mr}(buf, off, len, refs, ri, rc, budget)"
+                )
+                .unwrap();
+                writeln!(out, "\t\treturn _deepFreeze(nv), off, ri, budget").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(
+                    out,
+                    "\tif mode ~= 1 then error(\"invalid map state delta mode\", 0) end"
+                )
+                .unwrap();
+                writeln!(out, "\tlocal ops; ops, off = Codec.readLen(buf, off)").unwrap();
+                writeln!(
+                    out,
+                    "\tif ops * 2 > (len - off) then error(\"map delta exceeds remaining bytes\", 0) end"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "\tlocal res: {{ [any]: any }} = if _type(cur) == \"table\" then table.clone(cur) else {{}}"
+                )
+                .unwrap();
+                writeln!(out, "\tfor _ = 1, ops do").unwrap();
+                writeln!(
+                    out,
+                    "\t\tif off >= len then error(\"truncated map delta op\", 0) end"
+                )
+                .unwrap();
+                writeln!(out, "\t\tlocal op = _rU8(buf, off); off += 1").unwrap();
+                writeln!(out, "\t\tlocal mk; mk, off = Codec.readString(buf, off)").unwrap();
+                writeln!(out, "\t\tif op == 0 then").unwrap();
+                writeln!(out, "\t\t\tres[mk] = nil").unwrap();
+                writeln!(out, "\t\telseif op == 1 then").unwrap();
+                writeln!(
+                    out,
+                    "\t\t\tlocal mv; mv, off, ri, budget = {vr}(buf, off, len, refs, ri, rc, budget)"
+                )
+                .unwrap();
+                if may_contain_table(value) {
+                    writeln!(out, "\t\t\tres[mk] = _deepFreeze(mv)").unwrap();
+                } else {
+                    writeln!(out, "\t\t\tres[mk] = mv").unwrap();
+                }
+                if let Some(vda) = val_da {
+                    writeln!(out, "\t\telseif op == 2 then").unwrap();
+                    writeln!(
+                        out,
+                        "\t\t\tres[mk], off, ri, budget = {vda}(buf, off, len, refs, ri, rc, budget, res[mk])"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "\t\telse").unwrap();
+                writeln!(out, "\t\t\terror(\"invalid map state delta op\", 0)").unwrap();
+                writeln!(out, "\t\tend").unwrap();
+                writeln!(out, "\tend").unwrap();
+                writeln!(out, "\ttable.freeze(res)").unwrap();
+                writeln!(out, "\treturn res, off, ri, budget").unwrap();
+            }
+            _ => {
+                let (_, vr) = self.ensure_type_codec(ty);
+                writeln!(
+                    out,
+                    "\tlocal nv; nv, off, ri, budget = {vr}(buf, off, len, refs, ri, rc, budget)"
+                )
+                .unwrap();
+                if may_contain_table(ty) {
+                    writeln!(out, "\treturn _deepFreeze(nv), off, ri, budget").unwrap();
+                } else {
+                    writeln!(out, "\treturn nv, off, ri, budget").unwrap();
+                }
+            }
+        }
+    }
+
+    /// Emits binary snapshot & delta codec fields for one `StateSchema` entry.
+    pub fn render_state_codecs(
+        &mut self,
+        st_buf: &mut String,
+        state_id: usize,
+        state_key: &str,
+        ty: &TypeIR,
+    ) {
+        let norm = normalize_type(ty);
+        let state_has_refs = has_refs(&norm);
+        let (w_fn, r_fn) = self.ensure_type_codec(&norm);
+        let (dw_fn, da_fn) = self.ensure_state_delta_codec(&norm);
+        writeln!(st_buf, "\t\t\t\tid = {state_id},").unwrap();
+        writeln!(st_buf, "\t\t\t\tkey = {},", luau_string_literal(state_key)).unwrap();
+        writeln!(st_buf, "\t\t\t\thasRefs = {state_has_refs},").unwrap();
+        writeln!(st_buf, "\t\t\t\twriteValue = {w_fn},").unwrap();
+        writeln!(st_buf, "\t\t\t\treadValue = {r_fn},").unwrap();
+        writeln!(st_buf, "\t\t\t\twriteDelta = {dw_fn},").unwrap();
+        writeln!(st_buf, "\t\t\t\tapplyDelta = {da_fn},").unwrap();
     }
 
     /// Ensures a `(writeFn, readFn)` helper pair exists for normalized `ty` and returns their names.
@@ -4179,6 +4759,13 @@ end)\n",
 local _readCFArr = Codec.readCFrameArray\n\
 local _encCFArrPkt = Codec.encodeCFrameArrayPacket\n\
 local _decCFArrPkt = Codec.decodeCFrameArrayPacket\n",
+                );
+            }
+            if self.used_state_delta {
+                out.push_str(
+                    "local _deepFreeze = Codec.deepFreeze\n\
+local _deepEq = Codec.deepEqual\n\
+local _bufEq = Codec.buffersEqual\n",
                 );
             }
             out.push('\n');
