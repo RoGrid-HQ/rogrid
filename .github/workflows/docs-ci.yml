@@ -6,11 +6,13 @@ on:
     paths:
       - 'docs/**'
       - 'website/**'
+      - 'README.md'
       - '.github/workflows/docs-*.yml'
   pull_request:
     paths:
       - 'docs/**'
       - 'website/**'
+      - 'README.md'
       - '.github/workflows/docs-*.yml'
 
 permissions:
@@ -18,7 +20,7 @@ permissions:
 
 concurrency:
   group: docs-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -50,6 +52,14 @@ jobs:
 
       - name: Check docs media limits
         run: pnpm check:media
+
+      - name: Check docs for em/en dashes
+        working-directory: .
+        run: |
+          if grep -rnP '\x{2013}|\x{2014}' docs website/src README.md; then
+            echo "::error::Em/en dashes found in docs. Use commas, colons, parentheses, or hyphens instead."
+            exit 1
+          fi
 
       - name: Typecheck Astro & Worker
         run: pnpm check
