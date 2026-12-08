@@ -105,9 +105,12 @@ export default defineConfig({
   trailingSlash: 'ignore',
   vite: {
     resolve: {
-      alias: {
-        '@astrojs/starlight/components': starlightComponentsEntry,
-      },
+      alias: [
+        {
+          find: /^@astrojs\/starlight\/components$/,
+          replacement: starlightComponentsEntry,
+        },
+      ],
     },
   },
   integrations: [
