@@ -1,10 +1,17 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
 
 const websiteAnchor = resolve(import.meta.dirname, './package.json');
+const requireFromWebsite = createRequire(websiteAnchor);
+const requireFromStarlight = createRequire(
+  requireFromWebsite.resolve('@astrojs/starlight/components'),
+);
+const satteriExternalUrl = pathToFileURL(requireFromStarlight.resolve('satteri')).href;
 
 const versionsManifest = JSON.parse(
   readFileSync(resolve(import.meta.dirname, './versions.json'), 'utf8'),
@@ -106,6 +113,9 @@ export default defineConfig({
       {
         name: 'rogrid-resolve-docs-starlight-components',
         resolveId(source, importer) {
+          if (source === 'satteri') {
+            return { id: satteriExternalUrl, external: true };
+          }
           if (
             source === '@astrojs/starlight/components' &&
             importer &&
