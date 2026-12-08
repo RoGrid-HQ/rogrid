@@ -28,10 +28,16 @@ export type UnreliableMarker<T = (...any) -> ()> = Types.UnreliableMarker<T>
 export type RequestMarker<T = (...any) -> any> = Types.RequestMarker<T>
 export type EndpointMarker = Types.EndpointMarker
 export type StateSchema = Types.StateSchema
+export type MapKeyKind = Types.MapKeyKind
 export type StateHandle<T = any> = Types.StateHandle<T>
 export type PlayerStateHandle<T = any> = Types.PlayerStateHandle<T>
+export type PublicPlayerMapHandle<T = any> = Types.PublicPlayerMapHandle<T>
+export type PublicKeyedMapHandle<K = any, T = any> = Types.PublicKeyedMapHandle<K, T>
+export type PrivatePlayerMapHandle<T = any> = Types.PrivatePlayerMapHandle<T>
+export type PrivateKeyedMapHandle<K = any, T = any> = Types.PrivateKeyedMapHandle<K, T>
 export type StateConnection = Types.StateConnection
 export type ClientStateProxy<T = any> = Types.ClientStateProxy<T>
+export type ClientMapProxy<K = any, T = any> = Types.ClientMapProxy<K, T>
 export type ServerEndpointSchema = Types.ServerEndpointSchema
 export type ClientEndpointSchema = Types.ClientEndpointSchema
 export type RuntimeSchema = Types.RuntimeSchema
@@ -148,6 +154,7 @@ type RequestRemoteState = {
 local injectedEnv: RuntimeEnv? = nil
 local envGeneration = 0
 local cachedIsStudio: boolean? = nil
+local playerAddedConnection: any = nil
 local playerRemovingConnection: any = nil
 local heartbeatConnection: any = nil
 local clientHeartbeatConnection: any = nil
@@ -217,8 +224,15 @@ local clientHydrationWaiters: { thread } = {}
 local clientGlobalStore: { [string]: any } = {}
 local clientPlayerStore: { [string]: any } = {}
 local clientWatchers: { [string]: { (value: any, previous: any?) -> () } } = {}
+local clientMapViews: { [string]: any } = {}
 
 local function clearRuntimeState()
+	if playerAddedConnection ~= nil then
+		pcall(function()
+			playerAddedConnection:Disconnect()
+		end)
+		playerAddedConnection = nil
+	end
 	if playerRemovingConnection ~= nil then
 		pcall(function()
 			playerRemovingConnection:Disconnect()
@@ -308,6 +322,12 @@ local function clearRuntimeState()
 	table.clear(clientGlobalStore)
 	table.clear(clientPlayerStore)
 	table.clear(clientWatchers)
+	for _, view in pairs(clientMapViews) do
+		if view.cleanup ~= nil then
+			pcall(view.cleanup)
+		end
+	end
+	table.clear(clientMapViews)
 
 	serverReliableRemote = nil
 	clientReliableRemote = nil
@@ -1066,8 +1086,33 @@ local function buildBinaryStateTable(schema: RuntimeSchema): (boolean, { StateSc
 			end
 		end
 	end
+	if schema.publicMap ~= nil then
+		for _, states in pairs(schema.publicMap) do
+			for _, st in pairs(states) do
+				if type(st.id) == "number" then
+					list[st.id] = st
+					globalCount += 1
+					if st.hasRefs then
+						anyRefs = true
+					end
+				end
+			end
+		end
+	end
 	if schema.playerState ~= nil then
 		for _, states in pairs(schema.playerState) do
+			for _, st in pairs(states) do
+				if type(st.id) == "number" then
+					list[st.id] = st
+					if st.hasRefs then
+						anyRefs = true
+					end
+				end
+			end
+		end
+	end
+	if schema.privateMap ~= nil then
+		for _, states in pairs(schema.privateMap) do
 			for _, st in pairs(states) do
 				if type(st.id) == "number" then
 					list[st.id] = st
@@ -2173,11 +2218,13 @@ function RoGrid.flush()
 	flushClientBatch()
 end
 
-function RoGrid.state<T>(factory: () -> T): StateHandle<T>
-	assert(type(factory) == "function", "RoGrid.state expects an initializer function")
+function RoGrid.state<T>(initial: T): StateHandle<T>
+	assert(
+		type(initial) ~= "function",
+		"RoGrid.state expects an initial value directly, not a factory function"
+	)
 
-	local initialRaw = State.runSyncNoYield("RoGrid.state factory", factory)
-	local current: any = State.deepFreeze(State.deepClone(initialRaw))
+	local current: any = State.deepFreeze(State.deepClone(initial))
 	local lastSent: any = current
 	local dirty = false
 	local inUpdate = false
@@ -2278,7 +2325,7 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 			if not ok then
 				error(
 					string.format(
-						"RoGrid: initial value from %s factory failed validation: %s",
+						"RoGrid: initial value for %s failed validation: %s",
 						key,
 						tostring(err)
 					),
@@ -2323,8 +2370,11 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 	return table.freeze(handle) :: StateHandle<T>
 end
 
-function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T>
-	assert(type(factory) == "function", "RoGrid.playerState expects an initializer function")
+function RoGrid.playerState<T>(initial: T): PlayerStateHandle<T>
+	assert(
+		type(initial) ~= "function",
+		"RoGrid.playerState expects an initial value directly, not a factory function"
+	)
 
 	type PlayerEntry = {
 		current: any,
@@ -2333,6 +2383,7 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		inUpdate: boolean,
 	}
 
+	local defaultTemplate: any = State.deepFreeze(State.deepClone(initial))
 	local entries: { [any]: PlayerEntry } = {}
 	local validator: Validator? = nil
 	local stateLabel = "playerState"
@@ -2371,23 +2422,8 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		if not isPlayerCurrentlyInGame(player) then
 			return nil
 		end
-		local initialRaw = State.runSyncNoYield(stateLabel .. " factory", factory, player)
-		if validator ~= nil then
-			local ok, err = validator(initialRaw)
-			if not ok then
-				error(
-					string.format(
-						"RoGrid: initial value from %s factory failed validation: %s",
-						stateLabel,
-						tostring(err)
-					),
-					2
-				)
-			end
-		end
-		local frozen = State.deepFreeze(State.deepClone(initialRaw))
 		local entry: PlayerEntry = {
-			current = frozen,
+			current = defaultTemplate,
 			lastSent = nil,
 			dirty = false,
 			inUpdate = false,
@@ -2544,6 +2580,33 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 	function handle._bind(key: string, validateValue: Validator?)
 		stateLabel = key
 		validator = validateValue
+		if validator ~= nil then
+			local ok, err = validator(defaultTemplate)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: initial value for %s failed validation: %s",
+						key,
+						tostring(err)
+					),
+					2
+				)
+			end
+			for p, entry in pairs(entries) do
+				local eOk, eErr = validator(entry.current)
+				if not eOk then
+					error(
+						string.format(
+							"RoGrid: pre-bound state for player '%s' in %s failed validation: %s",
+							tostring(p),
+							key,
+							tostring(eErr)
+						),
+						2
+					)
+				end
+			end
+		end
 		playerStates[key] = handle
 		if activeInspector ~= nil then
 			activeInspector.markStateDirty()
@@ -2626,6 +2689,1101 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 	end
 
 	return table.freeze(handle) :: PlayerStateHandle<T>
+end
+
+local MAX_SAFE_INT_KEY = 9007199254740992
+
+local function formatIntegerWireKey(n: number): string
+	if n == 0 then
+		return "0"
+	end
+	return string.format("%.0f", n)
+end
+
+local function isValidIntegerKey(k: any): boolean
+	return type(k) == "number" and k * 0 == 0 and k % 1 == 0 and math.abs(k) <= MAX_SAFE_INT_KEY
+end
+
+local function getPlayerWireKey(player: any): string
+	local ok, uid = pcall(function()
+		return player.UserId
+	end)
+	if not ok or type(uid) ~= "number" or uid * 0 ~= 0 or uid % 1 ~= 0 then
+		error("RoGrid: Player instance is missing a valid integer UserId", 3)
+	end
+	return formatIntegerWireKey(uid)
+end
+
+local function encodeMapKey(
+	keyKind: MapKeyKind,
+	key: any,
+	handle: any,
+	stateLabel: string,
+	methodName: string
+): (string, any)
+	if key == handle then
+		error(
+			string.format(
+				"RoGrid: use %s.%s(key, ...) with a dot (.), not a colon (:)",
+				stateLabel,
+				methodName
+			),
+			3
+		)
+	end
+	if keyKind == "Player" then
+		if key == nil or not checkInstanceClass(key, "Player") then
+			error(
+				string.format(
+					"RoGrid: %s.%s expects a Player key as its first argument",
+					stateLabel,
+					methodName
+				),
+				3
+			)
+		end
+		return getPlayerWireKey(key), key
+	elseif keyKind == "string" then
+		if type(key) ~= "string" then
+			error(
+				string.format(
+					"RoGrid: %s.%s expects a string key as its first argument",
+					stateLabel,
+					methodName
+				),
+				3
+			)
+		end
+		return key, key
+	elseif keyKind == "number" then
+		if not isValidIntegerKey(key) then
+			error(
+				string.format(
+					"RoGrid: %s.%s expects a finite integer number key as its first argument",
+					stateLabel,
+					methodName
+				),
+				3
+			)
+		end
+		local norm = if key == 0 then 0 else key
+		return formatIntegerWireKey(norm), norm
+	else
+		error("RoGrid: unsupported map keyKind: " .. tostring(keyKind), 3)
+	end
+end
+
+local function validateMapConstructorArgs(ctorName: string, keyKind: any, defaultRow: any)
+	assert(
+		keyKind == "Player" or keyKind == "string" or keyKind == "number",
+		string.format(
+			'RoGrid.%s expects keyKind "Player", "string", or "number" as its first argument',
+			ctorName
+		)
+	)
+	assert(
+		State.isPlainTable(defaultRow),
+		string.format("RoGrid.%s expects a plain table literal as its default row", ctorName)
+	)
+end
+
+function RoGrid.publicMap<T>(keyKind: MapKeyKind, defaultRow: T): any
+	validateMapConstructorArgs("publicMap", keyKind, defaultRow)
+
+	local defaultTemplate: any = State.deepFreeze(State.deepClone(defaultRow))
+	local rowsByWire: { [string]: any } = {}
+	local extKeysByWire: { [string]: any } = {}
+	local wireByExt: { [any]: string } = {}
+	local cachedWireSnap: { [string]: any }? = nil
+	local cachedAllSnap: { [any]: any }? = nil
+	local lastSent: { [string]: any } = table.freeze({})
+	local dirty = false
+	local inUpdateByWire: { [string]: boolean } = {}
+	local validator: Validator? = nil
+	local stateLabel = "publicMap"
+
+	local handle: any = {}
+	handle.__rogrid_state = true
+	handle.kind = "publicMap" :: "publicMap"
+	handle.keyKind = keyKind
+
+	local function buildWireSnapshot(): { [string]: any }
+		if cachedWireSnap ~= nil then
+			return cachedWireSnap
+		end
+		local snap: { [string]: any } = {}
+		for wk, row in pairs(rowsByWire) do
+			snap[wk] = row
+		end
+		table.freeze(snap)
+		cachedWireSnap = snap
+		return snap
+	end
+
+	local function buildAllSnapshot(): { [any]: any }
+		if cachedAllSnap ~= nil then
+			return cachedAllSnap
+		end
+		local snap: { [any]: any } = {}
+		for wk, row in pairs(rowsByWire) do
+			local extKey = extKeysByWire[wk]
+			if extKey ~= nil then
+				snap[extKey] = row
+			end
+		end
+		table.freeze(snap)
+		cachedAllSnap = snap
+		return snap
+	end
+
+	local function invalidateCaches()
+		cachedWireSnap = nil
+		cachedAllSnap = nil
+	end
+
+	local function markMutated(prevWireSnap: { [string]: any }?)
+		dirty = true
+		anyGlobalDirty = true
+		if activeInspector ~= nil then
+			activeInspector.recordStateMutation(
+				"global",
+				stateLabel,
+				nil,
+				prevWireSnap,
+				buildWireSnapshot()
+			)
+		end
+	end
+
+	local function ensurePlayerRow(player: any): (string?, any)
+		local existingWk = wireByExt[player]
+		if existingWk ~= nil then
+			return existingWk, rowsByWire[existingWk]
+		end
+		if not isPlayerCurrentlyInGame(player) then
+			return nil, nil
+		end
+		local wk = getPlayerWireKey(player)
+		local prevOwner = extKeysByWire[wk]
+		if prevOwner ~= nil and prevOwner ~= player then
+			wireByExt[prevOwner] = nil
+		end
+		local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
+		rowsByWire[wk] = defaultTemplate
+		extKeysByWire[wk] = player
+		wireByExt[player] = wk
+		playerLifecycle[player] = "active"
+		invalidateCaches()
+		markMutated(prevSnap)
+		return wk, defaultTemplate
+	end
+
+	function handle.get(key: any): any
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "get")
+		if keyKind == "Player" then
+			local existingWk = wireByExt[normKey]
+			if existingWk ~= nil then
+				return rowsByWire[existingWk]
+			end
+			local ensuredWk, ensuredRow = ensurePlayerRow(normKey)
+			if ensuredWk == nil then
+				error(
+					string.format(
+						"RoGrid: cannot read %s for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					),
+					2
+				)
+			end
+			return ensuredRow
+		end
+		return rowsByWire[wk]
+	end
+
+	function handle.all(maybeSelf: any): { [any]: T }
+		if maybeSelf == handle then
+			error(
+				string.format("RoGrid: use %s.all() with a dot (.), not a colon (:)", stateLabel),
+				2
+			)
+		end
+		return buildAllSnapshot()
+	end
+
+	if keyKind ~= "Player" then
+		function handle.add(key: any)
+			local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "add")
+			if rowsByWire[wk] ~= nil then
+				return
+			end
+			if inUpdateByWire[wk] then
+				error("RoGrid: cannot call .add() inside .update() for the same key", 2)
+			end
+			local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
+			rowsByWire[wk] = defaultTemplate
+			extKeysByWire[wk] = normKey
+			wireByExt[normKey] = wk
+			invalidateCaches()
+			markMutated(prevSnap)
+		end
+
+		function handle.remove(key: any)
+			local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "remove")
+			if rowsByWire[wk] == nil then
+				return
+			end
+			if inUpdateByWire[wk] then
+				error("RoGrid: cannot call .remove() inside .update() for the same key", 2)
+			end
+			local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
+			rowsByWire[wk] = nil
+			extKeysByWire[wk] = nil
+			wireByExt[normKey] = nil
+			invalidateCaches()
+			markMutated(prevSnap)
+		end
+	end
+
+	function handle.set(key: any, nextRow: T)
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "set")
+		if keyKind == "Player" then
+			if
+				playerLifecycle[normKey] == "leaving"
+				or (wireByExt[normKey] == nil and not isPlayerCurrentlyInGame(normKey))
+			then
+				logWarn(
+					string.format(
+						"[RoGrid] Ignoring %s.set() for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					)
+				)
+				return
+			end
+		end
+		if inUpdateByWire[wk] then
+			error("RoGrid: cannot call .set() inside .update()", 2)
+		end
+		if nextRow == nil or not State.isPlainTable(nextRow) then
+			error(
+				string.format("RoGrid: invalid value passed to %s.set(): expected table row", stateLabel),
+				2
+			)
+		end
+		if validator ~= nil then
+			local ok, err = validator(nextRow)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: invalid value passed to %s.set(): %s",
+						stateLabel,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
+		rowsByWire[wk] = State.deepFreeze(State.deepClone(nextRow))
+		extKeysByWire[wk] = normKey
+		wireByExt[normKey] = wk
+		if keyKind == "Player" then
+			playerLifecycle[normKey] = "active"
+		end
+		invalidateCaches()
+		markMutated(prevSnap)
+	end
+
+	function handle.update(key: any, mutator: (draft: T) -> ())
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "update")
+		assert(type(mutator) == "function", "RoGrid: publicMap.update expects a function")
+		if keyKind == "Player" then
+			if
+				playerLifecycle[normKey] == "leaving"
+				or (wireByExt[normKey] == nil and not isPlayerCurrentlyInGame(normKey))
+			then
+				logWarn(
+					string.format(
+						"[RoGrid] Ignoring %s.update() for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					)
+				)
+				return
+			end
+			local ensuredWk = ensurePlayerRow(normKey)
+			if ensuredWk == nil then
+				logWarn(
+					string.format(
+						"[RoGrid] Ignoring %s.update() for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					)
+				)
+				return
+			end
+			wk = ensuredWk
+		elseif rowsByWire[wk] == nil then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring %s.update() for missing key '%s' (call .add() or .set() first)",
+					stateLabel,
+					tostring(normKey)
+				)
+			)
+			return
+		end
+
+		if inUpdateByWire[wk] then
+			error("RoGrid: nested/re-entrant .update() on the same map key is not allowed", 2)
+		end
+
+		local draft = State.deepClone(rowsByWire[wk])
+		inUpdateByWire[wk] = true
+		local ok, ret = pcall(State.runSyncNoYield, stateLabel .. ".update", mutator, draft)
+		inUpdateByWire[wk] = nil
+
+		if not ok then
+			error(ret, 2)
+		end
+		if ret ~= nil then
+			error(
+				"RoGrid: update() mutates the draft in place and must not return a value; use .set() to replace the whole row",
+				2
+			)
+		end
+		if validator ~= nil then
+			local validOk, validErr = validator(draft)
+			if not validOk then
+				error(
+					string.format(
+						"RoGrid: invalid row after %s.update(): %s",
+						stateLabel,
+						tostring(validErr)
+					),
+					2
+				)
+			end
+		end
+
+		local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
+		rowsByWire[wk] = State.deepFreeze(draft)
+		invalidateCaches()
+		markMutated(prevSnap)
+	end
+
+	function handle._bind(key: string, validateValue: Validator?)
+		stateLabel = key
+		validator = validateValue
+		if validator ~= nil then
+			local ok, err = validator(defaultTemplate)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: default row for %s failed validation: %s",
+						key,
+						tostring(err)
+					),
+					2
+				)
+			end
+			for wk, row in pairs(rowsByWire) do
+				local rOk, rErr = validator(row)
+				if not rOk then
+					error(
+						string.format(
+							"RoGrid: pre-bound row '%s' in %s failed validation: %s",
+							tostring(wk),
+							key,
+							tostring(rErr)
+						),
+						2
+					)
+				end
+			end
+		end
+		if keyKind == "Player" then
+			local okP, list = pcall(function()
+				return getPlayers():GetPlayers()
+			end)
+			if okP and type(list) == "table" then
+				for _, p in ipairs(list) do
+					if wireByExt[p] == nil and playerLifecycle[p] ~= "leaving" then
+						local wk = getPlayerWireKey(p)
+						rowsByWire[wk] = defaultTemplate
+						extKeysByWire[wk] = p
+						wireByExt[p] = wk
+						playerLifecycle[p] = "active"
+					end
+				end
+				invalidateCaches()
+			end
+		end
+		lastSent = buildWireSnapshot()
+		dirty = false
+		globalStates[key] = handle
+		if activeInspector ~= nil then
+			activeInspector.markStateDirty()
+		end
+	end
+
+	function handle._onPlayerAdded(player: any)
+		if keyKind ~= "Player" then
+			return
+		end
+		ensurePlayerRow(player)
+	end
+
+	function handle._dropPlayer(player: any)
+		if keyKind ~= "Player" then
+			return
+		end
+		local wk = wireByExt[player]
+		if wk == nil then
+			return
+		end
+		wireByExt[player] = nil
+		if extKeysByWire[wk] ~= player then
+			return
+		end
+		local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
+		rowsByWire[wk] = nil
+		extKeysByWire[wk] = nil
+		invalidateCaches()
+		markMutated(prevSnap)
+	end
+
+	function handle._getSnapshot(): any
+		return buildWireSnapshot()
+	end
+
+	function handle._peek(): any
+		return buildWireSnapshot()
+	end
+
+	function handle._isDirty(): boolean
+		return dirty
+	end
+
+	function handle._consumePatch(): State.StatePatch?
+		dirty = false
+		local cur = buildWireSnapshot()
+		local patch = State.computePatch(lastSent, cur)
+		lastSent = cur
+		return patch
+	end
+
+	function handle._consumePair(): (any, any)
+		dirty = false
+		local cur = buildWireSnapshot()
+		local prev = lastSent
+		lastSent = cur
+		return prev, cur
+	end
+
+	return table.freeze(handle)
+end
+
+function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
+	validateMapConstructorArgs("privateMap", keyKind, defaultRow)
+
+	local defaultTemplate: any = State.deepFreeze(State.deepClone(defaultRow))
+	local rowsByWire: { [string]: any } = {}
+	local extKeysByWire: { [string]: any } = {}
+	local wireByExt: { [any]: string } = {}
+	local rowViewers: { [string]: { [any]: boolean } } = {}
+	local lastSentByPlayer: { [any]: { [string]: any } } = {}
+	local dirtyViewers: { [any]: boolean } = {}
+	local cachedAllSnap: { [any]: any }? = nil
+	local inUpdateByWire: { [string]: boolean } = {}
+	local validator: Validator? = nil
+	local stateLabel = "privateMap"
+
+	local handle: any = {}
+	handle.__rogrid_state = true
+	handle.kind = "privateMap" :: "privateMap"
+	handle.keyKind = keyKind
+
+	local function buildAllSnapshot(): { [any]: any }
+		if cachedAllSnap ~= nil then
+			return cachedAllSnap
+		end
+		local snap: { [any]: any } = {}
+		for wk, row in pairs(rowsByWire) do
+			local extKey = extKeysByWire[wk]
+			if extKey ~= nil then
+				snap[extKey] = row
+			end
+		end
+		table.freeze(snap)
+		cachedAllSnap = snap
+		return snap
+	end
+
+	local function buildWireSnapshotForPlayer(player: any): { [string]: any }
+		local snap: { [string]: any } = {}
+		for wk, row in pairs(rowsByWire) do
+			local viewers = rowViewers[wk]
+			if viewers ~= nil and viewers[player] == true then
+				snap[wk] = row
+			end
+		end
+		table.freeze(snap)
+		return snap
+	end
+
+	local function markViewersDirty(wk: string)
+		local viewers = rowViewers[wk]
+		if viewers == nil then
+			return
+		end
+		for viewer in pairs(viewers) do
+			if playerLifecycle[viewer] ~= "leaving" then
+				dirtyViewers[viewer] = true
+				anyPlayerDirty = true
+			end
+		end
+	end
+
+	local function recordInspectorForViewers(viewers: { [any]: boolean }?, prevByViewer: { [any]: any }?)
+		if activeInspector == nil then
+			return
+		end
+		if viewers ~= nil and prevByViewer ~= nil then
+			for viewer in pairs(viewers) do
+				activeInspector.recordStateMutation(
+					"player",
+					stateLabel,
+					viewer,
+					prevByViewer[viewer],
+					buildWireSnapshotForPlayer(viewer)
+				)
+			end
+		else
+			activeInspector.markStateDirty()
+		end
+	end
+
+	local function capturePrevForViewers(viewers: { [any]: boolean }?): { [any]: any }?
+		if activeInspector == nil or viewers == nil then
+			return nil
+		end
+		local prevs: { [any]: any } = {}
+		for viewer in pairs(viewers) do
+			prevs[viewer] = buildWireSnapshotForPlayer(viewer)
+		end
+		return prevs
+	end
+
+	local function ensurePlayerRow(player: any): (string?, any)
+		local existingWk = wireByExt[player]
+		if existingWk ~= nil then
+			return existingWk, rowsByWire[existingWk]
+		end
+		if not isPlayerCurrentlyInGame(player) then
+			return nil, nil
+		end
+		local wk = getPlayerWireKey(player)
+		local prevOwner = extKeysByWire[wk]
+		if prevOwner ~= nil and prevOwner ~= player then
+			wireByExt[prevOwner] = nil
+		end
+		rowsByWire[wk] = defaultTemplate
+		extKeysByWire[wk] = player
+		wireByExt[player] = wk
+		rowViewers[wk] = {}
+		playerLifecycle[player] = "active"
+		cachedAllSnap = nil
+		if activeInspector ~= nil then
+			activeInspector.markStateDirty()
+		end
+		return wk, defaultTemplate
+	end
+
+	function handle.get(key: any): any
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "get")
+		if keyKind == "Player" then
+			local existingWk = wireByExt[normKey]
+			if existingWk ~= nil then
+				return rowsByWire[existingWk]
+			end
+			local ensuredWk, ensuredRow = ensurePlayerRow(normKey)
+			if ensuredWk == nil then
+				error(
+					string.format(
+						"RoGrid: cannot read %s for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					),
+					2
+				)
+			end
+			return ensuredRow
+		end
+		return rowsByWire[wk]
+	end
+
+	function handle.all(maybeSelf: any): { [any]: T }
+		if maybeSelf == handle then
+			error(
+				string.format("RoGrid: use %s.all() with a dot (.), not a colon (:)", stateLabel),
+				2
+			)
+		end
+		return buildAllSnapshot()
+	end
+
+	if keyKind ~= "Player" then
+		function handle.add(key: any)
+			local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "add")
+			if rowsByWire[wk] ~= nil then
+				return
+			end
+			if inUpdateByWire[wk] then
+				error("RoGrid: cannot call .add() inside .update() for the same key", 2)
+			end
+			rowsByWire[wk] = defaultTemplate
+			extKeysByWire[wk] = normKey
+			wireByExt[normKey] = wk
+			rowViewers[wk] = {}
+			cachedAllSnap = nil
+			if activeInspector ~= nil then
+				activeInspector.markStateDirty()
+			end
+		end
+
+		function handle.remove(key: any)
+			local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "remove")
+			if rowsByWire[wk] == nil then
+				return
+			end
+			if inUpdateByWire[wk] then
+				error("RoGrid: cannot call .remove() inside .update() for the same key", 2)
+			end
+			local prevViewers = rowViewers[wk]
+			local prevByViewer = capturePrevForViewers(prevViewers)
+			markViewersDirty(wk)
+			rowsByWire[wk] = nil
+			extKeysByWire[wk] = nil
+			wireByExt[normKey] = nil
+			rowViewers[wk] = nil
+			cachedAllSnap = nil
+			recordInspectorForViewers(prevViewers, prevByViewer)
+		end
+	end
+
+	function handle.set(key: any, nextRow: T)
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "set")
+		if keyKind == "Player" then
+			if
+				playerLifecycle[normKey] == "leaving"
+				or (wireByExt[normKey] == nil and not isPlayerCurrentlyInGame(normKey))
+			then
+				logWarn(
+					string.format(
+						"[RoGrid] Ignoring %s.set() for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					)
+				)
+				return
+			end
+		end
+		if inUpdateByWire[wk] then
+			error("RoGrid: cannot call .set() inside .update()", 2)
+		end
+		if nextRow == nil or not State.isPlainTable(nextRow) then
+			error(
+				string.format("RoGrid: invalid value passed to %s.set(): expected table row", stateLabel),
+				2
+			)
+		end
+		if validator ~= nil then
+			local ok, err = validator(nextRow)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: invalid value passed to %s.set(): %s",
+						stateLabel,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		if rowViewers[wk] == nil then
+			rowViewers[wk] = {}
+		end
+		local viewers = rowViewers[wk]
+		local prevByViewer = capturePrevForViewers(viewers)
+		rowsByWire[wk] = State.deepFreeze(State.deepClone(nextRow))
+		extKeysByWire[wk] = normKey
+		wireByExt[normKey] = wk
+		if keyKind == "Player" then
+			playerLifecycle[normKey] = "active"
+		end
+		cachedAllSnap = nil
+		markViewersDirty(wk)
+		recordInspectorForViewers(viewers, prevByViewer)
+	end
+
+	function handle.update(key: any, mutator: (draft: T) -> ())
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "update")
+		assert(type(mutator) == "function", "RoGrid: privateMap.update expects a function")
+		if keyKind == "Player" then
+			if
+				playerLifecycle[normKey] == "leaving"
+				or (wireByExt[normKey] == nil and not isPlayerCurrentlyInGame(normKey))
+			then
+				logWarn(
+					string.format(
+						"[RoGrid] Ignoring %s.update() for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					)
+				)
+				return
+			end
+			local ensuredWk = ensurePlayerRow(normKey)
+			if ensuredWk == nil then
+				logWarn(
+					string.format(
+						"[RoGrid] Ignoring %s.update() for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					)
+				)
+				return
+			end
+			wk = ensuredWk
+		elseif rowsByWire[wk] == nil then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring %s.update() for missing key '%s' (call .add() or .set() first)",
+					stateLabel,
+					tostring(normKey)
+				)
+			)
+			return
+		end
+
+		if inUpdateByWire[wk] then
+			error("RoGrid: nested/re-entrant .update() on the same map key is not allowed", 2)
+		end
+
+		local draft = State.deepClone(rowsByWire[wk])
+		inUpdateByWire[wk] = true
+		local ok, ret = pcall(State.runSyncNoYield, stateLabel .. ".update", mutator, draft)
+		inUpdateByWire[wk] = nil
+
+		if not ok then
+			error(ret, 2)
+		end
+		if ret ~= nil then
+			error(
+				"RoGrid: update() mutates the draft in place and must not return a value; use .set() to replace the whole row",
+				2
+			)
+		end
+		if validator ~= nil then
+			local validOk, validErr = validator(draft)
+			if not validOk then
+				error(
+					string.format(
+						"RoGrid: invalid row after %s.update(): %s",
+						stateLabel,
+						tostring(validErr)
+					),
+					2
+				)
+			end
+		end
+
+		local viewers = rowViewers[wk]
+		local prevByViewer = capturePrevForViewers(viewers)
+		rowsByWire[wk] = State.deepFreeze(draft)
+		cachedAllSnap = nil
+		markViewersDirty(wk)
+		recordInspectorForViewers(viewers, prevByViewer)
+	end
+
+	function handle.viewers(key: any, players: { any })
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "viewers")
+		assert(type(players) == "table", "RoGrid: privateMap.viewers expects a table of Players")
+		if keyKind == "Player" then
+			if
+				playerLifecycle[normKey] == "leaving"
+				or (wireByExt[normKey] == nil and not isPlayerCurrentlyInGame(normKey))
+			then
+				logWarn(
+					string.format(
+						"[RoGrid] Ignoring %s.viewers() for player '%s' who has already left",
+						stateLabel,
+						tostring(normKey)
+					)
+				)
+				return
+			end
+			local ensuredWk = ensurePlayerRow(normKey)
+			if ensuredWk == nil then
+				return
+			end
+			wk = ensuredWk
+		elseif rowsByWire[wk] == nil then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring %s.viewers() for missing key '%s' (call .add() or .set() first)",
+					stateLabel,
+					tostring(normKey)
+				)
+			)
+			return
+		end
+
+		local expectedLen = #players
+		local keyCount = 0
+		for k in pairs(players) do
+			if type(k) ~= "number" or k < 1 or k > expectedLen or k % 1 ~= 0 then
+				error(
+					string.format(
+						"RoGrid: %s.viewers() expects an array of Player instances (got non-array key '%s')",
+						stateLabel,
+						tostring(k)
+					),
+					2
+				)
+			end
+			keyCount += 1
+		end
+		if keyCount ~= expectedLen then
+			error(
+				string.format(
+					"RoGrid: %s.viewers() expects a contiguous array of Player instances (no nil holes)",
+					stateLabel
+				),
+				2
+			)
+		end
+
+		local newSet: { [any]: boolean } = {}
+		for i = 1, expectedLen do
+			local p = players[i]
+			if p == nil or not checkInstanceClass(p, "Player") then
+				error(
+					string.format(
+						"RoGrid: %s.viewers() expects an array of Player instances",
+						stateLabel
+					),
+					2
+				)
+			end
+			if isPlayerCurrentlyInGame(p) then
+				newSet[p] = true
+			end
+		end
+
+		local oldSet = rowViewers[wk] or {}
+		local affected: { [any]: boolean } = {}
+		for p in pairs(newSet) do
+			if not oldSet[p] then
+				affected[p] = true
+			end
+		end
+		for p in pairs(oldSet) do
+			if not newSet[p] then
+				affected[p] = true
+			end
+		end
+
+		local prevByViewer = capturePrevForViewers(affected)
+		rowViewers[wk] = newSet
+		for p in pairs(affected) do
+			if playerLifecycle[p] ~= "leaving" then
+				dirtyViewers[p] = true
+				anyPlayerDirty = true
+			end
+		end
+		recordInspectorForViewers(affected, prevByViewer)
+	end
+
+	function handle._bind(key: string, validateValue: Validator?)
+		stateLabel = key
+		validator = validateValue
+		if validator ~= nil then
+			local ok, err = validator(defaultTemplate)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: default row for %s failed validation: %s",
+						key,
+						tostring(err)
+					),
+					2
+				)
+			end
+			for wk, row in pairs(rowsByWire) do
+				local rOk, rErr = validator(row)
+				if not rOk then
+					error(
+						string.format(
+							"RoGrid: pre-bound row '%s' in %s failed validation: %s",
+							tostring(wk),
+							key,
+							tostring(rErr)
+						),
+						2
+					)
+				end
+			end
+		end
+		if keyKind == "Player" then
+			local okP, list = pcall(function()
+				return getPlayers():GetPlayers()
+			end)
+			if okP and type(list) == "table" then
+				for _, p in ipairs(list) do
+					if wireByExt[p] == nil and playerLifecycle[p] ~= "leaving" then
+						local wk = getPlayerWireKey(p)
+						rowsByWire[wk] = defaultTemplate
+						extKeysByWire[wk] = p
+						wireByExt[p] = wk
+						rowViewers[wk] = {}
+						playerLifecycle[p] = "active"
+					end
+				end
+				cachedAllSnap = nil
+			end
+		end
+		playerStates[key] = handle
+		if activeInspector ~= nil then
+			activeInspector.markStateDirty()
+		end
+	end
+
+	function handle._onPlayerAdded(player: any)
+		if keyKind ~= "Player" then
+			return
+		end
+		ensurePlayerRow(player)
+	end
+
+	function handle._getSnapshotForPlayer(player: any): any
+		if keyKind == "Player" then
+			ensurePlayerRow(player)
+		end
+		local snap = buildWireSnapshotForPlayer(player)
+		lastSentByPlayer[player] = snap
+		dirtyViewers[player] = nil
+		return snap
+	end
+
+	function handle._peekAll(): { { player: any, value: any } }
+		local seen: { [any]: boolean } = {}
+		for p in pairs(hydratedPlayers) do
+			seen[p] = true
+		end
+		for _, viewers in pairs(rowViewers) do
+			for p in pairs(viewers) do
+				seen[p] = true
+			end
+		end
+		if keyKind == "Player" then
+			for _, p in pairs(extKeysByWire) do
+				seen[p] = true
+			end
+		end
+		local list: { { player: any, value: any } } = {}
+		for p in pairs(seen) do
+			table.insert(list, { player = p, value = buildWireSnapshotForPlayer(p) })
+		end
+		return list
+	end
+
+	function handle._collectDirtyPatches(
+		key: string,
+		hydrated: { [any]: boolean },
+		outBatches: { [any]: { any } }
+	)
+		local toProcess: { any } = {}
+		for player in pairs(dirtyViewers) do
+			if hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				table.insert(toProcess, player)
+			end
+		end
+		for _, player in ipairs(toProcess) do
+			dirtyViewers[player] = nil
+			local prev = lastSentByPlayer[player]
+			local cur = buildWireSnapshotForPlayer(player)
+			lastSentByPlayer[player] = cur
+			local patch = if prev == nil
+				then { replace = true, value = State.deepClone(cur) }
+				else State.computePatch(prev, cur)
+			if patch ~= nil then
+				local batch = outBatches[player]
+				if batch == nil then
+					batch = {}
+					outBatches[player] = batch
+				end
+				table.insert(batch, {
+					scope = "player",
+					key = key,
+					replace = patch.replace,
+					value = patch.value,
+					set = patch.set,
+					remove = patch.remove,
+				})
+			end
+		end
+	end
+
+	function handle._collectDirtyPlayers(
+		hydrated: { [any]: boolean },
+		outSet: { [any]: boolean }
+	)
+		for player in pairs(dirtyViewers) do
+			if hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				outSet[player] = true
+			end
+		end
+	end
+
+	function handle._consumePairForPlayer(player: any): (boolean, any, any)
+		if not dirtyViewers[player] then
+			return false, nil, nil
+		end
+		dirtyViewers[player] = nil
+		local prev = lastSentByPlayer[player]
+		local cur = buildWireSnapshotForPlayer(player)
+		lastSentByPlayer[player] = cur
+		return true, prev, cur
+	end
+
+	function handle._dropPlayer(player: any)
+		dirtyViewers[player] = nil
+		lastSentByPlayer[player] = nil
+		for _, viewers in pairs(rowViewers) do
+			viewers[player] = nil
+		end
+		if keyKind == "Player" then
+			local wk = wireByExt[player]
+			if wk ~= nil then
+				wireByExt[player] = nil
+				if extKeysByWire[wk] == player then
+					local remainingViewers = rowViewers[wk]
+					local prevByViewer = capturePrevForViewers(remainingViewers)
+					markViewersDirty(wk)
+					rowsByWire[wk] = nil
+					extKeysByWire[wk] = nil
+					rowViewers[wk] = nil
+					cachedAllSnap = nil
+					recordInspectorForViewers(remainingViewers, prevByViewer)
+				end
+			end
+		end
+	end
+
+	return table.freeze(handle)
 end
 
 local internal = {}
@@ -3125,6 +4283,23 @@ function internal.initServer(
 	end
 
 	local players = getPlayers()
+	if players.PlayerAdded ~= nil then
+		playerAddedConnection = players.PlayerAdded:Connect(function(player: any)
+			if playerLifecycle[player] == nil then
+				playerLifecycle[player] = "active"
+			end
+			for _, gs in pairs(globalStates) do
+				if gs._onPlayerAdded ~= nil then
+					gs._onPlayerAdded(player)
+				end
+			end
+			for _, ps in pairs(playerStates) do
+				if ps._onPlayerAdded ~= nil then
+					ps._onPlayerAdded(player)
+				end
+			end
+		end)
+	end
 	playerRemovingConnection = players.PlayerRemoving:Connect(function(player: any)
 		hydratedPlayers[player] = nil
 		hydratedAtByPlayer[player] = nil
@@ -3141,6 +4316,11 @@ function internal.initServer(
 		local t = getTask()
 		local deferFn = t.defer or t.spawn
 		deferFn(function()
+			for _, gs in pairs(globalStates) do
+				if gs._dropPlayer ~= nil then
+					gs._dropPlayer(player)
+				end
+			end
 			for _, ps in pairs(playerStates) do
 				ps._dropPlayer(player)
 			end
@@ -3170,8 +4350,16 @@ function internal.registerServerModule(
 	local modulePlayerStates = if schema.playerState ~= nil
 		then schema.playerState[modulePath]
 		else nil
+	local modulePublicMaps = if schema.publicMap ~= nil then schema.publicMap[modulePath] else nil
+	local modulePrivateMaps = if schema.privateMap ~= nil then schema.privateMap[modulePath] else nil
 
-	if moduleEndpoints == nil and moduleGlobalStates == nil and modulePlayerStates == nil then
+	if
+		moduleEndpoints == nil
+		and moduleGlobalStates == nil
+		and modulePlayerStates == nil
+		and modulePublicMaps == nil
+		and modulePrivateMaps == nil
+	then
 		logWarn(
 			string.format("[RoGrid] No server endpoints or state in schema for module '%s'", modulePath)
 		)
@@ -3208,6 +4396,62 @@ function internal.registerServerModule(
 					"RoGrid server playerState '%s::%s' is missing or not a valid RoGrid.playerState handle",
 					modulePath,
 					stateName
+				)
+			)
+			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+		end
+	end
+
+	-- Bind replicated public maps for this module
+	if modulePublicMaps ~= nil then
+		for stateName, stSchema in pairs(modulePublicMaps) do
+			local handle = moduleTable[stateName]
+			assert(
+				type(handle) == "table"
+					and handle.__rogrid_state == true
+					and handle.kind == "publicMap",
+				string.format(
+					"RoGrid server publicMap '%s::%s' is missing or not a valid RoGrid.publicMap handle",
+					modulePath,
+					stateName
+				)
+			)
+			assert(
+				stSchema.keyKind == nil or handle.keyKind == stSchema.keyKind,
+				string.format(
+					"RoGrid server publicMap '%s::%s' keyKind mismatch: schema expects '%s', got '%s'",
+					modulePath,
+					stateName,
+					tostring(stSchema.keyKind),
+					tostring(handle.keyKind)
+				)
+			)
+			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+		end
+	end
+
+	-- Bind replicated private maps for this module
+	if modulePrivateMaps ~= nil then
+		for stateName, stSchema in pairs(modulePrivateMaps) do
+			local handle = moduleTable[stateName]
+			assert(
+				type(handle) == "table"
+					and handle.__rogrid_state == true
+					and handle.kind == "privateMap",
+				string.format(
+					"RoGrid server privateMap '%s::%s' is missing or not a valid RoGrid.privateMap handle",
+					modulePath,
+					stateName
+				)
+			)
+			assert(
+				stSchema.keyKind == nil or handle.keyKind == stSchema.keyKind,
+				string.format(
+					"RoGrid server privateMap '%s::%s' keyKind mismatch: schema expects '%s', got '%s'",
+					modulePath,
+					stateName,
+					tostring(stSchema.keyKind),
+					tostring(handle.keyKind)
 				)
 			)
 			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
@@ -5477,6 +6721,18 @@ function internal.initClient(schema: RuntimeSchema)
 			break
 		end
 	end
+	if not hasAnyState and schema.publicMap ~= nil then
+		for _ in pairs(schema.publicMap) do
+			hasAnyState = true
+			break
+		end
+	end
+	if not hasAnyState and schema.privateMap ~= nil then
+		for _ in pairs(schema.privateMap) do
+			hasAnyState = true
+			break
+		end
+	end
 
 	if not hasAnyState then
 		clientHydrated = true
@@ -5492,6 +6748,10 @@ function internal.initClient(schema: RuntimeSchema)
 	end
 
 	local function notifyWatchers(storeKey: string, nextVal: any, prevVal: any)
+		local mapView = clientMapViews[storeKey]
+		if mapView ~= nil and mapView.onWireUpdate ~= nil then
+			mapView.onWireUpdate(nextVal)
+		end
 		local list = clientWatchers[storeKey]
 		if list == nil then
 			return
@@ -5719,14 +6979,25 @@ function internal.initClient(schema: RuntimeSchema)
 	else
 		stateClientConnection = stateRemote.OnClientEvent:Connect(function(msgType: any, payload: any)
 			if msgType == "snapshot" and type(payload) == "table" then
+				local alreadyHydrated = clientHydrated
 				if type(payload.global) == "table" then
 					for key, val in pairs(payload.global) do
-						clientGlobalStore[key] = State.deepFreeze(State.deepClone(val))
+						local prevVal = clientGlobalStore[key]
+						local frozen = State.deepFreeze(State.deepClone(val))
+						clientGlobalStore[key] = frozen
+						if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
+							notifyWatchers("global:" .. key, frozen, prevVal)
+						end
 					end
 				end
 				if type(payload.player) == "table" then
 					for key, val in pairs(payload.player) do
-						clientPlayerStore[key] = State.deepFreeze(State.deepClone(val))
+						local prevVal = clientPlayerStore[key]
+						local frozen = State.deepFreeze(State.deepClone(val))
+						clientPlayerStore[key] = frozen
+						if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
+							notifyWatchers("player:" .. key, frozen, prevVal)
+						end
 					end
 				end
 				if not clientHydrated then
@@ -7152,6 +8423,390 @@ function internal.createPlayerStateProxy(
 	stateName: string
 ): ClientStateProxy<any>
 	return createClientStateProxy("player", modulePath, stateName)
+end
+
+local function findPlayerByWireKey(wireKey: string): any
+	local ok, list = pcall(function()
+		return getPlayers():GetPlayers()
+	end)
+	if ok and type(list) == "table" then
+		for _, p in ipairs(list) do
+			local okUid, uid = pcall(function()
+				return p.UserId
+			end)
+			if okUid and type(uid) == "number" and uid * 0 == 0 and uid % 1 == 0 then
+				if formatIntegerWireKey(uid) == wireKey then
+					return p
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function getOrCreateClientMapView(
+	scope: "global" | "player",
+	key: string,
+	keyKind: MapKeyKind
+): any
+	local watchKey = scope .. ":" .. key
+	local existing = clientMapViews[watchKey]
+	if existing ~= nil then
+		return existing
+	end
+
+	local store = if scope == "player" then clientPlayerStore else clientGlobalStore
+	local rows: { [any]: any } = {}
+	local resolvedPlayers: { [string]: any } = {}
+	local pendingByWireKey: { [string]: any } = {}
+	local keyWatchers: { [any]: { (value: any, previous: any?) -> () } } = {}
+	local allWatchers: { (key: any, value: any, previous: any?) -> () } = {}
+	local cachedAll: { [any]: any }? = nil
+	local lastRaw: { [string]: any } = {}
+	local synced = false
+	local addedConn: any = nil
+
+	local function spawnCallback(label: string, fn: (...any) -> (), ...: any)
+		local args = table.pack(...)
+		getTask().spawn(function()
+			local ok, err = pcall(fn, table.unpack(args, 1, args.n))
+			if not ok then
+				logWarn(string.format("[RoGrid] Error in map watcher for '%s': %s", label, tostring(err)))
+			end
+		end)
+	end
+
+	local function fireNotifications(
+		changes: { { key: any, nextVal: any, prevVal: any } }
+	)
+		for _, ch in ipairs(changes) do
+			local kList = keyWatchers[ch.key]
+			if kList ~= nil then
+				local snap = table.clone(kList)
+				for _, cb in ipairs(snap) do
+					spawnCallback(watchKey, cb, ch.nextVal, ch.prevVal)
+				end
+			end
+			if #allWatchers > 0 then
+				local snap = table.clone(allWatchers)
+				for _, cb in ipairs(snap) do
+					spawnCallback(watchKey, cb, ch.key, ch.nextVal, ch.prevVal)
+				end
+			end
+		end
+	end
+
+	local function decodeWireKey(wk: string): any
+		if keyKind == "string" then
+			return wk
+		elseif keyKind == "number" then
+			return tonumber(wk)
+		else
+			return resolvedPlayers[wk] or findPlayerByWireKey(wk)
+		end
+	end
+
+	local function onWireUpdate(nextRawAny: any)
+		if not synced then
+			return
+		end
+		local nextRaw: { [string]: any } = if type(nextRawAny) == "table" then nextRawAny else {}
+		local prevRaw = lastRaw
+		lastRaw = nextRaw
+
+		local changes: { { key: any, nextVal: any, prevVal: any } } = {}
+
+		for wk, nextRow in pairs(nextRaw) do
+			if prevRaw[wk] ~= nextRow then
+				local extKey = decodeWireKey(wk)
+				if extKey == nil then
+					if keyKind == "Player" then
+						pendingByWireKey[wk] = nextRow
+					end
+				else
+					if keyKind == "Player" then
+						resolvedPlayers[wk] = extKey
+						pendingByWireKey[wk] = nil
+					end
+					local prevExposed = rows[extKey]
+					if prevExposed ~= nil and State.deepEqual(prevExposed, nextRow) then
+						-- Preserve previous row identity across repeat snapshots; do not fire spurious watcher bursts.
+						continue
+					end
+					rows[extKey] = nextRow
+					cachedAll = nil
+					table.insert(changes, {
+						key = extKey,
+						nextVal = nextRow,
+						prevVal = prevExposed,
+					})
+				end
+			end
+		end
+
+		for wk in pairs(prevRaw) do
+			if nextRaw[wk] == nil then
+				if keyKind == "Player" then
+					if pendingByWireKey[wk] ~= nil then
+						pendingByWireKey[wk] = nil
+					end
+					local extKey = resolvedPlayers[wk]
+					resolvedPlayers[wk] = nil
+					if extKey ~= nil then
+						local prevExposed = rows[extKey]
+						rows[extKey] = nil
+						cachedAll = nil
+						if prevExposed ~= nil then
+							table.insert(changes, {
+								key = extKey,
+								nextVal = nil,
+								prevVal = prevExposed,
+							})
+						end
+					end
+				else
+					local extKey = if keyKind == "number" then tonumber(wk) else wk
+					if extKey ~= nil then
+						local prevExposed = rows[extKey]
+						rows[extKey] = nil
+						cachedAll = nil
+						if prevExposed ~= nil then
+							table.insert(changes, {
+								key = extKey,
+								nextVal = nil,
+								prevVal = prevExposed,
+							})
+						end
+					end
+				end
+			end
+		end
+
+		if #changes > 0 then
+			fireNotifications(changes)
+		end
+	end
+
+	local function ensureSynced()
+		waitForClientHydration()
+		if synced then
+			return
+		end
+		synced = true
+		local rawAny = store[key]
+		local raw: { [string]: any } = if type(rawAny) == "table" then rawAny else {}
+		lastRaw = raw
+		for wk, row in pairs(raw) do
+			local extKey = decodeWireKey(wk)
+			if extKey ~= nil then
+				if keyKind == "Player" then
+					resolvedPlayers[wk] = extKey
+				end
+				rows[extKey] = row
+			elseif keyKind == "Player" then
+				pendingByWireKey[wk] = row
+			end
+		end
+		cachedAll = nil
+
+		if keyKind == "Player" then
+			local okP, players = pcall(getPlayers)
+			if okP and players ~= nil and players.PlayerAdded ~= nil then
+				addedConn = players.PlayerAdded:Connect(function(player: any)
+					local okUid, uid = pcall(function()
+						return player.UserId
+					end)
+					if not okUid or type(uid) ~= "number" or uid * 0 ~= 0 or uid % 1 ~= 0 then
+						return
+					end
+					local wk = formatIntegerWireKey(uid)
+					local pendingRow = pendingByWireKey[wk]
+					if pendingRow ~= nil then
+						pendingByWireKey[wk] = nil
+						resolvedPlayers[wk] = player
+						rows[player] = pendingRow
+						cachedAll = nil
+						fireNotifications({
+							{ key = player, nextVal = pendingRow, prevVal = nil },
+						})
+					end
+				end)
+			end
+		end
+	end
+
+	local function getAllFrozen(): { [any]: any }
+		if cachedAll ~= nil then
+			return cachedAll
+		end
+		local copy: { [any]: any } = {}
+		for k, v in pairs(rows) do
+			copy[k] = v
+		end
+		table.freeze(copy)
+		cachedAll = copy
+		return copy
+	end
+
+	local view = {
+		rows = rows,
+		keyWatchers = keyWatchers,
+		allWatchers = allWatchers,
+		ensureSynced = ensureSynced,
+		getAllFrozen = getAllFrozen,
+		onWireUpdate = onWireUpdate,
+		cleanup = function()
+			if addedConn ~= nil then
+				pcall(function()
+					addedConn:Disconnect()
+				end)
+				addedConn = nil
+			end
+		end,
+	}
+	clientMapViews[watchKey] = view
+	return view
+end
+
+local function createClientMapProxy(
+	scope: "global" | "player",
+	modulePath: string,
+	stateName: string,
+	keyKind: MapKeyKind
+): ClientMapProxy<any, any>
+	local key = makeRemoteName(modulePath, stateName)
+	local watchKey = scope .. ":" .. key
+	local proxy: any = {}
+
+	local function normalizeClientKey(k: any, methodName: string): any
+		local _, normKey = encodeMapKey(keyKind, k, proxy, key, methodName)
+		return normKey
+	end
+
+	function proxy.get(k: any): any
+		local normKey = normalizeClientKey(k, "get")
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.ensureSynced()
+		return view.rows[normKey]
+	end
+
+	function proxy.all(maybeSelf: any): { [any]: any }
+		if maybeSelf == proxy then
+			error(
+				string.format("RoGrid: use %s.all() with a dot (.), not a colon (:)", key),
+				2
+			)
+		end
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.ensureSynced()
+		return view.getAllFrozen()
+	end
+
+	function proxy.watch(k: any, fn: (value: any, previous: any?) -> ()): StateConnection
+		local normKey = normalizeClientKey(k, "watch")
+		assert(type(fn) == "function", "RoGrid: map.watch expects a callback function")
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.ensureSynced()
+
+		local list = view.keyWatchers[normKey]
+		if list == nil then
+			list = {}
+			view.keyWatchers[normKey] = list
+		end
+		table.insert(list, fn)
+
+		local currentVal = view.rows[normKey]
+		local ok, err = pcall(fn, currentVal, nil)
+		if not ok then
+			logWarn(
+				string.format(
+					"[RoGrid] Error in initial map watcher for '%s': %s",
+					watchKey,
+					tostring(err)
+				)
+			)
+		end
+
+		local disconnected = false
+		return table.freeze({
+			Disconnect = function(_self: any)
+				if disconnected then
+					return
+				end
+				disconnected = true
+				local currentList = view.keyWatchers[normKey]
+				if currentList ~= nil then
+					local idx = table.find(currentList, fn)
+					if idx ~= nil then
+						table.remove(currentList, idx)
+					end
+					if #currentList == 0 then
+						view.keyWatchers[normKey] = nil
+					end
+				end
+			end,
+		})
+	end
+
+	function proxy.watchAll(fn: (key: any, value: any, previous: any?) -> ()): StateConnection
+		if (fn :: any) == proxy then
+			error(
+				string.format("RoGrid: use %s.watchAll(fn) with a dot (.), not a colon (:)", key),
+				2
+			)
+		end
+		assert(type(fn) == "function", "RoGrid: map.watchAll expects a callback function")
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.ensureSynced()
+
+		table.insert(view.allWatchers, fn)
+
+		local snap = view.getAllFrozen()
+		for extKey, row in pairs(snap) do
+			local ok, err = pcall(fn, extKey, row, nil)
+			if not ok then
+				logWarn(
+					string.format(
+						"[RoGrid] Error in initial map watchAll for '%s': %s",
+						watchKey,
+						tostring(err)
+					)
+				)
+			end
+		end
+
+		local disconnected = false
+		return table.freeze({
+			Disconnect = function(_self: any)
+				if disconnected then
+					return
+				end
+				disconnected = true
+				local idx = table.find(view.allWatchers, fn)
+				if idx ~= nil then
+					table.remove(view.allWatchers, idx)
+				end
+			end,
+		})
+	end
+
+	return table.freeze(proxy) :: ClientMapProxy<any, any>
+end
+
+function internal.createPublicMapProxy(
+	modulePath: string,
+	stateName: string,
+	keyKind: MapKeyKind
+): ClientMapProxy<any, any>
+	return createClientMapProxy("global", modulePath, stateName, keyKind)
+end
+
+function internal.createPrivateMapProxy(
+	modulePath: string,
+	stateName: string,
+	keyKind: MapKeyKind
+): ClientMapProxy<any, any>
+	return createClientMapProxy("player", modulePath, stateName, keyKind)
 end
 
 RoGrid._internal = table.freeze(internal)

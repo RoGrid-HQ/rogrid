@@ -65,9 +65,38 @@ impl EndpointKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum MapKeyKind {
+    Player,
+    String,
+    Number,
+}
+
+impl MapKeyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MapKeyKind::Player => "Player",
+            MapKeyKind::String => "string",
+            MapKeyKind::Number => "number",
+        }
+    }
+
+    pub fn from_literal(s: &str) -> Option<Self> {
+        match s {
+            "Player" => Some(Self::Player),
+            "string" => Some(Self::String),
+            "number" => Some(Self::Number),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum StateKind {
     Global,
     Player,
+    PublicMap,
+    PrivateMap,
 }
 
 impl StateKind {
@@ -75,7 +104,17 @@ impl StateKind {
         match self {
             StateKind::Global => "state",
             StateKind::Player => "playerState",
+            StateKind::PublicMap => "publicMap",
+            StateKind::PrivateMap => "privateMap",
         }
+    }
+
+    pub fn is_map(self) -> bool {
+        matches!(self, StateKind::PublicMap | StateKind::PrivateMap)
+    }
+
+    pub fn is_global_scope(self) -> bool {
+        matches!(self, StateKind::Global | StateKind::PublicMap)
     }
 }
 
@@ -354,6 +393,8 @@ pub struct EndpointDef {
 pub struct StateDef {
     pub name: String,
     pub kind: StateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_kind: Option<MapKeyKind>,
     pub value_type: TypeIR,
     pub display_type: String,
     pub line: usize,
@@ -389,7 +430,7 @@ pub struct ModuleIR {
     /// Source-derived display labels for inline module check expressions (used by the dev inspector).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_module_check_labels: Option<Vec<String>>,
-    /// Replicated state declarations (`RoGrid.state` / `RoGrid.playerState`) discovered in this module.
+    /// Replicated state declarations (`RoGrid.state` / `RoGrid.playerState` / `RoGrid.publicMap` / `RoGrid.privateMap`) discovered in this module.
     pub states: Vec<StateDef>,
     /// `RoGrid.tag(...)` world behavior bindings discovered in this module.
     pub tags: Vec<TagBindingDef>,
@@ -493,6 +534,8 @@ impl ProjectIR {
             module_path: &'a str,
             name: &'a str,
             kind: StateKind,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key_kind: Option<MapKeyKind>,
             value_type: &'a TypeIR,
         }
 
@@ -542,6 +585,7 @@ impl ProjectIR {
                     module_path: &m.module_path,
                     name: &st.name,
                     kind: st.kind,
+                    key_kind: st.key_kind,
                     value_type: &st.value_type,
                 });
             }

@@ -1724,19 +1724,17 @@ return {}
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 local Match = {}
-Match.state = RoGrid.state(function(): Types.MatchState
-	return {
-		phase = "lobby",
-		timeLeft = 60,
-		meta = { map = "Arena", round = 1 },
-		bonus = nil,
-		units = {},
-		tags = { "ranked" },
-		sig = buffer.create(4),
-		anchor = nil,
-		bigBlob = "",
-	}
-end)
+Match.state = RoGrid.state({
+	phase = "lobby",
+	timeLeft = 60,
+	meta = { map = "Arena", round = 1 },
+	bonus = nil,
+	units = {},
+	tags = { "ranked" },
+	sig = buffer.create(4),
+	anchor = nil,
+	bigBlob = "",
+} :: Types.MatchState)
 return Match
 ]]
 	)
@@ -1746,9 +1744,7 @@ return Match
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 local World = {}
-World.flags = RoGrid.state(function(): Types.WorldFlags
-	return { storm = false, gravity = 196.2 }
-end)
+World.flags = RoGrid.state({ storm = false, gravity = 196.2 } :: Types.WorldFlags)
 return World
 ]]
 	)
@@ -1758,9 +1754,7 @@ return World
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 local Profile = {}
-Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerData
-	return { coins = 100, scores = { wins = 0 }, title = nil }
-end)
+Profile.data = RoGrid.playerState({ coins = 100, scores = { wins = 0 }, title = nil } :: Types.PlayerData)
 return Profile
 ]]
 	)
@@ -1816,35 +1810,29 @@ return Profile
 	buffer.writeu32(sigInit, 0, 0xCAFEBABE)
 
 	local Match = {
-		state = RoGrid.state(function()
-			return {
-				phase = "lobby",
-				timeLeft = 60,
-				meta = { map = "Arena", round = 1 },
-				bonus = nil,
-				units = {
-					hero = { hp = 100, pos = roblox.Vector3.new(1, 2, 3), alive = true },
-				},
-				tags = { "ranked" },
-				sig = sigInit,
-				anchor = mockPartA,
-				bigBlob = "",
-			}
-		end),
+		state = RoGrid.state({
+			phase = "lobby",
+			timeLeft = 60,
+			meta = { map = "Arena", round = 1 },
+			bonus = nil,
+			units = {
+				hero = { hp = 100, pos = roblox.Vector3.new(1, 2, 3), alive = true },
+			},
+			tags = { "ranked" },
+			sig = sigInit,
+			anchor = mockPartA,
+			bigBlob = "",
+		}),
 	}
 	local World = {
-		flags = RoGrid.state(function()
-			return { storm = false, gravity = 196.2 }
-		end),
+		flags = RoGrid.state({ storm = false, gravity = 196.2 }),
 	}
 	local Profile = {
-		data = RoGrid.playerState(function(p: any)
-			return {
-				coins = if p == alice then 100 else 500,
-				scores = { wins = 1 },
-				title = nil,
-			}
-		end),
+		data = RoGrid.playerState({
+			coins = 100,
+			scores = { wins = 1 },
+			title = nil,
+		}),
 	}
 
 	RoGrid._internal.initServer(StateSchema)
@@ -2059,9 +2047,7 @@ local Types = require("@shared/Types")
 
 local Game = {}
 
-Game.state = RoGrid.state(function(): Types.MatchState
-	return { phase = "lobby", round = 1 }
-end)
+Game.state = RoGrid.state({ phase = "lobby", round = 1 } :: Types.MatchState)
 
 Game.setReady = RoGrid.event(function(_p: Player, ready: boolean)
 	local _ = ready
@@ -2139,9 +2125,7 @@ return Feed
 	local hitLog: { number } = {}
 	local bigLog: { number } = {}
 	local Game = {
-		state = RoGrid.state(function()
-			return { phase = "lobby", round = 1 }
-		end),
+		state = RoGrid.state({ phase = "lobby", round = 1 }),
 		setReady = RoGrid.event(function(_p: any, r: boolean)
 			table.insert(readyLog, r)
 		end),
@@ -2314,6 +2298,170 @@ return Feed
 	local warnsBefore2 = #env.warnings
 	reliableRemote.OnServerEvent:_fire(alice, forgedState)
 	expect(#env.warnings > warnsBefore2, "forged client state tag 0x00 rejected with warning")
+
+	RoGrid._internal.resetEnv()
+end)
+
+--------------------------------------------------------------------------------
+-- 13. Real Compiled Binary State Wire for RoGrid.publicMap & RoGrid.privateMap
+--------------------------------------------------------------------------------
+test("Binary State Wire: compiled publicMap & privateMap snapshots, per-field deltas, add/remove, and viewer isolation", function()
+	local mapDir = `{TMP_DIR}/maps_binary_proj`
+	fs.writeDir(mapDir)
+	fs.writeDir(`{mapDir}/src`)
+	fs.writeDir(`{mapDir}/src/server`)
+	fs.writeDir(`{mapDir}/src/client`)
+	fs.writeDir(`{mapDir}/src/shared`)
+	fs.writeFile(
+		`{mapDir}/rogrid.toml`,
+		[[
+[project]
+name = "maps_binary_test"
+
+[network]
+wire = "auto"
+]]
+	)
+	fs.writeFile(
+		`{mapDir}/src/server/Arena.luau`,
+		[[local RoGrid = require("@rogrid")
+
+local Arena = {}
+
+Arena.stats = RoGrid.publicMap("Player", {
+	kills = 0,
+	team = "Lobby" :: "Lobby" | "Red" | "Blue",
+	alive = true,
+})
+
+Arena.teams = RoGrid.publicMap("string", {
+	score = 0,
+	flagTaken = false,
+})
+
+Arena.plans = RoGrid.privateMap("string", {
+	target = "",
+	priority = 0,
+})
+
+return Arena
+]]
+	)
+	fs.writeFile(
+		`{mapDir}/src/client/main.luau`,
+		[[local Arena = require("@net/server/Arena")
+local _ = Arena.stats.all()
+]]
+	)
+
+	local exePath = if process.os == "windows" then "target/debug/rogrid.exe" else "target/debug/rogrid"
+	local checkRes = if fs.isFile(exePath)
+		then process.exec(exePath, { "check", mapDir })
+		else process.exec("cargo", { "run", "-q", "-p", "rogrid", "--", "check", mapDir })
+	expect(checkRes.ok, `rogrid check maps_binary_test failed: {checkRes.stderr}`)
+
+	local schemaSrc = fs.readFile(`{mapDir}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
+	local loadEnv = setmetatable({
+		require = function(path: string): any
+			if path == "./Validators" then
+				return Validators
+			elseif path == "./Codec" then
+				return Codec
+			end
+			error("unexpected require: " .. tostring(path))
+		end,
+	}, { __index = _G })
+	local MapSchema = luau.load(bytecode, { debugName = "BinaryMapSchema", environment = loadEnv })()
+
+	expectEq(MapSchema.stateWire, "buffer", "map project uses binary state wire")
+	expectEq(MapSchema.globalStateCount, 2, "2 publicMaps in global binary IDs")
+	expect(MapSchema.publicMap ~= nil and MapSchema.publicMap.Arena ~= nil, "publicMap schema emitted")
+	expect(MapSchema.privateMap ~= nil and MapSchema.privateMap.Arena ~= nil, "privateMap schema emitted")
+
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice", 1001)
+	local bob = env.addPlayer("Bob", 1002)
+	RoGrid._internal.setEnv(env)
+	RoGrid._internal.initServer(MapSchema)
+
+	local Arena = {
+		stats = RoGrid.publicMap("Player", { kills = 0, team = "Lobby", alive = true }),
+		teams = RoGrid.publicMap("string", { score = 0, flagTaken = false }),
+		plans = RoGrid.privateMap("string", { target = "", priority = 0 }),
+	}
+	RoGrid._internal.registerServerModule("Arena", Arena, MapSchema)
+	RoGrid._internal.markServerReady()
+
+	Arena.teams.add("Red")
+	Arena.teams.update("Red", function(t: any)
+		t.score = 3
+	end)
+	Arena.plans.add("Red")
+	Arena.plans.update("Red", function(p: any)
+		p.target = "Bridge"
+		p.priority = 1
+	end)
+	Arena.plans.viewers("Red", { alice })
+
+	-- Hydrate Alice as local client
+	env.setLocalPlayer(alice)
+	RoGrid._internal.initClient(MapSchema)
+	local statsProxy = RoGrid._internal.createPublicMapProxy("Arena", "stats", "Player")
+	local teamsProxy = RoGrid._internal.createPublicMapProxy("Arena", "teams", "string")
+	local plansProxy = RoGrid._internal.createPrivateMapProxy("Arena", "plans", "string")
+
+	expectEq(statsProxy.get(alice).kills, 0, "Alice hydrated binary publicMap('Player')")
+	expectEq(statsProxy.get(bob).kills, 0, "Alice sees Bob in binary publicMap('Player')")
+	expectEq(teamsProxy.get("Red").score, 3, "Alice sees Red team in binary publicMap('string')")
+	expectEq(plansProxy.get("Red").target, "Bridge", "Alice sees Red private plan in binary privateMap")
+
+	-- Hydrate Bob via raw hello (Bob must NOT see Red private plan)
+	local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+	table.clear(stateRemote._s2cLog)
+	stateRemote.OnServerEvent:_fire(bob, "hello")
+	expectEq(#stateRemote._s2cLog, 1, "Bob received binary snapshot")
+
+	-- Per-field binary delta on publicMap('Player') + publicMap('string')
+	table.clear(stateRemote._s2cLog)
+	Arena.stats.update(alice, function(s: any)
+		s.kills += 2
+		s.team = "Red"
+	end)
+	Arena.teams.update("Red", function(t: any)
+		t.flagTaken = true
+	end)
+	RoGrid._internal.flushStates()
+
+	expectEq(#stateRemote._s2cLog, 2, "publicMap binary delta broadcast to both players")
+	expectEq(statsProxy.get(alice).kills, 2, "binary delta updated alice kills")
+	expectEq(statsProxy.get(alice).team, "Red", "binary delta updated alice team")
+	expectEq(statsProxy.get(alice).alive, true, "untouched alice alive field preserved")
+	expectEq(teamsProxy.get("Red").score, 3, "untouched team score preserved")
+	expectEq(teamsProxy.get("Red").flagTaken, true, "binary delta updated flagTaken")
+
+	-- Private map binary delta sent ONLY to Alice, never to Bob
+	table.clear(stateRemote._s2cLog)
+	Arena.plans.update("Red", function(p: any)
+		p.priority = 9
+	end)
+	RoGrid._internal.flushStates()
+	expectEq(#stateRemote._s2cLog, 1, "privateMap binary delta sent only to Alice")
+	expectEq(stateRemote._s2cLog[1].player, alice, "privateMap recipient is Alice")
+	expectEq(plansProxy.get("Red").priority, 9, "Alice sees updated privateMap priority")
+	expectEq(plansProxy.get("Red").target, "Bridge", "untouched privateMap target preserved")
+
+	-- Revoke Alice from viewers -> binary map op=0 deletes "Red" on Alice
+	table.clear(stateRemote._s2cLog)
+	Arena.plans.viewers("Red", { bob })
+	RoGrid._internal.flushStates()
+	expectEq(#stateRemote._s2cLog, 2, "both Alice (remove) and Bob (add) receive private binary delta")
+	expectEq(plansProxy.get("Red"), nil, "Alice no longer sees Red plan after binary removal delta")
+
+	-- Remove team "Red" from publicMap
+	Arena.teams.remove("Red")
+	RoGrid._internal.flushStates()
+	expectEq(teamsProxy.get("Red"), nil, "Red removed via binary map delta")
 
 	RoGrid._internal.resetEnv()
 end)

@@ -1,61 +1,38 @@
 ---
 title: Game & Player State
-description: Sync live shared game state and private per-player session state from server to client with automatic batching and late-joiner sync.
+description: Sync live shared game state, private per-player session state, and keyed public/private state maps from server to client with automatic batching and late-joiner sync.
 slug: building/state
 ---
 
-Almost every Roblox game has two kinds of live UI data: **shared game state** that everyone sees (like a round timer and current map), and **private player state** that only one player sees (like their coins, inventory, and settings).
+RoGrid gives you four server-owned state primitives, depending on whether you are storing **one value or multiple entries** and whether it is **public or private**:
 
-RoGrid gives you two server-owned state primitives:
-- `RoGrid.state` syncs a single shared value to **every player**.
-- `RoGrid.playerState` syncs a separate slice to **each individual player**.
+| | **Public (whole server)** | **Private (limited players)** |
+| :--- | :--- | :--- |
+| **One value** | **`RoGrid.state`**<br />Best for server-wide info: round timer, match phase, weather | **`RoGrid.playerState`**<br />Best for a player's own personal data: coins, inventory, settings |
+| **Multiple entries** *(by Player, Team, or ID)* | **`RoGrid.publicMap`**<br />Best for shared lists: leaderboards, team scores, plots, bosses | **`RoGrid.privateMap`**<br />Best for group or hidden data: Mafia roles, dungeon parties, team callouts |
 
-:::caution[`playerState` is live session sync, NOT DataStore saving]
-`RoGrid.playerState` keeps a player's client UI in sync while they are in the server. It does **not** save to Roblox DataStores automatically. Load and save with `DataStoreService` in `PlayerAdded` and `PlayerRemoving` (pattern below).
+:::caution[Live session sync is NOT DataStore saving]
+Replicated state keeps client UI in sync while players are in the server. It does **not** save to Roblox DataStores automatically. Load and save with `DataStoreService` in `PlayerAdded` and `PlayerRemoving` (pattern below).
 
-Also, never put server secrets (anti-cheat strikes, admin flags, hidden loot rolls, or RNG seeds) in `playerState`. Everything inside `playerState` is sent to that player's client. Keep server-only data in plain server Luau tables.
+Never put server-only secrets (anti-cheat strikes, admin flags, hidden loot rolls, or RNG seeds) in `state`, `playerState`, or `publicMap`. Everything in `publicMap` is sent to **every** client, and everything in `playerState` is sent to that player's client. Keep server-only data in plain server Luau tables.
 :::
 
 ## Shared game state (`RoGrid.state`)
 
-Define shared types in `src/shared/Types.luau`:
-
-```luau title="src/shared/Types.luau"
---!strict
-
-export type MatchState = {
-	phase: "lobby" | "playing",
-	timeLeft: number,
-	mapName: string,
-}
-
-export type PlayerProfile = {
-	loaded: boolean,
-	coins: number,
-	inventory: { string },
-}
-
-return {}
-```
-
-Create `RoGrid.state` in `src/server/` with a factory function that returns the initial value:
+Pass the starting value directly in `src/server/`. RoGrid infers field types automatically (zero type annotations required), and you can add optional `::` casts whenever you want strict unions or shared types:
 
 ```luau title="src/server/Match.luau"
---!strict
 local RoGrid = require("@rogrid")
-local Types = require("@shared/Types")
 
 local Match = {}
 
-Match.state = RoGrid.state(function(): Types.MatchState
-	return {
-		phase = "lobby",
-		timeLeft = 30,
-		mapName = "Arena",
-	}
-end)
+Match.state = RoGrid.state({
+	phase = "lobby" :: "lobby" | "playing",
+	timeLeft = 30,
+	mapName = "Arena",
+})
 
-function Match.startRound(mapName: string)
+function Match.startRound(mapName)
 	Match.state.update(function(s)
 		s.phase = "playing"
 		s.timeLeft = 90
@@ -68,24 +45,20 @@ return Match
 
 ## Per-player session state (`RoGrid.playerState`)
 
-`RoGrid.playerState` takes a factory function with `player: Player` and creates a separate slice per player, replicated only to that player:
+`RoGrid.playerState` takes the starting value for each player and replicates a separate slice strictly to that player:
 
 ```luau title="src/server/Profile.luau"
---!strict
 local RoGrid = require("@rogrid")
-local Types = require("@shared/Types")
 
 local Profile = {}
 
-Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerProfile
-	return {
-		loaded = false,
-		coins = 0,
-		inventory = {},
-	}
-end)
+Profile.data = RoGrid.playerState({
+	loaded = false,
+	coins = 0,
+	inventory = {} :: { string },
+})
 
-function Profile.awardCoins(player: Player, amount: number)
+function Profile.awardCoins(player, amount)
 	Profile.data.update(player, function(d)
 		d.coins += amount
 	end)
@@ -94,23 +67,151 @@ end
 return Profile
 ```
 
+If you prefer keeping shared type definitions in `src/shared/Types.luau`, cast the starting table with `::` (for example `RoGrid.state({ ... } :: Types.MatchState)` or `RoGrid.playerState({ ... } :: Types.PlayerProfile)`).
+
+## Keyed state maps (`RoGrid.publicMap` & `RoGrid.privateMap`)
+
+Use `RoGrid.publicMap` and `RoGrid.privateMap` whenever you have multiple rows keyed by `"Player"`, `"string"`, or `"number"`. Pass the key kind and a table of starting values: RoGrid infers field types automatically, compiles runtime validators and binary delta codecs, and generates typed `@net/server/*` client proxies with zero type annotations required.
+
+### Public per-player rows (`"Player"` key)
+
+For `"Player"` maps, rows are created automatically when a player joins and removed automatically when they leave:
+
+```luau title="src/server/Combat.luau"
+local RoGrid = require("@rogrid")
+
+local Combat = {}
+
+Combat.stats = RoGrid.publicMap("Player", {
+	kills = 0,
+	team = "Lobby", -- optional strict union: "Lobby" :: "Lobby" | "Red" | "Blue"
+	alive = true,
+})
+
+function Combat.onKill(killer)
+	Combat.stats.update(killer, function(s)
+		s.kills += 1
+	end)
+end
+
+return Combat
+```
+
+### Public string or number keys (teams, plots, bosses)
+
+For `"string"` and `"number"` maps, create rows with `.add(key)` (from defaults) or `.set(key, row)`, edit with `.update(key, fn)`, and delete with `.remove(key)`:
+
+```luau title="src/server/Teams.luau"
+local RoGrid = require("@rogrid")
+
+local Teams = {}
+
+Teams.scores = RoGrid.publicMap("string", { score = 0, flagTaken = false })
+
+function Teams.setup()
+	Teams.scores.add("Red")
+	Teams.scores.add("Blue")
+end
+
+function Teams.addPoint(teamName)
+	Teams.scores.update(teamName, function(t)
+		t.score += 1
+	end)
+end
+
+return Teams
+```
+
+### Private keyed maps (`RoGrid.privateMap`)
+
+`RoGrid.privateMap` works the same way, except each row is only sent to the players you allow with `.viewers(key, players)`:
+- **Every row starts visible to nobody** (for `"Player"`, `"string"`, and `"number"` keys alike) until you call `.viewers(key, players)`.
+- `.viewers(key, players)` replaces the viewer list for that row and automatically prunes players who leave.
+- Tip: When sharing group data (like a team or dungeon party), key by the group ID (`"Red"`, `"party_3"`) so membership changes only need one `.viewers()` call.
+
+```luau title="src/server/TeamPlans.luau"
+local RoGrid = require("@rogrid")
+
+local TeamPlans = {}
+
+TeamPlans.plans = RoGrid.privateMap("string", { target = "" })
+
+function TeamPlans.assign(teamName, target, teamPlayers)
+	TeamPlans.plans.add(teamName)
+	TeamPlans.plans.update(teamName, function(p)
+		p.target = target
+	end)
+	TeamPlans.plans.viewers(teamName, teamPlayers)
+end
+
+return TeamPlans
+```
+
+### Reading and watching maps on the client
+
+Import the server module via `@net/server/*`. Both `publicMap` and `privateMap` expose the same four read-only methods on the client:
+
+```luau title="src/client/Leaderboard.luau"
+local Players = game:GetService("Players")
+local Combat = require("@net/server/Combat")
+local Teams = require("@net/server/Teams")
+
+-- Read one row (or nil if missing / not visible to you)
+local myStats = Combat.stats.get(Players.LocalPlayer)
+
+-- Loop over every visible row
+for player, stats in Combat.stats.all() do
+	print(player.Name, stats.kills)
+end
+
+-- Watch one key (`row` is nil when absent or removed)
+local redConn = Teams.scores.watch("Red", function(row, prev)
+	if row then
+		print(`Red score: {row.score}`)
+	end
+end)
+
+-- Watch every row: fires for existing rows, then on every add, change, or removal
+local boardConn = Combat.stats.watchAll(function(player, stats, prev)
+	if stats == nil then
+		removeRow(player)
+		return
+	end
+	if prev == nil then
+		addRow(player)
+	end
+	updateRow(player, stats.kills, stats.team)
+end)
+```
+
+### Map rules and hints
+
+- **Empty `{}` or `nil` fields need a `::` cast:** RoGrid cannot guess what goes inside an empty table or `nil`, so write `items = {} :: { string }` or `target = nil :: Player?`.
+- **`.add(key)` is idempotent:** Calling `.add(key)` when `key` already exists is a safe no-op and does not reset the row.
+- **`.update(key, fn)` never resurrects deleted rows:** Calling `.update` on a missing key or a player who has left logs a warning and does nothing.
+- **Use string IDs for 3D objects:** Because Roblox StreamingEnabled can unload distant Instances on clients, key objects by a string ID (such as `"Door_1"` or `bossId`) instead of an Instance key.
+
 ## Reading and updating on the server
 
 Always call state methods with dot syntax (`.`), not colon syntax (`:`).
 
-| Method | `RoGrid.state` | `RoGrid.playerState` | What it does |
-| :--- | :--- | :--- | :--- |
-| `.get` | `() -> T` | `(player: Player) -> T` | Returns the latest read-only snapshot |
-| `.set` | `(nextValue: T) -> ()` | `(player: Player, nextValue: T) -> ()` | Replaces the entire value and schedules sync |
-| `.update` | `(fn: (draft: T) -> ()) -> ()` | `(player: Player, fn: (draft: T) -> ()) -> ()` | Gives you a mutable draft, validates changes, and schedules sync |
+| Method | `RoGrid.state` | `RoGrid.playerState` | `publicMap` / `privateMap` | What it does |
+| :--- | :--- | :--- | :--- | :--- |
+| `.get` | `() -> T` | `(player: Player) -> T` | `(key) -> Row` (`"Player"`) or `Row?` | Returns the latest read-only snapshot |
+| `.all` | - | - | `() -> { [K]: Row }` | Returns a frozen snapshot of all rows |
+| `.add` | - | - | `(key) -> ()` (`"string"` / `"number"` only) | Creates a row from defaults if absent |
+| `.set` | `(nextValue: T) -> ()` | `(player: Player, nextValue: T) -> ()` | `(key, nextRow) -> ()` | Creates or replaces the value and schedules sync |
+| `.update` | `(fn: (draft: T) -> ()) -> ()` | `(player: Player, fn: (draft: T) -> ()) -> ()` | `(key, fn: (draft: Row) -> ()) -> ()` | Mutates a draft in place, validates, and schedules sync |
+| `.remove` | - | - | `(key) -> ()` (`"string"` / `"number"` only) | Deletes a row if present |
+| `.viewers` | - | - | `(key, players) -> ()` (`privateMap` only) | Replaces which players can see that row |
 
 ### Rules to keep in mind
 
-- **Never yield inside factories or `.update()`:** Do not call `DataStoreService:GetAsync` or `task.wait` inside a factory or `.update()`. Return a default `{ loaded = false, ... }` in the factory, load asynchronously in `PlayerAdded`, and call `.set(player, loadedData)` when it finishes.
+- **Never yield inside `.update()`:** Do not call `DataStoreService:GetAsync` or `task.wait` inside `.update()`. Start with default values like `{ loaded = false, ... }`, load asynchronously in `PlayerAdded`, and call `.set(player, loadedData)` when it finishes.
 - **Mutate the draft in place:** Inside `.update(function(s) ... end)`, edit fields on `s` and return nothing. Use `.set(...)` if you want to replace the whole table.
 - **No nested `.set()` or `.update()`:** Do not call `.set()` or `.update()` on the same state while an `.update()` callback is still running.
 - **Top-level fields must be writable ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Do not mark top-level fields of a state record as `read` (nested value types can still have `read` fields).
-- **Map keys must be `string` ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Key player maps by `tostring(player.UserId)` instead of `{ [Player]: number }`.
+- **Map keys inside state records must be `string` ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Use `RoGrid.publicMap("Player", { ... })` / `RoGrid.privateMap("Player", { ... })` for player-keyed tables, or key nested maps by `tostring(player.UserId)`.
 
 ## Reading and watching on the client
 

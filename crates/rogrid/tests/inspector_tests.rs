@@ -59,9 +59,7 @@ end, { checks = { hasGold } })
 
 Shop.unusedAdmin = RoGrid.event(function(player: Player, reason: string) end)
 
-Shop.profile = RoGrid.playerState(function(_player: Player): { gold: number }
-	return { gold = 100 }
-end)
+Shop.profile = RoGrid.playerState({ gold = 100 })
 
 return Shop
 "#,

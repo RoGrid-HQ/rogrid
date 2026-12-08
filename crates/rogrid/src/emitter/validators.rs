@@ -215,7 +215,8 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         }
     }
 
-    // Assign deterministic 1-based binary state IDs: globals 1..=G, player states G+1..=G+P.
+    // Assign deterministic 1-based binary state IDs:
+    // global/publicMap states 1..=G, playerState/privateMap states G+1..=G+P.
     let mut global_state_ids: std::collections::BTreeMap<(String, String), usize> =
         std::collections::BTreeMap::new();
     let mut player_state_ids: std::collections::BTreeMap<(String, String), usize> =
@@ -224,10 +225,10 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         for m in ir.server_state_modules() {
             for st in &m.states {
                 match st.kind {
-                    StateKind::Global => {
+                    StateKind::Global | StateKind::PublicMap => {
                         global_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
                     }
-                    StateKind::Player => {
+                    StateKind::Player | StateKind::PrivateMap => {
                         player_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
                     }
                 }
@@ -373,6 +374,98 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
                     &state_key,
                     &st.value_type,
                 );
+            }
+            writeln!(body, "\t\t\t}},").unwrap();
+        }
+        writeln!(body, "\t\t}},").unwrap();
+    }
+    writeln!(body, "\t}},").unwrap();
+
+    // Emit public keyed map state schemas (wire representation is `{ [string]: Row }`)
+    writeln!(body, "\tpublicMap = {{").unwrap();
+    for m in ir.server_state_modules() {
+        let public_maps: Vec<_> = m
+            .states
+            .iter()
+            .filter(|s| s.kind == StateKind::PublicMap)
+            .collect();
+        if public_maps.is_empty() {
+            continue;
+        }
+        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        for st in public_maps {
+            let key_kind_str = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
+            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
+            writeln!(body, "\t\t\t\tkind = \"publicMap\",").unwrap();
+            writeln!(
+                body,
+                "\t\t\t\tkeyKind = {},",
+                luau_string_literal(key_kind_str)
+            )
+            .unwrap();
+            writeln!(
+                body,
+                "\t\t\t\tvalidateValue = {},",
+                render_validator_expr(&st.value_type)
+            )
+            .unwrap();
+            if binary_state {
+                let state_id = global_state_ids[&(m.module_path.clone(), st.name.clone())];
+                let state_key = format!("{}::{}", m.module_path, st.name);
+                let wire_ty = TypeIR::Map {
+                    key: Box::new(TypeIR::String),
+                    value: Box::new(st.value_type.clone()),
+                };
+                codec_emitter
+                    .as_mut()
+                    .unwrap()
+                    .render_state_codecs(&mut body, state_id, &state_key, &wire_ty);
+            }
+            writeln!(body, "\t\t\t}},").unwrap();
+        }
+        writeln!(body, "\t\t}},").unwrap();
+    }
+    writeln!(body, "\t}},").unwrap();
+
+    // Emit private keyed map state schemas (per-player filtered `{ [string]: Row }`)
+    writeln!(body, "\tprivateMap = {{").unwrap();
+    for m in ir.server_state_modules() {
+        let private_maps: Vec<_> = m
+            .states
+            .iter()
+            .filter(|s| s.kind == StateKind::PrivateMap)
+            .collect();
+        if private_maps.is_empty() {
+            continue;
+        }
+        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        for st in private_maps {
+            let key_kind_str = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
+            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
+            writeln!(body, "\t\t\t\tkind = \"privateMap\",").unwrap();
+            writeln!(
+                body,
+                "\t\t\t\tkeyKind = {},",
+                luau_string_literal(key_kind_str)
+            )
+            .unwrap();
+            writeln!(
+                body,
+                "\t\t\t\tvalidateValue = {},",
+                render_validator_expr(&st.value_type)
+            )
+            .unwrap();
+            if binary_state {
+                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
+                let state_key = format!("{}::{}", m.module_path, st.name);
+                let wire_ty = TypeIR::Map {
+                    key: Box::new(TypeIR::String),
+                    value: Box::new(st.value_type.clone()),
+                };
+                codec_emitter
+                    .as_mut()
+                    .unwrap()
+                    .render_state_codecs(&mut body, state_id, &state_key, &wire_ty);
             }
             writeln!(body, "\t\t\t}},").unwrap();
         }

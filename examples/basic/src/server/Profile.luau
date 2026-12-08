@@ -6,13 +6,11 @@ local Profile = {}
 
 -- Private per-player state: replicated ONLY to that specific Player.
 -- Do not store server-only anti-cheat secrets here.
-Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerData
-	return {
-		loaded = false,
-		coins = 0,
-		inventory = {},
-	}
-end)
+Profile.data = RoGrid.playerState({
+	loaded = false,
+	coins = 0,
+	inventory = {},
+} :: Types.PlayerData)
 
 function Profile.awardCoins(player: Player, amount: number)
 	Profile.data.update(player, function(d)

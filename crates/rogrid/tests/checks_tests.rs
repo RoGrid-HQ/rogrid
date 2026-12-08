@@ -499,7 +499,7 @@ local RoGrid = require("@rogrid")
 local function a(_p: Player): boolean return true end
 RoGrid.checks({ a })
 local Match = {}
-Match.round = RoGrid.state(function(): number return 1 end)
+Match.round = RoGrid.state(1)
 return Match
 "#,
             codes::API_MALFORMED_CALL,

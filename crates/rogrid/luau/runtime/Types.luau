@@ -184,8 +184,11 @@ export type StateApplyDeltaFn = (
 	cur: any
 ) -> (any, number, number, number)
 
+export type MapKeyKind = "Player" | "string" | "number"
+
 export type StateSchema = {
-	kind: "state" | "playerState",
+	kind: "state" | "playerState" | "publicMap" | "privateMap",
+	keyKind: MapKeyKind?,
 	id: number?,
 	key: string?,
 	hasRefs: boolean?,
@@ -212,6 +215,52 @@ export type PlayerStateHandle<T = any> = {
 	update: (player: any, mutator: (draft: T) -> ()) -> (),
 }
 
+export type PublicPlayerMapHandle<T = any> = {
+	__rogrid_state: boolean,
+	kind: "publicMap",
+	keyKind: "Player",
+	get: (player: any) -> T,
+	all: () -> { [any]: T },
+	set: (player: any, nextRow: T) -> (),
+	update: (player: any, mutator: (draft: T) -> ()) -> (),
+}
+
+export type PublicKeyedMapHandle<K = any, T = any> = {
+	__rogrid_state: boolean,
+	kind: "publicMap",
+	keyKind: "string" | "number",
+	get: (key: K) -> T?,
+	all: () -> { [K]: T },
+	add: (key: K) -> (),
+	set: (key: K, nextRow: T) -> (),
+	update: (key: K, mutator: (draft: T) -> ()) -> (),
+	remove: (key: K) -> (),
+}
+
+export type PrivatePlayerMapHandle<T = any> = {
+	__rogrid_state: boolean,
+	kind: "privateMap",
+	keyKind: "Player",
+	get: (player: any) -> T,
+	all: () -> { [any]: T },
+	set: (player: any, nextRow: T) -> (),
+	update: (player: any, mutator: (draft: T) -> ()) -> (),
+	viewers: (player: any, players: { any }) -> (),
+}
+
+export type PrivateKeyedMapHandle<K = any, T = any> = {
+	__rogrid_state: boolean,
+	kind: "privateMap",
+	keyKind: "string" | "number",
+	get: (key: K) -> T?,
+	all: () -> { [K]: T },
+	add: (key: K) -> (),
+	set: (key: K, nextRow: T) -> (),
+	update: (key: K, mutator: (draft: T) -> ()) -> (),
+	remove: (key: K) -> (),
+	viewers: (key: K, players: { any }) -> (),
+}
+
 export type StateConnection = {
 	Disconnect: (self: any) -> (),
 }
@@ -219,6 +268,13 @@ export type StateConnection = {
 export type ClientStateProxy<T = any> = {
 	get: () -> T,
 	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
+}
+
+export type ClientMapProxy<K = any, T = any> = {
+	get: (key: K) -> T?,
+	all: () -> { [K]: T },
+	watch: (key: K, fn: (value: T?, previous: T?) -> ()) -> StateConnection,
+	watchAll: (fn: (key: K, value: T?, previous: T?) -> ()) -> StateConnection,
 }
 
 export type RuntimeSchema = {
@@ -232,6 +288,8 @@ export type RuntimeSchema = {
 	client: { [string]: { [string]: ClientEndpointSchema } },
 	state: { [string]: { [string]: StateSchema } }?,
 	playerState: { [string]: { [string]: StateSchema } }?,
+	publicMap: { [string]: { [string]: StateSchema } }?,
+	privateMap: { [string]: { [string]: StateSchema } }?,
 	serverTags: { [string]: string }?,
 	clientTags: { [string]: string }?,
 }
