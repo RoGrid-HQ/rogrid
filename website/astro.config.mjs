@@ -1,12 +1,10 @@
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
 
-const requireFromConfig = createRequire(import.meta.url);
-const starlightComponentsEntry = requireFromConfig.resolve('@astrojs/starlight/components');
+const websiteAnchor = resolve(import.meta.dirname, './package.json');
 
 const versionsManifest = JSON.parse(
   readFileSync(resolve(import.meta.dirname, './versions.json'), 'utf8'),
@@ -104,14 +102,20 @@ export default defineConfig({
   outDir,
   trailingSlash: 'ignore',
   vite: {
-    resolve: {
-      alias: [
-        {
-          find: /^@astrojs\/starlight\/components$/,
-          replacement: starlightComponentsEntry,
+    plugins: [
+      {
+        name: 'rogrid-resolve-docs-starlight-components',
+        resolveId(source, importer) {
+          if (
+            source === '@astrojs/starlight/components' &&
+            importer &&
+            !importer.startsWith(import.meta.dirname)
+          ) {
+            return this.resolve(source, websiteAnchor, { skipSelf: true });
+          }
         },
-      ],
-    },
+      },
+    ],
   },
   integrations: [
     diagnosticHeadingIdsIntegration(),
