@@ -11,7 +11,7 @@ use full_moon::ast::{
 use full_moon::visitors::Visitor;
 use walkdir::WalkDir;
 
-use crate::config::RoGridConfig;
+use crate::config::{PackageManagerKind, RoGridConfig};
 use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util::{ensure_no_symlink_or_escape, safe_write_file};
 use crate::parser::rewriter::extract_top_level_requires;
@@ -217,7 +217,7 @@ const LUAU_KEYWORDS: &[&str] = &[
     "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
 ];
 
-/// Template-local identifiers that `--module` must not shadow.
+/// Template-local & global identifiers that `--module` must not shadow.
 const RESERVED_TEMPLATE_LOCALS: &[&str] = &[
     "Players",
     "DataStoreService",
@@ -228,6 +228,10 @@ const RESERVED_TEMPLATE_LOCALS: &[&str] = &[
     "StorePromise",
     "Collection",
     "CONFIG",
+    "STORE_NAME",
+    "KEY_PREFIX",
+    "LOAD_FAIL_MSG",
+    "SESSION_END_MSG",
     "DataStore",
     "ProfileStore",
     "ProfileService",
@@ -235,7 +239,18 @@ const RESERVED_TEMPLATE_LOCALS: &[&str] = &[
     "DocumentService",
     "DataKeep",
     "Lyra",
+    "game",
+    "task",
+    "type",
+    "warn",
+    "assert",
+    "pcall",
+    "tonumber",
+    "require",
 ];
+
+/// Reserved field names on the data module that `--state` must not overwrite.
+const RESERVED_STATE_FIELDS: &[&str] = &["DEFAULTS", "CONFIG"];
 
 fn is_valid_luau_ident(value: &str) -> bool {
     let mut chars = value.chars();
@@ -271,10 +286,19 @@ fn validate_ident(label: &str, value: &str) -> Result<String, Diagnostic> {
         return Err(Diagnostic::error(
             codes::CONFIG_INVALID,
             format!(
-                "`--module {trimmed}` conflicts with a local variable used in the generated DataStore template"
+                "`--module {trimmed}` conflicts with a local or global binding used in the generated DataStore template"
             ),
         )
         .with_help("choose another module name such as `--module Data` or `--module PlayerData`"));
+    }
+    if label == "state" && RESERVED_STATE_FIELDS.contains(&trimmed) {
+        return Err(Diagnostic::error(
+            codes::CONFIG_INVALID,
+            format!(
+                "`--state {trimmed}` conflicts with the reserved `{trimmed}` field on the data module"
+            ),
+        )
+        .with_help("choose another state field name such as `--state profile` or `--state data`"));
     }
     Ok(trimmed.to_string())
 }
@@ -555,8 +579,11 @@ fn resolve_package_require(
         });
     }
 
-    // Match Pesde pure-Luau `luau_packages/` fallback from `adapters/packages.rs`.
-    if config.paths.packages.is_none() {
+    // Match Pesde pure-Luau `luau_packages/` fallback from `adapters/packages.rs` (Pesde only, when primary dir is absent).
+    if config.package_manager == PackageManagerKind::Pesde
+        && config.paths.packages.is_none()
+        && !shared_pkg_dir.exists()
+    {
         let luau_pkg_dir = project_root.join("luau_packages");
         if let Some(found) = scan_dir_for_package(&luau_pkg_dir, &target_norm) {
             return Some(ResolvedPackageRequire {
@@ -933,6 +960,20 @@ pub fn add_datastore(
     let out_name = validate_ident("out", &opts.out)?;
     let server_dir = project_root.join(&config.paths.server);
     let datastore_file = server_dir.join(format!("{out_name}.luau"));
+    let datastore_dir_init = server_dir.join(&out_name).join("init.luau");
+    if !datastore_file.exists() && datastore_dir_init.exists() {
+        return Err(Diagnostic::error(
+            codes::CONFIG_INVALID,
+            format!(
+                "`{}` already exists as a directory module; writing `{}` would create a duplicate module name",
+                datastore_dir_init.display(),
+                datastore_file.display()
+            ),
+        )
+        .with_help(
+            "choose a different `--out <Name>` or remove/rename the existing directory module first",
+        ));
+    }
 
     // Read existing DataStore.luau stamp if present
     let existing_raw = if datastore_file.exists() {
@@ -1083,6 +1124,7 @@ pub fn add_datastore(
         };
         let Some((stamp, existing_body)) = existing_stamp else {
             if opts.force {
+                ensure_no_symlink_or_escape(project_root, &datastore_file)?;
                 let mut warnings = Vec::new();
                 if let Some(existing_data) = resolve_existing_data_module(&server_dir, &module_name)
                 {
@@ -1093,6 +1135,11 @@ pub fn add_datastore(
                         opts.library,
                         opts.force,
                     )?;
+                } else {
+                    let data_file_path = server_dir.join(format!("{module_name}.luau"));
+                    ensure_no_symlink_or_escape(project_root, &data_file_path)?;
+                    let data_src = render_data_module(&module_name, &state_name, opts.library);
+                    safe_write_file(project_root, &data_file_path, data_src.as_bytes())?;
                 }
                 safe_write_file(project_root, &datastore_file, latest_full.as_bytes())?;
                 return Ok(AddDatastoreOutcome::Updated {
@@ -1156,7 +1203,12 @@ pub fn add_datastore(
             )));
         }
 
-        if switched_from.is_none() && stamp.version == latest_ver && !opts.force {
+        let latest_hash = hash_template_body(latest_body.trim_start_matches('\n'));
+        if switched_from.is_none()
+            && stamp.version == latest_ver
+            && current_hash == latest_hash
+            && !opts.force
+        {
             return Ok(AddDatastoreOutcome::UpToDate {
                 datastore_file,
                 version: latest_ver,
@@ -1247,19 +1299,20 @@ pub fn add_datastore(
                 p.name
             ))
         } else {
+            let out_flag = if out_name == "DataStore" {
+                String::new()
+            } else {
+                format!(" --out {out_name}")
+            };
             Some(format!(
-                "`{}` was not found under `{}` or `{}` yet. Install {} into `{}.{}` (or update the require path at the top of `{}`).",
+                "`{}` was not found under `{}` or `{}` yet. Install {} into `{}.{}` (or if installed elsewhere, run `rogrid add datastore {}{out_flag} --update` after installing to refresh the require path).",
                 p.name,
                 config.resolved_server_packages_rel(),
                 config.resolved_packages_rel(),
                 opts.library.display_name(),
                 p.service,
                 p.folder,
-                datastore_file
-                    .strip_prefix(project_root)
-                    .unwrap_or(&datastore_file)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
+                opts.library.slug(),
             ))
         }
     });
@@ -1720,6 +1773,7 @@ RoGrid.onPlayer(function(player: Player)
 	doc:beforeClose(function()
 		pcall({m}.{s}.finalize, player)
 		open = false
+		activeDocs[player] = nil
 	end)
 
 	local ok, reason, detail = {m}.{s}.attach(player, doc:read(), {{
@@ -1847,11 +1901,19 @@ RoGrid.onPlayer(function(player: Player)
 		closing = true
 		activeDocs[player] = nil
 		if doc:IsOpen() then
-			local res = doc:Close()
-			if res.success or not doc:IsOpen() then
-				closed = true
-			else
-				warn(`[DataStore] DocumentService close failed for {{player.Name}}: {{res.reason}}`)
+			for attempt = 1, 3 do
+				local okClose, res = pcall(function()
+					return doc:Close()
+				end)
+				if (okClose and res and res.success) or not doc:IsOpen() then
+					closed = true
+					break
+				end
+				local reasonStr = if not okClose then tostring(res) elseif res then tostring(res.reason) else "unknown"
+				warn(`[DataStore] DocumentService close attempt {{attempt}} failed for {{player.Name}}: {{reasonStr}}`)
+				if attempt < 3 then
+					task.wait(attempt * 1.5)
+				end
 			end
 		else
 			closed = true
@@ -1861,6 +1923,28 @@ RoGrid.onPlayer(function(player: Player)
 			disconnectHook = nil
 		end
 		closing = false
+		if not closed and doc:IsOpen() then
+			-- Background retry with backoff so a transient outage never strands a session lock.
+			task.spawn(function()
+				for attempt = 1, 5 do
+					task.wait(attempt * 5)
+					if closed or not doc:IsOpen() then
+						break
+					end
+					local okRetry, res = pcall(function()
+						return doc:Close()
+					end)
+					if (okRetry and res and res.success) or not doc:IsOpen() then
+						closed = true
+						if disconnectHook ~= nil then
+							disconnectHook()
+							disconnectHook = nil
+						end
+						break
+					end
+				end
+			end)
+		end
 	end
 
 	local ok, reason, detail = {m}.{s}.attach(player, doc:GetCache(), {{
@@ -1960,6 +2044,18 @@ RoGrid.onPlayer(function(player: Player)
 
 	local active = true
 	local attached = false
+	local function releaseKeepSafely()
+		local okRel, res = pcall(function()
+			return keep:Release()
+		end)
+		if not okRel then
+			warn(`[DataStore] DataKeep Release error for {{player.Name}}: {{res}}`)
+		elseif type(res) == "table" and type((res :: any).catch) == "function" then
+			(res :: any):catch(function(err: any)
+				warn(`[DataStore] DataKeep Release rejected for {{player.Name}}: {{err}}`)
+			end)
+		end
+	end
 	local function onSessionLost()
 		if not active then
 			return
@@ -1968,9 +2064,7 @@ RoGrid.onPlayer(function(player: Player)
 		activeKeeps[player] = nil
 		{m}.{s}.detach(player)
 		if keep:IsActive() then
-			pcall(function()
-				keep:Release()
-			end)
+			releaseKeepSafely()
 		end
 		if attached and player.Parent == Players then
 			player:Kick(SESSION_END_MSG)
@@ -1993,7 +2087,7 @@ RoGrid.onPlayer(function(player: Player)
 			activeKeeps[player] = nil
 			if active then
 				active = false
-				keep:Release()
+				releaseKeepSafely()
 			end
 		end,
 	}})
@@ -2004,7 +2098,7 @@ RoGrid.onPlayer(function(player: Player)
 		active = false
 		activeKeeps[player] = nil
 		if reason ~= "player_left" and reason ~= "detached" then
-			keep:Release()
+			releaseKeepSafely()
 		end
 		if reason ~= "player_left" and player.Parent == Players then
 			player:Kick(LOAD_FAIL_MSG)
@@ -2063,9 +2157,9 @@ local Store = Lyra.createPlayerStore({{
 		function(userId: string, newData: any)
 			local player = Players:GetPlayerByUserId(tonumber(userId) or 0)
 			if player ~= nil then
-				local okSync, reasonSync, detailSync = {m}.{s}.sync(player, newData)
-				if not okSync and reasonSync ~= "player_left" then
-					warn(`[DataStore] Lyra sync failed for {{player.Name}} ({{reasonSync}}): {{detailSync}}`)
+				local okSync, errSync = {m}.{s}.sync(player, newData)
+				if not okSync and player.Parent == Players then
+					warn(`[DataStore] Lyra sync failed for {{player.Name}}: {{errSync}}`)
 				end
 			end
 		end,
@@ -2147,6 +2241,7 @@ local Store = DataStoreService:GetDataStore(STORE_NAME)
 local latestByPlayer: {{ [Player]: any }} = {{}}
 local aliveByPlayer: {{ [Player]: boolean }} = {{}}
 local savingByUserId: {{ [number]: boolean }} = {{}}
+local pendingFinalSaves: {{ [number]: number }} = {{}}
 
 local function saveSnapshotWithRetry(userId: number, getSnapshot: () -> any)
 	while savingByUserId[userId] do
@@ -2175,7 +2270,7 @@ local function saveSnapshotWithRetry(userId: number, getSnapshot: () -> any)
 end
 
 RoGrid.onPlayer(function(player: Player)
-	while savingByUserId[player.UserId] do
+	while savingByUserId[player.UserId] or (pendingFinalSaves[player.UserId] or 0) > 0 do
 		task.wait(0.05)
 	end
 
@@ -2212,9 +2307,13 @@ RoGrid.onPlayer(function(player: Player)
 			local finalSnap = latestByPlayer[player]
 			latestByPlayer[player] = nil
 			if finalSnap ~= nil then
-				saveSnapshotWithRetry(player.UserId, function()
+				local userId = player.UserId
+				pendingFinalSaves[userId] = (pendingFinalSaves[userId] or 0) + 1
+				saveSnapshotWithRetry(userId, function()
 					return finalSnap
 				end)
+				local remaining = (pendingFinalSaves[userId] or 1) - 1
+				pendingFinalSaves[userId] = if remaining > 0 then remaining else nil
 			end
 		end,
 	}})

@@ -814,7 +814,7 @@ return Data
             .contains("newer than this RoGrid CLI")
     );
 
-    // Pesde manifest & `luau_packages` fallback + strict spec matching (no false substring match)
+    // Pesde manifest strict spec matching (no false substring match)
     let d6 = new_project("pesde-manifest");
     write_file(
         d6.path(),
@@ -873,22 +873,135 @@ MyDoc = { name = "anthony0br/documentservice", version = "^1.2.2", target = "rob
         }
         other => panic!("expected Created, got {other:?}"),
     }
-}
 
-#[test]
-fn add_datastore_runtime_executes_raw_documentservice_and_datakeep_templates() {
-    use std::process::Command;
+    // M3: `--update` refreshes a stale require path on the same template version after installing into `Packages/`
+    let d7 = new_project("update-stale-require");
+    add_datastore(
+        d7.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    let ds7 = d7.path().join("src/server/DataStore.luau");
+    assert!(
+        fs::read_to_string(&ds7)
+            .unwrap()
+            .contains("ServerStorage.ServerPackages.ProfileStore")
+    );
+    // Now user installs ProfileStore into `Packages/` and runs `--update` (NO `--force` needed!)
+    write_file(d7.path(), "Packages/ProfileStore.lua", "return {}");
+    let upd7 = add_datastore(
+        d7.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(upd7, AddDatastoreOutcome::Updated { .. }));
+    assert!(
+        fs::read_to_string(&ds7)
+            .unwrap()
+            .contains("ReplicatedStorage.Packages.ProfileStore")
+    );
 
-    // Locate `lune` (always present in CI; skip gracefully only if unavailable locally).
-    let lune_check = Command::new("lune").arg("--version").output();
-    if lune_check.is_err() || !lune_check.unwrap().status.success() {
-        return;
+    // L1: `luau_packages/` fallback ONLY applies for `package_manager = "pesde"` when `roblox_packages/` is absent
+    let d8_wally = new_project("wally-ignores-luau-pkgs");
+    write_file(
+        d8_wally.path(),
+        "luau_packages/ProfileStore.luau",
+        "return {}",
+    );
+    let out8_wally = add_datastore(
+        d8_wally.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    match out8_wally {
+        AddDatastoreOutcome::Created {
+            datastore_file,
+            install_hint,
+            ..
+        } => {
+            assert!(install_hint.is_some(), "Wally must ignore luau_packages/");
+            assert!(
+                fs::read_to_string(&datastore_file)
+                    .unwrap()
+                    .contains("ServerStorage.ServerPackages.ProfileStore")
+            );
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+    let d8_pesde = new_project("pesde-uses-luau-pkgs");
+    write_file(
+        d8_pesde.path(),
+        "rogrid.toml",
+        r#"
+package_manager = "pesde"
+
+[project]
+name = "pesde-uses-luau-pkgs"
+"#,
+    );
+    write_file(
+        d8_pesde.path(),
+        "luau_packages/ProfileStore.luau",
+        "return {}",
+    );
+    let out8_pesde = add_datastore(
+        d8_pesde.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    match out8_pesde {
+        AddDatastoreOutcome::Created {
+            datastore_file,
+            install_hint,
+            ..
+        } => {
+            assert!(install_hint.is_none());
+            assert!(
+                fs::read_to_string(&datastore_file)
+                    .unwrap()
+                    .contains("ReplicatedStorage.Packages.ProfileStore")
+            );
+        }
+        other => panic!("expected Created, got {other:?}"),
     }
 
-    // Scaffold & compile `raw`, `documentservice`, and `datakeep` projects
-    let raw_dir = new_project("lune-raw");
-    add_datastore(
-        raw_dir.path(),
+    // L3: `--out` refuses if directory module `src/server/DataStore/init.luau` exists
+    let d9 = new_project("out-dir-collision");
+    write_file(d9.path(), "src/server/DataStore/init.luau", "return {}");
+    let err9 = add_datastore(
+        d9.path(),
         &AddDatastoreOptions {
             library: DatastoreLibrary::Raw,
             module: None,
@@ -899,40 +1012,96 @@ fn add_datastore_runtime_executes_raw_documentservice_and_datakeep_templates() {
             force: false,
         },
     )
-    .unwrap();
-    check_project(raw_dir.path()).unwrap();
+    .unwrap_err();
+    assert!(err9.message.contains("directory module"));
 
-    let doc_dir = new_project("lune-docservice");
-    add_datastore(
-        doc_dir.path(),
+    // L4: `--update --force` on an unstamped file with no Data.luau creates starter Data.luau too
+    let d10 = new_project("update-force-unstamped");
+    write_file(
+        d10.path(),
+        "src/server/DataStore.luau",
+        "-- custom unstamped\nreturn {}\n",
+    );
+    let out10 = add_datastore(
+        d10.path(),
         &AddDatastoreOptions {
-            library: DatastoreLibrary::DocumentService,
+            library: DatastoreLibrary::Raw,
             module: None,
             state: None,
             out: "DataStore".to_string(),
             diff: false,
-            update: false,
-            force: false,
+            update: true,
+            force: true,
         },
     )
     .unwrap();
-    check_project(doc_dir.path()).unwrap();
+    assert!(matches!(out10, AddDatastoreOutcome::Updated { .. }));
+    assert!(d10.path().join("src/server/Data.luau").exists());
+    assert!(check_project(d10.path()).is_ok());
 
-    let dk_dir = new_project("lune-datakeep");
-    add_datastore(
-        dk_dir.path(),
-        &AddDatastoreOptions {
-            library: DatastoreLibrary::DataKeep,
-            module: None,
-            state: None,
-            out: "DataStore".to_string(),
-            diff: false,
-            update: false,
-            force: false,
-        },
-    )
-    .unwrap();
-    check_project(dk_dir.path()).unwrap();
+    // L5: Global shadowing (`--module task`) and reserved data fields (`--state DEFAULTS`, `--state CONFIG`) rejected
+    for (module, state) in [
+        (Some("task"), None),
+        (Some("STORE_NAME"), None),
+        (None, Some("DEFAULTS")),
+        (None, Some("CONFIG")),
+    ] {
+        assert!(
+            add_datastore(
+                d10.path(),
+                &AddDatastoreOptions {
+                    library: DatastoreLibrary::Raw,
+                    module: module.map(str::to_string),
+                    state: state.map(str::to_string),
+                    out: "OtherStore".to_string(),
+                    diff: false,
+                    update: false,
+                    force: false,
+                },
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn add_datastore_runtime_executes_generated_templates() {
+    use std::process::Command;
+
+    // Locate `lune` (required in CI; skip only if absent on non-CI developer machine).
+    let lune_check = Command::new("lune").arg("--version").output();
+    if lune_check.is_err() || !lune_check.unwrap().status.success() {
+        if std::env::var_os("CI").is_some() {
+            panic!("`lune` must be installed in CI to execute generated datastore templates");
+        }
+        return;
+    }
+
+    // Scaffold & compile `raw`, `documentservice`, `datakeep`, `lapis`, and `lyra` projects
+    let scaffold_and_check = |name: &str, lib: DatastoreLibrary| -> TempDir {
+        let dir = new_project(name);
+        add_datastore(
+            dir.path(),
+            &AddDatastoreOptions {
+                library: lib,
+                module: None,
+                state: None,
+                out: "DataStore".to_string(),
+                diff: false,
+                update: false,
+                force: false,
+            },
+        )
+        .unwrap();
+        check_project(dir.path()).unwrap();
+        dir
+    };
+
+    let raw_dir = scaffold_and_check("lune-raw", DatastoreLibrary::Raw);
+    let doc_dir = scaffold_and_check("lune-docservice", DatastoreLibrary::DocumentService);
+    let dk_dir = scaffold_and_check("lune-datakeep", DatastoreLibrary::DataKeep);
+    let lapis_dir = scaffold_and_check("lune-lapis", DatastoreLibrary::Lapis);
+    let lyra_dir = scaffold_and_check("lune-lyra", DatastoreLibrary::Lyra);
 
     let harness_dir = TempDir::new().unwrap();
     let harness_path = harness_dir.path().join("verify_templates.luau");
@@ -947,6 +1116,8 @@ local task = require("@lune/task")
 local rawOut = process.args[1]
 local docOut = process.args[2]
 local dkOut = process.args[3]
+local lapisOut = process.args[4]
+local lyraOut = process.args[5]
 
 local function createSignal()
 	local listeners = {}
@@ -1296,28 +1467,31 @@ do
 	env.Data.awardCoins(alice, 100)
 	assert(env.Data.profile.get(alice).coins == 105, "raw H2: expected coins=105 before leave")
 
-	-- Leave while autosave UpdateAsync is still in flight
-	env.leave(alice)
-	task.wait(0.15)
-	assert(env.dsData["Player_1001"] ~= nil, "raw H2: final snapshot was NEVER saved!")
-	assert(env.dsData["Player_1001"].coins == 105, "raw H2: expected final saved coins=105, got " .. tostring(env.dsData["Player_1001"].coins))
-
-	-- Rejoin must NOT hang on leaked savingByUserId lock!
+	-- Leave while autosave UpdateAsync is still in flight, AND rejoin 0ms later (M1 race check!)
+	task.spawn(function()
+		env.leave(alice)
+	end)
 	local alice2 = env.makePlayer("Alice", 1001)
 	env.join(alice2)
-	task.wait(0.02)
-	assert(env.Data.profile.canWrite(alice2), "raw H2: rejoin hung or failed after leave-during-autosave")
-	assert(env.Data.profile.get(alice2).coins == 105, "raw H2: rejoined player did not load 105 coins")
+
+	local joinDeadline = os.clock() + 1.0
+	while not env.Data.profile.canWrite(alice2) and os.clock() < joinDeadline do
+		task.wait(0.005)
+	end
+	assert(env.Data.profile.canWrite(alice2), "raw H2/M1: rejoin hung or failed after 0ms leave-during-autosave")
+	assert(env.dsData["Player_1001"] ~= nil and env.dsData["Player_1001"].coins == 105, "raw M1: final snapshot rolled back! got " .. tostring(env.dsData["Player_1001"] and env.dsData["Player_1001"].coins))
+	assert(env.Data.profile.get(alice2).coins == 105, "raw M1: 0ms rejoined player rolled back! got " .. tostring(env.Data.profile.get(alice2).coins))
 	env.leave(alice2)
 	env.shutdown()
 end
 
 -- =========================================================================
--- TEST 2: DocumentService 1.2.2 template (H3 Open/Close/Save + M2 rejoin guard)
+-- TEST 2: DocumentService 1.2.2 template (H3 Open/Close/Save + M2 close retry & rejoin guard)
 -- =========================================================================
 do
 	local openCount = 0
-	local closeCount = 0
+	local closeAttempts = 0
+	local closeSucceeded = false
 	local saveCount = 0
 	local docCache = {}
 	local mockDocumentService = {
@@ -1360,8 +1534,14 @@ do
 						function doc:Close()
 							isClosing = true
 							for _, fn in hooks do fn() end
-							task.wait(0.05)
-							closeCount += 1
+							task.wait(0.03)
+							closeAttempts += 1
+							-- Fail first attempt to verify M2 close retry!
+							if closeAttempts == 1 then
+								isClosing = false
+								return { success = false, reason = "RobloxAPIError" }
+							end
+							closeSucceeded = true
 							isOpen = false
 							isClosing = false
 							return { success = true }
@@ -1384,23 +1564,28 @@ do
 	env.DataStore.saveNow(bob)
 	assert(saveCount == 1, "doc H3: expected doc:Save() to be called")
 
-	-- Trigger leave (close takes 0.05s) and immediately rejoin same UserId -> Open() asserts!
+	-- Trigger leave (first Close fails, retry succeeds) and immediately rejoin while closing -> caught & kicked!
 	task.spawn(function()
 		env.leave(bob)
 	end)
 	task.wait(0.01)
 	local bobRejoin = env.makePlayer("Bob", 2002)
 	env.join(bobRejoin)
-	task.wait(0.08)
+
+	local closeDeadline = os.clock() + 1.0
+	while not closeSucceeded and os.clock() < closeDeadline do
+		task.wait(0.005)
+	end
 	assert(bobRejoin.kickedWith ~= nil, "doc M2: rejoin during Close() assertion must kick cleanly instead of stranding pending")
-	assert(closeCount == 1, "doc H3: expected doc:Close() to finish")
+	assert(closeAttempts == 2 and closeSucceeded, "doc M2: expected Close() retry to succeed after transient failure")
 end
 
 -- =========================================================================
--- TEST 3: DataKeep template (M4 zero activeKeeps leak on normal leave)
+-- TEST 3: DataKeep template (M4 zero activeKeeps leak + L7 caught Release rejection)
 -- =========================================================================
 do
 	local releaseCount = 0
+	local releaseCatchAttached = false
 	local mockDataKeep = {
 		GetStore = function(_name, defaults)
 			local store = {
@@ -1421,6 +1606,12 @@ do
 							active = false
 							releaseCount += 1
 							released:FireSync()
+							return {
+								catch = function(_, fn)
+									releaseCatchAttached = true
+									fn("simulated release rejection")
+								end,
+							}
 						end,
 					}
 					return {
@@ -1444,7 +1635,100 @@ do
 	env.leave(carol)
 	task.wait(0.01)
 	assert(releaseCount == 1, "datakeep: expected Release() once")
+	assert(releaseCatchAttached, "datakeep L7: expected Release() promise rejection to be caught")
 	assert(env.DataStore.getSession(carol) == nil, "datakeep M4: activeKeeps leaked player after normal leave!")
+end
+
+-- =========================================================================
+-- TEST 4: Lapis template (L6 beforeClose clears activeDocs so saveNow never throws)
+-- =========================================================================
+do
+	local triggerLibraryClose
+	local mockLapis = {
+		createCollection = function(_name, cfg)
+			return {
+				load = function(_, _key, _ids)
+					local data = table.clone(cfg.defaultData)
+					local closed = false
+					local beforeCloseFn
+					local doc = {}
+					function doc:read() return data end
+					function doc:write(nextData) data = nextData end
+					function doc:beforeClose(fn) beforeCloseFn = fn end
+					function doc:save()
+						assert(not closed, "Cannot save a closed document")
+						return { catch = function() end }
+					end
+					function doc:close()
+						if beforeCloseFn then beforeCloseFn() end
+						closed = true
+						return { await = function() return true end, catch = function() end }
+					end
+					triggerLibraryClose = function()
+						if beforeCloseFn then beforeCloseFn() end
+						closed = true
+					end
+					return { await = function() return true, doc end }
+				end,
+			}
+		end,
+	}
+	local env = createRuntimeEnv(lapisOut, { Lapis = mockLapis })
+	local dave = env.makePlayer("Dave", 4004)
+	env.join(dave)
+	task.wait(0.01)
+	assert(env.Data.profile.canWrite(dave), "lapis: expected canWrite=true")
+	env.DataStore.saveNow(dave)
+	triggerLibraryClose()
+	-- L6: saveNow after library-initiated beforeClose MUST be a no-op, not throw!
+	env.DataStore.saveNow(dave)
+	assert(env.DataStore.getSession(dave) == nil, "lapis L6: activeDocs must be cleared in beforeClose")
+end
+
+-- =========================================================================
+-- TEST 5: Lyra template (L0 2-return sync(player, data) without nil/arity bug)
+-- =========================================================================
+do
+	local mockLyra = {
+		createPlayerStore = function(cfg)
+			local dataByUser = {}
+			local store = {}
+			function store:loadAsync(player)
+				local uid = tostring(player.UserId)
+				dataByUser[uid] = table.clone(cfg.template)
+				for _, cb in cfg.changedCallbacks do
+					cb(uid, dataByUser[uid])
+				end
+			end
+			function store:updateAsync(player, mutator)
+				local uid = tostring(player.UserId)
+				local draft = table.clone(dataByUser[uid])
+				if mutator(draft) then
+					dataByUser[uid] = draft
+					for _, cb in cfg.changedCallbacks do
+						cb(uid, draft)
+					end
+				end
+				return true
+			end
+			function store:saveAsync() end
+			function store:unloadAsync() end
+			function store:closeAsync() end
+			return store
+		end,
+	}
+	local env = createRuntimeEnv(lyraOut, { Lyra = mockLyra })
+	local eve = env.makePlayer("Eve", 5005)
+	env.join(eve)
+	task.wait(0.01)
+	assert(env.Data.profile.get(eve) ~= nil and env.Data.profile.get(eve).coins == 0, "lyra L0: expected initial synced state")
+	env.DataStore.update(eve, function(d)
+		d.coins += 77
+		return true
+	end)
+	assert(env.Data.profile.get(eve).coins == 77, "lyra L0: expected updated synced coins=77")
+	env.leave(eve)
+	env.shutdown()
 end
 
 print("ALL_TEMPLATE_RUNTIME_TESTS_PASSED")
@@ -1458,6 +1742,8 @@ print("ALL_TEMPLATE_RUNTIME_TESTS_PASSED")
         .arg(raw_dir.path().join(".rogrid/out"))
         .arg(doc_dir.path().join(".rogrid/out"))
         .arg(dk_dir.path().join(".rogrid/out"))
+        .arg(lapis_dir.path().join(".rogrid/out"))
+        .arg(lyra_dir.path().join(".rogrid/out"))
         .output()
         .expect("failed to run lune template runtime test");
 
