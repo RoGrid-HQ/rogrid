@@ -19,6 +19,7 @@
     liveDot: $("live-dot"),
     sessionLabel: $("session-label"),
     stalePill: $("stale-pill"),
+    readonlyPill: $("readonly-pill"),
     sessionPicker: $("session-picker"),
     sessionBtn: $("session-btn"),
     sessionMenu: $("session-menu"),
@@ -32,11 +33,14 @@
     netRows: $("net-rows"),
     netFooterStatus: $("net-footer-status"),
     netDetail: $("net-detail"),
+    stateRailSearch: $("state-rail-search"),
     stateRailList: $("state-rail-list"),
     stateRailFooter: $("state-rail-footer"),
     stateTitle: $("state-title"),
     stateSrc: $("state-src"),
+    stateEntryBar: $("state-entry-bar"),
     stateSnapshotBody: $("state-snapshot-body"),
+    stateApplyBar: $("state-apply-bar"),
     mutationsCount: $("mutations-count"),
     mutationsRows: $("mutations-rows"),
     endpointsSummary: $("endpoints-summary"),
@@ -44,10 +48,12 @@
     epSort: $("ep-sort"),
     epRows: $("ep-rows"),
     epCliCopy: $("ep-cli-copy"),
+    epInvokeCard: $("ep-invoke-card"),
   };
 
   const state = {
     token: "",
+    readOnly: false,
     tab: "network",
     paused: false,
     epoch: 0,
@@ -60,6 +66,7 @@
     eventsBySeq: new Map(),
     selectedSeq: null,
     lastDetailSeq: undefined,
+    replayOpenSeq: null,
     hasRenderedNetwork: false,
     netFilter: "all",
     netSearch: "",
@@ -67,8 +74,20 @@
     lastStateRaw: "",
     selectedStore: null,
     stateMode: "tree",
+    stateRailFilter: "",
+    entryFilter: "",
+    collapsedGroups: {},
+    editingPath: null,
+    pendingTarget: null,
+    pendingOps: new Map(),
+    pendingJsonText: null,
+    applyStatus: null,
+    commandBusy: false,
     endpointsData: null,
     lastEndpointsRaw: "",
+    selectedEndpointKey: null,
+    lastRenderedEpKey: null,
+    lastRenderedEpReadOnly: null,
     epSearch: "",
     epSort: "rejections",
     pollTimer: null,
@@ -277,6 +296,129 @@
     return apiGetText(path).then(JSON.parse);
   }
 
+  function apiPostJson(path, body) {
+    return fetch(path, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + state.token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    }).then(function (res) {
+      if (res.status === 401) {
+        showAuthGate("Invalid or expired session token. Paste the token from .rogrid/companion.json.");
+        throw new Error("unauthorized");
+      }
+      return res.text().then(function (txt) {
+        let parsed = null;
+        try { parsed = JSON.parse(txt); } catch (_) { parsed = { ok: false, error: txt || ("HTTP " + res.status) }; }
+        return { status: res.status, data: parsed };
+      });
+    });
+  }
+
+  function sleepMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function runInspectorCommand(payload) {
+    if (state.readOnly) {
+      return Promise.resolve({ ok: false, status: "failed", error: "Inspector is running in --read-only mode" });
+    }
+    const reqBody = Object.assign({}, payload);
+    if (state.sessionId && !reqBody.sessionId) reqBody.sessionId = state.sessionId;
+    return apiPostJson("/v1/inspect/command", reqBody).then(function (submitted) {
+      if (submitted.status !== 202 && submitted.status !== 200) {
+        return {
+          ok: false,
+          status: "failed",
+          error: (submitted.data && submitted.data.error) || ("HTTP " + submitted.status),
+        };
+      }
+      const cmdId = submitted.data && submitted.data.id;
+      if (!cmdId) {
+        return { ok: false, status: "failed", error: "missing command id from companion server" };
+      }
+      const deadline = Date.now() + 16500;
+      function pollCmd() {
+        return apiGet("/v1/inspect/command/" + encodeURIComponent(cmdId)).then(function (res) {
+          if (res.status !== "pending") {
+            return res;
+          }
+          if (Date.now() >= deadline) {
+            return {
+              ok: false,
+              id: cmdId,
+              status: "timeout",
+              error: "timed out waiting for Play Solo (command may still complete)",
+            };
+          }
+          return sleepMs(90).then(pollCmd);
+        });
+      }
+      return pollCmd();
+    });
+  }
+
+  function getKnownPlayers() {
+    const byKey = {};
+    const out = [];
+    function addPlayer(p) {
+      if (!p || !p.name) return;
+      const k = p.userId ? "id:" + p.userId : "n:" + p.name;
+      if (byKey[k]) return;
+      byKey[k] = true;
+      out.push({ name: p.name, userId: p.userId || 0 });
+    }
+    if (state.stateData) {
+      (state.stateData.players || []).forEach(addPlayer);
+      (state.stateData.hydrated || []).forEach(addPlayer);
+    }
+    for (let i = state.events.length - 1; i >= 0 && out.length < 32; i--) {
+      if (state.events[i].player) addPlayer(state.events[i].player);
+    }
+    return out;
+  }
+
+  function isPreviewTruncatedOrLossy(val) {
+    if (val === null || val === undefined || typeof val !== "object") return false;
+    if (Array.isArray(val)) return val.some(isPreviewTruncatedOrLossy);
+    if (val.truncated === true || val.__truncated === true) return true;
+    const keys = Object.keys(val);
+    if (val.t && keys.length <= 4) {
+      if (val.t === "nil" || val.t === "EnumItem") return false;
+      return true;
+    }
+    return keys.some(function (k) { return isPreviewTruncatedOrLossy(val[k]); });
+  }
+
+  function unboxPreviewForJson(val) {
+    if (val === null || val === undefined) return null;
+    if (typeof val !== "object") return val;
+    if (Array.isArray(val)) return val.map(unboxPreviewForJson);
+    const keys = Object.keys(val);
+    if (val.t && keys.length <= 4) {
+      if (val.t === "nil") return null;
+      if (val.t === "EnumItem") return val.v;
+    }
+    const out = {};
+    keys.forEach(function (k) { out[k] = unboxPreviewForJson(val[k]); });
+    return out;
+  }
+
+  function defaultArgForType(typeStr) {
+    const t = String(typeStr || "").trim();
+    if (t === "number" || /^RoGrid\.(u8|u16|u32|i8|i16|i32|f32)$/.test(t)) return 0;
+    if (t === "boolean") return false;
+    if (t === "string") return "";
+    if (t.endsWith("?")) return null;
+    if (t.startsWith("{")) return [];
+    const lit = t.match(/^"([^"]*)"/);
+    if (lit) return lit[1];
+    return "";
+  }
+
   function showAuthGate(errMsg) {
     dom.authGate.classList.remove("hidden");
     dom.workspace.classList.add("hidden");
@@ -314,6 +456,13 @@
       : "Waiting for Studio";
     if (dom.sessionLabel.textContent !== nextLabel) {
       dom.sessionLabel.textContent = nextLabel;
+    }
+
+    if (typeof meta.readOnly === "boolean") {
+      state.readOnly = meta.readOnly;
+      if (dom.readonlyPill) {
+        dom.readonlyPill.classList.toggle("hidden", !state.readOnly);
+      }
     }
 
     if (meta.staleBuild && meta.sessionBuildId && meta.latestBuildId) {
@@ -494,6 +643,19 @@
     titleGroup.appendChild(metaRow);
     head.appendChild(titleGroup);
 
+    const actionsWrap = el("div", "detail-header-actions");
+    const canReplay = ev.direction === "c2s" && !ev.aggregated && !state.readOnly;
+    if (canReplay) {
+      const replayBtn = el("button", "top-btn" + (state.replayOpenSeq === ev.seq ? " accent" : ""), "Replay");
+      replayBtn.type = "button";
+      replayBtn.addEventListener("click", function () {
+        state.replayOpenSeq = state.replayOpenSeq === ev.seq ? null : ev.seq;
+        state.lastDetailSeq = undefined;
+        renderDetail(ev);
+      });
+      actionsWrap.appendChild(replayBtn);
+    }
+
     const copyBtn = el("button", "top-btn", "Copy JSON");
     copyBtn.type = "button";
     copyBtn.addEventListener("click", function () {
@@ -501,7 +663,8 @@
       delete clean._search;
       copyText(JSON.stringify(clean, null, 2), copyBtn);
     });
-    head.appendChild(copyBtn);
+    actionsWrap.appendChild(copyBtn);
+    head.appendChild(actionsWrap);
     dom.netDetail.appendChild(head);
 
     const body = el("div", "detail-body");
@@ -540,6 +703,23 @@
       body.appendChild(el("div", "verdict-box warn", "Unreliable payload ~" + (ev.approxBytes || 0) + "B approaches Roblox's ~900B silent drop limit."));
     }
 
+    if (canReplay && state.replayOpenSeq === ev.seq) {
+      const defPlayer = ev.player
+        ? (ev.player.userId ? String(ev.player.userId) : (ev.player.name || ""))
+        : "";
+      body.appendChild(buildInvokeDrawer({
+        title: "Replay / Invoke in Play Solo",
+        endpointKey: ev.endpoint,
+        wire: ev.wire || "standard",
+        defaultPlayer: defPlayer,
+        defaultArgs: isPreviewTruncatedOrLossy(ev.args) ? "[]" : JSON.stringify(unboxPreviewForJson(ev.args || [])),
+        lossyWarning: isPreviewTruncatedOrLossy(ev.args)
+          ? "Captured args contained truncated/non-JSON preview values — enter explicit JSON args below."
+          : "",
+        buttonLabel: "Send",
+      }));
+    }
+
     const argsSec = el("div");
     argsSec.appendChild(el("div", "section-label", "Payload (" + (ev.approxBytes || 0) + "B approx)"));
     const argsCode = el("pre", "code-card");
@@ -575,120 +755,665 @@
     dom.netDetail.appendChild(cliBar);
   }
 
-  // --- State Rendering ---
+  function buildInvokeDrawer(cfg) {
+    const drawer = el("div", "replay-drawer");
+    const headRow = el("div", "replay-row");
+    headRow.appendChild(el("span", "section-label", cfg.title));
+
+    const isStandardWire = cfg.wire === "standard";
+    const rawLabel = el("label", "raw-toggle");
+    const rawCheck = el("input");
+    rawCheck.type = "checkbox";
+    rawCheck.disabled = !isStandardWire;
+    rawLabel.appendChild(rawCheck);
+    rawLabel.appendChild(el("span", "", isStandardWire ? "--raw (bypass arg schema)" : "--raw (standard wire only)"));
+    headRow.appendChild(rawLabel);
+    drawer.appendChild(headRow);
+
+    if (cfg.lossyWarning) {
+      drawer.appendChild(el("div", "apply-msg err", cfg.lossyWarning));
+    }
+
+    const ctrlRow = el("div", "replay-row");
+    const knownPlayers = getKnownPlayers();
+    const playerInput = knownPlayers.length > 0 ? el("select", "select-input") : el("input", "search-input");
+    if (knownPlayers.length > 0) {
+      playerInput.style.flex = "1";
+      knownPlayers.forEach(function (p) {
+        const opt = el("option", "", p.name + (p.userId ? " (" + p.userId + ")" : ""));
+        opt.value = p.userId ? ("id:" + p.userId) : ("name:" + p.name);
+        if (cfg.defaultPlayer && (String(p.userId) === cfg.defaultPlayer || p.name === cfg.defaultPlayer)) {
+          opt.selected = true;
+        }
+        playerInput.appendChild(opt);
+      });
+      const hasDefault = knownPlayers.some(function (p) {
+        return cfg.defaultPlayer && (String(p.userId) === cfg.defaultPlayer || p.name === cfg.defaultPlayer);
+      });
+      if (cfg.defaultPlayer && !hasDefault) {
+        const opt = el("option", "", cfg.defaultPlayer);
+        opt.value = "raw:" + cfg.defaultPlayer;
+        opt.selected = true;
+        playerInput.appendChild(opt);
+      }
+    } else {
+      playerInput.type = "text";
+      playerInput.placeholder = "Player name or UserId";
+      playerInput.value = cfg.defaultPlayer || "";
+      playerInput.style.flex = "1";
+    }
+    ctrlRow.appendChild(playerInput);
+
+    const sendBtn = el("button", "primary-btn", cfg.buttonLabel || "Send");
+    sendBtn.type = "button";
+    ctrlRow.appendChild(sendBtn);
+    drawer.appendChild(ctrlRow);
+
+    const argsTa = el("textarea", "code-card json-editor");
+    argsTa.style.minHeight = "56px";
+    argsTa.value = cfg.defaultArgs || "[]";
+    drawer.appendChild(argsTa);
+
+    const statusLine = el("div", "apply-msg", "Runs server validation, checks, and handler with reply captured here.");
+    drawer.appendChild(statusLine);
+
+    sendBtn.addEventListener("click", function () {
+      const rawPlayerVal = (playerInput.value || "").trim();
+      if (!rawPlayerVal) {
+        statusLine.className = "apply-msg err";
+        statusLine.textContent = "Choose a live player name or UserId first.";
+        return;
+      }
+      let playerVal = rawPlayerVal;
+      if (rawPlayerVal.indexOf("id:") === 0) {
+        playerVal = Number(rawPlayerVal.slice(3));
+      } else if (rawPlayerVal.indexOf("name:") === 0) {
+        playerVal = rawPlayerVal.slice(5);
+      } else if (rawPlayerVal.indexOf("raw:") === 0) {
+        playerVal = rawPlayerVal.slice(4);
+      }
+      let parsedArgs;
+      try {
+        parsedArgs = JSON.parse(argsTa.value || "[]");
+      } catch (err) {
+        statusLine.className = "apply-msg err";
+        statusLine.textContent = "Invalid JSON args: " + err.message;
+        return;
+      }
+      if (!Array.isArray(parsedArgs)) {
+        statusLine.className = "apply-msg err";
+        statusLine.textContent = "Arguments must be a JSON array, e.g. [\"Sword\", 1].";
+        return;
+      }
+      sendBtn.disabled = true;
+      statusLine.className = "apply-msg";
+      statusLine.textContent = "Executing in Play Solo...";
+      runInspectorCommand({
+        kind: "callEndpoint",
+        endpoint: cfg.endpointKey,
+        player: playerVal,
+        args: parsedArgs,
+        raw: Boolean(rawCheck.checked),
+      }).then(function (resp) {
+        sendBtn.disabled = false;
+        if (resp.status === "completed" && resp.result) {
+          const outcome = resp.result.outcome || "ok";
+          const detail = resp.result.detail ? " (" + resp.result.detail + ")" : "";
+          const reply = resp.result.reply !== undefined && resp.result.reply !== null
+            ? " · reply: " + JSON.stringify(resp.result.reply)
+            : "";
+          statusLine.className = outcome === "ok" ? "apply-msg ok" : "apply-msg err";
+          statusLine.textContent = "Outcome: " + outcome + detail + reply;
+          state.lastEndpointsRaw = "";
+          pollNow();
+        } else {
+          statusLine.className = "apply-msg err";
+          statusLine.textContent = resp.error || "Command failed";
+        }
+      }).catch(function (err) {
+        sendBtn.disabled = false;
+        statusLine.className = "apply-msg err";
+        statusLine.textContent = String(err && err.message ? err.message : err);
+      });
+    });
+
+    return drawer;
+  }
+
+  // --- State Rendering (Scalable Rail + Inline/JSON Live Editing) ---
+  function hasPendingStateEdits() {
+    return state.pendingOps.size > 0 || state.pendingJsonText !== null || state.editingPath !== null;
+  }
+
+  function clearPendingStateEdits() {
+    state.editingPath = null;
+    state.pendingTarget = null;
+    state.pendingOps.clear();
+    state.pendingJsonText = null;
+    state.applyStatus = null;
+  }
+
+  function bindPendingTarget(activeMeta, selectedEntry) {
+    state.pendingTarget = {
+      key: activeMeta ? activeMeta.key : null,
+      stateKind: activeMeta ? activeMeta.stateKind : null,
+      entry: selectedEntry ? selectedEntry.id : null,
+    };
+  }
+
+  function resolveFieldSchema(rootSchema, pathSegments) {
+    let cur = rootSchema;
+    let isOptional = false;
+    for (let i = 0; i < pathSegments.length; i++) {
+      if (!cur || typeof cur !== "object") return { schema: null, optional: false };
+      if (cur.kind === "optional") {
+        cur = cur.inner;
+      }
+      if (!cur) return { schema: null, optional: false };
+      const seg = pathSegments[i];
+      if (cur.kind === "record" && Array.isArray(cur.fields)) {
+        const f = cur.fields.find(function (x) { return x.name === seg; });
+        if (!f) return { schema: null, optional: false };
+        isOptional = Boolean(f.optional);
+        cur = f.schema;
+      } else if (cur.kind === "map") {
+        isOptional = true;
+        cur = cur.value;
+      } else {
+        return { schema: null, optional: false };
+      }
+    }
+    if (cur && cur.kind === "optional") {
+      isOptional = true;
+      cur = cur.inner;
+    }
+    return { schema: cur, optional: isOptional };
+  }
+
+  function buildStoreCatalog(data) {
+    const declMap = {};
+    (data.declaredStates || []).forEach(function (d) { declMap[d.key] = d; });
+    const catalog = [];
+    const seen = {};
+
+    Object.keys(data.global || {}).sort().forEach(function (k) {
+      seen[k] = true;
+      const g = data.global[k];
+      const decl = declMap[k] || {};
+      const stateKind = g.stateKind || decl.stateKind || "state";
+      const keyKind = g.keyKind || decl.keyKind || null;
+      const count = stateKind === "publicMap" && g.value && typeof g.value === "object"
+        ? Object.keys(g.value).length
+        : null;
+      catalog.push({
+        key: k,
+        scope: "global",
+        stateKind: stateKind,
+        keyKind: keyKind,
+        src: g.src || decl.src || "",
+        schema: g.schema || decl.schema || null,
+        count: count,
+      });
+    });
+
+    Object.keys(data.player || {}).sort().forEach(function (k) {
+      seen[k] = true;
+      const ps = data.player[k];
+      const decl = declMap[k] || {};
+      const pmRows = data.privateMaps && data.privateMaps[k];
+      const stateKind = ps.stateKind || decl.stateKind || (pmRows ? "privateMap" : "playerState");
+      const keyKind = ps.keyKind || decl.keyKind || null;
+      const count = stateKind === "privateMap" && pmRows
+        ? Object.keys(pmRows).length
+        : Object.keys(ps.players || {}).length;
+      catalog.push({
+        key: k,
+        scope: "player",
+        stateKind: stateKind,
+        keyKind: keyKind,
+        src: ps.src || decl.src || "",
+        schema: ps.schema || decl.schema || null,
+        count: count,
+      });
+    });
+
+    Object.keys(data.privateMaps || {}).sort().forEach(function (k) {
+      if (seen[k]) return;
+      seen[k] = true;
+      const decl = declMap[k] || {};
+      const pmRows = data.privateMaps[k] || {};
+      catalog.push({
+        key: k,
+        scope: "player",
+        stateKind: "privateMap",
+        keyKind: decl.keyKind || null,
+        src: decl.src || "",
+        schema: decl.schema || null,
+        count: Object.keys(pmRows).length,
+      });
+    });
+
+    return catalog;
+  }
+
   function renderState() {
     const data = state.stateData;
     clearNode(dom.stateRailList);
     if (!data) return;
 
-    const globalKeys = Object.keys(data.global || {}).sort();
-    const playerKeys = Object.keys(data.player || {}).sort();
+    const catalog = buildStoreCatalog(data);
     const hydratedSet = {};
-    (data.hydrated || []).forEach(function (h) { hydratedSet[h.name] = true; });
+    const playerNameById = {};
+    (data.hydrated || []).forEach(function (h) {
+      hydratedSet[h.name] = true;
+      if (h.userId) playerNameById[String(h.userId)] = h.name;
+    });
+    (data.players || []).forEach(function (p) {
+      if (p.userId) playerNameById[String(p.userId)] = p.name;
+    });
 
-    if (!state.selectedStore) {
-      if (playerKeys.length > 0) {
-        const firstP = Object.keys((data.player[playerKeys[0]] && data.player[playerKeys[0]].players) || {})[0];
-        state.selectedStore = { scope: "player", key: playerKeys[0], player: firstP };
-      } else if (globalKeys.length > 0) {
-        state.selectedStore = { scope: "global", key: globalKeys[0] };
-      }
+    // Preserve or choose default selection
+    let activeMeta = state.selectedStore
+      ? catalog.find(function (c) { return c.key === state.selectedStore.key; })
+      : null;
+    if (!activeMeta && catalog.length > 0) {
+      activeMeta = catalog.find(function (c) { return c.stateKind === "playerState"; }) || catalog[0];
+      state.selectedStore = { scope: activeMeta.scope, key: activeMeta.key, entry: null };
     }
+
+    // Build scalable, searchable, collapsible left rail grouped by stateKind
+    const filterQ = (state.stateRailFilter || "").trim().toLowerCase();
+    const groupsDef = [
+      { id: "state", title: "Global · state" },
+      { id: "playerState", title: "Per-player · playerState" },
+      { id: "publicMap", title: "Public Maps · publicMap" },
+      { id: "privateMap", title: "Private Maps · privateMap" },
+    ];
 
     const railFrag = document.createDocumentFragment();
-    if (globalKeys.length > 0) {
-      const grp = el("div");
-      grp.appendChild(el("div", "rail-group-title", "Global · RoGrid.state"));
-      globalKeys.forEach(function (k) {
-        const active = state.selectedStore && state.selectedStore.scope === "global" && state.selectedStore.key === k;
-        const btn = el("button", "rail-item" + (active ? " active" : ""), displayEndpoint(k));
-        btn.type = "button";
-        btn.addEventListener("click", function () {
-          state.selectedStore = { scope: "global", key: k };
-          renderState();
-        });
-        grp.appendChild(btn);
+    let shownStores = 0;
+    groupsDef.forEach(function (gd) {
+      const items = catalog.filter(function (c) {
+        if (c.stateKind !== gd.id) return false;
+        if (!filterQ) return true;
+        return displayEndpoint(c.key).toLowerCase().indexOf(filterQ) !== -1 ||
+          c.stateKind.toLowerCase().indexOf(filterQ) !== -1;
       });
-      railFrag.appendChild(grp);
-    }
+      if (items.length === 0) return;
+      shownStores += items.length;
 
-    if (playerKeys.length > 0) {
       const grp = el("div");
-      grp.appendChild(el("div", "rail-group-title", "Per-player · playerState"));
-      playerKeys.forEach(function (k) {
-        const pNames = Object.keys((data.player[k] && data.player[k].players) || {}).sort();
-        const headerBtn = el("button", "rail-item", displayEndpoint(k));
-        headerBtn.type = "button";
-        headerBtn.addEventListener("click", function () {
-          state.selectedStore = { scope: "player", key: k, player: pNames[0] };
-          renderState();
-        });
-        grp.appendChild(headerBtn);
+      const collapsed = Boolean(state.collapsedGroups[gd.id]) && !filterQ;
+      const gBtn = el("button", "rail-group-btn");
+      gBtn.type = "button";
+      gBtn.appendChild(el("span", "", (collapsed ? "▸ " : "▾ ") + gd.title));
+      gBtn.appendChild(el("span", "rail-count-badge", String(items.length)));
+      gBtn.addEventListener("click", function () {
+        state.collapsedGroups[gd.id] = !state.collapsedGroups[gd.id];
+        renderState();
+      });
+      grp.appendChild(gBtn);
 
-        pNames.forEach(function (pn) {
-          const active = state.selectedStore && state.selectedStore.scope === "player" &&
-            state.selectedStore.key === k && state.selectedStore.player === pn;
-          const pBtn = el("button", "rail-item rail-sub" + (active ? " active" : ""));
-          pBtn.type = "button";
-          pBtn.appendChild(el("span", "", pn));
-          if (hydratedSet[pn]) pBtn.appendChild(el("span", "hydrated-dot", "Hydrated"));
-          pBtn.addEventListener("click", function () {
-            state.selectedStore = { scope: "player", key: k, player: pn };
+      if (!collapsed) {
+        items.forEach(function (item) {
+          const isActive = activeMeta && activeMeta.key === item.key;
+          const btn = el("button", "rail-item" + (isActive ? " active" : ""));
+          btn.type = "button";
+          btn.appendChild(el("span", "rail-item-name", displayEndpoint(item.key)));
+          if (item.count !== null) {
+            btn.appendChild(el("span", "rail-count-badge", String(item.count)));
+          }
+          btn.addEventListener("click", function () {
+            if (!state.selectedStore || state.selectedStore.key !== item.key) {
+              clearPendingStateEdits();
+              state.entryFilter = "";
+              state.selectedStore = { scope: item.scope, key: item.key, entry: null };
+            }
             renderState();
           });
-          grp.appendChild(pBtn);
+          grp.appendChild(btn);
         });
-      });
+      }
       railFrag.appendChild(grp);
+    });
+
+    if (shownStores === 0 && catalog.length > 0) {
+      railFrag.appendChild(el("div", "empty-state", "No stores match filter."));
     }
     dom.stateRailList.appendChild(railFrag);
 
-    const totalStores = globalKeys.length + playerKeys.length;
     dom.stateRailFooter.textContent =
-      totalStores + " store" + (totalStores === 1 ? "" : "s") + " · " + (data.hydrated || []).length + " hydrated";
+      catalog.length + " store" + (catalog.length === 1 ? "" : "s") + " · " + (data.hydrated || []).length + " hydrated";
 
+    // Resolve entries & selected snapshot for activeMeta
     clearNode(dom.stateSnapshotBody);
+    if (dom.stateEntryBar) clearNode(dom.stateEntryBar);
+    if (dom.stateApplyBar) clearNode(dom.stateApplyBar);
+
     let snapValue = null;
-    let snapSrc = "";
-    let snapTitle = "Live Snapshot";
-    if (state.selectedStore) {
-      if (state.selectedStore.scope === "global" && data.global && data.global[state.selectedStore.key]) {
-        const g = data.global[state.selectedStore.key];
-        snapValue = g.value;
-        snapSrc = g.src || "";
-        snapTitle = displayEndpoint(state.selectedStore.key);
-      } else if (state.selectedStore.scope === "player" && data.player && data.player[state.selectedStore.key]) {
-        const ps = data.player[state.selectedStore.key];
-        snapSrc = ps.src || "";
-        const pn = state.selectedStore.player;
-        snapTitle = displayEndpoint(state.selectedStore.key) + (pn ? " · " + pn : "");
-        if (pn && ps.players && ps.players[pn]) snapValue = ps.players[pn].value;
+    let snapSrc = activeMeta ? activeMeta.src : "";
+    let snapTitle = activeMeta ? displayEndpoint(activeMeta.key) : "Live Snapshot";
+    let entries = []; // { id, label, value, viewers?, playerName?, wireKey? }
+    let selectedEntry = null;
+
+    if (activeMeta) {
+      if (activeMeta.stateKind === "state") {
+        const g = data.global && data.global[activeMeta.key];
+        snapValue = g ? g.value : null;
+      } else if (activeMeta.stateKind === "playerState") {
+        const ps = data.player && data.player[activeMeta.key];
+        const pMap = (ps && ps.players) || {};
+        Object.keys(pMap).sort().forEach(function (pn) {
+          const pInfo = pMap[pn] && pMap[pn].player;
+          entries.push({
+            id: pn,
+            label: pn + (hydratedSet[pn] ? " (Hydrated)" : ""),
+            playerName: pn,
+            userId: pInfo && pInfo.userId ? pInfo.userId : null,
+            value: pMap[pn].value,
+          });
+        });
+      } else if (activeMeta.stateKind === "publicMap") {
+        const g = data.global && data.global[activeMeta.key];
+        const mapVal = g && g.value && typeof g.value === "object" ? g.value : {};
+        Object.keys(mapVal).sort().forEach(function (wk) {
+          const pLabel = activeMeta.keyKind === "Player" && playerNameById[wk]
+            ? playerNameById[wk] + " (" + wk + ")"
+            : wk;
+          entries.push({ id: wk, wireKey: wk, label: pLabel, value: mapVal[wk] });
+        });
+      } else if (activeMeta.stateKind === "privateMap") {
+        const pmRows = (data.privateMaps && data.privateMaps[activeMeta.key]) || {};
+        Object.keys(pmRows).sort().forEach(function (wk) {
+          const row = pmRows[wk] || {};
+          let lbl = wk;
+          if (row.key && typeof row.key === "object" && row.key.name) {
+            lbl = row.key.name + (row.key.userId ? " (" + row.key.userId + ")" : "");
+          } else if (activeMeta.keyKind === "Player" && playerNameById[wk]) {
+            lbl = playerNameById[wk] + " (" + wk + ")";
+          }
+          entries.push({
+            id: wk,
+            wireKey: wk,
+            label: lbl,
+            viewers: Array.isArray(row.viewers) ? row.viewers : [],
+            value: row.value,
+          });
+        });
+      }
+
+      if (entries.length > 0) {
+        const desired = state.selectedStore && (state.selectedStore.entry || state.selectedStore.player);
+        const exactMatch = desired ? entries.find(function (e) { return e.id === desired; }) : null;
+        if (
+          hasPendingStateEdits() &&
+          state.pendingTarget &&
+          state.pendingTarget.key === activeMeta.key &&
+          state.pendingTarget.entry !== null &&
+          (!exactMatch || exactMatch.id !== state.pendingTarget.entry)
+        ) {
+          clearPendingStateEdits();
+          state.applyStatus = {
+            ok: false,
+            msg: "Selected player/row disappeared — unsaved edits were discarded.",
+          };
+        }
+        selectedEntry = exactMatch || entries[0];
+        state.selectedStore.entry = selectedEntry.id;
+        if (activeMeta.stateKind === "playerState") state.selectedStore.player = selectedEntry.id;
+        snapValue = selectedEntry.value;
+        snapTitle = displayEndpoint(activeMeta.key) + " · " + selectedEntry.label;
+      } else if (
+        hasPendingStateEdits() &&
+        state.pendingTarget &&
+        state.pendingTarget.key === activeMeta.key &&
+        state.pendingTarget.entry !== null
+      ) {
+        clearPendingStateEdits();
+        state.applyStatus = {
+          ok: false,
+          msg: "Selected player/row disappeared — unsaved edits were discarded.",
+        };
       }
     }
 
     dom.stateTitle.textContent = snapTitle;
     dom.stateSrc.textContent = snapSrc;
 
+    // Render scalable Entry / Player / Map-Row / Viewers Bar above #state-snapshot-body
+    if (dom.stateEntryBar && activeMeta && activeMeta.stateKind !== "state") {
+      dom.stateEntryBar.classList.remove("hidden");
+      const topRow = el("div", "entry-bar-row");
+      const leftGrp = el("div", "entry-bar-group");
+
+      const ef = (state.entryFilter || "").trim().toLowerCase();
+      const filteredEntries = ef
+        ? entries.filter(function (e) {
+            return e.label.toLowerCase().indexOf(ef) !== -1 || e.id.toLowerCase().indexOf(ef) !== -1;
+          })
+        : entries;
+
+      if (entries.length > 6) {
+        const fInput = el("input", "search-input entry-filter-input");
+        fInput.type = "text";
+        fInput.placeholder = "Filter " + entries.length + " entries...";
+        fInput.value = state.entryFilter;
+        fInput.addEventListener("input", function () {
+          state.entryFilter = fInput.value || "";
+          renderState();
+        });
+        leftGrp.appendChild(fInput);
+      }
+
+      if (filteredEntries.length > 0) {
+        const sel = el("select", "select-input entry-select");
+        filteredEntries.forEach(function (e, idx) {
+          const opt = el("option", "", e.label + " (" + (idx + 1) + "/" + filteredEntries.length + ")");
+          opt.value = e.id;
+          if (selectedEntry && selectedEntry.id === e.id) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.addEventListener("change", function () {
+          clearPendingStateEdits();
+          state.selectedStore.entry = sel.value;
+          if (activeMeta.stateKind === "playerState") state.selectedStore.player = sel.value;
+          renderState();
+        });
+        leftGrp.appendChild(sel);
+      } else {
+        leftGrp.appendChild(el("span", "muted-meta", entries.length === 0 ? "No rows yet" : "No matching rows"));
+      }
+      topRow.appendChild(leftGrp);
+
+      // + Add Row / Remove Row for non-Player maps (when writes enabled)
+      const canAddRemove = !state.readOnly &&
+        (activeMeta.stateKind === "publicMap" || activeMeta.stateKind === "privateMap") &&
+        activeMeta.keyKind !== "Player";
+      if (canAddRemove) {
+        const mapActions = el("div", "apply-actions");
+        const addKeyInput = el("input", "search-input entry-filter-input");
+        addKeyInput.type = activeMeta.keyKind === "number" ? "number" : "text";
+        addKeyInput.placeholder = activeMeta.keyKind === "number" ? "New int key..." : "New key...";
+        addKeyInput.style.width = "120px";
+        mapActions.appendChild(addKeyInput);
+
+        const addBtn = el("button", "top-btn", "+ Add");
+        addBtn.type = "button";
+        addBtn.addEventListener("click", function () {
+          const rawKey = (addKeyInput.value || "").trim();
+          if (!rawKey) return;
+          const kVal = activeMeta.keyKind === "number" ? Number(rawKey) : rawKey;
+          addBtn.disabled = true;
+          runInspectorCommand({
+            kind: "setState",
+            store: activeMeta.key,
+            action: "add",
+            key: kVal,
+          }).then(function (resp) {
+            addBtn.disabled = false;
+            if (resp.status === "completed") {
+              state.selectedStore.entry = String(kVal);
+              state.applyStatus = { ok: true, msg: "Added row " + JSON.stringify(kVal) };
+              state.lastStateRaw = "";
+              pollNow();
+            } else {
+              state.applyStatus = { ok: false, msg: resp.error || "Failed to add row" };
+              renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+            }
+          }).catch(function (err) {
+            addBtn.disabled = false;
+            state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
+            renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+          });
+        });
+        mapActions.appendChild(addBtn);
+
+        if (selectedEntry) {
+          const rmBtn = el("button", "top-btn", "Remove");
+          rmBtn.type = "button";
+          rmBtn.addEventListener("click", function () {
+            const kVal = activeMeta.keyKind === "number" ? Number(selectedEntry.id) : selectedEntry.id;
+            rmBtn.disabled = true;
+            runInspectorCommand({
+              kind: "setState",
+              store: activeMeta.key,
+              action: "remove",
+              key: kVal,
+            }).then(function (resp) {
+              rmBtn.disabled = false;
+              if (resp.status === "completed") {
+                clearPendingStateEdits();
+                state.selectedStore.entry = null;
+                state.applyStatus = { ok: true, msg: "Removed row " + selectedEntry.label };
+                state.lastStateRaw = "";
+                pollNow();
+              } else {
+                state.applyStatus = { ok: false, msg: resp.error || "Failed to remove row" };
+                renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+              }
+            }).catch(function (err) {
+              rmBtn.disabled = false;
+              state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
+              renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+            });
+          });
+          mapActions.appendChild(rmBtn);
+        }
+        topRow.appendChild(mapActions);
+      }
+      dom.stateEntryBar.appendChild(topRow);
+
+      // Viewers row for privateMap
+      if (activeMeta.stateKind === "privateMap" && selectedEntry) {
+        const vRow = el("div", "entry-bar-row");
+        vRow.appendChild(el("span", "muted-meta", "Viewers:"));
+        const vPills = el("div", "viewer-pills");
+        const activeViewerIds = {};
+        (selectedEntry.viewers || []).forEach(function (v) {
+          activeViewerIds[v.userId ? "id:" + v.userId : "n:" + v.name] = true;
+        });
+        const livePlayers = getKnownPlayers();
+        if (livePlayers.length === 0) {
+          vPills.appendChild(el("span", "muted-meta", "No live players"));
+        } else {
+          livePlayers.forEach(function (p) {
+            const pk = p.userId ? "id:" + p.userId : "n:" + p.name;
+            const isOn = Boolean(activeViewerIds[pk]);
+            const vBtn = el("button", "viewer-pill" + (isOn ? " on" : ""), (isOn ? "✓ " : "+ ") + p.name);
+            vBtn.type = "button";
+            vBtn.disabled = state.readOnly;
+            vBtn.addEventListener("click", function () {
+              const nextViewers = livePlayers
+                .filter(function (lp) {
+                  const lpk = lp.userId ? "id:" + lp.userId : "n:" + lp.name;
+                  return lpk === pk ? !isOn : Boolean(activeViewerIds[lpk]);
+                })
+                .map(function (lp) { return lp.userId || lp.name; });
+              const keyVal = activeMeta.keyKind === "number"
+                ? Number(selectedEntry.id)
+                : activeMeta.keyKind === "Player"
+                  ? (Number(selectedEntry.id) || selectedEntry.id)
+                  : selectedEntry.id;
+              vBtn.disabled = true;
+              runInspectorCommand({
+                kind: "setViewers",
+                store: activeMeta.key,
+                key: keyVal,
+                viewers: nextViewers,
+              }).then(function (resp) {
+                if (resp.status === "completed") {
+                  state.applyStatus = { ok: true, msg: "Updated viewers for " + selectedEntry.label };
+                  state.lastStateRaw = "";
+                  pollNow();
+                } else {
+                  vBtn.disabled = false;
+                  state.applyStatus = { ok: false, msg: resp.error || "Failed to update viewers" };
+                  renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+                }
+              }).catch(function (err) {
+                vBtn.disabled = false;
+                state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
+                renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+              });
+            });
+            vPills.appendChild(vBtn);
+          });
+        }
+        vRow.appendChild(vPills);
+        dom.stateEntryBar.appendChild(vRow);
+      }
+    } else if (dom.stateEntryBar) {
+      dom.stateEntryBar.classList.add("hidden");
+    }
+
     const recentPaths = {};
     (data.mutations || []).slice(0, 12).forEach(function (m) {
-      if (!state.selectedStore || m.key !== state.selectedStore.key) return;
-      if (state.selectedStore.scope === "player" && m.player && m.player.name !== state.selectedStore.player) return;
+      if (!activeMeta || m.key !== activeMeta.key) return;
+      if (activeMeta.stateKind === "playerState" && selectedEntry && m.player && m.player.name !== selectedEntry.id) return;
       (m.diffs || []).forEach(function (d) {
         if (!recentPaths[d.path]) recentPaths[d.path] = m.receivedAt;
       });
     });
 
+    const canEdit = Boolean(activeMeta && !state.readOnly && (activeMeta.stateKind === "state" || selectedEntry));
+
     if (snapValue === null || snapValue === undefined) {
       dom.stateSnapshotBody.appendChild(el("div", "empty-state", "No state values captured yet."));
     } else if (state.stateMode === "json") {
-      const pre = el("pre", "code-card");
-      renderSyntaxValue(pre, snapValue, 0);
-      dom.stateSnapshotBody.appendChild(pre);
+      if (canEdit) {
+        const ta = el("textarea", "code-card json-editor");
+        ta.value = state.pendingJsonText !== null
+          ? state.pendingJsonText
+          : JSON.stringify(unboxPreviewForJson(snapValue), null, 2);
+        ta.addEventListener("input", function () {
+          bindPendingTarget(activeMeta, selectedEntry);
+          state.pendingJsonText = ta.value;
+          renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+        });
+        dom.stateSnapshotBody.appendChild(ta);
+      } else {
+        const pre = el("pre", "code-card");
+        renderSyntaxValue(pre, snapValue, 0);
+        dom.stateSnapshotBody.appendChild(pre);
+      }
     } else {
       const treeFrag = document.createDocumentFragment();
-      renderTreeNodes(treeFrag, snapValue, "", 0, recentPaths);
+      renderTreeNodes(
+        treeFrag,
+        snapValue,
+        "",
+        [],
+        0,
+        recentPaths,
+        activeMeta ? activeMeta.schema : null,
+        canEdit,
+        activeMeta,
+        selectedEntry
+      );
       dom.stateSnapshotBody.appendChild(treeFrag);
     }
+
+    renderStateApplyBar(activeMeta, selectedEntry, snapValue);
 
     clearNode(dom.mutationsRows);
     const muts = data.mutations || [];
@@ -716,7 +1441,8 @@
         diffCell.appendChild(document.createTextNode(" → "));
         diffCell.appendChild(el("span", "diff-new", formatPreviewInline(d.new)));
         row.appendChild(diffCell);
-        row.appendChild(el("span", "muted-meta", m.via ? "via " + displayEndpoint(m.via) : "direct"));
+        const viaCls = m.via === "Inspector" ? "via-inspector" : "muted-meta";
+        row.appendChild(el("span", viaCls, m.via ? "via " + displayEndpoint(m.via) : "direct"));
         row.appendChild(el("span", "source-tag", m.source || "—"));
         row.appendChild(el("span", "cell-dur", formatAgo(m.receivedAt)));
         mutFrag.appendChild(row);
@@ -728,7 +1454,111 @@
     dom.mutationsRows.appendChild(mutFrag);
   }
 
-  function renderTreeNodes(container, val, prefix, depth, recentPaths) {
+  function renderStateApplyBar(activeMeta, selectedEntry, snapValue) {
+    if (!dom.stateApplyBar) return;
+    clearNode(dom.stateApplyBar);
+    const opsCount = state.pendingOps.size;
+    const hasOps = opsCount > 0;
+    const hasJsonEdit = state.stateMode === "json" && state.pendingJsonText !== null;
+    const showStatus = Boolean(state.applyStatus);
+    if (!hasOps && !hasJsonEdit && !showStatus) {
+      dom.stateApplyBar.classList.add("hidden");
+      return;
+    }
+    dom.stateApplyBar.classList.remove("hidden");
+
+    const msgText = state.applyStatus
+      ? state.applyStatus.msg
+      : hasJsonEdit
+        ? "Unsaved JSON edit — validated on Apply"
+        : opsCount + " unsaved edit" + (opsCount === 1 ? "" : "s") + " — validated on Apply";
+    const msgCls = state.applyStatus
+      ? ("apply-msg " + (state.applyStatus.ok ? "ok" : "err"))
+      : "apply-msg";
+    dom.stateApplyBar.appendChild(el("span", msgCls, msgText));
+
+    if (hasOps || hasJsonEdit) {
+      const actions = el("div", "apply-actions");
+      const cancelBtn = el("button", "top-btn", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.disabled = state.commandBusy;
+      cancelBtn.addEventListener("click", function () {
+        clearPendingStateEdits();
+        renderState();
+      });
+      actions.appendChild(cancelBtn);
+
+      const applyBtn = el("button", "primary-btn", state.commandBusy ? "Applying..." : "Apply");
+      applyBtn.type = "button";
+      applyBtn.disabled = state.commandBusy || state.readOnly;
+      applyBtn.addEventListener("click", function () {
+        if (!activeMeta) return;
+        const curEntryId = selectedEntry ? selectedEntry.id : null;
+        if (
+          state.pendingTarget &&
+          (state.pendingTarget.key !== activeMeta.key || state.pendingTarget.entry !== curEntryId)
+        ) {
+          clearPendingStateEdits();
+          state.applyStatus = { ok: false, msg: "Target changed before Apply — edits were discarded." };
+          renderState();
+          return;
+        }
+        const payload = {
+          kind: "setState",
+          store: activeMeta.key,
+        };
+        if (activeMeta.stateKind === "playerState" && selectedEntry) {
+          payload.player = selectedEntry.userId || selectedEntry.id;
+        } else if ((activeMeta.stateKind === "publicMap" || activeMeta.stateKind === "privateMap") && selectedEntry) {
+          payload.key = activeMeta.keyKind === "number"
+            ? Number(selectedEntry.id)
+            : activeMeta.keyKind === "Player"
+              ? (Number(selectedEntry.id) || selectedEntry.id)
+              : selectedEntry.id;
+        }
+
+        if (hasJsonEdit) {
+          let parsed;
+          try {
+            parsed = JSON.parse(state.pendingJsonText);
+          } catch (err) {
+            state.applyStatus = { ok: false, msg: "Invalid JSON: " + err.message };
+            renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+            return;
+          }
+          payload.action = "replace";
+          payload.value = parsed;
+        } else {
+          payload.action = "patch";
+          payload.ops = Array.from(state.pendingOps.values());
+        }
+
+        state.commandBusy = true;
+        state.applyStatus = null;
+        renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+        runInspectorCommand(payload).then(function (resp) {
+          state.commandBusy = false;
+          if (resp.status === "completed") {
+            clearPendingStateEdits();
+            state.applyStatus = { ok: true, msg: "Validated & replicated to Play Solo." };
+            state.lastStateRaw = "";
+            pollNow();
+          } else {
+            state.applyStatus = { ok: false, msg: resp.error || "Apply failed" };
+            renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+          }
+        }).catch(function (err) {
+          state.commandBusy = false;
+          state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
+          renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+        });
+      });
+      actions.appendChild(applyBtn);
+      dom.stateApplyBar.appendChild(actions);
+    }
+  }
+
+  function renderTreeNodes(container, val, prefix, segs, depth, recentPaths, rootSchema, canEdit, activeMeta, selectedEntry) {
     if (val === null || typeof val !== "object" || (val.t && Object.keys(val).length <= 4)) {
       const row = el("div", "tree-row");
       row.style.paddingLeft = (8 + depth * 20) + "px";
@@ -744,18 +1574,39 @@
       const fullPath = isArr
         ? (prefix ? prefix + "[" + k + "]" : "[" + k + "]")
         : (prefix ? prefix + "." + k : k);
+      const nextSegs = isArr ? null : segs.concat([k]);
       const isNested = itemVal !== null && typeof itemVal === "object" && !(itemVal.t && Object.keys(itemVal).length <= 4);
 
-      const row = el("div", "tree-row" + (recentPaths[fullPath] ? " changed" : ""));
+      const pendingOp = !isArr && state.pendingOps.has(fullPath) ? state.pendingOps.get(fullPath) : null;
+      const effectiveVal = pendingOp ? (pendingOp.op === "unset" ? { t: "nil" } : pendingOp.value) : itemVal;
+      const fMeta = !isArr && rootSchema && nextSegs ? resolveFieldSchema(rootSchema, nextSegs) : { schema: null, optional: false };
+      const fieldReadonly = (fMeta.schema && fMeta.schema.kind === "readonly") || isPreviewTruncatedOrLossy(itemVal);
+      const rowEditable = Boolean(canEdit && !isArr && !isNested && !fieldReadonly);
+
+      const row = el("div", "tree-row" + (recentPaths[fullPath] || pendingOp ? " changed" : "") + (rowEditable ? " editable" : ""));
       row.style.paddingLeft = (8 + depth * 20) + "px";
 
       const left = el("div", "tree-left");
       left.appendChild(el("span", "tok-key", k));
       if (!isNested) {
         left.appendChild(document.createTextNode(":"));
-        const valSpan = el("span");
-        renderSyntaxValue(valSpan, itemVal, 0);
-        left.appendChild(valSpan);
+        if (rowEditable && state.editingPath === fullPath) {
+          left.appendChild(buildInlineFieldEditor(fullPath, nextSegs, effectiveVal, fMeta, activeMeta, selectedEntry));
+        } else if (rowEditable) {
+          const valBtn = el("button", "inline-val-btn");
+          valBtn.type = "button";
+          renderSyntaxValue(valBtn, effectiveVal, 0);
+          valBtn.addEventListener("click", function () {
+            state.editingPath = fullPath;
+            state.applyStatus = null;
+            renderState();
+          });
+          left.appendChild(valBtn);
+        } else {
+          const valSpan = el("span");
+          renderSyntaxValue(valSpan, effectiveVal, 0);
+          left.appendChild(valSpan);
+        }
       } else {
         const count = Array.isArray(itemVal) ? itemVal.length : Object.keys(itemVal).length;
         left.appendChild(el("span", "tok-muted", Array.isArray(itemVal) ? "[" + count + "]" : "{" + count + "}"));
@@ -763,8 +1614,12 @@
       row.appendChild(left);
 
       const right = el("div", "tree-right");
-      if (recentPaths[fullPath]) {
+      if (pendingOp) {
+        right.appendChild(el("span", "changed-badge", "edited"));
+      } else if (recentPaths[fullPath]) {
         right.appendChild(el("span", "changed-badge", "changed " + formatAgo(recentPaths[fullPath])));
+      } else if (rowEditable && state.editingPath !== fullPath) {
+        right.appendChild(el("span", "edit-hint", "click to edit"));
       }
       const tyLabel = Array.isArray(itemVal)
         ? "array"
@@ -774,9 +1629,161 @@
       container.appendChild(row);
 
       if (isNested && depth < 4) {
-        renderTreeNodes(container, itemVal, fullPath, depth + 1, recentPaths);
+        renderTreeNodes(container, itemVal, fullPath, nextSegs || [], depth + 1, recentPaths, rootSchema, canEdit && !isArr, activeMeta, selectedEntry);
       }
     });
+  }
+
+  function buildInlineFieldEditor(fullPath, segs, currentVal, fMeta, activeMeta, selectedEntry) {
+    const wrap = el("span", "inline-edit-wrap");
+    const sc = fMeta.schema || {};
+    const isNilVal = currentVal === null || currentVal === undefined || (typeof currentVal === "object" && currentVal.t === "nil");
+    let control;
+
+    function closeEditor() {
+      state.editingPath = null;
+      renderState();
+    }
+
+    function commitVal(nextVal) {
+      bindPendingTarget(activeMeta, selectedEntry);
+      state.pendingOps.set(fullPath, { op: "set", path: segs, value: nextVal });
+      state.editingPath = null;
+      state.applyStatus = null;
+      renderState();
+    }
+
+    if (sc.kind === "union" && Array.isArray(sc.options)) {
+      control = el("select", "inline-select");
+      if (isNilVal) {
+        const nilOpt = el("option", "", "(nil)");
+        nilOpt.value = "__nil__";
+        nilOpt.selected = true;
+        control.appendChild(nilOpt);
+      }
+      sc.options.forEach(function (opt) {
+        const o = el("option", "", String(opt));
+        o.value = JSON.stringify(opt);
+        if (!isNilVal && currentVal === opt) o.selected = true;
+        control.appendChild(o);
+      });
+      control.addEventListener("change", function () {
+        if (control.value === "__nil__") {
+          closeEditor();
+          return;
+        }
+        commitVal(JSON.parse(control.value));
+      });
+      control.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") closeEditor();
+      });
+      control.addEventListener("blur", closeEditor);
+    } else if (sc.kind === "boolean" || typeof currentVal === "boolean") {
+      control = el("select", "inline-select");
+      if (isNilVal) {
+        const nilOpt = el("option", "", "(nil)");
+        nilOpt.value = "__nil__";
+        nilOpt.selected = true;
+        control.appendChild(nilOpt);
+      }
+      ["false", "true"].forEach(function (b) {
+        const o = el("option", "", b);
+        o.value = b;
+        if (!isNilVal && String(Boolean(currentVal)) === b) o.selected = true;
+        control.appendChild(o);
+      });
+      control.addEventListener("change", function () {
+        if (control.value === "__nil__") {
+          closeEditor();
+          return;
+        }
+        commitVal(control.value === "true");
+      });
+      control.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") closeEditor();
+      });
+      control.addEventListener("blur", closeEditor);
+    } else if (sc.kind === "number" || typeof currentVal === "number") {
+      control = el("input", "inline-input");
+      control.type = "number";
+      control.step = sc.int ? "1" : "any";
+      const initialStr = isNilVal ? "" : String(currentVal);
+      control.value = initialStr;
+      function saveNum() {
+        if (control.value === initialStr) {
+          closeEditor();
+          return;
+        }
+        const n = Number(control.value);
+        if (control.value.trim() !== "" && Number.isFinite(n)) commitVal(n);
+        else closeEditor();
+      }
+      control.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") saveNum();
+        else if (e.key === "Escape") closeEditor();
+      });
+      control.addEventListener("blur", saveNum);
+    } else if (sc.kind === "string" || sc.kind === "enum" || sc.kind === "player" || typeof currentVal === "string") {
+      control = el("input", "inline-input");
+      control.type = "text";
+      const initialStr = isNilVal ? "" : (typeof currentVal === "object" && currentVal.v ? String(currentVal.v) : String(currentVal));
+      control.value = initialStr;
+      function saveStr() {
+        if (control.value === initialStr) {
+          closeEditor();
+          return;
+        }
+        if (isNilVal && control.value === "") {
+          closeEditor();
+          return;
+        }
+        commitVal(control.value);
+      }
+      control.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") saveStr();
+        else if (e.key === "Escape") closeEditor();
+      });
+      control.addEventListener("blur", saveStr);
+    } else {
+      control = el("input", "inline-input");
+      control.type = "text";
+      control.placeholder = "JSON value";
+      const initialStr = isNilVal ? "" : JSON.stringify(unboxPreviewForJson(currentVal));
+      control.value = initialStr;
+      function saveJson() {
+        if (control.value === initialStr) {
+          closeEditor();
+          return;
+        }
+        try {
+          commitVal(JSON.parse(control.value));
+        } catch (_) {
+          closeEditor();
+        }
+      }
+      control.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") saveJson();
+        else if (e.key === "Escape") closeEditor();
+      });
+      control.addEventListener("blur", saveJson);
+    }
+
+    wrap.appendChild(control);
+    if (fMeta.optional) {
+      const nilBtn = el("button", "inline-nil-btn", "Set nil");
+      nilBtn.type = "button";
+      nilBtn.addEventListener("mousedown", function (e) {
+        e.preventDefault();
+        bindPendingTarget(activeMeta, selectedEntry);
+        state.pendingOps.set(fullPath, { op: "unset", path: segs });
+        state.editingPath = null;
+        state.applyStatus = null;
+        renderState();
+      });
+      wrap.appendChild(nilBtn);
+    }
+    setTimeout(function () { if (control.focus) control.focus(); }, 0);
+    return wrap;
   }
 
   // --- Endpoints Rendering ---
@@ -819,7 +1826,9 @@
 
     const frag = document.createDocumentFragment();
     rows.forEach(function (ep) {
-      const row = el("div", "ep-row ep-grid" + (ep.unused ? " unused" : ""));
+      const invocable = ep.direction === "c2s" && !state.readOnly;
+      const isSel = invocable && state.selectedEndpointKey === ep.key;
+      const row = el("div", "ep-row ep-grid" + (ep.unused ? " unused" : "") + (invocable ? " invocable" : "") + (isSel ? " selected" : ""));
       row.appendChild(buildEndpointCell(ep.key, ep.direction, ep.unused ? el("span", "pill pill-muted", "Unused") : null));
       row.appendChild(el("span", "kind-tag", ep.kind));
       row.appendChild(el("span", "cell-dur", String(ep.calls || 0)));
@@ -838,9 +1847,99 @@
 
       row.appendChild(el("span", "cell-dur", ep.calls > 0 ? Number(ep.maxMs || 0).toFixed(1) + " ms" : "—"));
       row.appendChild(el("span", "source-tag", ep.src || "—"));
+      if (invocable) {
+        row.addEventListener("click", function () {
+          state.selectedEndpointKey = state.selectedEndpointKey === ep.key ? null : ep.key;
+          renderEndpoints();
+        });
+      }
       frag.appendChild(row);
     });
     dom.epRows.appendChild(frag);
+    renderEndpointInvokeCard(rows);
+  }
+
+  function renderEndpointInvokeCard(rows) {
+    if (!dom.epInvokeCard) return;
+    if (state.readOnly || !state.selectedEndpointKey) {
+      state.lastRenderedEpKey = null;
+      state.lastRenderedEpReadOnly = state.readOnly;
+      clearNode(dom.epInvokeCard);
+      dom.epInvokeCard.classList.add("hidden");
+      return;
+    }
+    const ep = rows.find(function (r) { return r.key === state.selectedEndpointKey && r.direction === "c2s"; });
+    if (!ep) {
+      state.lastRenderedEpKey = null;
+      state.lastRenderedEpReadOnly = state.readOnly;
+      clearNode(dom.epInvokeCard);
+      dom.epInvokeCard.classList.add("hidden");
+      return;
+    }
+    // Preserve typed args and live result banner across background polls for the same endpoint
+    if (
+      state.lastRenderedEpKey === ep.key &&
+      state.lastRenderedEpReadOnly === state.readOnly &&
+      !dom.epInvokeCard.classList.contains("hidden")
+    ) {
+      return;
+    }
+    state.lastRenderedEpKey = ep.key;
+    state.lastRenderedEpReadOnly = state.readOnly;
+    clearNode(dom.epInvokeCard);
+    dom.epInvokeCard.classList.remove("hidden");
+
+    const head = el("div", "detail-header");
+    const tg = el("div", "detail-title-group");
+    const r1 = el("div", "detail-ep-row");
+    r1.appendChild(el("span", "detail-ep", displayEndpoint(ep.key)));
+    r1.appendChild(el("span", "kind-tag", ep.kind + " · " + (ep.wire || "standard")));
+    tg.appendChild(r1);
+    const sig = "(" + (ep.params || []).map(function (p) { return p.name + ": " + p.type; }).join(", ") + ")" +
+      (ep.returnType ? " -> " + ep.returnType : "");
+    tg.appendChild(el("span", "source-tag", sig));
+    head.appendChild(tg);
+
+    const closeBtn = el("button", "top-btn", "Close");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", function () {
+      state.selectedEndpointKey = null;
+      renderEndpoints();
+    });
+    head.appendChild(closeBtn);
+    dom.epInvokeCard.appendChild(head);
+
+    const body = el("div", "detail-body");
+    const defaultArgs = (ep.params || []).map(function (p) { return defaultArgForType(p.type); });
+    body.appendChild(buildInvokeDrawer({
+      title: "Invoke in Play Solo",
+      endpointKey: ep.key,
+      wire: ep.wire || "standard",
+      defaultPlayer: "",
+      defaultArgs: JSON.stringify(defaultArgs),
+      lossyWarning: "",
+      buttonLabel: "Invoke",
+    }));
+    dom.epInvokeCard.appendChild(body);
+  }
+
+  function pendingTargetEntryStillExists(res) {
+    const pt = state.pendingTarget;
+    if (!pt || pt.entry === null) return true;
+    const key = pt.key;
+    if (pt.stateKind === "playerState") {
+      const ps = res && res.player && res.player[key];
+      return Boolean(ps && ps.players && Object.prototype.hasOwnProperty.call(ps.players, pt.entry));
+    }
+    if (pt.stateKind === "publicMap") {
+      const g = res && res.global && res.global[key];
+      return Boolean(g && g.value && typeof g.value === "object" && Object.prototype.hasOwnProperty.call(g.value, pt.entry));
+    }
+    if (pt.stateKind === "privateMap") {
+      const pm = res && res.privateMaps && res.privateMaps[key];
+      return Boolean(pm && Object.prototype.hasOwnProperty.call(pm, pt.entry));
+    }
+    return true;
   }
 
   // --- Polling Loop (GET-only, non-overlapping) ---
@@ -900,7 +1999,9 @@
         state.epoch = res.epoch || state.epoch;
         state.stateData = res;
         updateChrome(res);
-        renderState();
+        if (!hasPendingStateEdits() || !pendingTargetEntryStillExists(res)) {
+          renderState();
+        }
       });
     } else {
       req = apiGetText("/v1/inspect/endpoints?" + sessOnly).then(function (raw) {
@@ -957,8 +2058,17 @@
 
   wireToggleGroup("#state-view-toggle .seg-btn", "data-mode", function (m) {
     state.stateMode = m || "tree";
+    state.editingPath = null;
+    state.pendingJsonText = null;
     renderState();
   });
+
+  if (dom.stateRailSearch) {
+    dom.stateRailSearch.addEventListener("input", function (ev) {
+      state.stateRailFilter = ev.target.value || "";
+      renderState();
+    });
+  }
 
   // Single delegated click listener for all network rows
   dom.netRows.addEventListener("click", function (ev) {

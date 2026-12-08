@@ -10,8 +10,9 @@ use rogrid::diagnostics::render_diagnostics;
 use rogrid::eject::{EjectOptions, eject_project};
 use rogrid::init::{InitOptions, init_project};
 use rogrid::inspect::{
-    InspectClient, build_query_string, format_endpoints_human, format_events_table,
-    format_logs_human, format_state_human, format_summary_human,
+    InspectClient, build_patch_ops, build_query_string, extract_replayable_event,
+    format_command_result_human, format_endpoints_human, format_events_table, format_logs_human,
+    format_state_human, format_summary_human,
 };
 use rogrid::plugin::{
     PLUGIN_INSTALL_TIP, PluginStatus, UninstallOutcome, export_plugin, install_plugin,
@@ -78,6 +79,9 @@ enum Command {
         /// Disable the localhost Roblox Studio companion plugin server
         #[arg(long)]
         no_plugin: bool,
+        /// Disable interactive Inspector write commands (`set-state`, `call`, `replay`) for this session
+        #[arg(long)]
+        read_only: bool,
     },
     /// Manage the optional Roblox Studio live companion plugin (`RoGrid.rbxm`)
     Plugin {
@@ -252,6 +256,89 @@ enum InspectCommand {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Edit live replicated state (`state`, `playerState`, `publicMap`, `privateMap`) or `privateMap` viewers in Play Solo
+    SetState {
+        /// Target state store (e.g. `Match.state`, `Profile.data`, `Roles.secret`)
+        store: String,
+        /// JSON patch object (or full value with `--replace` / optional initial row with `--add`)
+        value: Option<String>,
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Target player name or UserId (for `playerState`)
+        #[arg(long)]
+        player: Option<String>,
+        /// Target map key (for `publicMap` / `privateMap`)
+        #[arg(long)]
+        key: Option<String>,
+        /// Replace the entire value/row instead of patching individual fields
+        #[arg(long)]
+        replace: bool,
+        /// Explicitly clear an optional field or map entry to `nil` (repeatable, dot-separated path)
+        #[arg(long = "unset")]
+        unset: Vec<String>,
+        /// Add a new row to a `string`/`number` map
+        #[arg(long)]
+        add: bool,
+        /// Remove a row from a `string`/`number` map
+        #[arg(long)]
+        remove: bool,
+        /// Update `privateMap` viewers (comma-separated player names/UserIds; pass `""` to clear all viewers)
+        #[arg(long)]
+        viewers: Option<String>,
+        /// Target a specific session ID
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke a client-to-server endpoint inside live Play Solo as a chosen player
+    Call {
+        /// Target endpoint (e.g. `Shop.buyItem`)
+        endpoint: String,
+        /// Target player name or UserId to impersonate
+        #[arg(long)]
+        player: String,
+        /// JSON array of arguments (defaults to `[]`)
+        #[arg(long, default_value = "[]")]
+        args: String,
+        /// Bypass compiled arg typing and feed raw JSON values to server validation (standard wire only)
+        #[arg(long)]
+        raw: bool,
+        /// Target a specific session ID
+        #[arg(long)]
+        session: Option<String>,
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay a captured client-to-server event by sequence number (prefills `call`, refuses truncated/aggregated events)
+    Replay {
+        /// Sequence number (`seq`) of the captured event
+        seq: u64,
+        /// Target a specific session ID (defaults to latest session)
+        #[arg(long)]
+        session: Option<String>,
+        /// Override player name or UserId
+        #[arg(long)]
+        player: Option<String>,
+        /// Override arguments JSON array
+        #[arg(long)]
+        args: Option<String>,
+        /// Bypass compiled arg typing (standard wire only)
+        #[arg(long)]
+        raw: bool,
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -314,6 +401,7 @@ fn main() -> ExitCode {
             sync_port,
             plugin_port,
             no_plugin,
+            read_only,
         } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
             let resolved_debounce_ms = match resolve_env_u64(debounce_ms, "ROGRID_DEBOUNCE_MS", 150)
@@ -347,6 +435,7 @@ fn main() -> ExitCode {
                 sync_port: resolved_sync_port,
                 plugin_port: resolved_plugin_port,
                 no_plugin,
+                read_only,
             };
             match run_dev(&root, options) {
                 Ok(true) => ExitCode::SUCCESS,
@@ -605,6 +694,67 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            InspectCommand::SetState {
+                store,
+                value,
+                path,
+                player,
+                key,
+                replace,
+                unset,
+                add,
+                remove,
+                viewers,
+                session,
+                json,
+            } => run_inspect_set_state(
+                &path,
+                &store,
+                value.as_deref(),
+                player.as_deref(),
+                key.as_deref(),
+                replace,
+                &unset,
+                add,
+                remove,
+                viewers.as_deref(),
+                session.as_deref(),
+                json,
+            ),
+            InspectCommand::Call {
+                endpoint,
+                player,
+                args,
+                raw,
+                session,
+                path,
+                json,
+            } => run_inspect_call(
+                &path,
+                &endpoint,
+                &player,
+                &args,
+                raw,
+                session.as_deref(),
+                json,
+            ),
+            InspectCommand::Replay {
+                seq,
+                session,
+                player,
+                args,
+                raw,
+                path,
+                json,
+            } => run_inspect_replay(
+                &path,
+                seq,
+                session.as_deref(),
+                player.as_deref(),
+                args.as_deref(),
+                raw,
+                json,
+            ),
         },
 
         Command::Eject { path, force, wire } => {
@@ -716,6 +866,319 @@ fn run_inspect_query(
             }
             ExitCode::SUCCESS
         }
+        Err(d) => {
+            eprint!("{}", d.render());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_command_outcome(resp: &serde_json::Value, json: bool) -> ExitCode {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(resp).unwrap_or_else(|_| resp.to_string())
+        );
+    } else {
+        print!("{}", format_command_result_human(resp));
+    }
+    let completed = resp.get("status").and_then(|v| v.as_str()) == Some("completed");
+    if !completed {
+        return ExitCode::FAILURE;
+    }
+    if let Some(ep_outcome) = resp
+        .get("result")
+        .and_then(|r| r.get("outcome"))
+        .and_then(|v| v.as_str())
+        && ep_outcome != "ok"
+    {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inspect_set_state(
+    path: &std::path::Path,
+    store: &str,
+    value_raw: Option<&str>,
+    player: Option<&str>,
+    key: Option<&str>,
+    replace: bool,
+    unset: &[String],
+    add: bool,
+    remove: bool,
+    viewers: Option<&str>,
+    session: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let root = rogrid::fs_util::canonicalize_clean(path);
+    let client = match InspectClient::connect(&root) {
+        Ok(c) => c,
+        Err(d) => {
+            eprint!("{}", d.render());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let parsed_value: Option<serde_json::Value> = match value_raw {
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("error: invalid JSON value: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let mut last_resp: Option<serde_json::Value> = None;
+
+    let has_state_write = parsed_value.is_some() || !unset.is_empty() || add || remove || replace;
+    if has_state_write {
+        let mut payload = serde_json::Map::new();
+        payload.insert("kind".to_string(), serde_json::json!("setState"));
+        payload.insert("store".to_string(), serde_json::json!(store));
+        if let Some(s) = session {
+            payload.insert("sessionId".to_string(), serde_json::json!(s));
+        }
+        if let Some(p) = player {
+            payload.insert("player".to_string(), serde_json::json!(p));
+        }
+        if let Some(k) = key {
+            payload.insert("key".to_string(), serde_json::json!(k));
+        }
+
+        if remove {
+            payload.insert("action".to_string(), serde_json::json!("remove"));
+        } else if add {
+            payload.insert("action".to_string(), serde_json::json!("add"));
+            if let Some(v) = parsed_value {
+                payload.insert("value".to_string(), v);
+            }
+        } else if replace {
+            let Some(v) = parsed_value else {
+                eprintln!("error: `--replace` requires a JSON value");
+                return ExitCode::FAILURE;
+            };
+            payload.insert("action".to_string(), serde_json::json!("replace"));
+            payload.insert("value".to_string(), v);
+        } else {
+            let ops = match build_patch_ops(parsed_value.as_ref(), unset) {
+                Ok(o) => o,
+                Err(d) => {
+                    eprint!("{}", d.render());
+                    return ExitCode::FAILURE;
+                }
+            };
+            payload.insert("action".to_string(), serde_json::json!("patch"));
+            payload.insert("ops".to_string(), serde_json::Value::Array(ops));
+        }
+
+        match client.run_command(&serde_json::Value::Object(payload), 16_000) {
+            Ok(resp) => {
+                let ok = resp.get("status").and_then(|v| v.as_str()) == Some("completed");
+                if !ok || viewers.is_none() {
+                    return print_command_outcome(&resp, json);
+                }
+                last_resp = Some(resp);
+            }
+            Err(d) => {
+                eprint!("{}", d.render());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(raw_viewers) = viewers {
+        let viewer_list: Vec<serde_json::Value> = raw_viewers
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::json!(s))
+            .collect();
+        let mut payload = serde_json::Map::new();
+        payload.insert("kind".to_string(), serde_json::json!("setViewers"));
+        payload.insert("store".to_string(), serde_json::json!(store));
+        if let Some(s) = session {
+            payload.insert("sessionId".to_string(), serde_json::json!(s));
+        }
+        if let Some(k) = key.or(player) {
+            payload.insert("key".to_string(), serde_json::json!(k));
+        }
+        payload.insert("viewers".to_string(), serde_json::Value::Array(viewer_list));
+        match client.run_command(&serde_json::Value::Object(payload), 16_000) {
+            Ok(resp) => return print_command_outcome(&resp, json),
+            Err(d) => {
+                eprint!("{}", d.render());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Some(resp) = last_resp {
+        return print_command_outcome(&resp, json);
+    }
+
+    eprintln!(
+        "error: provide a JSON patch object, `--unset <field>`, `--replace`, `--add`, `--remove`, or `--viewers`"
+    );
+    ExitCode::FAILURE
+}
+
+fn run_inspect_call(
+    path: &std::path::Path,
+    endpoint: &str,
+    player: &str,
+    args_raw: &str,
+    raw: bool,
+    session: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let root = rogrid::fs_util::canonicalize_clean(path);
+    let client = match InspectClient::connect(&root) {
+        Ok(c) => c,
+        Err(d) => {
+            eprint!("{}", d.render());
+            return ExitCode::FAILURE;
+        }
+    };
+    let parsed_args: Vec<serde_json::Value> =
+        match serde_json::from_str::<serde_json::Value>(args_raw) {
+            Ok(serde_json::Value::Array(arr)) => arr,
+            Ok(_) => {
+                eprintln!("error: `--args` must be a JSON array (e.g. '[\"Sword\", 1]')");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("error: invalid `--args` JSON: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let mut payload = serde_json::json!({
+        "kind": "callEndpoint",
+        "endpoint": endpoint,
+        "player": player,
+        "args": parsed_args,
+        "raw": raw,
+    });
+    if let Some(s) = session {
+        payload["sessionId"] = serde_json::json!(s);
+    }
+    match client.run_command(&payload, 16_000) {
+        Ok(resp) => print_command_outcome(&resp, json),
+        Err(d) => {
+            eprint!("{}", d.render());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_inspect_replay(
+    path: &std::path::Path,
+    seq: u64,
+    session: Option<&str>,
+    player_override: Option<&str>,
+    args_override: Option<&str>,
+    raw: bool,
+    json: bool,
+) -> ExitCode {
+    let root = rogrid::fs_util::canonicalize_clean(path);
+    let client = match InspectClient::connect(&root) {
+        Ok(c) => c,
+        Err(d) => {
+            eprint!("{}", d.render());
+            return ExitCode::FAILURE;
+        }
+    };
+    let qs = build_query_string(&[
+        ("seq", Some(seq.to_string())),
+        ("session", session.map(String::from)),
+    ]);
+    let data = match client.get_json(&format!("/v1/inspect/events{qs}")) {
+        Ok(v) => v,
+        Err(d) => {
+            eprint!("{}", d.render());
+            return ExitCode::FAILURE;
+        }
+    };
+    if data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let msg = data
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("event not found");
+        eprintln!("error: {msg}");
+        return ExitCode::FAILURE;
+    }
+    let Some(event) = data.get("event") else {
+        eprintln!("error: event #{seq} not found");
+        return ExitCode::FAILURE;
+    };
+
+    let (endpoint, captured_player, captured_args) = match extract_replayable_event(event) {
+        Ok(t) => t,
+        Err(d) => {
+            // If user explicitly provided --args, allow replaying even if captured args were truncated
+            if args_override.is_some()
+                && event.get("direction").and_then(|v| v.as_str()) == Some("c2s")
+                && let Some(ep) = event.get("endpoint").and_then(|v| v.as_str())
+            {
+                let p = event.get("player").and_then(|p| {
+                    p.get("userId")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id != 0)
+                        .map(|id| serde_json::json!(id))
+                        .or_else(|| {
+                            p.get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|n| serde_json::json!(n))
+                        })
+                });
+                (ep.to_string(), p, Vec::new())
+            } else {
+                eprint!("{}", d.render());
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let target_player = if let Some(p) = player_override {
+        serde_json::json!(p)
+    } else if let Some(p) = captured_player {
+        p
+    } else {
+        eprintln!("error: captured event has no player; pass `--player <name|id>`");
+        return ExitCode::FAILURE;
+    };
+
+    let target_args: Vec<serde_json::Value> = if let Some(raw_args) = args_override {
+        match serde_json::from_str::<serde_json::Value>(raw_args) {
+            Ok(serde_json::Value::Array(arr)) => arr,
+            Ok(_) => {
+                eprintln!("error: `--args` must be a JSON array");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("error: invalid `--args` JSON: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        captured_args
+    };
+
+    let mut payload = serde_json::json!({
+        "kind": "callEndpoint",
+        "endpoint": endpoint,
+        "player": target_player,
+        "args": target_args,
+        "raw": raw,
+    });
+    if let Some(s) = session {
+        payload["sessionId"] = serde_json::json!(s);
+    }
+    match client.run_command(&payload, 16_000) {
+        Ok(resp) => print_command_outcome(&resp, json),
         Err(d) => {
             eprint!("{}", d.render());
             ExitCode::FAILURE

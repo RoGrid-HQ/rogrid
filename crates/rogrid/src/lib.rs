@@ -11,6 +11,7 @@ pub mod fs_util;
 pub mod init;
 pub mod inspect;
 pub mod inspector;
+pub mod inspector_commands;
 pub mod ir;
 pub mod parser;
 pub mod plugin;
@@ -71,6 +72,25 @@ pub fn check_project_with_wire_override(
     dev_build_id: u64,
     wire_override: Option<crate::config::WireEncoding>,
 ) -> Result<CheckResult, Vec<Diagnostic>> {
+    check_project_with_all_options(
+        project_root,
+        live_world,
+        mode,
+        dev_build_id,
+        wire_override,
+        None,
+    )
+}
+
+/// Runs project parsing/validation with full emit options including optional dev-only inspector keys.
+pub fn check_project_with_all_options(
+    project_root: &Path,
+    live_world: Option<&crate::world::WorldData>,
+    mode: EmitMode,
+    dev_build_id: u64,
+    wire_override: Option<crate::config::WireEncoding>,
+    dev_keys: Option<&crate::inspector_commands::DevInspectorKeys>,
+) -> Result<CheckResult, Vec<Diagnostic>> {
     let mut config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
     if let Some(wire) = wire_override {
         config.network.wire = wire;
@@ -79,8 +99,8 @@ pub fn check_project_with_wire_override(
     if let Some(live) = live_world {
         companion::merge_live_world(&mut ir.world, live, &config.project.extra_tags);
     }
-    let emitted =
-        emitter::emit_project_with_mode(&ir, &config, mode, dev_build_id).map_err(|d| vec![d])?;
+    let emitted = emitter::emit_project_with_options(&ir, &config, mode, dev_build_id, dev_keys)
+        .map_err(|d| vec![d])?;
     let package_report = if mode == EmitMode::Dev {
         let pm = create_package_manager(config.package_manager);
         pm.post_emit_typegen(project_root, &emitted.sourcemap_json, &config)

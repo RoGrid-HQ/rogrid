@@ -4091,6 +4091,381 @@ test("Map hardening: pre-bind validation, repeat snapshot dedup, viewers() array
 	end
 end)
 
+test("Interactive Inspector exec: commandKey auth, setState (all 4 primitives), setViewers, and C->S callEndpoint", function()
+	local env = createMockEnv()
+	env.isStudio = true
+	local alice = env.addPlayer("Alice")
+	local bob = env.addPlayer("Bob")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-exec-1",
+		server = {
+			Shop = {
+				buy = {
+					kind = "request" :: "request",
+					validateArgs = Validators.tuple({ Validators.string, Validators.number }),
+					validateReturn = Validators.boolean,
+				},
+				ping = {
+					kind = "event" :: "event",
+					validateArgs = Validators.tuple({ Validators.string }),
+				},
+			},
+			BufMod = {
+				hit = {
+					kind = "event" :: "event",
+					wire = "buffer" :: "buffer",
+					encodeArgs = function(dmg: any): (boolean, any)
+						if type(dmg) ~= "number" or dmg < 0 or dmg > 255 or dmg % 1 ~= 0 then
+							return false, "expected u8"
+						end
+						local b = buffer.create(1)
+						buffer.writeu8(b, 0, dmg)
+						return true, b
+					end,
+					decodeArgs = function(rawBuf: any): (boolean, any)
+						return true, buffer.readu8(rawBuf, 0)
+					end,
+				},
+			},
+		},
+		client = {},
+		state = {
+			Match = {
+				info = {
+					kind = "state" :: "state",
+					validateValue = Validators.record({
+						phase = Validators.string,
+						timeLeft = Validators.number,
+						banner = Validators.optional(Validators.string),
+					}),
+				},
+			},
+		},
+		playerState = {
+			Profile = {
+				data = {
+					kind = "playerState" :: "playerState",
+					validateValue = Validators.record({ coins = Validators.number }),
+				},
+			},
+		},
+		publicMap = {
+			Teams = {
+				scores = {
+					kind = "publicMap" :: "publicMap",
+					keyKind = "string" :: "string",
+					validateValue = Validators.record({ points = Validators.number }),
+				},
+			},
+		},
+		privateMap = {
+			Roles = {
+				secret = {
+					kind = "privateMap" :: "privateMap",
+					keyKind = "Player" :: "Player",
+					validateValue = Validators.record({ role = Validators.string }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local insp = RoGrid._internal.attachInspector(Inspector, {
+		projectName = "ExecDemo",
+		buildId = 1,
+		revision = "rev-exec-1",
+		commandKey = "secret-cmd-key",
+		pollKey = "secret-poll-key",
+	})
+	assertTrue(insp ~= nil)
+
+	local pingLog: { string } = {}
+	local Match = {
+		info = RoGrid.state({ phase = "lobby", timeLeft = 30, banner = "Warmup" }),
+	}
+	local Profile = {
+		data = RoGrid.playerState({ coins = 10 }),
+	}
+	local Teams = {
+		scores = RoGrid.publicMap("string", { points = 0 }),
+	}
+	local Roles = {
+		secret = RoGrid.privateMap("Player", { role = "Villager" }),
+	}
+	local Shop = {
+		buy = RoGrid.request(function(player: any, _item: string, cost: number): boolean
+			Profile.data.update(player, function(d: any)
+				d.coins -= cost
+			end)
+			return true
+		end, {
+			checks = {
+				function(player: any, _ep: any, _item: string, cost: number): (boolean, string?)
+					if Profile.data.get(player).coins < cost then
+						return false, "NotEnoughGold"
+					end
+					return true, nil
+				end,
+			},
+		}),
+		ping = RoGrid.event(function(_p: any, msg: string)
+			table.insert(pingLog, msg)
+		end),
+	}
+
+	RoGrid._internal.registerServerModule("Match", Match, schema)
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.registerServerModule("Teams", Teams, schema)
+	RoGrid._internal.registerServerModule("Roles", Roles, schema)
+	RoGrid._internal.registerServerModule("Shop", Shop, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local matchClient = RoGrid._internal.createGlobalStateProxy("Match", "info")
+	local rolesClient = RoGrid._internal.createPrivateMapProxy("Roles", "secret", "Player")
+	local bf = env.ServerStorage:FindFirstChild("__RoGridInspector")
+	assertTrue(bf ~= nil)
+
+	-- 1. ping exposes pollKey (never commandKey!)
+	local pingRes = bf:Invoke("ping")
+	assertEqual(pingRes.pollKey, "secret-poll-key")
+	assertEqual(pingRes.commandKey, nil, "ping must never leak commandKey")
+
+	-- 2. exec rejects wrong/missing commandKey
+	local badAuth = bf:Invoke("exec", { kind = "setState", commandKey = "wrong" })
+	assertFalse(badAuth.ok, "exec must reject wrong commandKey")
+
+	-- 3. setState patch + unset on RoGrid.state -> replicates to client & tags `via Inspector`
+	local rState = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setState",
+		store = "Match::info",
+		stateKind = "state",
+		action = "patch",
+		ops = {
+			{ op = "set", path = { { k = "str", v = "timeLeft" } }, value = { k = "num", v = 5 } },
+			{ op = "unset", path = { { k = "str", v = "banner" } } },
+		},
+	})
+	assertTrue(rState.ok, "setState patch on Match.info must succeed: " .. tostring(rState.error))
+	task.wait()
+	assertEqual(matchClient.get().timeLeft, 5, "client must receive replicated edit immediately")
+	assertEqual(matchClient.get().banner, nil, "unset must clear optional field to nil")
+
+	-- 4. setState on RoGrid.playerState gives Alice 200 coins
+	local rPs = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setState",
+		store = "Profile::data",
+		stateKind = "playerState",
+		action = "patch",
+		player = { k = "player", v = "Alice" },
+		ops = { { op = "set", path = { { k = "str", v = "coins" } }, value = { k = "num", v = 200 } } },
+	})
+	assertTrue(rPs.ok)
+	assertEqual(Profile.data.get(alice).coins, 200)
+
+	-- 5. setState add + patch on publicMap("string")
+	local rAdd = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setState",
+		store = "Teams::scores",
+		stateKind = "publicMap",
+		keyKind = "string",
+		action = "add",
+		key = { k = "str", v = "Red" },
+		value = { k = "rec", v = { points = { k = "num", v = 42 } } },
+	})
+	assertTrue(rAdd.ok)
+	assertEqual(Teams.scores.get("Red").points, 42)
+
+	-- 6. setState + setViewers on privateMap("Player") -> Alice immediately sees her role
+	assertEqual(rolesClient.get(alice), nil, "privateMap row hidden before viewers set")
+	local rPm = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setState",
+		store = "Roles::secret",
+		stateKind = "privateMap",
+		keyKind = "Player",
+		action = "patch",
+		key = { k = "player", v = "Alice" },
+		ops = { { op = "set", path = { { k = "str", v = "role" } }, value = { k = "str", v = "Mafia" } } },
+	})
+	assertTrue(rPm.ok)
+	local rView = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setViewers",
+		store = "Roles::secret",
+		keyKind = "Player",
+		key = { k = "player", v = "Alice" },
+		viewers = { { k = "player", v = "Alice" } },
+	})
+	assertTrue(rView.ok)
+	task.wait()
+	assertTrue(rolesClient.get(alice) ~= nil and rolesClient.get(alice).role == "Mafia", "Alice must receive privateMap row after setViewers")
+
+	-- 7. callEndpoint on C->S request (check passes for Alice, rejects for Bob, invalid raw arg rejected by validator)
+	local rBuyOk = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "callEndpoint",
+		endpoint = "Shop::buy",
+		player = { k = "player", v = "Alice" },
+		args = { { k = "str", v = "Sword" }, { k = "num", v = 75 } },
+		argCount = 2,
+	})
+	assertTrue(rBuyOk.ok)
+	assertEqual(rBuyOk.result.outcome, "ok")
+	assertEqual(rBuyOk.result.reply, true)
+	assertEqual(Profile.data.get(alice).coins, 125)
+
+	local rBuyRej = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "callEndpoint",
+		endpoint = "Shop::buy",
+		player = { k = "player", v = "Bob" },
+		args = { { k = "str", v = "Sword" }, { k = "num", v = 75 } },
+		argCount = 2,
+	})
+	assertTrue(rBuyRej.ok)
+	assertEqual(rBuyRej.result.outcome, "rejected")
+	assertEqual(rBuyRej.result.detail, "NotEnoughGold")
+
+	local rBuyBad = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "callEndpoint",
+		endpoint = "Shop::buy",
+		player = { k = "player", v = "Alice" },
+		args = { { k = "raw", v = 999 }, { k = "raw", v = "not-a-number" } },
+		argCount = 2,
+		raw = true,
+	})
+	assertTrue(rBuyBad.ok)
+	assertEqual(rBuyBad.result.outcome, "invalid")
+
+	-- 8. callEndpoint on C->S event
+	local rPing = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "callEndpoint",
+		endpoint = "Shop::ping",
+		player = { k = "player", v = "Alice" },
+		args = { { k = "str", v = "hello-inspector" } },
+		argCount = 1,
+	})
+	assertTrue(rPing.ok)
+	assertEqual(rPing.result.outcome, "ok")
+	assertEqual(pingLog[1], "hello-inspector")
+
+	-- 9. drain() includes `via = "Inspector"`, `privateMaps`, and `players`
+	local drained = bf:Invoke("drain", 0)
+	local sawInspectorVia = false
+	for _, m in ipairs(drained.mutations) do
+		if m.via == "Inspector" then
+			sawInspectorVia = true
+			break
+		end
+	end
+	assertTrue(sawInspectorVia, "mutations triggered by Inspector must carry via = 'Inspector'")
+	assertTrue(drained.states ~= nil and drained.states.privateMaps ~= nil and drained.states.privateMaps["Roles::secret"] ~= nil)
+	assertTrue(drained.states.players ~= nil and #drained.states.players == 2)
+
+	-- 10. Audit regressions:
+	--     - M1: patch/setViewers on missing map row returns ok=false (never silent no-op!)
+	local rMissPatch = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setState",
+		store = "Teams::scores",
+		stateKind = "publicMap",
+		keyKind = "string",
+		action = "patch",
+		key = { k = "str", v = "NoSuchTeam" },
+		ops = { { op = "set", path = { { k = "str", v = "points" } }, value = { k = "num", v = 1 } } },
+	})
+	assertFalse(rMissPatch.ok, "patching missing map row must return ok=false")
+
+	local rMissView = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setViewers",
+		store = "Roles::secret",
+		keyKind = "Player",
+		key = { k = "str", v = "NoSuchRow" },
+		viewers = {},
+	})
+	assertFalse(rMissView.ok, "setViewers on missing row must return ok=false")
+
+	--     - Low: add with invalid row value rolls back so no default row is left behind
+	local rBadAdd = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "setState",
+		store = "Teams::scores",
+		stateKind = "publicMap",
+		keyKind = "string",
+		action = "add",
+		key = { k = "str", v = "BrokenTeam" },
+		value = { k = "rec", v = { points = { k = "str", v = "not-a-number" } } },
+	})
+	assertFalse(rBadAdd.ok, "add with invalid value must fail")
+	assertEqual(Teams.scores.get("BrokenTeam"), nil, "failed add must roll back default row")
+
+	--     - M4: mismatched sessionId / buildId rejected
+	local rBadSess = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		sessionId = "wrong-session",
+		kind = "setState",
+		store = "Match::info",
+		stateKind = "state",
+		action = "patch",
+		ops = { { op = "set", path = { { k = "str", v = "timeLeft" } }, value = { k = "num", v = 1 } } },
+	})
+	assertFalse(rBadSess.ok, "mismatched sessionId must be rejected")
+
+	--     - Low: injected request trace preserves `reply`
+	local sawBuyReply = false
+	for _, ev in ipairs(drained.events) do
+		if ev.endpoint == "Shop::buy" and ev.outcome == "ok" and ev.reply == true then
+			sawBuyReply = true
+			break
+		end
+	end
+	assertTrue(sawBuyReply, "injected request trace must record its reply")
+
+	--     - H1: buffer-wire endpoint (encodeArgs/decodeArgs only, NO validateArgs) rejects invalid args
+	local bufHits: { number } = {}
+	local BufMod = {
+		hit = RoGrid.event(function(_p: any, dmg: number)
+			table.insert(bufHits, dmg)
+		end),
+	}
+	RoGrid._internal.registerServerModule("BufMod", BufMod, schema)
+	local rBufBad = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "callEndpoint",
+		endpoint = "BufMod::hit",
+		player = { k = "player", v = "Alice" },
+		args = { { k = "num", v = 999 } },
+		argCount = 1,
+	})
+	assertTrue(rBufBad.ok)
+	assertEqual(rBufBad.result.outcome, "invalid", "buffer-wire injector must validate via encodeArgs/decodeArgs")
+	assertEqual(#bufHits, 0, "invalid buffer-wire call must not invoke handler")
+
+	local rBufOk = bf:Invoke("exec", {
+		commandKey = "secret-cmd-key",
+		kind = "callEndpoint",
+		endpoint = "BufMod::hit",
+		player = { k = "player", v = "Alice" },
+		args = { { k = "num", v = 42 } },
+		argCount = 1,
+	})
+	assertTrue(rBufOk.ok)
+	assertEqual(rBufOk.result.outcome, "ok")
+	assertEqual(bufHits[1], 42)
+
+	RoGrid._internal.resetEnv()
+end)
+
 --------------------------------------------------------------------------------
 -- Summary
 --------------------------------------------------------------------------------

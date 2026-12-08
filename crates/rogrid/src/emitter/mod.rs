@@ -46,6 +46,18 @@ pub fn emit_project_with_mode(
     mode: EmitMode,
     dev_build_id: u64,
 ) -> Result<EmitOutput, Diagnostic> {
+    emit_project_with_options(ir, config, mode, dev_build_id, None)
+}
+
+/// Emits compiled project artifacts with optional dev-only inspector command/poll keys.
+/// In `EmitMode::Release`, `dev_keys` is ignored and never written to disk.
+pub fn emit_project_with_options(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    mode: EmitMode,
+    dev_build_id: u64,
+    dev_keys: Option<&crate::inspector_commands::DevInspectorKeys>,
+) -> Result<EmitOutput, Diagnostic> {
     let project_root = &ir.project_root;
     let rogrid_dir = project_root.join(".rogrid");
     let (out_name, project_json_name) = match mode {
@@ -140,7 +152,18 @@ pub fn emit_project_with_mode(
     }
 
     // 5. Emit server & client auto-boot scripts (including server-only tag metadata & dev inspector hook)
-    bootstrap::emit_bootstrap_scripts(ir, &out_dir, mode, dev_build_id).map_err(|e| {
+    bootstrap::emit_bootstrap_scripts(
+        ir,
+        &out_dir,
+        mode,
+        dev_build_id,
+        if mode == EmitMode::Dev {
+            dev_keys
+        } else {
+            None
+        },
+    )
+    .map_err(|e| {
         Diagnostic::error(
             codes::BUILD_FAILED,
             format!("failed to emit boot scripts: {e}"),

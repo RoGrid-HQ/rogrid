@@ -46,16 +46,18 @@ Open the URL printed by `rogrid dev` to launch the local Inspector UI. It has th
 - **Bounded Roblox previews:** Safely renders `Vector3`, `CFrame`, `Instance`, `EnumItem`, `buffer`, `NaN`/`inf`, cycles, and invalid UTF-8 without crashing serialization.
 - **Unreliable payload size warnings:** Highlights `RoGrid.unreliable` payloads at or above ~800 bytes so you catch traffic approaching Roblox's ~900-byte silent drop limit.
 - **Rate-based burst aggregation:** High-frequency endpoints (such as 60Hz aim or movement ticks) keep the first 4 calls discrete per 250ms window and fold remaining calls into a single aggregated row (`x48 batched`) with count, max duration, and worst-case byte warning. Failures are always pinned in a separate protected ring so burst traffic never evicts them.
+- **Replay & invoke (`C->S`):** Select any captured client-to-server event and click **Replay** to edit its arguments or player and re-run it through the server validation, `checks`, and handler pipeline (with reply captured right in the drawer). On `wire = "standard"` endpoints, toggle `--raw` to intentionally send malformed payloads and verify your validators and `checks` reject exploits.
 - **Stale build indicator:** If you edit and recompile `src/` while Studio is still running an older Play Solo build, the top bar flags `Build #old -> #new` so you never debug stale code by mistake.
 
 ### State
 
-- **Live snapshots:** Browse every `RoGrid.state` and per-player `RoGrid.playerState` store in tree or JSON view, with hydration status per player. Reading state uses side-effect-free internal peeks that never interfere with dirty delta replication.
-- **Mutation timeline:** Tracks every `.set()` and `.update()` diff (`old -> new`), the `src/...luau:line` call site that wrote it, and which endpoint triggered the write (`via Shop.buyItem`).
+- **Scalable store browser:** Filter stores by name, collapse groups (`state`, `playerState`, `publicMap`, `privateMap`), and pick among players or map rows without cluttering the sidebar.
+- **Live inline & JSON editing:** Click any editable field in Tree view (or switch to JSON view) to edit values live in Play Solo, add/remove rows on `string`/`number` maps, and toggle `privateMap` viewers. Every edit is validated through the compiled runtime validator, replicated immediately to clients as a real delta, and tagged `via Inspector` in the mutation timeline.
+- **Mutation timeline:** Tracks every `.set()`, `.update()`, and Inspector diff (`old -> new`), the `src/...luau:line` call site that wrote it, and which endpoint triggered the write (`via Shop.buyItem` or `via Inspector`).
 
 ### Endpoints
 
-- **IR-joined audit table:** Joins live session counters against every endpoint declared in your compiled project, showing call counts, rejection/error totals, peak latency, source file and line, and `[Unused]` badges for declared endpoints that were never hit during playtesting.
+- **IR-joined audit table & live invoke:** Joins live session counters against every endpoint declared in your compiled project, showing call counts, rejection/error totals, peak latency, source file and line, and `[Unused]` badges. Click any `C->S` row to invoke it directly in Play Solo (even if it has never fired yet).
 
 ## Terminal & AI agent CLI (`rogrid inspect`)
 
@@ -81,6 +83,16 @@ rogrid inspect summary --json
 # Recent Studio Output logs (Play Solo session or pre-session Edit-mode logs)
 rogrid inspect logs --level error
 
+# Edit live replicated state or privateMap viewers in Play Solo
+rogrid inspect set-state Match.state '{"timeLeft": 3}'
+rogrid inspect set-state Profile.data --player Alice '{"coins": 500}'
+rogrid inspect set-state Roles.secret --key Alice --viewers "Alice,Bob"
+
+# Invoke or replay a C->S endpoint as a live player
+rogrid inspect call Shop.buyItem --player Alice --args '["IronSword", 1]'
+rogrid inspect call Shop.buyItem --player Alice --args '[999, "bad"]' --raw
+rogrid inspect replay 14
+
 # Print the tokenized browser URL
 rogrid inspect url
 ```
@@ -89,6 +101,7 @@ See [CLI Commands](/docs/reference/cli/#rogrid-inspect) for the full list of sub
 
 ## Dev-only isolation and security
 
-- **Zero code in production builds:** `rogrid build` and `rogrid eject` emit in release mode to `.rogrid/release-out/` and never include `RoGridInspector.luau`, `SERVER_INSPECTOR_META`, or `attachInspector` calls. They also never overwrite an active `rogrid dev` workspace in `.rogrid/out/`.
-- **Studio-only and server-only:** In dev builds, `RoGridInspector.luau` is placed under `ServerScriptService/` (never `ReplicatedStorage/`) and attached only when `RunService:IsStudio()` is true. The drain bridge (`ServerStorage.__RoGridInspector`) is never replicated to clients.
+- **Zero code in production builds:** `rogrid build` and `rogrid eject` emit in release mode to `.rogrid/release-out/` and never include `RoGridInspector.luau`, `SERVER_INSPECTOR_META`, command keys, or `attachInspector` calls. They also never overwrite an active `rogrid dev` workspace in `.rogrid/out/`.
+- **Studio-only and server-only:** In dev builds, `RoGridInspector.luau` is placed under `ServerScriptService/` (never `ReplicatedStorage/`) and attached only when `RunService:IsStudio()` is true. The drain/command bridge (`ServerStorage.__RoGridInspector`) is never replicated to clients.
+- **Keyed Studio command bridge & hard `--read-only` mode:** Each `rogrid dev` run stamps two random 256-bit keys (`commandKey` and `pollKey`) into dev-only `SERVER_INSPECTOR_META` so only the matching local `rogrid dev` process can drive Play Solo. Every injected write or endpoint call is echoed to the `rogrid dev` terminal, and starting `rogrid dev --read-only` disables all UI and CLI write commands for the lifetime of that dev server.
 - **Authenticated localhost server:** The companion server binds strictly to `127.0.0.1`, generates a fresh 256-bit OS-random bearer token per `rogrid dev` run (stored in `.rogrid/companion.json` with `0600` permissions on Unix and removed on shutdown), rejects cross-origin browser requests (`Origin`, `Sec-Fetch-Site`, non-loopback `Host`), serves the UI with strict CSP and Trusted Types, and isolates multi-place Studio windows by `projectName`.

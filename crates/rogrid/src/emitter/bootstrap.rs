@@ -18,6 +18,7 @@ pub fn emit_bootstrap_scripts(
     out_dir: &Path,
     mode: EmitMode,
     dev_build_id: u64,
+    dev_keys: Option<&crate::inspector_commands::DevInspectorKeys>,
 ) -> Result<()> {
     // 1. Server auto-boot script (keeps server tag metadata server-only in ServerScriptService)
     let server_dir = out_dir.join("ServerScriptService");
@@ -125,6 +126,15 @@ pub fn emit_bootstrap_scripts(
         .unwrap();
         writeln!(sbuf, "\tbuildId = {dev_build_id},").unwrap();
         writeln!(sbuf, "\trevision = {},", luau_string_literal(&ir.revision)).unwrap();
+        if let Some(keys) = dev_keys {
+            writeln!(
+                sbuf,
+                "\tcommandKey = {},",
+                luau_string_literal(&keys.command_key)
+            )
+            .unwrap();
+            writeln!(sbuf, "\tpollKey = {},", luau_string_literal(&keys.poll_key)).unwrap();
+        }
         if !server_check_entries.is_empty() {
             writeln!(sbuf, "\tcheckLabels = table.freeze({{").unwrap();
             for m in &server_check_entries {
@@ -207,7 +217,13 @@ pub fn emit_bootstrap_scripts(
     if ir.has_server_main() {
         writeln!(sbuf, "\nrequire(\"@game/ServerScriptService/Server/main\")").unwrap();
     }
-    fs::write(server_dir.join("RoGridBoot.server.luau"), sbuf)?;
+    let server_boot_path = server_dir.join("RoGridBoot.server.luau");
+    fs::write(&server_boot_path, sbuf)?;
+    #[cfg(unix)]
+    if mode == EmitMode::Dev && dev_keys.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&server_boot_path, fs::Permissions::from_mode(0o600));
+    }
 
     // 2. Client auto-boot script
     let client_dir = out_dir.join("StarterPlayer").join("StarterPlayerScripts");
