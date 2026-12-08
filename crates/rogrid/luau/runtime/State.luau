@@ -281,14 +281,48 @@ function State.applyPatch(current: any, patch: StatePatch): any
 	return nextState
 end
 
+--- Type-directed reconciliation for `RoGrid.savedState`:
+--- Only fills missing (`== nil`) required Record fields from `defaults` using compiler-emitted `shape`.
+--- Never merges Map entries, Array elements, Optional fields, or Union variants, and never strips unknown keys.
+function State.reconcileRecord(target: any, defaults: any, shape: any)
+	if type(target) ~= "table" or type(defaults) ~= "table" or type(shape) ~= "table" then
+		return
+	end
+	if getmetatable(target) ~= nil then
+		return
+	end
+	for key, spec in pairs(shape) do
+		local cur = target[key]
+		local def = defaults[key]
+		if cur == nil then
+			if def ~= nil then
+				target[key] = State.deepClone(def)
+			end
+		elseif
+			type(spec) == "table"
+			and type(cur) == "table"
+			and getmetatable(cur) == nil
+			and type(def) == "table"
+		then
+			State.reconcileRecord(cur, def, spec)
+		end
+	end
+end
+
 --- Runs `fn(...)` synchronously inside a coroutine and throws if it yields or errors.
+--- Immediately cancels and closes any yielded coroutine so it cannot resume later on the scheduler.
 function State.runSyncNoYield(label: string, fn: (...any) -> any, ...: any): any
 	local co = coroutine.create(fn)
 	local ok, result = coroutine.resume(co, ...)
 	if not ok then
+		pcall(coroutine.close, co)
 		error(result, 2)
 	end
 	if coroutine.status(co) ~= "dead" then
+		if task ~= nil and type(task.cancel) == "function" then
+			pcall(task.cancel, co)
+		end
+		pcall(coroutine.close, co)
 		error(
 			string.format(
 				"RoGrid: %s must not yield; load data asynchronously and call .set() later",

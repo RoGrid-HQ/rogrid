@@ -11,10 +11,10 @@ RoGrid gives you four server-owned state primitives, depending on whether you ar
 | **One value** | **`RoGrid.state`**<br />Best for server-wide info: round timer, match phase, weather | **`RoGrid.playerState`**<br />Best for a player's own personal data: coins, inventory, settings |
 | **Multiple entries** *(by Player, Team, or ID)* | **`RoGrid.publicMap`**<br />Best for shared lists: leaderboards, team scores, plots, bosses | **`RoGrid.privateMap`**<br />Best for group or hidden data: Mafia roles, dungeon parties, team callouts |
 
-:::caution[Live session sync is NOT DataStore saving]
-Replicated state keeps client UI in sync while players are in the server. It does **not** save to Roblox DataStores automatically. Load and save with `DataStoreService` in `PlayerAdded` and `PlayerRemoving` (pattern below).
+:::caution[Live session sync vs. DataStore saving]
+`RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, and `RoGrid.privateMap` keep live session UI in sync while players are in the server. For DataStore-backed player data (ProfileStore, ProfileService, Lapis, DocumentService, DataKeep, Lyra, or raw `DataStoreService`), use **`RoGrid.savedState`** or **`RoGrid.mirrorState`** on the [DataStores & Saved State](/docs/building/persistence/) page.
 
-Never put server-only secrets (anti-cheat strikes, admin flags, hidden loot rolls, or RNG seeds) in `state`, `playerState`, or `publicMap`. Everything in `publicMap` is sent to **every** client, and everything in `playerState` is sent to that player's client. Keep server-only data in plain server Luau tables.
+Never put server-only secrets (anti-cheat strikes, admin flags, hidden loot rolls, or RNG seeds) in replicated state. Everything in `publicMap` is sent to **every** client, and everything in `playerState` / `savedState` / `mirrorState` is sent to that player's client. Keep server-only data in plain server Luau tables.
 :::
 
 ## Shared game state (`RoGrid.state`)

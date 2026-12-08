@@ -120,6 +120,68 @@ export type PlayerStateHandle<T> = {{
 	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
 }}
 
+export type SavedStateStatus = "pending" | "attached" | "detached"
+
+export type SavedStateAttachReason =
+	"player_left"
+	| "already_attached"
+	| "detached"
+	| "session_dead"
+	| "invalid_data"
+	| "commit_failed"
+
+export type SavedStateSession = {{
+	--- Returns `true` only while the underlying DataStore session can still persist writes.
+	read alive: () -> boolean,
+	--- Releases / closes the underlying DataStore session (called at most once per session).
+	read release: () -> (),
+}}
+
+export type SavedStateBinding<T> = {{
+	--- Synchronously writes the validated, frozen snapshot into your DataStore object (e.g. `profile.Data.state = next`).
+	read commit: (nextState: T) -> (),
+	--- Optional O(1) identity check (`return profile.Data.state`) to catch out-of-band mutations before overwriting.
+	read read: (() -> any)?,
+	--- Returns `true` only while the session can persist writes (required unless `session` is provided).
+	read alive: (() -> boolean)?,
+	--- Ends the session on detach (required unless `session` is provided).
+	read release: (() -> ())?,
+	--- Shared session object when multiple `RoGrid.savedState` stores share one DataStore profile/document.
+	read session: SavedStateSession?,
+}}
+
+export type SavedStateHandle<T> = {{
+	--- Returns the latest frozen saved state for `player` (throws while `"pending"`).
+	read get: (player: Player) -> T,
+	--- Attaches loaded DataStore data for `player` (reconciles missing record fields, validates, freezes, commits, and syncs to client).
+	read attach: (player: Player, loadedData: any, binding: SavedStateBinding<T>) -> (boolean, SavedStateAttachReason?, string?),
+	--- Replaces the saved state for `player` (validates, checks `alive()`, runs `commit`, then replicates; throws on refusal).
+	read set: (player: Player, nextState: T) -> (),
+	--- Mutates a cloned draft in place, validates, runs `commit`, then replicates (throws on refusal; must not yield).
+	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+	--- Runs `beforeDetach` hooks once without calling `release()` (wire to `OnLastSave` / `beforeClose`).
+	read finalize: (player: Player) -> (),
+	--- Locks out further writes, runs `beforeDetach` hooks if still alive, and invokes `release()` once (idempotent, never throws).
+	read detach: (player: Player) -> (),
+	--- Registers a synchronous last-write hook that runs right before `detach` locks this player's session. Returns a cancel function.
+	read beforeDetach: (player: Player, fn: () -> ()) -> () -> (),
+	--- Returns `"pending"`, `"attached"`, or `"detached"` for `player`.
+	read status: (player: Player) -> SavedStateStatus,
+	--- Returns `true` only if `player` is `"attached"` and `alive()` currently returns `true`.
+	read canWrite: (player: Player) -> boolean,
+}}
+
+export type MirrorStateHandle<T> = {{
+	--- Returns the latest frozen mirrored state for `player` (throws while `"pending"`).
+	read get: (player: Player) -> T,
+	--- Validates and mirrors `data` pushed from your DataStore library (e.g. Lyra `changedCallbacks`) to `player`'s client.
+	read sync: (player: Player, data: T) -> (boolean, string?),
+	--- Marks `player` as detached and clears their replicated state on the client (idempotent, never throws).
+	read detach: (player: Player) -> (),
+	--- Returns `"pending"`, `"attached"`, or `"detached"` for `player`.
+	read status: (player: Player) -> SavedStateStatus,
+}}
+
 export type PublicPlayerMapHandle<T> = {{
 	--- Returns the latest frozen row for `player`.
 	read get: (player: Player) -> T,
@@ -203,6 +265,7 @@ export type ValidatorsApi = {{
 	read i32: Validator,
 	read f32: Validator,
 	read string: Validator,
+	read utf8String: Validator,
 	read buffer: Validator,
 	read nilType: Validator,
 	read literal: (expected: any) -> Validator,
@@ -212,8 +275,11 @@ export type ValidatorsApi = {{
 	read enumItem: (enumName: string, itemName: string) -> Validator,
 	read optional: (inner: Validator) -> Validator,
 	read array: (elemValidator: Validator) -> Validator,
+	read plainArray: (elemValidator: Validator) -> Validator,
 	read map: (keyValidator: Validator, valueValidator: Validator) -> Validator,
+	read plainMap: (keyValidator: Validator, valueValidator: Validator) -> Validator,
 	read record: (fields: {{ [string]: Validator }}) -> Validator,
+	read plainRecord: (fields: {{ [string]: Validator }}) -> Validator,
 	read union: (variants: {{ Validator }}) -> Validator,
 	read tuple: (validators: {{ Validator }}) -> TupleValidator,
 }}
@@ -231,6 +297,10 @@ export type RoGridApi = {{
 	read state: <T>(initial: T) -> StateHandle<T>,
 	--- Private per-player replicated state (replicated only to that Player).
 	read playerState: <T>(initial: T) -> PlayerStateHandle<T>,
+	--- DataStore-backed per-player state where RoGrid writes through to your DataStore library (`ProfileStore`, `Lapis`, `DocumentService`, `DataKeep`, `ProfileService`, or custom).
+	read savedState: <T>(defaults: T) -> SavedStateHandle<T>,
+	--- Push-only mirrored per-player state where your DataStore library (such as `Lyra`) remains the sole writer and pushes updates via `.sync()`.
+	read mirrorState: <T>(defaults: T) -> MirrorStateHandle<T>,
 	--- Public keyed replicated state map (replicated to all players).
 	read publicMap:
 		(<T>(keyKind: "Player", defaultRow: T) -> PublicPlayerMapHandle<T>)
@@ -246,6 +316,8 @@ export type RoGridApi = {{
 	read onPlayer: (handler: (player: Player) -> Cleanable?) -> (),
 	--- Registers a connection, Instance, Destroyable object, thread, or cleanup function to run when `player` leaves (or immediately if they already left). Returns a function that cancels the registration.
 	read onLeave: (player: Player, resource: Cleanable) -> () -> (),
+	--- Runs two-phase detach across all `savedState` / `mirrorState` stores for `player` (all `beforeDetach` hooks, then lock all, then each unique `release()` once).
+	read detach: (player: Player) -> (),
 	--- Synchronously flushes any queued reliable events, request replies, and dirty replicated state immediately.
 	read flush: () -> (),
 }}
@@ -339,6 +411,30 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 writeln!(
                     buf,
                     "\t\t--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`."
+                )
+                .unwrap();
+                writeln!(
+                    buf,
+                    "\t\tread watch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
+                )
+                .unwrap();
+            }
+            StateKind::SavedPlayer | StateKind::MirrorPlayer => {
+                writeln!(
+                    buf,
+                    "\t\t--- Returns `true` once the server has attached/synced this player's saved state."
+                )
+                .unwrap();
+                writeln!(buf, "\t\tread isReady: () -> boolean,").unwrap();
+                writeln!(
+                    buf,
+                    "\t\t--- Waits until this store is attached/synced, then returns the latest frozen snapshot."
+                )
+                .unwrap();
+                writeln!(buf, "\t\tread get: () -> {ro_name},").unwrap();
+                writeln!(
+                    buf,
+                    "\t\t--- Fires once when this store attaches (immediately if already ready), then on every future change."
                 )
                 .unwrap();
                 writeln!(
@@ -502,6 +598,15 @@ fn emit_server_net_proxy(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 writeln!(
                     buf,
                     "\t{} = RoGrid._internal.createPlayerStateProxy({mod_lit}, {}),",
+                    st.name,
+                    luau_string_literal(&st.name),
+                )
+                .unwrap();
+            }
+            StateKind::SavedPlayer | StateKind::MirrorPlayer => {
+                writeln!(
+                    buf,
+                    "\t{} = RoGrid._internal.createManagedStateProxy({mod_lit}, {}),",
                     st.name,
                     luau_string_literal(&st.name),
                 )

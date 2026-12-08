@@ -95,6 +95,8 @@ impl MapKeyKind {
 pub enum StateKind {
     Global,
     Player,
+    SavedPlayer,
+    MirrorPlayer,
     PublicMap,
     PrivateMap,
 }
@@ -104,6 +106,8 @@ impl StateKind {
         match self {
             StateKind::Global => "state",
             StateKind::Player => "playerState",
+            StateKind::SavedPlayer => "savedState",
+            StateKind::MirrorPlayer => "mirrorState",
             StateKind::PublicMap => "publicMap",
             StateKind::PrivateMap => "privateMap",
         }
@@ -111,6 +115,10 @@ impl StateKind {
 
     pub fn is_map(self) -> bool {
         matches!(self, StateKind::PublicMap | StateKind::PrivateMap)
+    }
+
+    pub fn is_managed(self) -> bool {
+        matches!(self, StateKind::SavedPlayer | StateKind::MirrorPlayer)
     }
 
     pub fn is_global_scope(self) -> bool {

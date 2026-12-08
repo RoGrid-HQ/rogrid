@@ -769,3 +769,223 @@ return M
         codes::STATE_INVALID_TYPE,
     );
 }
+
+#[test]
+fn saved_state_and_mirror_state_compile_validate_and_emit() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "rogrid.toml", "[project]\nname = \"saved\"\n");
+    write_file(
+        dir.path(),
+        "src/server/Data.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+
+local DEFAULTS = {
+	coins = 0,
+	inventory = {} :: { string },
+	settings = {
+		music = true,
+		volume = 0.8,
+	},
+	note = nil :: string?,
+}
+
+local Data = {}
+Data.profile = RoGrid.savedState(DEFAULTS)
+Data.mirror = RoGrid.mirrorState({
+	coins = 0,
+	title = nil :: string?,
+} :: { read coins: number, read title: string? })
+
+function Data.cleanup(player: Player)
+	RoGrid.detach(player)
+end
+
+return Data
+"#,
+    );
+
+    let out = check_project(dir.path()).expect("savedState and mirrorState should compile cleanly");
+    let schema = std::fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(
+        schema.contains("savedState = {"),
+        "Schema.luau should emit savedState table:\n{schema}"
+    );
+    assert!(
+        schema.contains("mirrorState = {"),
+        "Schema.luau should emit mirrorState table:\n{schema}"
+    );
+    assert!(
+        schema.contains("managed = true"),
+        "managed flag must be emitted for savedState/mirrorState"
+    );
+    assert!(
+        schema.contains("Validators.utf8String") && schema.contains("Validators.plainRecord"),
+        "DataStore-safe validators must be emitted:\n{schema}"
+    );
+    assert!(
+        schema.contains("reconcileShape = {"),
+        "reconcileShape must be emitted for savedState:\n{schema}"
+    );
+
+    let client_net = std::fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/Net/Server/Data.luau"),
+    )
+    .unwrap();
+    assert!(
+        client_net.contains("createManagedStateProxy(\"Data\", \"profile\")"),
+        "client proxy should use createManagedStateProxy for savedState:\n{client_net}"
+    );
+    assert!(
+        client_net.contains("createManagedStateProxy(\"Data\", \"mirror\")"),
+        "client proxy should use createManagedStateProxy for mirrorState:\n{client_net}"
+    );
+
+    let client_stub =
+        std::fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Data.luau")).unwrap();
+    assert!(
+        client_stub.contains("read isReady: () -> boolean"),
+        "client stub must include isReady() for savedState/mirrorState:\n{client_stub}"
+    );
+
+    // Verify revision changes when switching playerState <-> savedState
+    let dir2 = TempDir::new().unwrap();
+    write_file(dir2.path(), "rogrid.toml", "[project]\nname = \"saved\"\n");
+    write_file(
+        dir2.path(),
+        "src/server/Data.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Data = {}
+Data.profile = RoGrid.playerState({ coins = 0 })
+return Data
+"#,
+    );
+    let rev_player = check_project(dir2.path()).unwrap().ir.revision;
+    write_file(
+        dir2.path(),
+        "src/server/Data.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Data = {}
+Data.profile = RoGrid.savedState({ coins = 0 })
+return Data
+"#,
+    );
+    let rev_saved = check_project(dir2.path()).unwrap().ir.revision;
+    assert_ne!(
+        rev_player, rev_saved,
+        "switching playerState to savedState must update ProjectIR revision"
+    );
+    assert_eq!(out.ir.server_state_modules().len(), 1);
+}
+
+#[test]
+fn saved_and_mirror_state_reject_non_datastore_types_and_client_realm() {
+    let cases = [
+        ("Instance", "target = nil :: BasePart?"),
+        ("Vector3", "pos = Vector3.zero"),
+        ("EnumItem", "mat = Enum.Material.Plastic"),
+        ("buffer", "raw = buffer.create(4)"),
+        ("optional array", "items = {} :: { string? }"),
+    ];
+
+    for (label, field_decl) in cases {
+        for ctor in ["savedState", "mirrorState"] {
+            let dir = TempDir::new().unwrap();
+            write_file(dir.path(), "rogrid.toml", "[project]\nname = \"bad\"\n");
+            write_file(
+                dir.path(),
+                "src/server/Bad.luau",
+                &format!(
+                    "local RoGrid = require(\"@rogrid\")\nlocal M = {{}}\nM.data = RoGrid.{ctor}({{ {field_decl} }})\nreturn M\n"
+                ),
+            );
+            let err = check_project(dir.path())
+                .err()
+                .unwrap_or_else(|| panic!("{ctor} must reject non-DataStore type: {label}"));
+            expect_error_code(&err, codes::STATE_INVALID_TYPE);
+        }
+    }
+
+    // Client realm rejection for both savedState and mirrorState
+    for ctor in ["savedState", "mirrorState"] {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "rogrid.toml", "[project]\nname = \"bad\"\n");
+        write_file(
+            dir.path(),
+            "src/client/Bad.luau",
+            &format!(
+                "local RoGrid = require(\"@rogrid\")\nlocal M = {{}}\nM.data = RoGrid.{ctor}({{ coins = 0 }})\nreturn M\n"
+            ),
+        );
+        let err = check_project(dir.path())
+            .err()
+            .unwrap_or_else(|| panic!("{ctor} must be rejected in client realm"));
+        expect_error_code(&err, codes::API_DISALLOWED_REALM);
+    }
+
+    // M3: Top-level non-record types rejected on managed stores
+    for (label, expr) in [
+        ("number", "0"),
+        ("optional record", "nil :: { coins: number }?"),
+        ("top-level array", "{} :: { string }"),
+    ] {
+        for ctor in ["savedState", "mirrorState"] {
+            let dir = TempDir::new().unwrap();
+            write_file(dir.path(), "rogrid.toml", "[project]\nname = \"badtop\"\n");
+            write_file(
+                dir.path(),
+                "src/server/BadTop.luau",
+                &format!(
+                    "local RoGrid = require(\"@rogrid\")\nlocal M = {{}}\nM.data = RoGrid.{ctor}({expr})\nreturn M\n"
+                ),
+            );
+            let err = check_project(dir.path())
+                .err()
+                .unwrap_or_else(|| panic!("{ctor} must reject top-level {label}"));
+            expect_error_code(&err, codes::STATE_INVALID_TYPE);
+        }
+    }
+
+    // L7: Forward-referenced or mutated local DEFAULTS must not silently resolve
+    let dir_fwd = TempDir::new().unwrap();
+    write_file(dir_fwd.path(), "rogrid.toml", "[project]\nname = \"fwd\"\n");
+    write_file(
+        dir_fwd.path(),
+        "src/server/Fwd.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.profile = RoGrid.savedState(DEFAULTS)
+local DEFAULTS = { coins = 0 }
+return M
+"#,
+    );
+    assert!(
+        check_project(dir_fwd.path()).is_err(),
+        "forward-referenced local DEFAULTS must not compile"
+    );
+
+    let dir_mut = TempDir::new().unwrap();
+    write_file(dir_mut.path(), "rogrid.toml", "[project]\nname = \"mut\"\n");
+    write_file(
+        dir_mut.path(),
+        "src/server/Mut.luau",
+        r#"local RoGrid = require("@rogrid")
+local DEFAULTS = { coins = 0 }
+DEFAULTS.coins = 5
+local M = {}
+M.profile = RoGrid.savedState(DEFAULTS)
+return M
+"#,
+    );
+    assert!(
+        check_project(dir_mut.path()).is_err(),
+        "mutated local DEFAULTS must be poisoned"
+    );
+}

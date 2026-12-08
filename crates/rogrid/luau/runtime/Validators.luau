@@ -344,6 +344,17 @@ function Validators.string(v: any): (boolean, string?)
 end
 markSafe(Validators.string)
 
+function Validators.utf8String(v: any): (boolean, string?)
+	if type(v) ~= "string" then
+		return false, "expected string, got " .. type(v)
+	end
+	if utf8.len(v) == nil then
+		return false, "string contains invalid UTF-8"
+	end
+	return true, nil
+end
+markSafe(Validators.utf8String)
+
 function Validators.buffer(v: any): (boolean, string?)
 	if type(v) ~= "buffer" then
 		return false, "expected buffer, got " .. type(v)
@@ -644,6 +655,121 @@ function Validators.record(fields: { [string]: Validator }): Validator
 				return false, "field '" .. fieldName .. "': " .. (err or "invalid")
 			end
 		end
+		return true, nil
+	end
+end
+
+local PLAIN_MAX_DEPTH = 32
+local activePlainDepth = 0
+local activePlainSeen: { [any]: boolean } = {}
+
+local function enterPlainTable(v: any, expectedKind: string): (boolean, string?)
+	if type(v) ~= "table" then
+		return false, "expected " .. expectedKind .. " table, got " .. type(v)
+	end
+	if getmetatable(v) ~= nil then
+		return false, "expected plain " .. expectedKind .. " table without metatable"
+	end
+	if activePlainSeen[v] then
+		return false, "circular table reference is not allowed"
+	end
+	if activePlainDepth >= PLAIN_MAX_DEPTH then
+		return false, "table nesting depth exceeds DataStore safety limit (" .. tostring(PLAIN_MAX_DEPTH) .. ")"
+	end
+	activePlainDepth += 1
+	activePlainSeen[v] = true
+	return true, nil
+end
+
+local function leavePlainTable(v: any)
+	activePlainSeen[v] = nil
+	if activePlainDepth > 0 then
+		activePlainDepth -= 1
+	end
+end
+
+local function callChildValidator(validator: Validator, value: any): (boolean, string?)
+	local callOk, validOk, validErr = pcall(validator, value)
+	if not callOk then
+		return false, "validator threw: " .. tostring(validOk)
+	end
+	return validOk == true, validErr
+end
+
+function Validators.plainArray(elemValidator: Validator): Validator
+	return function(v: any): (boolean, string?)
+		local okEnter, errEnter = enterPlainTable(v, "array")
+		if not okEnter then
+			return false, errEnter
+		end
+		local count = 0
+		for k in pairs(v) do
+			if type(k) ~= "number" or k ~= k or k < 1 or k % 1 ~= 0 or k == math.huge then
+				leavePlainTable(v)
+				return false, "expected dense array, invalid key: " .. formatPreview(k)
+			end
+			count += 1
+		end
+		for i = 1, count do
+			local elem = (v :: { [any]: any })[i]
+			if elem == nil then
+				leavePlainTable(v)
+				return false, "expected dense array, hole at index " .. tostring(i)
+			end
+			local ok, err = callChildValidator(elemValidator, elem)
+			if not ok then
+				leavePlainTable(v)
+				return false, "array[" .. tostring(i) .. "]: " .. (err or "invalid")
+			end
+		end
+		leavePlainTable(v)
+		return true, nil
+	end
+end
+
+function Validators.plainMap(keyValidator: Validator, valValidator: Validator): Validator
+	return function(v: any): (boolean, string?)
+		local okEnter, errEnter = enterPlainTable(v, "map")
+		if not okEnter then
+			return false, errEnter
+		end
+		for k, val in pairs(v) do
+			local okKey, errKey = callChildValidator(keyValidator, k)
+			if not okKey then
+				leavePlainTable(v)
+				return false, "map key: " .. (errKey or "invalid")
+			end
+			local okVal, errVal = callChildValidator(valValidator, val)
+			if not okVal then
+				leavePlainTable(v)
+				return false, "map[" .. formatPreview(k) .. "]: " .. (errVal or "invalid")
+			end
+		end
+		leavePlainTable(v)
+		return true, nil
+	end
+end
+
+function Validators.plainRecord(fields: { [string]: Validator }): Validator
+	return function(v: any): (boolean, string?)
+		local okEnter, errEnter = enterPlainTable(v, "record")
+		if not okEnter then
+			return false, errEnter
+		end
+		for k in pairs(v) do
+			if type(k) ~= "string" or fields[k] == nil then
+				leavePlainTable(v)
+				return false, "unexpected field: " .. formatPreview(k)
+			end
+		end
+		for fieldName, fieldValidator in pairs(fields) do
+			local ok, err = callChildValidator(fieldValidator, (v :: { [string]: any })[fieldName])
+			if not ok then
+				leavePlainTable(v)
+				return false, "field '" .. fieldName .. "': " .. (err or "invalid")
+			end
+		end
+		leavePlainTable(v)
 		return true, nil
 	end
 end

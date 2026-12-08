@@ -973,6 +973,7 @@
         keyKind: keyKind,
         src: ps.src || decl.src || "",
         schema: ps.schema || decl.schema || null,
+        readOnly: Boolean(ps.readOnly || decl.readOnly || stateKind === "savedState" || stateKind === "mirrorState"),
         count: count,
       });
     });
@@ -1012,12 +1013,16 @@
       if (p.userId) playerNameById[String(p.userId)] = p.name;
     });
 
+    function isPerPlayerStoreKind(kind) {
+      return kind === "playerState" || kind === "savedState" || kind === "mirrorState";
+    }
+
     // Preserve or choose default selection
     let activeMeta = state.selectedStore
       ? catalog.find(function (c) { return c.key === state.selectedStore.key; })
       : null;
     if (!activeMeta && catalog.length > 0) {
-      activeMeta = catalog.find(function (c) { return c.stateKind === "playerState"; }) || catalog[0];
+      activeMeta = catalog.find(function (c) { return isPerPlayerStoreKind(c.stateKind); }) || catalog[0];
       state.selectedStore = { scope: activeMeta.scope, key: activeMeta.key, entry: null };
     }
 
@@ -1026,6 +1031,8 @@
     const groupsDef = [
       { id: "state", title: "Global · state" },
       { id: "playerState", title: "Per-player · playerState" },
+      { id: "savedState", title: "Saved · savedState" },
+      { id: "mirrorState", title: "Mirrored · mirrorState" },
       { id: "publicMap", title: "Public Maps · publicMap" },
       { id: "privateMap", title: "Private Maps · privateMap" },
     ];
@@ -1100,14 +1107,15 @@
       if (activeMeta.stateKind === "state") {
         const g = data.global && data.global[activeMeta.key];
         snapValue = g ? g.value : null;
-      } else if (activeMeta.stateKind === "playerState") {
+      } else if (isPerPlayerStoreKind(activeMeta.stateKind)) {
         const ps = data.player && data.player[activeMeta.key];
         const pMap = (ps && ps.players) || {};
         Object.keys(pMap).sort().forEach(function (pn) {
           const pInfo = pMap[pn] && pMap[pn].player;
+          const statusTag = pMap[pn] && pMap[pn].status ? " · " + pMap[pn].status : "";
           entries.push({
             id: pn,
-            label: pn + (hydratedSet[pn] ? " (Hydrated)" : ""),
+            label: pn + (hydratedSet[pn] ? " (Hydrated)" : "") + statusTag,
             playerName: pn,
             userId: pInfo && pInfo.userId ? pInfo.userId : null,
             value: pMap[pn].value,
@@ -1160,7 +1168,7 @@
         }
         selectedEntry = exactMatch || entries[0];
         state.selectedStore.entry = selectedEntry.id;
-        if (activeMeta.stateKind === "playerState") state.selectedStore.player = selectedEntry.id;
+        if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = selectedEntry.id;
         snapValue = selectedEntry.value;
         snapTitle = displayEndpoint(activeMeta.key) + " · " + selectedEntry.label;
       } else if (
@@ -1216,7 +1224,7 @@
         sel.addEventListener("change", function () {
           clearPendingStateEdits();
           state.selectedStore.entry = sel.value;
-          if (activeMeta.stateKind === "playerState") state.selectedStore.player = sel.value;
+          if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = sel.value;
           renderState();
         });
         leftGrp.appendChild(sel);
@@ -1224,6 +1232,13 @@
         leftGrp.appendChild(el("span", "muted-meta", entries.length === 0 ? "No rows yet" : "No matching rows"));
       }
       topRow.appendChild(leftGrp);
+
+      if (activeMeta.readOnly) {
+        const roLabel = activeMeta.stateKind === "mirrorState"
+          ? "Read-only (mirrored from DataStore)"
+          : "Read-only (DataStore-backed)";
+        topRow.appendChild(el("span", "muted-meta", roLabel));
+      }
 
       // + Add Row / Remove Row for non-Player maps (when writes enabled)
       const canAddRemove = !state.readOnly &&
@@ -1369,13 +1384,18 @@
     const recentPaths = {};
     (data.mutations || []).slice(0, 12).forEach(function (m) {
       if (!activeMeta || m.key !== activeMeta.key) return;
-      if (activeMeta.stateKind === "playerState" && selectedEntry && m.player && m.player.name !== selectedEntry.id) return;
+      if (isPerPlayerStoreKind(activeMeta.stateKind) && selectedEntry && m.player && m.player.name !== selectedEntry.id) return;
       (m.diffs || []).forEach(function (d) {
         if (!recentPaths[d.path]) recentPaths[d.path] = m.receivedAt;
       });
     });
 
-    const canEdit = Boolean(activeMeta && !state.readOnly && (activeMeta.stateKind === "state" || selectedEntry));
+    const canEdit = Boolean(
+      activeMeta &&
+      !state.readOnly &&
+      !activeMeta.readOnly &&
+      (activeMeta.stateKind === "state" || selectedEntry)
+    );
 
     if (snapValue === null || snapValue === undefined) {
       dom.stateSnapshotBody.appendChild(el("div", "empty-state", "No state values captured yet."));

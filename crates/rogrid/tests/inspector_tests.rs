@@ -1376,3 +1376,115 @@ return Hud
 
     server.shutdown();
 }
+
+#[test]
+fn inspector_blocks_set_state_on_saved_and_mirror_states() {
+    use rogrid::check_project_with_all_options;
+    use rogrid::inspector_commands::DevInspectorKeys;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/server")).unwrap();
+    fs::write(
+        root.join("rogrid.toml"),
+        "[project]\nname = \"SavedInsp\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/server/Vault.luau"),
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Vault = {}
+Vault.profile = RoGrid.savedState({ coins = 0 })
+Vault.lyra = RoGrid.mirrorState({ gems = 0 })
+return Vault
+"#,
+    )
+    .unwrap();
+
+    let dev_keys = DevInspectorKeys {
+        command_key: "c".repeat(64),
+        poll_key: "p".repeat(64),
+    };
+    let dev_check =
+        check_project_with_all_options(root, None, EmitMode::Dev, 1, None, Some(&dev_keys))
+            .expect("dev check ok");
+
+    let config = dev_check.config.clone();
+    let index = Arc::new(EndpointIndex::from_ir(&dev_check.ir, &config, 1));
+    let store = Arc::new(Mutex::new(InspectorStore::new(Arc::clone(&index))));
+
+    {
+        let s = store.lock().unwrap();
+        let state_json = s.query_state(&StateQuery::default());
+        let decls = state_json["declaredStates"].as_array().unwrap();
+        assert_eq!(decls.len(), 2);
+        for d in decls {
+            assert_eq!(
+                d["readOnly"], true,
+                "savedState/mirrorState must be marked readOnly in declaredStates: {d}"
+            );
+        }
+    }
+
+    let shared = Arc::new(Mutex::new(CompanionSharedState::new(
+        root.to_path_buf(),
+        config,
+        Some(dev_check.ir.clone()),
+    )));
+    let emitter: LogEmitter = Arc::new(|_lvl, _msg| {});
+    let mut server = CompanionServer::start_with_inspector_options(
+        0,
+        shared,
+        Arc::clone(&store),
+        Arc::new(Mutex::new(())),
+        emitter,
+        true,
+        false,
+        Some(dev_keys.clone()),
+    )
+    .unwrap();
+    let port = server.port();
+    let token = server.token().to_string();
+
+    let poll_body = json!({
+        "pollKey": dev_keys.poll_key,
+        "sessionId": "s-saved-1",
+        "projectName": "SavedInsp",
+        "waitMs": 10
+    })
+    .to_string();
+    let (st_poll, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{poll_body}",
+            poll_body.len()
+        ),
+    );
+    assert_eq!(st_poll, 200);
+
+    for store_key in ["Vault.profile", "Vault.lyra"] {
+        let cmd = json!({
+            "kind": "setState",
+            "store": store_key,
+            "action": "patch",
+            "player": "Alice",
+            "ops": [{ "op": "set", "path": ["coins"], "value": 999 }]
+        })
+        .to_string();
+        let (st, _, resp) = send_raw_http(
+            port,
+            &format!(
+                "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cmd}",
+                cmd.len()
+            ),
+        );
+        assert_eq!(st, 400, "setState on {store_key} must return 400: {resp}");
+        assert!(
+            resp.contains("read-only"),
+            "response for {store_key} must explain read-only protection: {resp}"
+        );
+    }
+
+    server.shutdown();
+}

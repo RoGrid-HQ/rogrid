@@ -31,12 +31,19 @@ export type StateSchema = Types.StateSchema
 export type MapKeyKind = Types.MapKeyKind
 export type StateHandle<T = any> = Types.StateHandle<T>
 export type PlayerStateHandle<T = any> = Types.PlayerStateHandle<T>
+export type SavedStateStatus = Types.SavedStateStatus
+export type SavedStateAttachReason = Types.SavedStateAttachReason
+export type SavedStateSession = Types.SavedStateSession
+export type SavedStateBinding<T = any> = Types.SavedStateBinding<T>
+export type SavedStateHandle<T = any> = Types.SavedStateHandle<T>
+export type MirrorStateHandle<T = any> = Types.MirrorStateHandle<T>
 export type PublicPlayerMapHandle<T = any> = Types.PublicPlayerMapHandle<T>
 export type PublicKeyedMapHandle<K = any, T = any> = Types.PublicKeyedMapHandle<K, T>
 export type PrivatePlayerMapHandle<T = any> = Types.PrivatePlayerMapHandle<T>
 export type PrivateKeyedMapHandle<K = any, T = any> = Types.PrivateKeyedMapHandle<K, T>
 export type StateConnection = Types.StateConnection
 export type ClientStateProxy<T = any> = Types.ClientStateProxy<T>
+export type ClientManagedStateProxy<T = any> = Types.ClientManagedStateProxy<T>
 export type ClientMapProxy<K = any, T = any> = Types.ClientMapProxy<K, T>
 export type ServerEndpointSchema = Types.ServerEndpointSchema
 export type ClientEndpointSchema = Types.ClientEndpointSchema
@@ -64,6 +71,9 @@ local STATE_OP_DELTA_SINGLE = 2
 local STATE_OP_DELTA_BATCH = 3
 local STATE_OP_SNAPSHOT_CHUNK = 4
 local STATE_OP_DELTA_CHUNK = 5
+local MANAGED_DELTA_DETACH = 0
+local MANAGED_DELTA_ATTACH = 1
+local MANAGED_DELTA_PATCH = 2
 local RELIABLE_REMOTE_NAME = "__RoGridReliable"
 local BATCH_TAG_STATE = 0
 local BATCH_TAG_EXT_SINGLE = 127
@@ -220,6 +230,11 @@ local playerStates: { [string]: any } = {}
 local anyGlobalDirty = false
 local anyPlayerDirty = false
 local playerLifecycle: { [any]: "active" | "leaving" } = {}
+local departedPlayers: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local releasedSessions: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local inFlightReleases = 0
+local activeBindToCloseHandler: (() -> ())? = nil
+local gameBindToCloseRegistered = false
 local hydratedPlayers: { [any]: boolean } = {}
 local hydratedAtByPlayer: { [any]: number } = {}
 local helloRateState: { [any]: { count: number, windowStart: number } } = setmetatable({}, { __mode = "k" }) :: any
@@ -228,6 +243,8 @@ local warnRateState: { [any]: { count: number, windowStart: number } } = setmeta
 -- Client replicated state store
 local clientHydrated = false
 local clientHydrationWaiters: { thread } = {}
+local clientManagedReady: { [string]: boolean } = {}
+local clientManagedWaiters: { [string]: { thread } } = {}
 local clientGlobalStore: { [string]: any } = {}
 local clientPlayerStore: { [string]: any } = {}
 local clientWatchers: { [string]: { (value: any, previous: any?) -> () } } = {}
@@ -336,6 +353,10 @@ local function clearRuntimeState()
 	anyGlobalDirty = false
 	anyPlayerDirty = false
 	table.clear(playerLifecycle)
+	table.clear(departedPlayers)
+	table.clear(releasedSessions)
+	inFlightReleases = 0
+	activeBindToCloseHandler = nil
 	table.clear(hydratedPlayers)
 	table.clear(hydratedAtByPlayer)
 	table.clear(helloRateState)
@@ -343,6 +364,8 @@ local function clearRuntimeState()
 
 	clientHydrated = false
 	table.clear(clientHydrationWaiters)
+	table.clear(clientManagedReady)
+	table.clear(clientManagedWaiters)
 	table.clear(clientGlobalStore)
 	table.clear(clientPlayerStore)
 	table.clear(clientWatchers)
@@ -757,6 +780,7 @@ local PUBLIC_VALIDATORS = table.freeze({
 	i32 = Validators.i32,
 	f32 = Validators.f32,
 	string = Validators.string,
+	utf8String = Validators.utf8String,
 	buffer = Validators.buffer,
 	nilType = Validators.nilType,
 	literal = Validators.literal,
@@ -766,8 +790,11 @@ local PUBLIC_VALIDATORS = table.freeze({
 	enumItem = Validators.enumItem,
 	optional = Validators.optional,
 	array = Validators.array,
+	plainArray = Validators.plainArray,
 	map = Validators.map,
+	plainMap = Validators.plainMap,
 	record = Validators.record,
+	plainRecord = Validators.plainRecord,
 	union = Validators.union,
 	tuple = Validators.tuple,
 })
@@ -1188,8 +1215,12 @@ function RoGrid.tag(
 	end
 end
 
+local function isPlayerDeparted(player: any): boolean
+	return departedPlayers[player] == true or playerLifecycle[player] == "leaving"
+end
+
 local function isPlayerCurrentlyInGame(player: any): boolean
-	if playerLifecycle[player] == "leaving" then
+	if departedPlayers[player] == true or playerLifecycle[player] == "leaving" then
 		return false
 	end
 	if playerLifecycle[player] == "active" then
@@ -1289,6 +1320,7 @@ local function ensureStandalonePlayerListeners()
 	end
 	if players.PlayerRemoving ~= nil then
 		hookPlayerRemovingConn = players.PlayerRemoving:Connect(function(player: any)
+			departedPlayers[player] = true
 			playerLifecycle[player] = "leaving"
 			local t = getTask()
 			local deferFn = t.defer or t.spawn
@@ -1447,6 +1479,30 @@ local function buildBinaryStateTable(schema: RuntimeSchema): (boolean, { StateSc
 	end
 	if schema.playerState ~= nil then
 		for _, states in pairs(schema.playerState) do
+			for _, st in pairs(states) do
+				if type(st.id) == "number" then
+					list[st.id] = st
+					if st.hasRefs then
+						anyRefs = true
+					end
+				end
+			end
+		end
+	end
+	if schema.savedState ~= nil then
+		for _, states in pairs(schema.savedState) do
+			for _, st in pairs(states) do
+				if type(st.id) == "number" then
+					list[st.id] = st
+					if st.hasRefs then
+						anyRefs = true
+					end
+				end
+			end
+		end
+	end
+	if schema.mirrorState ~= nil then
+		for _, states in pairs(schema.mirrorState) do
 			for _, st in pairs(states) do
 				if type(st.id) == "number" then
 					list[st.id] = st
@@ -1632,33 +1688,88 @@ local function flushStates()
 						local rc = 0
 						local singleBuf: buffer? = nil
 						local chunks: { buffer }? = nil
+						local consumedManaged: { { rec: any, op: string, prevLastSent: any } } = {}
 						local encOk, encErr = pcall(function()
 							local buf = scratchBuf
 							local off = 2
 							local changedCount = 0
 							for id = serverBinaryGlobalCount + 1, totalStates do
 								local st = serverBinaryStatesById[id]
-								if st ~= nil and st.key ~= nil and st.writeDelta ~= nil then
+								if st ~= nil and st.key ~= nil then
 									local record = playerStates[st.key]
 									if record ~= nil then
-										local wasDirty, prevVal, curVal = record._consumePairForPlayer(player)
-										if wasDirty then
-											local entryOff = off
-											buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
-											local ch: boolean
-											ch, buf, off, rc = (st.writeDelta :: any)(
-												buf,
-												off,
-												refs,
-												rc,
-												prevVal,
-												curVal,
-												STATE_MAX_BUFFER_BYTES
-											)
-											if ch then
+										if st.managed and record._consumeManagedForPlayer ~= nil then
+											local managedOp, prevVal, curVal =
+												record._consumeManagedForPlayer(player)
+											if managedOp ~= nil then
+												table.insert(consumedManaged, {
+													rec = record,
+													op = managedOp,
+													prevLastSent = prevVal,
+												})
+											end
+											if managedOp == "detach" then
+												buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
+												buf = Codec.ensure(buf, off, 1, STATE_MAX_BUFFER_BYTES)
+												buffer.writeu8(buf, off, MANAGED_DELTA_DETACH)
+												off += 1
 												changedCount += 1
-											else
-												off = entryOff
+											elseif managedOp == "attach" and st.writeValue ~= nil then
+												buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
+												buf = Codec.ensure(buf, off, 1, STATE_MAX_BUFFER_BYTES)
+												buffer.writeu8(buf, off, MANAGED_DELTA_ATTACH)
+												off += 1
+												buf, off, rc = (st.writeValue :: any)(
+													buf,
+													off,
+													refs,
+													rc,
+													curVal,
+													STATE_MAX_BUFFER_BYTES
+												)
+												changedCount += 1
+											elseif managedOp == "delta" and st.writeDelta ~= nil then
+												local entryOff = off
+												buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
+												buf = Codec.ensure(buf, off, 1, STATE_MAX_BUFFER_BYTES)
+												buffer.writeu8(buf, off, MANAGED_DELTA_PATCH)
+												off += 1
+												local ch: boolean
+												ch, buf, off, rc = (st.writeDelta :: any)(
+													buf,
+													off,
+													refs,
+													rc,
+													prevVal,
+													curVal,
+													STATE_MAX_BUFFER_BYTES
+												)
+												if ch then
+													changedCount += 1
+												else
+													off = entryOff
+												end
+											end
+										elseif st.writeDelta ~= nil then
+											local wasDirty, prevVal, curVal = record._consumePairForPlayer(player)
+											if wasDirty then
+												local entryOff = off
+												buf, off = Codec.writeU32Compact(buf, off, id, STATE_MAX_BUFFER_BYTES)
+												local ch: boolean
+												ch, buf, off, rc = (st.writeDelta :: any)(
+													buf,
+													off,
+													refs,
+													rc,
+													prevVal,
+													curVal,
+													STATE_MAX_BUFFER_BYTES
+												)
+												if ch then
+													changedCount += 1
+												else
+													off = entryOff
+												end
 											end
 										end
 									end
@@ -1689,6 +1800,14 @@ local function flushStates()
 						end)
 						Codec.releaseScratch(scratchBuf)
 						if not encOk then
+							for _, item in ipairs(consumedManaged) do
+								if item.rec._restoreManagedOpForPlayer ~= nil then
+									item.rec._restoreManagedOpForPlayer(player, item.op, item.prevLastSent)
+								end
+							end
+							if #consumedManaged > 0 then
+								anyPlayerDirty = true
+							end
 							logWarn(
 								"[RoGrid] Failed to encode player state delta for "
 									.. tostring(player)
@@ -3035,6 +3154,1398 @@ function RoGrid.playerState<T>(initial: T): PlayerStateHandle<T>
 	end
 
 	return table.freeze(handle) :: PlayerStateHandle<T>
+end
+
+local function clonePlainData(
+	value: any,
+	seen: { [any]: boolean },
+	depth: number
+): (boolean, any)
+	if type(value) ~= "table" then
+		return true, value
+	end
+	if depth > 32 then
+		return false, "exceeded maximum nesting depth (32)"
+	end
+	if getmetatable(value) ~= nil then
+		return false, "expected plain table without metatable (DataStore-safe)"
+	end
+	if seen[value] then
+		return false, "circular table reference is not DataStore-safe"
+	end
+	seen[value] = true
+	local out: { [any]: any } = {}
+	for k, v in pairs(value) do
+		local okV, clonedV = clonePlainData(v, seen, depth + 1)
+		if not okV then
+			seen[value] = nil
+			return false, clonedV
+		end
+		out[k] = clonedV
+	end
+	seen[value] = nil
+	return true, out
+end
+
+local function invokeReleaseOnce(releaseFn: (() -> ())?, token: any, label: string)
+	if releaseFn == nil then
+		return
+	end
+	if token ~= nil then
+		if releasedSessions[token] then
+			return
+		end
+		releasedSessions[token] = true
+	end
+	inFlightReleases += 1
+	getTask().spawn(function()
+		local ok, err = pcall(releaseFn)
+		inFlightReleases -= 1
+		if not ok then
+			logWarn(
+				string.format(
+					"[RoGrid] Error in %s release(): %s",
+					label,
+					tostring(err)
+				)
+			)
+		end
+	end)
+end
+
+local function detachSessionStores(player: any, sessionToken: any, skipFinalize: boolean): boolean
+	if not skipFinalize then
+		for _, ps in pairs(playerStates) do
+			if ps._hasSessionToken ~= nil and ps._hasSessionToken(player, sessionToken) and ps._finalizeForDetach ~= nil then
+				ps._finalizeForDetach(player)
+			end
+		end
+	end
+	local matched = false
+	local pendingReleases: { { fn: () -> (), token: any } } = {}
+	for _, ps in pairs(playerStates) do
+		if ps._hasSessionToken ~= nil and ps._hasSessionToken(player, sessionToken) and ps._lockForDetach ~= nil then
+			matched = true
+			local relFn, relTok = ps._lockForDetach(player)
+			if relFn ~= nil then
+				table.insert(pendingReleases, { fn = relFn, token = relTok })
+			end
+		end
+	end
+	for _, item in ipairs(pendingReleases) do
+		invokeReleaseOnce(item.fn, item.token, "savedState")
+	end
+	return matched
+end
+
+function RoGrid.savedState<T>(defaults: T): SavedStateHandle<T>
+	assert(
+		type(defaults) ~= "function",
+		"RoGrid.savedState expects a defaults value directly, not a factory function"
+	)
+
+	type SavedEntry = {
+		status: "attached" | "detaching" | "detached",
+		current: any,
+		lastSent: any,
+		wireOp: ("attach" | "delta" | "detach")?,
+		busy: boolean,
+		commit: (nextState: any) -> (),
+		read: (() -> any)?,
+		alive: () -> boolean,
+		release: () -> (),
+		releaseToken: any,
+		finalized: boolean,
+		released: boolean,
+	}
+
+	local defaultTemplate: any = State.deepFreeze(State.deepClone(defaults))
+	local entries: { [any]: SavedEntry } = {}
+	local beforeDetachHooks: { [any]: { () -> () } } = {}
+	local validator: Validator? = nil
+	local reconcileShape: any = nil
+	local bound = false
+	local stateLabel = "savedState"
+
+	local handle: any = {}
+	handle.__rogrid_state = true
+	handle.kind = "savedState" :: "savedState"
+	handle.managed = true
+
+	local function assertDotAndPlayer(player: any, methodName: string)
+		if player == handle then
+			error(
+				string.format(
+					"RoGrid: use savedState.%s(player, ...) with a dot (.), not a colon (:)",
+					methodName
+				),
+				3
+			)
+		end
+		if player == nil or not checkInstanceClass(player, "Player") then
+			error(
+				string.format(
+					"RoGrid: %s.%s expects a Player as its first argument",
+					stateLabel,
+					methodName
+				),
+				3
+			)
+		end
+	end
+
+	local function checkAliveSync(aliveFn: () -> boolean): (boolean, boolean, any)
+		local ok, res = pcall(State.runSyncNoYield, stateLabel .. ".alive", aliveFn)
+		if not ok then
+			return false, false, res
+		end
+		return true, res == true, res
+	end
+
+	local function runFinalizeHooks(player: any, entry: SavedEntry)
+		if entry.finalized then
+			return
+		end
+		entry.finalized = true
+		local hooks = beforeDetachHooks[player]
+		beforeDetachHooks[player] = nil
+		if hooks == nil or #hooks == 0 then
+			return
+		end
+		local aliveOk, isAlive = checkAliveSync(entry.alive)
+		if not aliveOk or not isAlive then
+			logWarn(
+				string.format(
+					"[RoGrid] Skipping %d beforeDetach hook(s) for %s (player '%s'): session is no longer alive",
+					#hooks,
+					stateLabel,
+					tostring(player)
+				)
+			)
+			return
+		end
+		local snapshot = table.clone(hooks)
+		for i = 1, #snapshot do
+			local okHook, errHook =
+				pcall(State.runSyncNoYield, stateLabel .. ".beforeDetach", snapshot[i])
+			if not okHook then
+				logWarn(
+					string.format(
+						"[RoGrid] Error in beforeDetach hook for %s (player '%s'): %s",
+						stateLabel,
+						tostring(player),
+						tostring(errHook)
+					)
+				)
+			end
+		end
+	end
+
+	local function lockEntry(player: any): ((() -> ())?, any)
+		local entry = entries[player]
+		beforeDetachHooks[player] = nil
+		if entry == nil then
+			-- M2: Do not allocate a tombstone after `_dropPlayer` has already run for a departed player.
+			if departedPlayers[player] == true then
+				return nil, nil
+			end
+			entries[player] = {
+				status = "detached",
+				current = nil,
+				lastSent = nil,
+				wireOp = nil,
+				busy = false,
+				commit = noopUnregister :: any,
+				read = nil,
+				alive = function()
+					return false
+				end,
+				release = noopUnregister,
+				releaseToken = nil,
+				finalized = true,
+				released = true,
+			}
+			return nil, nil
+		end
+		if entry.status == "detached" then
+			return nil, nil
+		end
+		local prevLastSent = entry.lastSent
+		entry.status = "detached"
+		entry.current = nil
+		if prevLastSent ~= nil then
+			entry.wireOp = "detach"
+			anyPlayerDirty = true
+		else
+			entry.wireOp = nil
+		end
+		if activeInspector ~= nil then
+			pcall(activeInspector.markStateDirty)
+		end
+		if not entry.released then
+			entry.released = true
+			return entry.release, entry.releaseToken
+		end
+		return nil, nil
+	end
+
+	function handle.status(player: any): SavedStateStatus
+		assertDotAndPlayer(player, "status")
+		local entry = entries[player]
+		if entry == nil then
+			return if departedPlayers[player] == true then "detached" else "pending"
+		end
+		if entry.status == "detached" then
+			return "detached"
+		end
+		return "attached"
+	end
+
+	function handle.canWrite(player: any): boolean
+		assertDotAndPlayer(player, "canWrite")
+		local entry = entries[player]
+		if entry == nil or entry.status == "detached" or entry.busy then
+			return false
+		end
+		local aliveOk, isAlive = checkAliveSync(entry.alive)
+		return aliveOk and isAlive
+	end
+
+	function handle.get(player: any): T
+		assertDotAndPlayer(player, "get")
+		local entry = entries[player]
+		if entry == nil then
+			if departedPlayers[player] == true then
+				error(
+					string.format(
+						"RoGrid: cannot read %s for player '%s' after detach() (status: detached)",
+						stateLabel,
+						tostring(player)
+					),
+					2
+				)
+			end
+			error(
+				string.format(
+					"RoGrid: cannot read %s for player '%s' before attach() (status: pending)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		if entry.status == "detached" then
+			error(
+				string.format(
+					"RoGrid: cannot read %s for player '%s' after detach() (status: detached)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		return entry.current
+	end
+
+	function handle.attach(
+		player: any,
+		loadedData: any,
+		binding: SavedStateBinding<T>
+	): (boolean, SavedStateAttachReason?, string?)
+		assertDotAndPlayer(player, "attach")
+		if not bound then
+			error(
+				string.format(
+					"RoGrid: %s.attach() cannot be called before server startup binds the module",
+					stateLabel
+				),
+				2
+			)
+		end
+		assert(
+			type(binding) == "table",
+			string.format("RoGrid: %s.attach expects a binding table as its 3rd argument", stateLabel)
+		)
+		assert(
+			type(binding.commit) == "function",
+			string.format("RoGrid: %s.attach binding.commit must be a function", stateLabel)
+		)
+		if binding.read ~= nil then
+			assert(
+				type(binding.read) == "function",
+				string.format("RoGrid: %s.attach binding.read must be a function", stateLabel)
+			)
+		end
+
+		local aliveFn: () -> boolean
+		local releaseFn: () -> ()
+		local sharedToken: any = nil
+		if binding.session ~= nil then
+			assert(
+				type(binding.session) == "table",
+				string.format("RoGrid: %s.attach binding.session must be a table", stateLabel)
+			)
+			assert(
+				type(binding.session.alive) == "function",
+				string.format("RoGrid: %s.attach binding.session.alive must be a function", stateLabel)
+			)
+			assert(
+				type(binding.session.release) == "function",
+				string.format("RoGrid: %s.attach binding.session.release must be a function", stateLabel)
+			)
+			aliveFn = binding.session.alive
+			releaseFn = binding.session.release
+			sharedToken = binding.session
+		else
+			assert(
+				type(binding.alive) == "function",
+				string.format("RoGrid: %s.attach requires binding.alive or binding.session", stateLabel)
+			)
+			assert(
+				type(binding.release) == "function",
+				string.format("RoGrid: %s.attach requires binding.release or binding.session", stateLabel)
+			)
+			aliveFn = binding.alive :: () -> boolean
+			releaseFn = binding.release :: () -> ()
+		end
+
+		local existing = entries[player]
+		if existing ~= nil then
+			if existing.status == "attached" or existing.status == "detaching" then
+				return false, "already_attached", "player is already attached"
+			end
+			if sharedToken ~= nil then
+				if not detachSessionStores(player, sharedToken, false) then
+					invokeReleaseOnce(releaseFn, sharedToken, stateLabel)
+				end
+			else
+				invokeReleaseOnce(releaseFn, sharedToken, stateLabel)
+			end
+			return false, "detached", "player session was already detached"
+		end
+
+		if isPlayerDeparted(player) or not isPlayerCurrentlyInGame(player) then
+			invokeReleaseOnce(releaseFn, sharedToken, stateLabel)
+			return false, "player_left", "player has already left"
+		end
+
+		local aliveOk, isAlive, aliveRes = checkAliveSync(aliveFn)
+		if not aliveOk or not isAlive then
+			return false,
+				"session_dead",
+				if not aliveOk then tostring(aliveRes) else "binding.alive() returned false"
+		end
+
+		local cloneOk, clonedOrErr = clonePlainData(loadedData, {}, 0)
+		if not cloneOk then
+			return false, "invalid_data", tostring(clonedOrErr)
+		end
+		local candidate = clonedOrErr
+		if reconcileShape ~= nil and type(candidate) == "table" and type(defaultTemplate) == "table" then
+			State.reconcileRecord(candidate, defaultTemplate, reconcileShape)
+		end
+		if validator ~= nil then
+			local validOk, validErr = validator(candidate)
+			if not validOk then
+				return false, "invalid_data", tostring(validErr)
+			end
+		end
+
+		local frozen = State.deepFreeze(candidate)
+
+		local aliveOk2, isAlive2, aliveRes2 = checkAliveSync(aliveFn)
+		if not aliveOk2 or not isAlive2 then
+			return false,
+				"session_dead",
+				if not aliveOk2 then tostring(aliveRes2) else "binding.alive() returned false"
+		end
+
+		local commitOk, commitErr =
+			pcall(State.runSyncNoYield, stateLabel .. ".commit", binding.commit, frozen)
+		if not commitOk then
+			return false, "commit_failed", tostring(commitErr)
+		end
+
+		if isPlayerDeparted(player) then
+			invokeReleaseOnce(releaseFn, sharedToken, stateLabel)
+			return false, "player_left", "player left during attach"
+		end
+
+		local entry: SavedEntry = {
+			status = "attached",
+			current = frozen,
+			lastSent = nil,
+			wireOp = "attach",
+			busy = false,
+			commit = binding.commit,
+			read = binding.read,
+			alive = aliveFn,
+			release = releaseFn,
+			releaseToken = nil,
+			finalized = false,
+			released = false,
+		}
+		entry.releaseToken = if sharedToken ~= nil then sharedToken else entry
+		entries[player] = entry
+		anyPlayerDirty = true
+		if activeInspector ~= nil then
+			pcall(activeInspector.markStateDirty)
+		end
+		return true, nil, nil
+	end
+
+	local function detachEntryOrSession(player: any, entry: SavedEntry, skipFinalize: boolean)
+		if entry.releaseToken ~= nil and entry.releaseToken ~= entry then
+			detachSessionStores(player, entry.releaseToken, skipFinalize)
+			return
+		end
+		if not skipFinalize then
+			handle._finalizeForDetach(player)
+		end
+		local relFn, relTok = lockEntry(player)
+		invokeReleaseOnce(relFn, relTok, stateLabel)
+	end
+
+	local function commitValidatedWrite(
+		player: any,
+		entry: SavedEntry,
+		nextFrozen: any,
+		skipIfEqual: boolean
+	)
+		-- H2: Guard against re-entrant detach() called inside mutator()
+		if entries[player] ~= entry or entry.status == "detached" then
+			entry.busy = false
+			error(
+				string.format(
+					"RoGrid: %s for player '%s' was detached during write; write discarded",
+					stateLabel,
+					tostring(player)
+				),
+				3
+			)
+		end
+
+		local aliveOk, isAlive, aliveRes = checkAliveSync(entry.alive)
+		if entries[player] ~= entry or entry.status == "detached" then
+			entry.busy = false
+			error(
+				string.format(
+					"RoGrid: %s for player '%s' was detached during write; write discarded",
+					stateLabel,
+					tostring(player)
+				),
+				3
+			)
+		end
+		if not aliveOk or not isAlive then
+			entry.busy = false
+			detachEntryOrSession(player, entry, true)
+			error(
+				string.format(
+					"RoGrid: refused write to %s for player '%s' because DataStore session is no longer alive (store detached)%s",
+					stateLabel,
+					tostring(player),
+					if not aliveOk then ": " .. tostring(aliveRes) else ""
+				),
+				3
+			)
+		end
+
+		if entry.read ~= nil then
+			local readOk, backedVal = pcall(State.runSyncNoYield, stateLabel .. ".read", entry.read)
+			if entries[player] ~= entry or entry.status == "detached" then
+				entry.busy = false
+				error(
+					string.format(
+						"RoGrid: %s for player '%s' was detached during write; write discarded",
+						stateLabel,
+						tostring(player)
+					),
+					3
+				)
+			end
+			if not readOk then
+				entry.busy = false
+				detachEntryOrSession(player, entry, true)
+				error(
+					string.format(
+						"RoGrid: %s binding.read() failed for player '%s' (store detached): %s",
+						stateLabel,
+						tostring(player),
+						tostring(backedVal)
+					),
+					3
+				)
+			end
+			if backedVal ~= entry.current then
+				entry.busy = false
+				detachEntryOrSession(player, entry, true)
+				error(
+					string.format(
+						"RoGrid: detected out-of-band mutation of %s for player '%s' (DataStore value diverged from RoGrid snapshot, store detached); mutate only via savedState.set/update",
+						stateLabel,
+						tostring(player)
+					),
+					3
+				)
+			end
+		end
+
+		if skipIfEqual and State.deepEqual(entry.current, nextFrozen) then
+			entry.busy = false
+			return
+		end
+
+		local commitOk, commitErr =
+			pcall(State.runSyncNoYield, stateLabel .. ".commit", entry.commit, nextFrozen)
+		if entries[player] ~= entry or entry.status == "detached" then
+			entry.busy = false
+			error(
+				string.format(
+					"RoGrid: %s for player '%s' was detached during commit(); write discarded",
+					stateLabel,
+					tostring(player)
+				),
+				3
+			)
+		end
+		if not commitOk then
+			entry.busy = false
+			detachEntryOrSession(player, entry, true)
+			error(
+				string.format(
+					"RoGrid: commit() failed for %s (player '%s', store detached): %s",
+					stateLabel,
+					tostring(player),
+					tostring(commitErr)
+				),
+				3
+			)
+		end
+
+		local prev = entry.current
+		entry.current = nextFrozen
+		if entry.wireOp ~= "attach" then
+			entry.wireOp = "delta"
+		end
+		anyPlayerDirty = true
+		entry.busy = false
+		if activeInspector ~= nil then
+			pcall(activeInspector.recordStateMutation, "player", stateLabel, player, prev, nextFrozen)
+		end
+	end
+
+	function handle.set(player: any, nextState: T)
+		assertDotAndPlayer(player, "set")
+		local entry = entries[player]
+		if entry == nil then
+			if departedPlayers[player] == true then
+				error(
+					string.format(
+						"RoGrid: cannot write %s for player '%s' after detach() (status: detached)",
+						stateLabel,
+						tostring(player)
+					),
+					2
+				)
+			end
+			error(
+				string.format(
+					"RoGrid: cannot write %s for player '%s' before attach() (status: pending)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		if entry.status == "detached" then
+			error(
+				string.format(
+					"RoGrid: cannot write %s for player '%s' after detach() (status: detached)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		if entry.busy then
+			error(
+				string.format(
+					"RoGrid: nested/re-entrant write to %s for player '%s' is not allowed",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		entry.busy = true
+		if validator ~= nil then
+			local ok, err = validator(nextState)
+			if not ok then
+				entry.busy = false
+				error(
+					string.format(
+						"RoGrid: invalid value passed to %s.set(): %s",
+						stateLabel,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		local nextFrozen = State.deepFreeze(State.deepClone(nextState))
+		commitValidatedWrite(player, entry, nextFrozen, false)
+	end
+
+	function handle.update(player: any, mutator: (draft: T) -> ())
+		assertDotAndPlayer(player, "update")
+		assert(type(mutator) == "function", "RoGrid: savedState.update expects a function")
+		local entry = entries[player]
+		if entry == nil then
+			if departedPlayers[player] == true then
+				error(
+					string.format(
+						"RoGrid: cannot write %s for player '%s' after detach() (status: detached)",
+						stateLabel,
+						tostring(player)
+					),
+					2
+				)
+			end
+			error(
+				string.format(
+					"RoGrid: cannot write %s for player '%s' before attach() (status: pending)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		if entry.status == "detached" then
+			error(
+				string.format(
+					"RoGrid: cannot write %s for player '%s' after detach() (status: detached)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		if entry.busy then
+			error(
+				string.format(
+					"RoGrid: nested/re-entrant write to %s for player '%s' is not allowed",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+
+		local draft = State.deepClone(entry.current)
+		entry.busy = true
+		local ok, ret = pcall(State.runSyncNoYield, stateLabel .. ".update", mutator, draft)
+		if not ok then
+			entry.busy = false
+			error(ret, 2)
+		end
+		if ret ~= nil then
+			entry.busy = false
+			error(
+				"RoGrid: update() mutates the draft in place and must not return a value; use .set() to replace the whole state",
+				2
+			)
+		end
+		if validator ~= nil then
+			local validOk, validErr = validator(draft)
+			if not validOk then
+				entry.busy = false
+				error(
+					string.format(
+						"RoGrid: invalid state after %s.update(): %s",
+						stateLabel,
+						tostring(validErr)
+					),
+					2
+				)
+			end
+		end
+		local nextFrozen = State.deepFreeze(draft)
+		commitValidatedWrite(player, entry, nextFrozen, true)
+	end
+
+	function handle.beforeDetach(player: any, fn: () -> ()): () -> ()
+		assertDotAndPlayer(player, "beforeDetach")
+		assert(type(fn) == "function", "RoGrid: savedState.beforeDetach expects a function")
+		local entry = entries[player]
+		if entry ~= nil and entry.status == "detached" then
+			return noopUnregister
+		end
+		if entry ~= nil and entry.finalized then
+			logWarn(
+				string.format(
+					"[RoGrid] Ignoring beforeDetach() registration on %s for player '%s': finalize() already ran",
+					stateLabel,
+					tostring(player)
+				)
+			)
+			return noopUnregister
+		end
+		if entry == nil and departedPlayers[player] == true then
+			return noopUnregister
+		end
+		local list = beforeDetachHooks[player]
+		if list == nil then
+			list = {}
+			beforeDetachHooks[player] = list
+		end
+		table.insert(list, fn)
+		local cancelled = false
+		return function()
+			if cancelled then
+				return
+			end
+			cancelled = true
+			local currentList = beforeDetachHooks[player]
+			if currentList ~= nil then
+				local idx = table.find(currentList, fn)
+				if idx ~= nil then
+					table.remove(currentList, idx)
+				end
+			end
+		end
+	end
+
+	function handle.finalize(player: any)
+		assertDotAndPlayer(player, "finalize")
+		local entry = entries[player]
+		if entry == nil or entry.status ~= "attached" then
+			return
+		end
+		entry.status = "detaching"
+		runFinalizeHooks(player, entry)
+		if entry.status == "detaching" then
+			entry.status = "attached"
+		end
+	end
+
+	function handle._finalizeForDetach(player: any)
+		local entry = entries[player]
+		if entry == nil or entry.status ~= "attached" then
+			return
+		end
+		entry.status = "detaching"
+		runFinalizeHooks(player, entry)
+	end
+
+	function handle._lockForDetach(player: any): ((() -> ())?, any)
+		return lockEntry(player)
+	end
+
+	function handle._hasSessionToken(player: any, token: any): boolean
+		local entry = entries[player]
+		return entry ~= nil and entry.releaseToken == token
+	end
+
+	function handle.detach(player: any)
+		assertDotAndPlayer(player, "detach")
+		local entry = entries[player]
+		if entry ~= nil and entry.status == "detaching" then
+			return
+		end
+		if entry ~= nil and entry.releaseToken ~= nil and entry.releaseToken ~= entry then
+			detachSessionStores(player, entry.releaseToken, false)
+			return
+		end
+		handle._finalizeForDetach(player)
+		local relFn, relTok = lockEntry(player)
+		invokeReleaseOnce(relFn, relTok, stateLabel)
+	end
+
+	function handle._bind(key: string, validateValue: Validator?, shape: any?)
+		stateLabel = key
+		validator = validateValue
+		reconcileShape = shape
+		if validator ~= nil then
+			local ok, err = validator(defaultTemplate)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: defaults for %s failed validation: %s",
+						key,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		bound = true
+		playerStates[key] = handle
+		if activeInspector ~= nil then
+			pcall(activeInspector.markStateDirty)
+		end
+	end
+
+	function handle._getManagedSnapshotForPlayer(player: any): (boolean, any)
+		local entry = entries[player]
+		if entry == nil or entry.status == "detached" then
+			return false, nil
+		end
+		entry.lastSent = entry.current
+		entry.wireOp = nil
+		return true, entry.current
+	end
+
+	function handle._getSnapshotForPlayer(player: any): any
+		local hasVal, val = handle._getManagedSnapshotForPlayer(player)
+		return if hasVal then val else nil
+	end
+
+	function handle._peekAll(): { { player: any, value: any, status: string? } }
+		local list: { { player: any, value: any, status: string? } } = {}
+		for player, entry in pairs(entries) do
+			if entry.current ~= nil and entry.status ~= "detached" then
+				table.insert(list, { player = player, value = entry.current, status = "attached" })
+			end
+		end
+		return list
+	end
+
+	function handle._collectTrackedPlayers(seen: { [any]: boolean }, out: { any })
+		for player, entry in pairs(entries) do
+			if entry.status ~= "detached" and not seen[player] then
+				seen[player] = true
+				table.insert(out, player)
+			end
+		end
+	end
+
+	function handle._collectDirtyPatches(
+		key: string,
+		hydrated: { [any]: boolean },
+		outBatches: { [any]: { any } }
+	)
+		for player, entry in pairs(entries) do
+			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				local op = entry.wireOp
+				entry.wireOp = nil
+				if op == "detach" then
+					entry.lastSent = nil
+					local batch = outBatches[player]
+					if batch == nil then
+						batch = {}
+						outBatches[player] = batch
+					end
+					table.insert(batch, {
+						scope = "player",
+						key = key,
+						managedOp = "detach",
+					})
+				elseif op == "attach" then
+					entry.lastSent = entry.current
+					local batch = outBatches[player]
+					if batch == nil then
+						batch = {}
+						outBatches[player] = batch
+					end
+					table.insert(batch, {
+						scope = "player",
+						key = key,
+						managedOp = "attach",
+						replace = true,
+						value = State.deepClone(entry.current),
+					})
+				elseif op == "delta" then
+					local patch = if entry.lastSent == nil
+						then { replace = true, value = State.deepClone(entry.current) }
+						else State.computePatch(entry.lastSent, entry.current)
+					entry.lastSent = entry.current
+					if patch ~= nil then
+						local batch = outBatches[player]
+						if batch == nil then
+							batch = {}
+							outBatches[player] = batch
+						end
+						table.insert(batch, {
+							scope = "player",
+							key = key,
+							managedOp = "delta",
+							replace = patch.replace,
+							value = patch.value,
+							set = patch.set,
+							remove = patch.remove,
+						})
+					end
+				end
+			end
+		end
+	end
+
+	function handle._collectDirtyPlayers(
+		hydrated: { [any]: boolean },
+		outSet: { [any]: boolean }
+	)
+		for player, entry in pairs(entries) do
+			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				outSet[player] = true
+			end
+		end
+	end
+
+	function handle._consumeManagedForPlayer(player: any): (("attach" | "delta" | "detach")?, any, any)
+		local entry = entries[player]
+		if entry == nil or entry.wireOp == nil then
+			return nil, nil, nil
+		end
+		local op = entry.wireOp
+		entry.wireOp = nil
+		if op == "detach" then
+			local prev = entry.lastSent
+			entry.lastSent = nil
+			return "detach", prev, nil
+		elseif op == "attach" then
+			entry.lastSent = entry.current
+			return "attach", nil, entry.current
+		else
+			local prev = entry.lastSent
+			entry.lastSent = entry.current
+			return "delta", prev, entry.current
+		end
+	end
+
+	function handle._restoreManagedOpForPlayer(
+		player: any,
+		op: "attach" | "delta" | "detach",
+		prevLastSent: any
+	)
+		local entry = entries[player]
+		if entry == nil then
+			return
+		end
+		if op == "attach" then
+			entry.lastSent = nil
+			entry.wireOp = "attach"
+		elseif op == "detach" then
+			entry.lastSent = prevLastSent
+			entry.wireOp = "detach"
+		elseif op == "delta" and entry.wireOp ~= "attach" and entry.wireOp ~= "detach" then
+			entry.lastSent = prevLastSent
+			entry.wireOp = "delta"
+		end
+	end
+
+	function handle._consumePairForPlayer(player: any): (boolean, any, any)
+		local op, prev, cur = handle._consumeManagedForPlayer(player)
+		return op ~= nil, prev, cur
+	end
+
+	function handle._dropPlayer(player: any)
+		entries[player] = nil
+		beforeDetachHooks[player] = nil
+	end
+
+	return table.freeze(handle) :: SavedStateHandle<T>
+end
+
+function RoGrid.mirrorState<T>(defaults: T): MirrorStateHandle<T>
+	assert(
+		type(defaults) ~= "function",
+		"RoGrid.mirrorState expects a defaults value directly, not a factory function"
+	)
+
+	type MirrorEntry = {
+		status: "attached" | "detached",
+		current: any,
+		lastSent: any,
+		wireOp: ("attach" | "delta" | "detach")?,
+	}
+
+	local defaultTemplate: any = State.deepFreeze(State.deepClone(defaults))
+	local entries: { [any]: MirrorEntry } = {}
+	local validator: Validator? = nil
+	local bound = false
+	local stateLabel = "mirrorState"
+
+	local handle: any = {}
+	handle.__rogrid_state = true
+	handle.kind = "mirrorState" :: "mirrorState"
+	handle.managed = true
+
+	local function assertDotAndPlayer(player: any, methodName: string)
+		if player == handle then
+			error(
+				string.format(
+					"RoGrid: use mirrorState.%s(player, ...) with a dot (.), not a colon (:)",
+					methodName
+				),
+				3
+			)
+		end
+		if player == nil or not checkInstanceClass(player, "Player") then
+			error(
+				string.format(
+					"RoGrid: %s.%s expects a Player as its first argument",
+					stateLabel,
+					methodName
+				),
+				3
+			)
+		end
+	end
+
+	function handle.status(player: any): SavedStateStatus
+		assertDotAndPlayer(player, "status")
+		local entry = entries[player]
+		if entry == nil then
+			return if departedPlayers[player] == true then "detached" else "pending"
+		end
+		return entry.status
+	end
+
+	function handle.get(player: any): T
+		assertDotAndPlayer(player, "get")
+		local entry = entries[player]
+		if entry == nil then
+			if departedPlayers[player] == true then
+				error(
+					string.format(
+						"RoGrid: cannot read %s for player '%s' after detach() (status: detached)",
+						stateLabel,
+						tostring(player)
+					),
+					2
+				)
+			end
+			error(
+				string.format(
+					"RoGrid: cannot read %s for player '%s' before sync() (status: pending)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		if entry.status == "detached" then
+			error(
+				string.format(
+					"RoGrid: cannot read %s for player '%s' after detach() (status: detached)",
+					stateLabel,
+					tostring(player)
+				),
+				2
+			)
+		end
+		return entry.current
+	end
+
+	function handle.sync(player: any, data: T): (boolean, string?)
+		assertDotAndPlayer(player, "sync")
+		if not bound then
+			error(
+				string.format(
+					"RoGrid: %s.sync() cannot be called before server startup binds the module",
+					stateLabel
+				),
+				2
+			)
+		end
+		if isPlayerDeparted(player) or not isPlayerCurrentlyInGame(player) then
+			return false, "player has already left"
+		end
+		local existing = entries[player]
+		if existing ~= nil and existing.status == "detached" then
+			return false, "player mirrorState is detached"
+		end
+
+		local cloneOk, clonedOrErr = clonePlainData(data, {}, 0)
+		if not cloneOk then
+			return false, tostring(clonedOrErr)
+		end
+		if validator ~= nil then
+			local validOk, validErr = validator(clonedOrErr)
+			if not validOk then
+				return false, tostring(validErr)
+			end
+		end
+
+		local frozen = State.deepFreeze(clonedOrErr)
+		if existing == nil then
+			entries[player] = {
+				status = "attached",
+				current = frozen,
+				lastSent = nil,
+				wireOp = "attach",
+			}
+			anyPlayerDirty = true
+			if activeInspector ~= nil then
+				pcall(activeInspector.markStateDirty)
+			end
+			return true, nil
+		end
+
+		if State.deepEqual(existing.current, frozen) then
+			return true, nil
+		end
+		local prev = existing.current
+		existing.current = frozen
+		if existing.wireOp ~= "attach" then
+			existing.wireOp = "delta"
+		end
+		anyPlayerDirty = true
+		if activeInspector ~= nil then
+			pcall(activeInspector.recordStateMutation, "player", stateLabel, player, prev, frozen)
+		end
+		return true, nil
+	end
+
+	function handle._lockForDetach(player: any): ((() -> ())?, any)
+		local entry = entries[player]
+		if entry == nil then
+			-- M2: Do not allocate a tombstone after `_dropPlayer` has already run for a departed player.
+			if departedPlayers[player] == true then
+				return nil, nil
+			end
+			entries[player] = {
+				status = "detached",
+				current = nil,
+				lastSent = nil,
+				wireOp = nil,
+			}
+			return nil, nil
+		end
+		if entry.status == "detached" then
+			return nil, nil
+		end
+		local prevLastSent = entry.lastSent
+		entry.status = "detached"
+		entry.current = nil
+		if prevLastSent ~= nil then
+			entry.wireOp = "detach"
+			anyPlayerDirty = true
+		else
+			entry.wireOp = nil
+		end
+		if activeInspector ~= nil then
+			pcall(activeInspector.markStateDirty)
+		end
+		return nil, nil
+	end
+
+	function handle.detach(player: any)
+		assertDotAndPlayer(player, "detach")
+		handle._lockForDetach(player)
+	end
+
+	function handle._bind(key: string, validateValue: Validator?)
+		stateLabel = key
+		validator = validateValue
+		if validator ~= nil then
+			local ok, err = validator(defaultTemplate)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: defaults for %s failed validation: %s",
+						key,
+						tostring(err)
+					),
+					2
+				)
+			end
+		end
+		bound = true
+		playerStates[key] = handle
+		if activeInspector ~= nil then
+			pcall(activeInspector.markStateDirty)
+		end
+	end
+
+	function handle._getManagedSnapshotForPlayer(player: any): (boolean, any)
+		local entry = entries[player]
+		if entry == nil or entry.status == "detached" then
+			return false, nil
+		end
+		entry.lastSent = entry.current
+		entry.wireOp = nil
+		return true, entry.current
+	end
+
+	function handle._getSnapshotForPlayer(player: any): any
+		local hasVal, val = handle._getManagedSnapshotForPlayer(player)
+		return if hasVal then val else nil
+	end
+
+	function handle._peekAll(): { { player: any, value: any, status: string? } }
+		local list: { { player: any, value: any, status: string? } } = {}
+		for player, entry in pairs(entries) do
+			if entry.current ~= nil and entry.status ~= "detached" then
+				table.insert(list, { player = player, value = entry.current, status = "attached" })
+			end
+		end
+		return list
+	end
+
+	function handle._collectTrackedPlayers(seen: { [any]: boolean }, out: { any })
+		for player, entry in pairs(entries) do
+			if entry.status ~= "detached" and not seen[player] then
+				seen[player] = true
+				table.insert(out, player)
+			end
+		end
+	end
+
+	function handle._collectDirtyPatches(
+		key: string,
+		hydrated: { [any]: boolean },
+		outBatches: { [any]: { any } }
+	)
+		for player, entry in pairs(entries) do
+			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				local op = entry.wireOp
+				entry.wireOp = nil
+				if op == "detach" then
+					entry.lastSent = nil
+					local batch = outBatches[player]
+					if batch == nil then
+						batch = {}
+						outBatches[player] = batch
+					end
+					table.insert(batch, {
+						scope = "player",
+						key = key,
+						managedOp = "detach",
+					})
+				elseif op == "attach" then
+					entry.lastSent = entry.current
+					local batch = outBatches[player]
+					if batch == nil then
+						batch = {}
+						outBatches[player] = batch
+					end
+					table.insert(batch, {
+						scope = "player",
+						key = key,
+						managedOp = "attach",
+						replace = true,
+						value = State.deepClone(entry.current),
+					})
+				elseif op == "delta" then
+					local patch = if entry.lastSent == nil
+						then { replace = true, value = State.deepClone(entry.current) }
+						else State.computePatch(entry.lastSent, entry.current)
+					entry.lastSent = entry.current
+					if patch ~= nil then
+						local batch = outBatches[player]
+						if batch == nil then
+							batch = {}
+							outBatches[player] = batch
+						end
+						table.insert(batch, {
+							scope = "player",
+							key = key,
+							managedOp = "delta",
+							replace = patch.replace,
+							value = patch.value,
+							set = patch.set,
+							remove = patch.remove,
+						})
+					end
+				end
+			end
+		end
+	end
+
+	function handle._collectDirtyPlayers(
+		hydrated: { [any]: boolean },
+		outSet: { [any]: boolean }
+	)
+		for player, entry in pairs(entries) do
+			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				outSet[player] = true
+			end
+		end
+	end
+
+	function handle._consumeManagedForPlayer(player: any): (("attach" | "delta" | "detach")?, any, any)
+		local entry = entries[player]
+		if entry == nil or entry.wireOp == nil then
+			return nil, nil, nil
+		end
+		local op = entry.wireOp
+		entry.wireOp = nil
+		if op == "detach" then
+			local prev = entry.lastSent
+			entry.lastSent = nil
+			return "detach", prev, nil
+		elseif op == "attach" then
+			entry.lastSent = entry.current
+			return "attach", nil, entry.current
+		else
+			local prev = entry.lastSent
+			entry.lastSent = entry.current
+			return "delta", prev, entry.current
+		end
+	end
+
+	function handle._restoreManagedOpForPlayer(
+		player: any,
+		op: "attach" | "delta" | "detach",
+		prevLastSent: any
+	)
+		local entry = entries[player]
+		if entry == nil then
+			return
+		end
+		if op == "attach" then
+			entry.lastSent = nil
+			entry.wireOp = "attach"
+		elseif op == "detach" then
+			entry.lastSent = prevLastSent
+			entry.wireOp = "detach"
+		elseif op == "delta" and entry.wireOp ~= "attach" and entry.wireOp ~= "detach" then
+			entry.lastSent = prevLastSent
+			entry.wireOp = "delta"
+		end
+	end
+
+	function handle._consumePairForPlayer(player: any): (boolean, any, any)
+		local op, prev, cur = handle._consumeManagedForPlayer(player)
+		return op ~= nil, prev, cur
+	end
+
+	function handle._dropPlayer(player: any)
+		entries[player] = nil
+	end
+
+	return table.freeze(handle) :: MirrorStateHandle<T>
+end
+
+function RoGrid.detach(player: any)
+	if player == RoGrid then
+		error("RoGrid: use RoGrid.detach(player) with a dot (.), not a colon (:)", 2)
+	end
+	if player == nil or not checkInstanceClass(player, "Player") then
+		error("RoGrid: RoGrid.detach expects a Player argument", 2)
+	end
+	-- Phase 1: run beforeDetach hooks across all managed stores while all stores are still writable
+	for _, ps in pairs(playerStates) do
+		if ps._finalizeForDetach ~= nil then
+			ps._finalizeForDetach(player)
+		end
+	end
+	-- Phase 2: lock all managed stores for this player and collect unique releases
+	local pendingReleases: { { fn: () -> (), token: any } } = {}
+	for _, ps in pairs(playerStates) do
+		if ps._lockForDetach ~= nil then
+			local relFn, relTok = ps._lockForDetach(player)
+			if relFn ~= nil then
+				table.insert(pendingReleases, { fn = relFn, token = relTok })
+			end
+		end
+	end
+	-- Phase 3: invoke each unique release() at most once (isolated via task.spawn + pcall)
+	for _, item in ipairs(pendingReleases) do
+		invokeReleaseOnce(item.fn, item.token, "savedState")
+	end
 end
 
 local MAX_SAFE_INT_KEY = 9007199254740992
@@ -4586,16 +6097,39 @@ function internal.initServer(
 					for id = 1, totalStates do
 						local st = serverBinaryStatesById[id]
 						if st ~= nil and st.key ~= nil and st.writeValue ~= nil then
-							local val: any
 							if id <= serverBinaryGlobalCount then
 								local gs = globalStates[st.key]
-								val = if gs ~= nil then gs._getSnapshot() else nil
+								local val = if gs ~= nil then gs._getSnapshot() else nil
+								buf, off, rc =
+									(st.writeValue :: any)(buf, off, refs, rc, val, STATE_MAX_BUFFER_BYTES)
+							elseif st.managed then
+								local ps = playerStates[st.key]
+								local hasVal, val = false, nil
+								if ps ~= nil and ps._getManagedSnapshotForPlayer ~= nil then
+									hasVal, val = ps._getManagedSnapshotForPlayer(player)
+								end
+								buf = Codec.ensure(buf, off, 1, STATE_MAX_BUFFER_BYTES)
+								if hasVal then
+									buffer.writeu8(buf, off, 1)
+									off += 1
+									buf, off, rc = (st.writeValue :: any)(
+										buf,
+										off,
+										refs,
+										rc,
+										val,
+										STATE_MAX_BUFFER_BYTES
+									)
+								else
+									buffer.writeu8(buf, off, 0)
+									off += 1
+								end
 							else
 								local ps = playerStates[st.key]
-								val = if ps ~= nil then ps._getSnapshotForPlayer(player) else nil
+								local val = if ps ~= nil then ps._getSnapshotForPlayer(player) else nil
+								buf, off, rc =
+									(st.writeValue :: any)(buf, off, refs, rc, val, STATE_MAX_BUFFER_BYTES)
 							end
-							buf, off, rc =
-								(st.writeValue :: any)(buf, off, refs, rc, val, STATE_MAX_BUFFER_BYTES)
 						end
 					end
 					scratchBuf = buf
@@ -4622,8 +6156,24 @@ function internal.initServer(
 				globalSnap[key] = State.deepClone(gs._getSnapshot())
 			end
 			local playerSnap: { [string]: any } = {}
+			local managedReadySnap: { [string]: boolean }? = nil
 			for key, ps in pairs(playerStates) do
-				playerSnap[key] = State.deepClone(ps._getSnapshotForPlayer(player))
+				if ps._getManagedSnapshotForPlayer ~= nil then
+					local readyMap = managedReadySnap
+					if readyMap == nil then
+						readyMap = {}
+						managedReadySnap = readyMap
+					end
+					local hasVal, val = ps._getManagedSnapshotForPlayer(player)
+					if hasVal then
+						playerSnap[key] = State.deepClone(val)
+						readyMap[key] = true
+					else
+						readyMap[key] = false
+					end
+				else
+					playerSnap[key] = State.deepClone(ps._getSnapshotForPlayer(player))
+				end
 			end
 			hydratedPlayers[player] = true
 			hydratedAtByPlayer[player] = getClock()
@@ -4636,6 +6186,7 @@ function internal.initServer(
 			stateRemote:FireClient(player, "snapshot", {
 				global = globalSnap,
 				player = playerSnap,
+				managedReady = managedReadySnap,
 			})
 		end)
 		if not snapOk then
@@ -4672,21 +6223,23 @@ function internal.initServer(
 		end)
 	end
 	playerRemovingConnection = players.PlayerRemoving:Connect(function(player: any)
+		departedPlayers[player] = true
 		hydratedPlayers[player] = nil
 		hydratedAtByPlayer[player] = nil
 		serverPlayerBatches[player] = nil
 		serverDirtyPlayerSet[player] = nil
 		if activeInspector ~= nil then
-			activeInspector.markStateDirty()
+			pcall(activeInspector.markStateDirty)
 		end
 		helloRateState[player] = nil
 		warnRateState[player] = nil
-		-- Mark leaving immediately so late async writes warn & no-op, while keeping `.get(player)`
-		-- readable during `RoGrid.onLeave` / `PlayerRemoving` / `BindToClose` save handlers before deferred cleanup.
+		-- Mark leaving immediately so late async writes to ephemeral state warn & no-op, while keeping
+		-- `.get(player)` readable and managed `savedState` writable during `RoGrid.onLeave` before deferred detach/drop.
 		playerLifecycle[player] = "leaving"
 		local t = getTask()
 		local deferFn = t.defer or t.spawn
 		deferFn(function()
+			pcall(RoGrid.detach, player)
 			for _, gs in pairs(globalStates) do
 				if gs._dropPlayer ~= nil then
 					gs._dropPlayer(player)
@@ -4699,11 +6252,60 @@ function internal.initServer(
 				playerLifecycle[player] = nil
 			end
 			if activeInspector ~= nil then
-				activeInspector.markStateDirty()
+				pcall(activeInspector.markStateDirty)
 			end
 		end)
 		flushPlayerCleanups(player)
 	end)
+
+	local function onBindToClose()
+		local seenPlayers: { [any]: boolean } = {}
+		local playersToDetach: { any } = {}
+		local okList, list = pcall(function()
+			return getPlayers():GetPlayers()
+		end)
+		if okList and type(list) == "table" then
+			for _, p in ipairs(list) do
+				if not seenPlayers[p] then
+					seenPlayers[p] = true
+					table.insert(playersToDetach, p)
+				end
+			end
+		end
+		for _, ps in pairs(playerStates) do
+			if ps._collectTrackedPlayers ~= nil then
+				ps._collectTrackedPlayers(seenPlayers, playersToDetach)
+			end
+		end
+		for _, p in ipairs(playersToDetach) do
+			-- H1: Run `RoGrid.onLeave` callbacks BEFORE detaching managed stores so final
+			-- `savedState.set/update` writes inside `onLeave` commit cleanly on shutdown too.
+			pcall(flushPlayerCleanups, p)
+			departedPlayers[p] = true
+			pcall(RoGrid.detach, p)
+		end
+		local tSvc = getTask()
+		local waitFn = tSvc.wait
+		if waitFn ~= nil then
+			local deadline = getClock() + 25
+			while inFlightReleases > 0 and getClock() < deadline do
+				waitFn(0.05)
+			end
+		end
+	end
+	activeBindToCloseHandler = onBindToClose
+	if injectedEnv ~= nil and injectedEnv.bindToClose ~= nil then
+		injectedEnv.bindToClose(onBindToClose)
+	elseif not gameBindToCloseRegistered and game ~= nil and type((game :: any).BindToClose) == "function" then
+		gameBindToCloseRegistered = true
+		pcall(function()
+			(game :: any):BindToClose(function()
+				if activeBindToCloseHandler ~= nil then
+					activeBindToCloseHandler()
+				end
+			end)
+		end)
+	end
 end
 
 function internal.flushStates()
@@ -4724,6 +6326,12 @@ function internal.registerServerModule(
 	local modulePlayerStates = if schema.playerState ~= nil
 		then schema.playerState[modulePath]
 		else nil
+	local moduleSavedStates = if schema.savedState ~= nil
+		then schema.savedState[modulePath]
+		else nil
+	local moduleMirrorStates = if schema.mirrorState ~= nil
+		then schema.mirrorState[modulePath]
+		else nil
 	local modulePublicMaps = if schema.publicMap ~= nil then schema.publicMap[modulePath] else nil
 	local modulePrivateMaps = if schema.privateMap ~= nil then schema.privateMap[modulePath] else nil
 
@@ -4731,6 +6339,8 @@ function internal.registerServerModule(
 		moduleEndpoints == nil
 		and moduleGlobalStates == nil
 		and modulePlayerStates == nil
+		and moduleSavedStates == nil
+		and moduleMirrorStates == nil
 		and modulePublicMaps == nil
 		and modulePrivateMaps == nil
 	then
@@ -4768,6 +6378,46 @@ function internal.registerServerModule(
 					and handle.kind == "playerState",
 				string.format(
 					"RoGrid server playerState '%s::%s' is missing or not a valid RoGrid.playerState handle",
+					modulePath,
+					stateName
+				)
+			)
+			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+		end
+	end
+
+	-- Bind replicated DataStore-backed saved per-player states for this module
+	if moduleSavedStates ~= nil then
+		for stateName, stSchema in pairs(moduleSavedStates) do
+			local handle = moduleTable[stateName]
+			assert(
+				type(handle) == "table"
+					and handle.__rogrid_state == true
+					and handle.kind == "savedState",
+				string.format(
+					"RoGrid server savedState '%s::%s' is missing or not a valid RoGrid.savedState handle",
+					modulePath,
+					stateName
+				)
+			)
+			handle._bind(
+				makeRemoteName(modulePath, stateName),
+				stSchema.validateValue,
+				stSchema.reconcileShape
+			)
+		end
+	end
+
+	-- Bind replicated DataStore-mirrored per-player states for this module
+	if moduleMirrorStates ~= nil then
+		for stateName, stSchema in pairs(moduleMirrorStates) do
+			local handle = moduleTable[stateName]
+			assert(
+				type(handle) == "table"
+					and handle.__rogrid_state == true
+					and handle.kind == "mirrorState",
+				string.format(
+					"RoGrid server mirrorState '%s::%s' is missing or not a valid RoGrid.mirrorState handle",
 					modulePath,
 					stateName
 				)
@@ -7111,6 +8761,18 @@ function internal.initClient(schema: RuntimeSchema)
 			break
 		end
 	end
+	if not hasAnyState and schema.savedState ~= nil then
+		for _ in pairs(schema.savedState) do
+			hasAnyState = true
+			break
+		end
+	end
+	if not hasAnyState and schema.mirrorState ~= nil then
+		for _ in pairs(schema.mirrorState) do
+			hasAnyState = true
+			break
+		end
+	end
 	if not hasAnyState and schema.publicMap ~= nil then
 		for _ in pairs(schema.publicMap) do
 			hasAnyState = true
@@ -7164,6 +8826,20 @@ function internal.initClient(schema: RuntimeSchema)
 		end
 	end
 
+	local function wakeManagedWaiters(key: string)
+		local waiters = clientManagedWaiters[key]
+		if waiters == nil then
+			return
+		end
+		clientManagedWaiters[key] = nil
+		local tWait = getTask()
+		for _, waiter in ipairs(waiters) do
+			if coroutine.status(waiter) == "suspended" then
+				tWait.spawn(waiter)
+			end
+		end
+	end
+
 	local isBinaryState, clientStatesById, clientGlobalCount = buildBinaryStateTable(schema)
 	if isBinaryState then
 		local totalStates = #clientStatesById
@@ -7185,17 +8861,46 @@ function internal.initClient(schema: RuntimeSchema)
 				for id = 1, totalStates do
 					local st = clientStatesById[id]
 					if st ~= nil and st.key ~= nil and st.readValue ~= nil then
-						local val: any
-						val, off, ri, budget =
-							(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
-						local frozen = Codec.deepFreeze(val)
 						if id <= clientGlobalCount then
+							local val: any
+							val, off, ri, budget =
+								(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
+							local frozen = Codec.deepFreeze(val)
 							local prevVal = clientGlobalStore[st.key]
 							clientGlobalStore[st.key] = frozen
 							if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
 								notifyWatchers("global:" .. st.key, frozen, prevVal)
 							end
+						elseif st.managed then
+							if off >= len then
+								error("truncated managed state presence flag", 0)
+							end
+							local present = buffer.readu8(buf, off)
+							off += 1
+							if present == 1 then
+								local val: any
+								val, off, ri, budget =
+									(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
+								local frozen = Codec.deepFreeze(val)
+								local wasReady = clientManagedReady[st.key] == true
+								local prevVal = if wasReady then clientPlayerStore[st.key] else nil
+								clientPlayerStore[st.key] = frozen
+								clientManagedReady[st.key] = true
+								wakeManagedWaiters(st.key)
+								if (not wasReady) or (alreadyHydrated and not State.deepEqual(prevVal, frozen)) then
+									notifyWatchers("player:" .. st.key, frozen, prevVal)
+								end
+							elseif present == 0 then
+								clientManagedReady[st.key] = false
+								clientPlayerStore[st.key] = nil
+							else
+								error("invalid managed state presence flag", 0)
+							end
 						else
+							local val: any
+							val, off, ri, budget =
+								(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
+							local frozen = Codec.deepFreeze(val)
 							local prevVal = clientPlayerStore[st.key]
 							clientPlayerStore[st.key] = frozen
 							if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
@@ -7248,18 +8953,62 @@ function internal.initClient(schema: RuntimeSchema)
 					local id: number
 					id, off = Codec.readU32Compact(buf, off)
 					local st = clientStatesById[id]
-					if st == nil or st.key == nil or st.applyDelta == nil then
+					if st == nil or st.key == nil then
 						error("unknown binary state id " .. tostring(id), 0)
 					end
 					local isGlobal = id <= clientGlobalCount
-					local store = if isGlobal then clientGlobalStore else clientPlayerStore
-					local prevVal = store[st.key]
-					local nextVal: any
-					nextVal, off, ri, budget =
-						(st.applyDelta :: any)(buf, off, len, refs, ri, rc, budget, prevVal)
-					store[st.key] = nextVal
-					local watchKey = (if isGlobal then "global:" else "player:") .. st.key
-					notifyWatchers(watchKey, nextVal, prevVal)
+					if not isGlobal and st.managed then
+						if off >= len then
+							error("truncated managed delta sub-op", 0)
+						end
+						local subOp = buffer.readu8(buf, off)
+						off += 1
+						if subOp == MANAGED_DELTA_DETACH then
+							clientManagedReady[st.key] = false
+							clientPlayerStore[st.key] = nil
+						elseif subOp == MANAGED_DELTA_ATTACH then
+							if st.readValue == nil then
+								error("missing readValue for managed state " .. tostring(id), 0)
+							end
+							local val: any
+							val, off, ri, budget =
+								(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
+							local frozen = Codec.deepFreeze(val)
+							local wasReady = clientManagedReady[st.key] == true
+							local prevVal = if wasReady then clientPlayerStore[st.key] else nil
+							clientPlayerStore[st.key] = frozen
+							clientManagedReady[st.key] = true
+							wakeManagedWaiters(st.key)
+							notifyWatchers("player:" .. st.key, frozen, prevVal)
+						elseif subOp == MANAGED_DELTA_PATCH then
+							if st.applyDelta == nil then
+								error("missing applyDelta for managed state " .. tostring(id), 0)
+							end
+							if not clientManagedReady[st.key] then
+								error("delta received for unattached managed state " .. st.key, 0)
+							end
+							local prevVal = clientPlayerStore[st.key]
+							local nextVal: any
+							nextVal, off, ri, budget =
+								(st.applyDelta :: any)(buf, off, len, refs, ri, rc, budget, prevVal)
+							clientPlayerStore[st.key] = nextVal
+							notifyWatchers("player:" .. st.key, nextVal, prevVal)
+						else
+							error("invalid managed delta sub-op " .. tostring(subOp), 0)
+						end
+					else
+						if st.applyDelta == nil then
+							error("unknown binary state id " .. tostring(id), 0)
+						end
+						local store = if isGlobal then clientGlobalStore else clientPlayerStore
+						local prevVal = store[st.key]
+						local nextVal: any
+						nextVal, off, ri, budget =
+							(st.applyDelta :: any)(buf, off, len, refs, ri, rc, budget, prevVal)
+						store[st.key] = nextVal
+						local watchKey = (if isGlobal then "global:" else "player:") .. st.key
+						notifyWatchers(watchKey, nextVal, prevVal)
+					end
 				end
 				if off ~= len then
 					error("trailing bytes in state delta", 0)
@@ -7380,13 +9129,30 @@ function internal.initClient(schema: RuntimeSchema)
 						end
 					end
 				end
+				local managedReadyMap = if type(payload.managedReady) == "table"
+					then payload.managedReady
+					else nil
 				if type(payload.player) == "table" then
 					for key, val in pairs(payload.player) do
-						local prevVal = clientPlayerStore[key]
+						local isManaged = managedReadyMap ~= nil and managedReadyMap[key] ~= nil
+						local wasReady = if isManaged then clientManagedReady[key] == true else alreadyHydrated
+						local prevVal = if wasReady then clientPlayerStore[key] else nil
 						local frozen = State.deepFreeze(State.deepClone(val))
 						clientPlayerStore[key] = frozen
-						if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
+						if isManaged and managedReadyMap[key] == true then
+							clientManagedReady[key] = true
+							wakeManagedWaiters(key)
+						end
+						if (isManaged and not wasReady) or (alreadyHydrated and not State.deepEqual(prevVal, frozen)) then
 							notifyWatchers("player:" .. key, frozen, prevVal)
+						end
+					end
+				end
+				if managedReadyMap ~= nil then
+					for key, isReady in pairs(managedReadyMap) do
+						if isReady == false then
+							clientManagedReady[key] = false
+							clientPlayerStore[key] = nil
 						end
 					end
 				end
@@ -7408,15 +9174,34 @@ function internal.initClient(schema: RuntimeSchema)
 				end
 				for _, entry in ipairs(payload) do
 					if type(entry) == "table" and type(entry.key) == "string" then
-						local store = if entry.scope == "player"
-							then clientPlayerStore
-							else clientGlobalStore
-						local prevVal = store[entry.key]
-						local nextVal = State.applyPatch(prevVal, entry)
-						store[entry.key] = nextVal
-						if not State.deepEqual(prevVal, nextVal) then
-							local watchKey = tostring(entry.scope) .. ":" .. entry.key
-							notifyWatchers(watchKey, nextVal, prevVal)
+						if entry.managedOp == "detach" then
+							clientManagedReady[entry.key] = false
+							clientPlayerStore[entry.key] = nil
+						elseif entry.managedOp == "attach" then
+							local wasReady = clientManagedReady[entry.key] == true
+							local prevVal = if wasReady then clientPlayerStore[entry.key] else nil
+							local nextVal = State.deepFreeze(State.deepClone(entry.value))
+							clientPlayerStore[entry.key] = nextVal
+							clientManagedReady[entry.key] = true
+							wakeManagedWaiters(entry.key)
+							notifyWatchers("player:" .. entry.key, nextVal, prevVal)
+						elseif entry.managedOp == "delta" and not clientManagedReady[entry.key] then
+							logWarn(
+								"[RoGrid] Ignored managed state delta received before attach for '"
+									.. entry.key
+									.. "'"
+							)
+						else
+							local store = if entry.scope == "player"
+								then clientPlayerStore
+								else clientGlobalStore
+							local prevVal = store[entry.key]
+							local nextVal = State.applyPatch(prevVal, entry)
+							store[entry.key] = nextVal
+							if not State.deepEqual(prevVal, nextVal) then
+								local watchKey = tostring(entry.scope) .. ":" .. entry.key
+								notifyWatchers(watchKey, nextVal, prevVal)
+							end
 						end
 					end
 				end
@@ -8813,6 +10598,103 @@ function internal.createPlayerStateProxy(
 	stateName: string
 ): ClientStateProxy<any>
 	return createClientStateProxy("player", modulePath, stateName)
+end
+
+local function waitForManagedStateReady(key: string)
+	waitForClientHydration()
+	if clientManagedReady[key] then
+		return
+	end
+	local t = getTask()
+	local running = coroutine.running()
+	local warnThread: thread? = t.delay(HYDRATION_WARN_TIMEOUT, function()
+		if not clientManagedReady[key] then
+			logWarn(
+				string.format(
+					"[RoGrid] Infinite yield possible waiting for managed state '%s' to attach on the server (use .isReady() or .watch() for non-blocking UI)",
+					key
+				)
+			)
+		end
+	end)
+	local list = clientManagedWaiters[key]
+	if list == nil then
+		list = {}
+		clientManagedWaiters[key] = list
+	end
+	table.insert(list, running)
+	coroutine.yield()
+	if warnThread ~= nil then
+		pcall(t.cancel, warnThread)
+	end
+end
+
+function internal.createManagedStateProxy(
+	modulePath: string,
+	stateName: string
+): ClientManagedStateProxy<any>
+	local key = makeRemoteName(modulePath, stateName)
+	local watchKey = "player:" .. key
+	local proxy: any = {}
+
+	function proxy.isReady(): boolean
+		return clientHydrated and clientManagedReady[key] == true
+	end
+
+	function proxy.get(): any
+		waitForManagedStateReady(key)
+		return clientPlayerStore[key]
+	end
+
+	function proxy.watch(fn: (value: any, previous: any?) -> ()): StateConnection
+		if (fn :: any) == proxy then
+			error(
+				string.format("RoGrid: use %s.watch(fn) with a dot (.), not a colon (:)", key),
+				2
+			)
+		end
+		assert(type(fn) == "function", "RoGrid: state.watch expects a callback function")
+
+		local list = clientWatchers[watchKey]
+		if list == nil then
+			list = {}
+			clientWatchers[watchKey] = list
+		end
+		table.insert(list, fn)
+
+		if clientHydrated and clientManagedReady[key] == true then
+			local currentValue = clientPlayerStore[key]
+			local ok, err = pcall(fn, currentValue, nil)
+			if not ok then
+				logWarn(
+					string.format(
+						"[RoGrid] Error in initial state watcher for '%s': %s",
+						watchKey,
+						tostring(err)
+					)
+				)
+			end
+		end
+
+		local disconnected = false
+		return table.freeze({
+			Disconnect = function(_self: any)
+				if disconnected then
+					return
+				end
+				disconnected = true
+				local currentList = clientWatchers[watchKey]
+				if currentList ~= nil then
+					local idx = table.find(currentList, fn)
+					if idx ~= nil then
+						table.remove(currentList, idx)
+					end
+				end
+			end,
+		})
+	end
+
+	return table.freeze(proxy) :: ClientManagedStateProxy<any>
 end
 
 local function findPlayerByWireKey(wireKey: string): any

@@ -2466,6 +2466,129 @@ local _ = Arena.stats.all()
 	RoGrid._internal.resetEnv()
 end)
 
+test("Generated Schema.luau: binary wire for RoGrid.savedState (all-optional + rich) and RoGrid.mirrorState", function()
+	local SAVED_TMP = `{TMP_DIR}_saved`
+	writeText(`{SAVED_TMP}/rogrid.toml`, '[project]\nname = "SavedBinary"\n')
+	writeText(
+		`{SAVED_TMP}/src/server/Vault.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+
+local Vault = {}
+Vault.profile = RoGrid.savedState({
+	coins = 0,
+	inventory = {} :: { string },
+})
+Vault.emptyOpt = RoGrid.savedState({
+	title = nil :: string?,
+})
+Vault.mirror = RoGrid.mirrorState({
+	gems = 0,
+})
+
+return Vault
+]]
+	)
+
+	local exePath = if process.os == "windows" then "target/debug/rogrid.exe" else "target/debug/rogrid"
+	local res
+	if fs.isFile(exePath) then
+		res = process.exec(exePath, { "check", SAVED_TMP })
+	else
+		res = process.exec("cargo", { "run", "-q", "-p", "rogrid", "--", "check", SAVED_TMP })
+	end
+	if not res.ok then
+		removeDirRecursive(SAVED_TMP)
+		error(`rogrid check failed on savedState binary fixture:\n{res.stdout}\n{res.stderr}`)
+	end
+
+	local schemaSrc = fs.readFile(`{SAVED_TMP}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	removeDirRecursive(SAVED_TMP)
+	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
+	local loadEnv = setmetatable({
+		require = function(path: string): any
+			if path == "./Validators" then
+				return Validators
+			elseif path == "./Codec" then
+				return Codec
+			end
+			error("unexpected require: " .. tostring(path))
+		end,
+	}, { __index = _G })
+	local SavedSchema = luau.load(bytecode, { debugName = "GeneratedSavedSchema", environment = loadEnv })()
+
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice", 701)
+	RoGrid._internal.setEnv(env)
+	RoGrid._internal.initServer(SavedSchema)
+
+	local Vault = {
+		profile = RoGrid.savedState({ coins = 0, inventory = {} :: { string } }),
+		emptyOpt = RoGrid.savedState({ title = nil :: string? }),
+		mirror = RoGrid.mirrorState({ gems = 0 }),
+	}
+	RoGrid._internal.registerServerModule("Vault", Vault, SavedSchema)
+	RoGrid._internal.markServerReady()
+
+	-- Hydrate Alice BEFORE attaching any managed store -> 1-byte `0` presence flags in binary snapshot
+	env.setLocalPlayer(alice)
+	RoGrid._internal.initClient(SavedSchema)
+	local profileProxy = RoGrid._internal.createManagedStateProxy("Vault", "profile")
+	local emptyOptProxy = RoGrid._internal.createManagedStateProxy("Vault", "emptyOpt")
+	local mirrorProxy = RoGrid._internal.createManagedStateProxy("Vault", "mirror")
+
+	expectEq(profileProxy.isReady(), false, "binary savedState starts not ready")
+	expectEq(emptyOptProxy.isReady(), false, "binary all-optional savedState starts not ready")
+	expectEq(mirrorProxy.isReady(), false, "binary mirrorState starts not ready")
+
+	-- Attach all-optional empty record `{}` -> MANAGED_DELTA_ATTACH must deliver full value and mark ready!
+	local okOpt = Vault.emptyOpt.attach(alice, {}, {
+		commit = function() end,
+		alive = function() return true end,
+		release = function() end,
+	})
+	expect(okOpt, "all-optional savedState attached")
+	local okProf = Vault.profile.attach(alice, { coins = 50, inventory = { "Bow" } }, {
+		commit = function() end,
+		alive = function() return true end,
+		release = function() end,
+	})
+	expect(okProf, "rich savedState attached")
+	local okMir = Vault.mirror.sync(alice, { gems = 9 })
+	expect(okMir, "mirrorState synced")
+	RoGrid._internal.flushStates()
+
+	expectEq(emptyOptProxy.isReady(), true, "binary attach wakes all-optional empty record proxy")
+	expectEq(emptyOptProxy.get().title, nil, "all-optional empty record decoded cleanly")
+	expectEq(profileProxy.isReady(), true, "binary attach wakes profile proxy")
+	expectEq(profileProxy.get().coins, 50, "binary attach delivered coins")
+	expectEq(profileProxy.get().inventory[1], "Bow", "binary attach delivered inventory")
+	expectEq(mirrorProxy.isReady(), true, "binary mirror sync wakes proxy")
+	expectEq(mirrorProxy.get().gems, 9, "binary mirror sync delivered gems")
+
+	-- Binary delta patch
+	Vault.profile.update(alice, function(d: any)
+		d.coins = 75
+	end)
+	Vault.emptyOpt.update(alice, function(d: any)
+		d.title = "Champion"
+	end)
+	Vault.mirror.sync(alice, { gems = 12 })
+	RoGrid._internal.flushStates()
+	expectEq(profileProxy.get().coins, 75, "binary delta updated coins")
+	expectEq(emptyOptProxy.get().title, "Champion", "binary delta updated optional field")
+	expectEq(mirrorProxy.get().gems, 12, "binary mirror delta updated gems")
+
+	-- Binary detach clears readiness on client
+	RoGrid.detach(alice)
+	RoGrid._internal.flushStates()
+	expectEq(profileProxy.isReady(), false, "binary detach cleared profile proxy")
+	expectEq(emptyOptProxy.isReady(), false, "binary detach cleared emptyOpt proxy")
+	expectEq(mirrorProxy.isReady(), false, "binary detach cleared mirror proxy")
+
+	RoGrid._internal.resetEnv()
+end)
+
 -- Cleanup temp fixture dir
 removeDirRecursive(TMP_DIR)
 

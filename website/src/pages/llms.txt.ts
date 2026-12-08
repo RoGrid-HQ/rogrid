@@ -22,7 +22,7 @@ export const GET: APIRoute = async () => {
     '',
     '## Why use RoGrid',
     '',
-    '- One clean API (`RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.tag`) with full `luau-lsp` autocomplete across `@net/*`, `@server/*`, `@client/*`, and `@shared/*`.',
+    '- One clean API (`RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.tag`) with full `luau-lsp` autocomplete across `@net/*`, `@server/*`, `@client/*`, and `@shared/*`.',
     '- Security by default: Luau types compile into strict runtime payload validators on the server, cross-realm imports fail at compile time (`import/cross-realm`), and composable server `checks` keep authorization clean.',
     '- Built for fast iteration and agentic debugging: `rogrid dev` pairs live rebuilds and Studio error overlays with a dev-only Live Inspector and structured `rogrid inspect` CLI (`--json` / `--ndjson`) while stripping all inspector code from `rogrid build` and `rogrid eject`.',
     '- Ecosystem-native with zero lock-in: works with Rojo, Argon, or Studio Script Sync, plus Pesde, Wally, or no package manager, and exports a standalone Rojo project via `rogrid eject`.',

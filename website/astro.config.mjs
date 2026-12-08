@@ -139,6 +139,7 @@ export default defineConfig({
             { label: 'Client-Server Networking', slug: 'building/networking' },
             { label: 'Validating Client Input', slug: 'building/validation' },
             { label: 'Game & Player State', slug: 'building/state' },
+            { label: 'DataStores & Saved State', slug: 'building/persistence' },
             { label: 'Tagged World Objects', slug: 'building/world-tags' },
           ],
         },

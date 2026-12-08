@@ -4771,6 +4771,469 @@ test("onPlayer/onLeave Mythos regressions: H1 throwing/yielding table, M1 ready 
 	RoGrid._internal.resetEnv()
 end)
 
+test("RoGrid.savedState: attach/reconcile/DataStore-safe validation, write-through, alive/read/commit safety, shared session detach & BindToClose", function()
+	local env = createMockEnv()
+	local bindToCloseCbs: { () -> () } = {}
+	env.bindToClose = function(cb: () -> ())
+		table.insert(bindToCloseCbs, cb)
+	end
+	local alice = env.addPlayer("Alice", 501)
+	local bob = env.addPlayer("Bob", 502)
+	RoGrid._internal.setEnv(env)
+
+	local V = RoGrid.Validators
+	local DataSchema = {
+		revision = "saved-rev-1",
+		server = {},
+		client = {},
+		state = {
+			Match = {
+				info = {
+					kind = "state",
+					validateValue = V.record({ phase = V.string }),
+				},
+			},
+		},
+		savedState = {
+			Data = {
+				profile = {
+					kind = "savedState",
+					managed = true,
+					validateValue = V.plainRecord({
+						coins = V.number,
+						inventory = V.plainArray(V.utf8String),
+						settings = V.plainRecord({ music = V.boolean }),
+						note = V.optional(V.utf8String),
+					}),
+					reconcileShape = {
+						coins = true,
+						inventory = true,
+						settings = { music = true },
+					},
+				},
+				stats = {
+					kind = "savedState",
+					managed = true,
+					validateValue = V.plainRecord({ playtime = V.number }),
+					reconcileShape = { playtime = true },
+				},
+			},
+		},
+		mirrorState = {
+			Data = {
+				lyra = {
+					kind = "mirrorState",
+					managed = true,
+					validateValue = V.plainRecord({ gems = V.number }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(DataSchema)
+
+	local Match = { info = RoGrid.state({ phase = "lobby" }) }
+	local Data = {
+		profile = RoGrid.savedState({
+			coins = 10,
+			inventory = { "Starter" },
+			settings = { music = true },
+			note = nil :: string?,
+		}),
+		stats = RoGrid.savedState({ playtime = 0 }),
+		lyra = RoGrid.mirrorState({ gems = 0 }),
+	}
+
+	RoGrid._internal.registerServerModule("Match", Match, DataSchema)
+	RoGrid._internal.registerServerModule("Data", Data, DataSchema)
+	RoGrid._internal.markServerReady()
+
+	-- Client boots immediately without blocking on DataStore loads!
+	env.setLocalPlayer(alice)
+	RoGrid._internal.initClient(DataSchema)
+	local matchProxy = RoGrid._internal.createGlobalStateProxy("Match", "info")
+	local profileProxy = RoGrid._internal.createManagedStateProxy("Data", "profile")
+	local lyraProxy = RoGrid._internal.createManagedStateProxy("Data", "lyra")
+
+	assertEqual(matchProxy.get().phase, "lobby", "global state hydrated immediately before savedState attach")
+	assertFalse(profileProxy.isReady(), "savedState client proxy isReady is false before attach")
+	assertFalse(lyraProxy.isReady(), "mirrorState client proxy isReady is false before sync")
+	assertEqual(Data.profile.status(alice), "pending", "server savedState status starts pending")
+	assertFalse(Data.profile.canWrite(alice), "canWrite is false while pending")
+
+	-- Non-blocking client watcher + waiting get()
+	local watchEvents: { any } = {}
+	local watchConn = profileProxy.watch(function(val, prev)
+		table.insert(watchEvents, { val = val, prev = prev })
+	end)
+	assertEqual(#watchEvents, 0, "watch() does not fire before attach")
+
+	local gotViaYield: any = nil
+	task.spawn(function()
+		gotViaYield = profileProxy.get()
+	end)
+	assertEqual(gotViaYield, nil, "client .get() yields until attach")
+
+	-- Server get/set/update throw while pending
+	assertFalse(pcall(Data.profile.get, alice), "get throws while pending")
+	assertFalse(pcall(Data.profile.update, alice, function() end), "update throws while pending")
+
+	-- Invalid data on attach does NOT call release() so caller can migrate & retry
+	local releaseCount = 0
+	local backing = {
+		profile = nil :: any,
+		stats = nil :: any,
+		alive = true,
+	}
+	local sharedSession = {
+		alive = function()
+			return backing.alive
+		end,
+		release = function()
+			releaseCount += 1
+		end,
+	}
+
+	-- Invalid UTF-8 rejected without calling release
+	local okBadUtf8, reasonBadUtf8 = Data.profile.attach(alice, {
+		coins = 5,
+		inventory = { "\255\254" },
+		settings = { music = true },
+	}, {
+		commit = function(v) backing.profile = v end,
+		session = sharedSession,
+	})
+	assertFalse(okBadUtf8, "invalid UTF-8 rejected on attach")
+	assertEqual(reasonBadUtf8, "invalid_data", "invalid UTF-8 reason is invalid_data")
+	assertEqual(releaseCount, 0, "invalid_data must not call release()")
+
+	-- Metatable rejected without calling release
+	local withMeta = setmetatable({ coins = 5, inventory = {}, settings = { music = true } }, {})
+	local okMeta, reasonMeta = Data.profile.attach(alice, withMeta, {
+		commit = function(v) backing.profile = v end,
+		session = sharedSession,
+	})
+	assertFalse(okMeta, "table with metatable rejected on attach")
+	assertEqual(reasonMeta, "invalid_data", "metatable reason is invalid_data")
+	assertEqual(releaseCount, 0, "metatable rejection must not call release()")
+
+	-- Circular table rejected safely without stack overflow
+	local cyclic: any = { coins = 5, inventory = {}, settings = { music = true } }
+	cyclic.selfRef = cyclic
+	local okCyc, reasonCyc = Data.profile.attach(alice, cyclic, {
+		commit = function(v) backing.profile = v end,
+		session = sharedSession,
+	})
+	assertFalse(okCyc, "cyclic table rejected on attach")
+	assertEqual(reasonCyc, "invalid_data", "cyclic reason is invalid_data")
+
+	-- Successful attach reconciles missing required record fields ONLY (does NOT fill optional `note` or append to empty `inventory`)
+	local okAttach, attachReason = Data.profile.attach(alice, {
+		inventory = {},
+		settings = {},
+	}, {
+		commit = function(v) backing.profile = v end,
+		read = function() return backing.profile end,
+		session = sharedSession,
+	})
+	assertTrue(okAttach, "valid attach succeeds: " .. tostring(attachReason))
+	assertEqual(Data.profile.get(alice).coins, 10, "reconciled missing top-level required field")
+	assertEqual(#Data.profile.get(alice).inventory, 0, "reconcile must NOT overwrite existing empty array with defaults")
+	assertEqual(Data.profile.get(alice).settings.music, true, "reconciled missing nested required field")
+	assertEqual(Data.profile.get(alice).note, nil, "reconcile must NOT touch optional field")
+	assertEqual(backing.profile, Data.profile.get(alice), "commit received frozen snapshot")
+	assertTrue(Data.profile.canWrite(alice), "canWrite is true after attach")
+
+	-- Attach second store sharing the SAME session
+	local okStats = Data.stats.attach(alice, {}, {
+		commit = function(v) backing.stats = v end,
+		read = function() return backing.stats end,
+		session = sharedSession,
+	})
+	assertTrue(okStats, "second store sharing session attaches cleanly")
+
+	-- Flush delivers attach frame to client, waking .get() and firing .watch()
+	RoGrid._internal.flushStates()
+	task.wait(0.01)
+	assertTrue(profileProxy.isReady(), "client isReady is true after attach flush")
+	assertEqual(gotViaYield.coins, 10, "yielding client .get() woke up with attached snapshot")
+	assertEqual(#watchEvents, 1, "non-blocking watch() fired once on attach")
+	assertEqual(watchEvents[1].prev, nil, "first watch callback has nil previous")
+
+	-- Normal update commits synchronously and replicates delta
+	Data.profile.update(alice, function(d)
+		d.coins += 25
+		table.insert(d.inventory, "Sword")
+	end)
+	assertEqual(backing.profile.coins, 35, "update wrote through synchronously to backing store")
+	RoGrid._internal.flushStates()
+	task.wait(0.01)
+	assertEqual(profileProxy.get().coins, 35, "client received delta update")
+	assertEqual(#watchEvents, 2, "watch fired on update")
+
+	-- Two-phase shared session detach: Store A beforeDetach hook writes to Store B before both lock, and release() runs ONCE!
+	Data.profile.beforeDetach(alice, function()
+		Data.stats.update(alice, function(s)
+			s.playtime += 120
+		end)
+	end)
+	-- finalize() runs hooks once without calling release()
+	Data.profile.finalize(alice)
+	assertEqual(backing.stats.playtime, 120, "finalize ran beforeDetach hook and wrote to sibling store")
+	assertEqual(releaseCount, 0, "finalize must not call release()")
+	assertEqual(Data.profile.status(alice), "attached", "finalize keeps store attached until detach")
+
+	-- Mirror state (Lyra style): sync -> update -> detach, no .set/.update
+	assertEqual((Data.lyra :: any).set, nil, "mirrorState must not expose .set")
+	assertEqual((Data.lyra :: any).update, nil, "mirrorState must not expose .update")
+	local okSync = Data.lyra.sync(alice, { gems = 42 })
+	assertTrue(okSync, "mirrorState.sync succeeds")
+	RoGrid._internal.flushStates()
+	assertTrue(lyraProxy.isReady(), "mirrorState client proxy ready after sync")
+	assertEqual(lyraProxy.get().gems, 42, "mirrorState client sees synced gems")
+
+	-- Now RoGrid.detach(alice) locks all managed stores (profile, stats, lyra) and calls shared release() ONCE
+	RoGrid.detach(alice)
+	task.wait(0.01)
+	assertEqual(Data.profile.status(alice), "detached", "profile detached")
+	assertEqual(Data.stats.status(alice), "detached", "stats detached")
+	assertEqual(Data.lyra.status(alice), "detached", "lyra detached by player-level RoGrid.detach")
+	assertEqual(releaseCount, 1, "shared session release() called exactly once")
+	assertFalse(pcall(Data.profile.update, alice, function(d) d.coins += 1 end), "writes throw after detach")
+	assertFalse((Data.lyra.sync(alice, { gems = 99 })), "mirrorState.sync refuses after detach")
+
+	-- Flush sends detach frames to client
+	RoGrid._internal.flushStates()
+	assertFalse(profileProxy.isReady(), "client proxy isReady resets to false after detach")
+	assertFalse(lyraProxy.isReady(), "mirrorState client proxy cleared on detach")
+	watchConn:Disconnect()
+
+	-- Yielding commit() is cancelled immediately & detaches store (C5 fix)
+	local yieldResumedAfterCancel = false
+	local bobReleaseCount = 0
+	local bobBacking: any = nil
+	local okBob = Data.profile.attach(bob, { coins = 1, inventory = {}, settings = { music = true } }, {
+		commit = function(v)
+			if bobBacking ~= nil then
+				task.wait(0.02)
+				yieldResumedAfterCancel = true
+			end
+			bobBacking = v
+		end,
+		alive = function() return true end,
+		release = function()
+			bobReleaseCount += 1
+		end,
+	})
+	assertTrue(okBob, "bob attached")
+	local okYieldCommit = pcall(Data.profile.update, bob, function(d) d.coins += 1 end)
+	assertFalse(okYieldCommit, "yielding commit must throw and detach")
+	assertEqual(Data.profile.status(bob), "detached", "yielding commit detaches store")
+	task.wait(0.05)
+	assertFalse(yieldResumedAfterCancel, "cancelled yielding commit coroutine must NOT resume later")
+	assertEqual(bobReleaseCount, 1, "bob release called once after commit failure detach")
+
+	-- BindToClose drains async releases & detaches active players
+	local charlie = env.addPlayer("Charlie", 503)
+	local asyncReleaseDone = false
+	local okCharlie = Data.stats.attach(charlie, { playtime = 5 }, {
+		commit = function() end,
+		alive = function() return true end,
+		release = function()
+			task.wait(0.02)
+			asyncReleaseDone = true
+		end,
+	})
+	assertTrue(okCharlie, "charlie attached")
+	assertTrue(#bindToCloseCbs >= 1, "initServer registered BindToClose callback")
+	bindToCloseCbs[#bindToCloseCbs]()
+	assertEqual(Data.stats.status(charlie), "detached", "BindToClose detached charlie")
+	assertTrue(asyncReleaseDone, "BindToClose drained in-flight async release")
+
+	-- Departed tombstone: attach after PlayerRemoving refuses with player_left and calls release once
+	local dave = env.addPlayer("Dave", 504)
+	env.removePlayer(dave)
+	task.wait(0.02)
+	local lateReleaseCount = 0
+	local okLate, lateReason = Data.stats.attach(dave, { playtime = 1 }, {
+		commit = function() end,
+		alive = function() return true end,
+		release = function() lateReleaseCount += 1 end,
+	})
+	task.wait(0.01)
+	assertFalse(okLate, "attach after PlayerRemoving must fail")
+	assertEqual(lateReason, "player_left", "late attach reason is player_left")
+	assertEqual(lateReleaseCount, 1, "late attach calls release() once to avoid leaking session lock")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("savedState/mirrorState Mythos 5.2 audit regressions: H1 BindToClose onLeave, H2 re-entrant detach, M1 shared sibling detach, M2/L3 departed status, M5 read divergence detach, L1 post-finalize hook, L8 plain validator throw", function()
+	local env = createMockEnv()
+	local bindToCloseCbs: { () -> () } = {}
+	env.bindToClose = function(cb: () -> ())
+		table.insert(bindToCloseCbs, cb)
+	end
+	local p1 = env.addPlayer("P1", 601)
+	local p2 = env.addPlayer("P2", 602)
+	local p3 = env.addPlayer("P3", 603)
+	local p4 = env.addPlayer("P4", 604)
+	RoGrid._internal.setEnv(env)
+
+	local V = RoGrid.Validators
+	local Schema = {
+		revision = "audit-rev-1",
+		server = {},
+		client = {},
+		savedState = {
+			Vault = {
+				profile = {
+					kind = "savedState",
+					managed = true,
+					validateValue = V.plainRecord({ coins = V.number }),
+					reconcileShape = { coins = true },
+				},
+				stats = {
+					kind = "savedState",
+					managed = true,
+					validateValue = V.plainRecord({ xp = V.number }),
+					reconcileShape = { xp = true },
+				},
+			},
+		},
+		mirrorState = {
+			Vault = {
+				lyra = {
+					kind = "mirrorState",
+					managed = true,
+					validateValue = V.plainRecord({ gems = V.number }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(Schema)
+	local Vault = {
+		profile = RoGrid.savedState({ coins = 0 }),
+		stats = RoGrid.savedState({ xp = 0 }),
+		lyra = RoGrid.mirrorState({ gems = 0 }),
+	}
+	RoGrid._internal.registerServerModule("Vault", Vault, Schema)
+	RoGrid._internal.markServerReady()
+
+	env.setLocalPlayer(p2)
+	RoGrid._internal.initClient(Schema)
+	local p2Proxy = RoGrid._internal.createManagedStateProxy("Vault", "profile")
+
+	-- H2: Re-entrant detach inside mutator must discard write, NOT commit after release, and send DETACH to client
+	local p2Log: { string } = {}
+	local p2Ok = Vault.profile.attach(p2, { coins = 1 }, {
+		commit = function(v) table.insert(p2Log, "commit:" .. tostring(v.coins)) end,
+		alive = function() return true end, -- intentionally lagging alive() like DocumentService!
+		release = function() table.insert(p2Log, "release") end,
+	})
+	assertTrue(p2Ok, "H2: p2 attached")
+	RoGrid._internal.flushStates()
+	assertTrue(p2Proxy.isReady(), "H2: p2 client ready before re-entrant detach")
+
+	local okReent = pcall(Vault.profile.update, p2, function(d)
+		d.coins = 999
+		RoGrid.detach(p2)
+	end)
+	task.wait(0.01)
+	assertFalse(okReent, "H2: update with re-entrant detach must throw")
+	assertEqual(Vault.profile.status(p2), "detached", "H2: status is detached")
+	assertEqual(table.concat(p2Log, ","), "commit:1,release", "H2: must NOT commit 999 after release")
+	RoGrid._internal.flushStates()
+	assertFalse(p2Proxy.isReady(), "H2: client must receive DETACH and clear isReady")
+
+	-- M1: Per-store detach on a shared session finalizes & locks sibling stores BEFORE calling release()
+	local p3Store = { profile = nil :: any, stats = nil :: any, releases = 0 }
+	local p3Session = {
+		alive = function() return p3Store.releases == 0 end,
+		release = function() p3Store.releases += 1 end,
+	}
+	assertTrue((Vault.profile.attach(p3, { coins = 10 }, {
+		commit = function(v) p3Store.profile = v end,
+		session = p3Session,
+	})), "M1: p3 profile attached")
+	assertTrue((Vault.stats.attach(p3, { xp = 5 }, {
+		commit = function(v) p3Store.stats = v end,
+		session = p3Session,
+	})), "M1: p3 stats attached")
+	Vault.stats.beforeDetach(p3, function()
+		Vault.stats.update(p3, function(s) s.xp += 100 end)
+	end)
+	Vault.profile.detach(p3)
+	task.wait(0.01)
+	assertEqual(p3Store.stats.xp, 105, "M1: sibling stats beforeDetach hook ran & committed before shared release")
+	assertEqual(Vault.stats.status(p3), "detached", "M1: sibling stats locked on profile.detach")
+	assertEqual(p3Store.releases, 1, "M1: shared release called once")
+
+	-- M5: read() divergence detaches store cleanly so canWrite() flips to false (no wedged store)
+	local p4Backing: any = nil
+	local p4Releases = 0
+	assertTrue((Vault.profile.attach(p4, { coins = 20 }, {
+		commit = function(v) p4Backing = v end,
+		read = function() return p4Backing end,
+		alive = function() return true end,
+		release = function() p4Releases += 1 end,
+	})), "M5: p4 attached")
+	-- L1: beforeDetach after finalize warns and returns no-op
+	Vault.profile.finalize(p4)
+	local postFinalizeRan = false
+	Vault.profile.beforeDetach(p4, function() postFinalizeRan = true end)
+	p4Backing = { coins = 999 } -- out-of-band divergence!
+	local okDiv = pcall(Vault.profile.update, p4, function(d) d.coins += 1 end)
+	task.wait(0.01)
+	assertFalse(okDiv, "M5: read() divergence throws")
+	assertFalse(Vault.profile.canWrite(p4), "M5: canWrite is false after divergence detach")
+	assertEqual(Vault.profile.status(p4), "detached", "M5: status is detached after divergence")
+	assertEqual(p4Releases, 1, "M5: release called once on divergence detach")
+	assertFalse(postFinalizeRan, "L1: hook registered after finalize must not run")
+
+	-- H1: BindToClose runs RoGrid.onLeave final savedState.update() BEFORE detaching!
+	local p1Backing: any = nil
+	assertTrue((Vault.profile.attach(p1, { coins = 50 }, {
+		commit = function(v) p1Backing = v end,
+		alive = function() return true end,
+		release = function() end,
+	})), "H1: p1 attached")
+	RoGrid.onLeave(p1, function()
+		Vault.profile.update(p1, function(d)
+			d.coins += 25
+		end)
+	end)
+	bindToCloseCbs[#bindToCloseCbs]()
+	assertEqual(p1Backing.coins, 75, "H1: BindToClose must run onLeave final write before detach")
+	assertEqual(Vault.profile.status(p1), "detached", "H1: p1 detached after BindToClose")
+
+	-- M2 + L3: Departed player status reads "detached" after drop, and late detach() does not leak tombstone
+	local p5 = env.addPlayer("P5", 605)
+	env.removePlayer(p5)
+	task.wait(0.02)
+	assertEqual(Vault.profile.status(p5), "detached", "L3: departed player status is detached after drop")
+	assertEqual(Vault.lyra.status(p5), "detached", "L3: mirrorState departed player status is detached after drop")
+	Vault.profile.detach(p5)
+	Vault.lyra.detach(p5)
+	Vault.profile.beforeDetach(p5, function() end)
+	assertEqual(Vault.profile.status(p5), "detached", "M2/L3: late detach keeps detached status cleanly")
+
+	-- L8: Throwing child validator inside plainRecord does not leak activePlainDepth/activePlainSeen
+	local throwingRec = V.plainRecord({
+		boom = function()
+			error("boom validator")
+		end,
+	})
+	local tSample = { boom = 1 }
+	local okBoom = throwingRec(tSample)
+	assertFalse(okBoom, "L8: throwing child validator returns false")
+	local okGood = V.plainRecord({ boom = V.number })(tSample)
+	assertTrue(okGood, "L8: activePlainSeen and activePlainDepth cleaned up after throwing child validator")
+
+	RoGrid._internal.resetEnv()
+end)
+
 --------------------------------------------------------------------------------
 -- Summary
 --------------------------------------------------------------------------------
