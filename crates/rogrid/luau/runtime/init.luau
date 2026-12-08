@@ -2764,11 +2764,8 @@ local function validateMapConstructorArgs(ctorName: string, keyKind: any, defaul
 		)
 	)
 	assert(
-		State.isPlainTable(defaultRow) and next(defaultRow) ~= nil,
-		string.format(
-			"RoGrid.%s expects a non-empty plain table literal as its default row",
-			ctorName
-		)
+		State.isPlainTable(defaultRow),
+		string.format("RoGrid.%s expects a plain table literal as its default row", ctorName)
 	)
 end
 
@@ -2849,6 +2846,10 @@ function RoGrid.publicMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 			return nil, nil
 		end
 		local wk = getPlayerWireKey(player)
+		local prevOwner = extKeysByWire[wk]
+		if prevOwner ~= nil and prevOwner ~= player then
+			wireByExt[prevOwner] = nil
+		end
 		local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
 		rowsByWire[wk] = defaultTemplate
 		extKeysByWire[wk] = player
@@ -3069,6 +3070,20 @@ function RoGrid.publicMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 					2
 				)
 			end
+			for wk, row in pairs(rowsByWire) do
+				local rOk, rErr = validator(row)
+				if not rOk then
+					error(
+						string.format(
+							"RoGrid: pre-bound row '%s' in %s failed validation: %s",
+							tostring(wk),
+							key,
+							tostring(rErr)
+						),
+						2
+					)
+				end
+			end
 		end
 		if keyKind == "Player" then
 			local okP, list = pcall(function()
@@ -3110,10 +3125,13 @@ function RoGrid.publicMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 		if wk == nil then
 			return
 		end
+		wireByExt[player] = nil
+		if extKeysByWire[wk] ~= player then
+			return
+		end
 		local prevSnap = if activeInspector ~= nil then buildWireSnapshot() else nil
 		rowsByWire[wk] = nil
 		extKeysByWire[wk] = nil
-		wireByExt[player] = nil
 		invalidateCaches()
 		markMutated(prevSnap)
 	end
@@ -3249,6 +3267,10 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 			return nil, nil
 		end
 		local wk = getPlayerWireKey(player)
+		local prevOwner = extKeysByWire[wk]
+		if prevOwner ~= nil and prevOwner ~= player then
+			wireByExt[prevOwner] = nil
+		end
 		rowsByWire[wk] = defaultTemplate
 		extKeysByWire[wk] = player
 		wireByExt[player] = wk
@@ -3501,8 +3523,34 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 			return
 		end
 
+		local expectedLen = #players
+		local keyCount = 0
+		for k in pairs(players) do
+			if type(k) ~= "number" or k < 1 or k > expectedLen or k % 1 ~= 0 then
+				error(
+					string.format(
+						"RoGrid: %s.viewers() expects an array of Player instances (got non-array key '%s')",
+						stateLabel,
+						tostring(k)
+					),
+					2
+				)
+			end
+			keyCount += 1
+		end
+		if keyCount ~= expectedLen then
+			error(
+				string.format(
+					"RoGrid: %s.viewers() expects a contiguous array of Player instances (no nil holes)",
+					stateLabel
+				),
+				2
+			)
+		end
+
 		local newSet: { [any]: boolean } = {}
-		for _, p in ipairs(players) do
+		for i = 1, expectedLen do
+			local p = players[i]
 			if p == nil or not checkInstanceClass(p, "Player") then
 				error(
 					string.format(
@@ -3555,6 +3603,20 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 					),
 					2
 				)
+			end
+			for wk, row in pairs(rowsByWire) do
+				local rOk, rErr = validator(row)
+				if not rOk then
+					error(
+						string.format(
+							"RoGrid: pre-bound row '%s' in %s failed validation: %s",
+							tostring(wk),
+							key,
+							tostring(rErr)
+						),
+						2
+					)
+				end
 			end
 		end
 		if keyKind == "Player" then
@@ -3688,15 +3750,17 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 		if keyKind == "Player" then
 			local wk = wireByExt[player]
 			if wk ~= nil then
-				local remainingViewers = rowViewers[wk]
-				local prevByViewer = capturePrevForViewers(remainingViewers)
-				markViewersDirty(wk)
-				rowsByWire[wk] = nil
-				extKeysByWire[wk] = nil
 				wireByExt[player] = nil
-				rowViewers[wk] = nil
-				cachedAllSnap = nil
-				recordInspectorForViewers(remainingViewers, prevByViewer)
+				if extKeysByWire[wk] == player then
+					local remainingViewers = rowViewers[wk]
+					local prevByViewer = capturePrevForViewers(remainingViewers)
+					markViewersDirty(wk)
+					rowsByWire[wk] = nil
+					extKeysByWire[wk] = nil
+					rowViewers[wk] = nil
+					cachedAllSnap = nil
+					recordInspectorForViewers(remainingViewers, prevByViewer)
+				end
 			end
 		end
 	end
@@ -6897,14 +6961,25 @@ function internal.initClient(schema: RuntimeSchema)
 	else
 		stateClientConnection = stateRemote.OnClientEvent:Connect(function(msgType: any, payload: any)
 			if msgType == "snapshot" and type(payload) == "table" then
+				local alreadyHydrated = clientHydrated
 				if type(payload.global) == "table" then
 					for key, val in pairs(payload.global) do
-						clientGlobalStore[key] = State.deepFreeze(State.deepClone(val))
+						local prevVal = clientGlobalStore[key]
+						local frozen = State.deepFreeze(State.deepClone(val))
+						clientGlobalStore[key] = frozen
+						if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
+							notifyWatchers("global:" .. key, frozen, prevVal)
+						end
 					end
 				end
 				if type(payload.player) == "table" then
 					for key, val in pairs(payload.player) do
-						clientPlayerStore[key] = State.deepFreeze(State.deepClone(val))
+						local prevVal = clientPlayerStore[key]
+						local frozen = State.deepFreeze(State.deepClone(val))
+						clientPlayerStore[key] = frozen
+						if alreadyHydrated and not State.deepEqual(prevVal, frozen) then
+							notifyWatchers("player:" .. key, frozen, prevVal)
+						end
 					end
 				end
 				if not clientHydrated then
@@ -8436,15 +8511,17 @@ local function getOrCreateClientMapView(
 						pendingByWireKey[wk] = nil
 					end
 					local prevExposed = rows[extKey]
+					if prevExposed ~= nil and State.deepEqual(prevExposed, nextRow) then
+						-- Preserve previous row identity across repeat snapshots; do not fire spurious watcher bursts.
+						continue
+					end
 					rows[extKey] = nextRow
 					cachedAll = nil
-					if prevExposed ~= nextRow then
-						table.insert(changes, {
-							key = extKey,
-							nextVal = nextRow,
-							prevVal = prevExposed,
-						})
-					end
+					table.insert(changes, {
+						key = extKey,
+						nextVal = nextRow,
+						prevVal = prevExposed,
+					})
 				end
 			end
 		end

@@ -671,7 +671,7 @@ return M
         codes::API_MALFORMED_CALL,
     );
 
-    // 3. Empty default row `{}` -> type/unsupported with hint
+    // 3. Empty default row `{}` (even with `::` cast) -> api/malformed-call
     let d3 = TempDir::new().unwrap();
     write_file(d3.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -685,6 +685,40 @@ return M
     );
     expect_error_code(
         &check_project(d3.path()).err().unwrap(),
+        codes::API_MALFORMED_CALL,
+    );
+
+    let d3b = TempDir::new().unwrap();
+    write_file(d3b.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d3b.path(),
+        "src/server/EmptyCast.luau",
+        r#"local RoGrid = require("@rogrid")
+type Row = { kills: number }
+local M = {}
+M.stats = RoGrid.publicMap("string", {} :: Row)
+return M
+"#,
+    );
+    expect_error_code(
+        &check_project(d3b.path()).err().unwrap(),
+        codes::API_MALFORMED_CALL,
+    );
+
+    // 3c. Bare Roblox datatype constructor reference (`Vector3.new` without `()`) -> type/unsupported
+    let d3c = TempDir::new().unwrap();
+    write_file(d3c.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d3c.path(),
+        "src/server/BareCtor.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.pos = RoGrid.publicMap("string", { pos = Vector3.new })
+return M
+"#,
+    );
+    expect_error_code(
+        &check_project(d3c.path()).err().unwrap(),
         codes::TYPE_UNSUPPORTED,
     );
 

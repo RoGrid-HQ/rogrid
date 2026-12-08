@@ -3919,6 +3919,187 @@ test("RoGrid.publicMap('Player'): buffers client deltas arriving before Players.
 	RoGrid._internal.resetEnv()
 end)
 
+test("Map hardening: pre-bind validation, repeat snapshot dedup, viewers() array check, and UserId ownership", function()
+	-- 1. M1: pre-bound invalid row must fail loudly in _bind (never poison hydration)
+	do
+		local env = createMockEnv()
+		RoGrid._internal.setEnv(env)
+		local schema = {
+			revision = "rev-m1",
+			server = {},
+			client = {},
+			state = {},
+			playerState = {},
+			publicMap = {
+				Teams = {
+					scores = {
+						kind = "publicMap" :: "publicMap",
+						keyKind = "string" :: "string",
+						validateValue = Validators.record({ score = Validators.number }),
+					},
+				},
+			},
+			privateMap = {},
+		}
+		RoGrid._internal.initServer(schema)
+		local Teams = {
+			scores = RoGrid.publicMap("string", { score = 0 }),
+		}
+		Teams.scores.set("Red", { score = "bad" :: any })
+		local okBind = pcall(function()
+			RoGrid._internal.registerServerModule("Teams", Teams, schema)
+		end)
+		assertFalse(okBind, "pre-bound invalid row must fail during _bind")
+		RoGrid._internal.resetEnv()
+	end
+
+	-- 2. M2: repeat snapshot after hydration must NOT cause spurious watchAll burst on unchanged rows
+	do
+		local env = createMockEnv()
+		local alice = env.addPlayer("Alice")
+		env.setLocalPlayer(alice)
+		RoGrid._internal.setEnv(env)
+		local schema = {
+			revision = "rev-m2",
+			server = {},
+			client = {},
+			state = {},
+			playerState = {},
+			publicMap = {
+				Teams = {
+					scores = {
+						kind = "publicMap" :: "publicMap",
+						keyKind = "string" :: "string",
+						validateValue = Validators.record({ score = Validators.number }),
+					},
+				},
+			},
+			privateMap = {},
+		}
+		RoGrid._internal.initServer(schema)
+		local Teams = {
+			scores = RoGrid.publicMap("string", { score = 0 }),
+		}
+		RoGrid._internal.registerServerModule("Teams", Teams, schema)
+		Teams.scores.set("A", { score = 1 })
+		Teams.scores.set("B", { score = 2 })
+		Teams.scores.set("C", { score = 3 })
+		RoGrid._internal.markServerReady()
+		RoGrid._internal.initClient(schema)
+
+		local scoresClient = RoGrid._internal.createPublicMapProxy("Teams", "scores", "string")
+		local changedKeys: { string } = {}
+		scoresClient.watchAll(function(k: any, _v: any, prev: any)
+			if prev ~= nil then
+				table.insert(changedKeys, k)
+			end
+		end)
+
+		-- Simulate duplicate hello snapshot arriving after hydration
+		local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+		stateRemote:FireServer("hello")
+		task.wait()
+
+		-- Update ONLY "A" -> only "A" should fire watchAll (not B or C!)
+		Teams.scores.update("A", function(t: any)
+			t.score = 10
+		end)
+		env.Heartbeat:Fire()
+		task.wait()
+		assertEqual(#changedKeys, 1, "only changed row A should fire watchAll after repeat snapshot")
+		assertEqual(changedKeys[1], "A")
+		RoGrid._internal.resetEnv()
+	end
+
+	-- 3. L1: viewers() rejects non-array / sparse tables
+	do
+		local env = createMockEnv()
+		local alice = env.addPlayer("Alice")
+		local bob = env.addPlayer("Bob")
+		RoGrid._internal.setEnv(env)
+		local schema = {
+			revision = "rev-l1",
+			server = {},
+			client = {},
+			state = {},
+			playerState = {},
+			publicMap = {},
+			privateMap = {
+				Secrets = {
+					plans = {
+						kind = "privateMap" :: "privateMap",
+						keyKind = "string" :: "string",
+						validateValue = Validators.record({ target = Validators.string }),
+					},
+				},
+			},
+		}
+		RoGrid._internal.initServer(schema)
+		local Secrets = {
+			plans = RoGrid.privateMap("string", { target = "" }),
+		}
+		RoGrid._internal.registerServerModule("Secrets", Secrets, schema)
+		Secrets.plans.add("Red")
+
+		local okDict = pcall(function()
+			Secrets.plans.viewers("Red", { [alice] = true } :: any)
+		end)
+		assertFalse(okDict, "viewers() must reject dictionary table")
+
+		local okHole = pcall(function()
+			local sparse: any = { [1] = alice, [3] = bob }
+			Secrets.plans.viewers("Red", sparse)
+		end)
+		assertFalse(okHole, "viewers() must reject sparse array with nil hole")
+		RoGrid._internal.resetEnv()
+	end
+
+	-- 4. L2: deferred drop of old Player instance does not delete new Player instance with same UserId
+	do
+		local env = createMockEnv()
+		local oldAlice = env.addPlayer("Alice")
+		oldAlice.UserId = 7777
+		RoGrid._internal.setEnv(env)
+		local schema = {
+			revision = "rev-l2",
+			server = {},
+			client = {},
+			state = {},
+			playerState = {},
+			publicMap = {
+				Combat = {
+					stats = {
+						kind = "publicMap" :: "publicMap",
+						keyKind = "Player" :: "Player",
+						validateValue = Validators.record({ kills = Validators.number }),
+					},
+				},
+			},
+			privateMap = {},
+		}
+		RoGrid._internal.initServer(schema)
+		local Combat = {
+			stats = RoGrid.publicMap("Player", { kills = 0 }),
+		}
+		RoGrid._internal.registerServerModule("Combat", Combat, schema)
+		Combat.stats.update(oldAlice, function(s: any)
+			s.kills = 5
+		end)
+
+		-- Remove oldAlice, and BEFORE deferred drop runs, add newAlice with same UserId 7777
+		env.removePlayer(oldAlice)
+		local newAlice = env.addPlayer("AliceRejoin")
+		newAlice.UserId = 7777
+		Combat.stats.update(newAlice, function(s: any)
+			s.kills = 2
+		end)
+		task.wait() -- deferred drop for oldAlice runs now
+
+		assertEqual(Combat.stats.get(newAlice).kills, 2, "newAlice row must survive oldAlice deferred drop")
+		RoGrid._internal.resetEnv()
+	end
+end)
+
 --------------------------------------------------------------------------------
 -- Summary
 --------------------------------------------------------------------------------

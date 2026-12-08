@@ -1958,7 +1958,7 @@ fn validate_map_state_declaration(
             _ => break,
         }
     }
-    if !matches!(unwrapped, Expression::TableConstructor(_)) {
+    let Expression::TableConstructor(tbl) = unwrapped else {
         diagnostics.push(
             Diagnostic::error(
                 codes::API_MALFORMED_CALL,
@@ -1970,6 +1970,23 @@ fn validate_map_state_declaration(
             .with_span(row_span)
             .with_help(format!(
                 "pass a table of starting fields, e.g. `RoGrid.{ctor_name}(\"{}\", {{ kills = 0 }})`",
+                key_kind.as_str()
+            )),
+        );
+        return None;
+    };
+    if tbl.fields().is_empty() {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_MALFORMED_CALL,
+                format!(
+                    "`RoGrid.{ctor_name}` default row for `{state_name}` cannot be an empty table literal `{{}}`"
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(row_span)
+            .with_help(format!(
+                "include the starting fields in the table literal, e.g. `RoGrid.{ctor_name}(\"{}\", {{ kills = 0 }})`",
                 key_kind.as_str()
             )),
         );

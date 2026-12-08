@@ -866,7 +866,10 @@ fn infer_literal_inner(
                             Some("verify the enum name against the official Roblox API"),
                         ));
                     }
-                    if dots.len() == 1 && roblox_api::is_datatype(&base) {
+                    if dots.len() == 1
+                        && is_known_datatype_constant(&base, &dots[0])
+                        && roblox_api::is_datatype(&base)
+                    {
                         if is_unreplicable_datatype(&base) {
                             return Err(make_err(
                                 codes::TYPE_UNSUPPORTED,
@@ -902,6 +905,18 @@ fn infer_literal_inner(
             ),
         )),
     }
+}
+
+fn is_known_datatype_constant(base: &str, member: &str) -> bool {
+    matches!(
+        (base, member),
+        ("Vector3", "zero" | "one" | "xAxis" | "yAxis" | "zAxis")
+            | ("Vector2", "zero" | "one" | "xAxis" | "yAxis")
+            | ("Vector3int16" | "Vector2int16", "zero" | "one")
+            | ("CFrame" | "CoordinateFrame", "identity")
+            | ("UDim2", "zero")
+            | ("Content", "none")
+    )
 }
 
 /// Returns `true` for Roblox `DataType`s that cannot cross `RemoteEvent` / `RemoteFunction`
