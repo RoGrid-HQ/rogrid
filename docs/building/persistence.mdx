@@ -43,13 +43,20 @@ local Store = ProfileStore.New("PlayerData_v1", DEFAULTS)
 local activeProfiles: { [Player]: any } = {}
 
 RoGrid.onPlayer(function(player: Player)
-	local profile = Store:StartSessionAsync(`Player_{player.UserId}`, {
-		Cancel = function()
-			return player.Parent ~= Players
-		end,
-	})
-	if profile == nil then
-		player:Kick("Failed to load your saved data. Please rejoin.")
+	local okLoad, profile = pcall(function()
+		return Store:StartSessionAsync(`Player_{player.UserId}`, {
+			Cancel = function()
+				return player.Parent ~= Players
+			end,
+		})
+	end)
+	if not okLoad or profile == nil then
+		if not okLoad then
+			warn(`[Data] ProfileStore load error for {player.Name}: {profile}`)
+		end
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
 		return
 	end
 
@@ -138,9 +145,16 @@ local Store = ProfileService.GetProfileStore("PlayerData_v1", DEFAULTS)
 local activeProfiles: { [Player]: any } = {}
 
 RoGrid.onPlayer(function(player: Player)
-	local profile = Store:LoadProfileAsync(`Player_{player.UserId}`)
-	if profile == nil then
-		player:Kick("Failed to load your saved data. Please rejoin.")
+	local okLoad, profile = pcall(function()
+		return Store:LoadProfileAsync(`Player_{player.UserId}`)
+	end)
+	if not okLoad or profile == nil then
+		if not okLoad then
+			warn(`[Data] ProfileService load error for {player.Name}: {profile}`)
+		end
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
 		return
 	end
 
@@ -233,7 +247,8 @@ RoGrid.onPlayer(function(player: Player)
 
 	local open = true
 	doc:beforeClose(function()
-		Data.profile.finalize(player)
+		pcall(Data.profile.finalize, player)
+		open = false
 	end)
 
 	local ok, reason, detail = Data.profile.attach(player, doc:read(), {
@@ -252,13 +267,18 @@ RoGrid.onPlayer(function(player: Player)
 			end
 			open = false
 			activeDocs[player] = nil
-			doc:close():await()
+			local okClose, closeErr = doc:close():await()
+			if not okClose then
+				warn(`[Data] Lapis close failed for {player.Name}: {closeErr}`)
+			end
 		end,
 	})
 	if not ok then
 		warn(`[Data] Lapis attach failed for {player.Name} ({reason}): {detail}`)
 		open = false
-		doc:close()
+		doc:close():catch(function(err)
+			warn(`[Data] Lapis cleanup close failed for {player.Name}: {err}`)
+		end)
 		if reason ~= "player_left" and player.Parent == Players then
 			player:Kick("Failed to attach your saved data. Please rejoin.")
 		end
@@ -327,20 +347,34 @@ RoGrid.onPlayer(function(player: Player)
 	end
 
 	local closed = false
+	local closing = false
+	local disconnectHook: (() -> ())? = nil
+	disconnectHook = doc:HookBefore("Close", function()
+		pcall(Data.profile.finalize, player)
+	end)
+
 	local function closeDoc()
-		if closed then
+		if closed or closing then
 			return
 		end
-		closed = true
+		closing = true
 		activeDocs[player] = nil
 		if doc:IsOpen() then
-			doc:CloseAsync()
+			local res = doc:CloseAsync()
+			if res.success or not doc:IsOpen() then
+				closed = true
+			else
+				warn(`[Data] DocumentService close failed for {player.Name}: {res.reason}`)
+			end
+		else
+			closed = true
 		end
+		if closed and disconnectHook ~= nil then
+			disconnectHook()
+			disconnectHook = nil
+		end
+		closing = false
 	end
-
-	doc:HookBefore("Close", function()
-		Data.profile.finalize(player)
-	end)
 
 	local ok, reason, detail = Data.profile.attach(player, doc:GetCache(), {
 		commit = function(nextData)
@@ -350,13 +384,15 @@ RoGrid.onPlayer(function(player: Player)
 			return doc:GetCache()
 		end,
 		alive = function()
-			return not closed and doc:IsOpen()
+			return not closed and not closing and doc:IsOpen()
 		end,
 		release = closeDoc,
 	})
 	if not ok then
 		warn(`[Data] DocumentService attach failed for {player.Name} ({reason}): {detail}`)
-		closeDoc()
+		if reason ~= "player_left" and reason ~= "detached" then
+			closeDoc()
+		end
 		if reason ~= "player_left" and player.Parent == Players then
 			player:Kick("Failed to attach your saved data. Please rejoin.")
 		end
@@ -404,13 +440,23 @@ local DEFAULTS = {
 local Data = {}
 Data.profile = RoGrid.savedState(DEFAULTS)
 
-local Store = DataKeep.GetStore("PlayerData_v1", DEFAULTS):awaitValue()
+local StorePromise = DataKeep.GetStore("PlayerData_v1", DEFAULTS)
 local activeKeeps: { [Player]: any } = {}
 
 RoGrid.onPlayer(function(player: Player)
+	local okStore, Store = StorePromise:await()
+	if not okStore or Store == nil then
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
+		return
+	end
+
 	local okLoad, keep = Store:LoadKeep(`Player_{player.UserId}`):await()
 	if not okLoad or keep == nil then
-		player:Kick("Failed to load your saved data. Please rejoin.")
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
 		return
 	end
 
@@ -519,17 +565,32 @@ local Store = Lyra.createPlayerStore({
 })
 
 RoGrid.onPlayer(function(player: Player)
+	local left = false
+	local loaded = false
 	RoGrid.onLeave(player, function()
+		left = true
 		Data.profile.detach(player)
-		Store:unloadAsync(player)
+		if loaded then
+			Store:unloadAsync(player)
+		end
 	end)
 
-	local ok = pcall(function()
+	local ok, err = pcall(function()
 		Store:loadAsync(player)
 	end)
 	if not ok then
-		player:Kick("Failed to load your saved data. Please rejoin.")
+		warn(`[Data] Lyra load error for {player.Name}: {err}`)
+		if not left and player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
+		return
 	end
+	if left or player.Parent ~= Players then
+		Data.profile.detach(player)
+		Store:unloadAsync(player)
+		return
+	end
+	loaded = true
 end)
 
 game:BindToClose(function()
