@@ -112,6 +112,7 @@ export default defineConfig({
     plugins: [
       {
         name: 'rogrid-resolve-docs-starlight-components',
+        enforce: 'pre',
         resolveId(source, importer) {
           if (source === 'satteri') {
             return { id: satteriExternalUrl, external: true };
