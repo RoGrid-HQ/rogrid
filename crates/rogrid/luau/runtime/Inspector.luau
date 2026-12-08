@@ -25,6 +25,11 @@ type InspectorEnv = {
 	peekStates: () -> ({ [string]: any }, { [string]: { { player: any, value: any } } }),
 	getHydratedPlayers: () -> { { name: string, userId: number, hydratedAt: number } },
 	getMutationSourceSite: (() -> string?)?,
+	globalStates: { [string]: any }?,
+	playerStates: { [string]: any }?,
+	getPlayers: (() -> any)?,
+	getTask: (() -> any)?,
+	flushStates: (() -> ())?,
 }
 
 type RingBuffer = {
@@ -457,6 +462,12 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	local checkLabelsMeta = if meta ~= nil and type(meta.checkLabels) == "table"
 		then meta.checkLabels
 		else nil
+	local commandKey: string? = if meta ~= nil and type(meta.commandKey) == "string" and meta.commandKey ~= ""
+		then meta.commandKey
+		else nil
+	local pollKey: string? = if meta ~= nil and type(meta.pollKey) == "string" and meta.pollKey ~= ""
+		then meta.pollKey
+		else nil
 
 	local sessionId = string.format(
 		"s-%x-%04x",
@@ -493,6 +504,8 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 
 	-- Active handler context per coroutine so synchronous state mutations know which endpoint caused them
 	local handlerContextByThread: { [thread]: string } = setmetatable({}, { __mode = "k" }) :: any
+	local registeredEndpoints: { [string]: any } = {}
+	local instance: any = {}
 
 	local function pushEventRecord(record: any)
 		nextSeq += 1
@@ -708,6 +721,70 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			end
 		end
 
+		local privateMapsOut: { [string]: any } = {}
+		if env.playerStates ~= nil then
+			for key, ps in pairs(env.playerStates) do
+				if
+					type(ps) == "table"
+					and type(ps.viewers) == "function"
+					and type(ps.all) == "function"
+					and type(ps._peekViewers) == "function"
+				then
+					local okAll, allRows = pcall(ps.all)
+					if okAll and type(allRows) == "table" then
+						local rowsOut: { [string]: any } = {}
+						local rowCount = 0
+						for extKey, rowVal in pairs(allRows) do
+							rowCount += 1
+							if rowCount > 200 then
+								break
+							end
+							local pInfo = if env.typeof(extKey) == "Instance"
+								or (type(extKey) == "table" and (extKey :: any).__mockType == "Player")
+								then extractPlayerInfo(extKey)
+								else nil
+							local wk = if pInfo ~= nil then tostring(pInfo.userId) else tostring(extKey)
+							local viewersList: { any } = {}
+							local okV, rawViewers = pcall(ps._peekViewers, extKey)
+							if okV and type(rawViewers) == "table" then
+								for _, vp in ipairs(rawViewers) do
+									local vInfo = extractPlayerInfo(vp)
+									if vInfo ~= nil then
+										table.insert(viewersList, vInfo)
+									end
+								end
+							end
+							rowsOut[wk] = {
+								key = if pInfo ~= nil then pInfo else extKey,
+								viewers = viewersList,
+								value = encode(rowVal),
+							}
+						end
+						privateMapsOut[key] = rowsOut
+						anyChanged = true
+					end
+				end
+			end
+		end
+
+		local livePlayersList: { any } = {}
+		if env.getPlayers ~= nil then
+			local okP, playersSvc = pcall(env.getPlayers)
+			if okP and playersSvc ~= nil then
+				local okList, list = pcall(function()
+					return playersSvc:GetPlayers()
+				end)
+				if okList and type(list) == "table" then
+					for _, p in ipairs(list) do
+						local pInfo = extractPlayerInfo(p)
+						if pInfo ~= nil then
+							table.insert(livePlayersList, pInfo)
+						end
+					end
+				end
+			end
+		end
+
 		if not anyChanged then
 			return nil
 		end
@@ -715,8 +792,673 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			full = forceAll,
 			global = changedGlobal,
 			player = changedPlayer,
+			privateMaps = privateMapsOut,
 			hydrated = env.getHydratedPlayers(),
+			players = livePlayersList,
 		}
+	end
+
+	local function constantTimeEq(a: string, b: string): boolean
+		if #a ~= #b then
+			return false
+		end
+		local diff = 0
+		for i = 1, #a do
+			diff = bit32.bor(diff, bit32.bxor(string.byte(a, i), string.byte(b, i)))
+		end
+		return diff == 0
+	end
+
+	local function resolveLivePlayer(selector: any): (any, string?)
+		if env.getPlayers == nil then
+			return nil, "Players service is unavailable"
+		end
+		local okSvc, playersSvc = pcall(env.getPlayers)
+		if not okSvc or playersSvc == nil then
+			return nil, "Players service is unavailable"
+		end
+		local okList, list = pcall(function()
+			return playersSvc:GetPlayers()
+		end)
+		if not okList or type(list) ~= "table" or #list == 0 then
+			return nil, "no live players in session (Run mode has no players; use Play Solo)"
+		end
+		if type(selector) == "number" then
+			for _, p in ipairs(list) do
+				local info = extractPlayerInfo(p)
+				if info ~= nil and info.userId == selector then
+					return p, nil
+				end
+			end
+			return nil, string.format("player with UserId %d not found in session", selector)
+		end
+		if type(selector) == "string" then
+			local lowerSel = string.lower(selector)
+			local ciMatch: any = nil
+			for _, p in ipairs(list) do
+				local info = extractPlayerInfo(p)
+				if info ~= nil then
+					if info.name == selector or tostring(info.userId) == selector then
+						return p, nil
+					end
+					if ciMatch == nil and string.lower(info.name) == lowerSel then
+						ciMatch = p
+					end
+				end
+			end
+			if ciMatch ~= nil then
+				return ciMatch, nil
+			end
+			return nil, string.format("player '%s' not found in active session", selector)
+		end
+		return nil, "invalid player selector"
+	end
+
+	local function decodeTaggedValue(node: any): (boolean, any, string?)
+		if type(node) ~= "table" or type(node.k) ~= "string" then
+			return false, nil, "malformed tagged value"
+		end
+		local k = node.k
+		if k == "nil" then
+			return true, nil, nil
+		elseif k == "bool" then
+			if type(node.v) ~= "boolean" then
+				return false, nil, "expected boolean"
+			end
+			return true, node.v, nil
+		elseif k == "num" then
+			if type(node.v) ~= "number" or node.v ~= node.v or node.v == math.huge or node.v == -math.huge then
+				return false, nil, "expected finite number"
+			end
+			return true, node.v, nil
+		elseif k == "str" then
+			if type(node.v) ~= "string" then
+				return false, nil, "expected string"
+			end
+			return true, node.v, nil
+		elseif k == "raw" then
+			return true, node.v, nil
+		elseif k == "player" then
+			local p, pErr = resolveLivePlayer(node.v)
+			if p == nil then
+				return false, nil, pErr
+			end
+			return true, p, nil
+		elseif k == "arr" then
+			if type(node.v) ~= "table" then
+				return false, nil, "expected array"
+			end
+			local out = table.create(#node.v)
+			for i = 1, #node.v do
+				local okItem, valItem, errItem = decodeTaggedValue(node.v[i])
+				if not okItem then
+					return false, nil, errItem
+				end
+				out[i] = valItem
+			end
+			return true, out, nil
+		elseif k == "map" then
+			if type(node.v) ~= "table" then
+				return false, nil, "expected map pairs"
+			end
+			local out: { [any]: any } = {}
+			for _, pair in ipairs(node.v) do
+				if type(pair) ~= "table" then
+					return false, nil, "malformed map pair"
+				end
+				local okK, valK, errK = decodeTaggedValue(pair[1])
+				if not okK then
+					return false, nil, errK
+				end
+				local okV, valV, errV = decodeTaggedValue(pair[2])
+				if not okV then
+					return false, nil, errV
+				end
+				out[valK] = valV
+			end
+			return true, out, nil
+		elseif k == "rec" then
+			if type(node.v) ~= "table" then
+				return false, nil, "expected record object"
+			end
+			local out: { [string]: any } = {}
+			for fieldName, fieldNode in pairs(node.v) do
+				local okV, valV, errV = decodeTaggedValue(fieldNode)
+				if not okV then
+					return false, nil, errV
+				end
+				out[fieldName] = valV
+			end
+			return true, out, nil
+		elseif k == "enum" then
+			local okEnum, enumVal = pcall(function()
+				return ((Enum :: any)[node.e])[node.v]
+			end)
+			if not okEnum or enumVal == nil or env.typeof(enumVal) ~= "EnumItem" then
+				return false, nil, string.format("unknown Enum.%s.%s", tostring(node.e), tostring(node.v))
+			end
+			return true, enumVal, nil
+		elseif k == "dt" then
+			local tName = node.t
+			local nums = node.v
+			if type(nums) ~= "table" then
+				return false, nil, "expected numeric components for datatype"
+			end
+			local okDt, dtVal = pcall(function()
+				if tName == "Vector3" then
+					return Vector3.new(nums[1], nums[2], nums[3])
+				elseif tName == "Vector2" then
+					return Vector2.new(nums[1], nums[2])
+				elseif tName == "Color3" then
+					return Color3.new(nums[1], nums[2], nums[3])
+				elseif tName == "UDim" then
+					return UDim.new(nums[1], nums[2])
+				elseif tName == "UDim2" then
+					return UDim2.new(nums[1], nums[2], nums[3], nums[4])
+				elseif tName == "CFrame" then
+					if #nums == 12 then
+						return CFrame.new(
+							nums[1], nums[2], nums[3],
+							nums[4], nums[5], nums[6],
+							nums[7], nums[8], nums[9],
+							nums[10], nums[11], nums[12]
+						)
+					end
+					return CFrame.new(nums[1], nums[2], nums[3])
+				end
+				error("unsupported datatype: " .. tostring(tName))
+			end)
+			if not okDt then
+				return false, nil, tostring(dtVal)
+			end
+			return true, dtVal, nil
+		end
+		return false, nil, "unknown tagged value kind: " .. tostring(k)
+	end
+
+	local function applyPatchOps(draft: any, ops: { any })
+		for _, op in ipairs(ops) do
+			local pathNodes = op.path
+			if type(pathNodes) ~= "table" or #pathNodes == 0 then
+				error("empty patch op path")
+			end
+			local cur: any = draft
+			for i = 1, #pathNodes - 1 do
+				local okSeg, segKey, segErr = decodeTaggedValue(pathNodes[i])
+				if not okSeg then
+					error(segErr or "invalid path segment")
+				end
+				if type(cur) ~= "table" then
+					error("cannot index non-table along patch path")
+				end
+				if cur[segKey] == nil then
+					cur[segKey] = {}
+				end
+				cur = cur[segKey]
+			end
+			if type(cur) ~= "table" then
+				error("patch target parent is not a table")
+			end
+			local okLast, lastKey, lastErr = decodeTaggedValue(pathNodes[#pathNodes])
+			if not okLast then
+				error(lastErr or "invalid patch target key")
+			end
+			if op.op == "unset" then
+				cur[lastKey] = nil
+			elseif op.op == "set" then
+				local okVal, val, valErr = decodeTaggedValue(op.value)
+				if not okVal then
+					error(valErr or "invalid patch value")
+				end
+				cur[lastKey] = val
+			else
+				error("unknown patch op: " .. tostring(op.op))
+			end
+		end
+	end
+
+	local function runCommandInner(cmd: { [string]: any }): { [string]: any }
+		local kind = cmd.kind
+		if kind == "setState" then
+			local storeKey = cmd.store
+			local stateKind = cmd.stateKind
+			local action = cmd.action or "patch"
+			local handle: any = nil
+			if stateKind == "state" or stateKind == "publicMap" then
+				handle = if env.globalStates ~= nil then env.globalStates[storeKey] else nil
+			else
+				handle = if env.playerStates ~= nil then env.playerStates[storeKey] else nil
+			end
+			if handle == nil then
+				return { ok = false, error = "state store not registered at runtime: " .. tostring(storeKey) }
+			end
+
+			local targetArg: any = nil
+			if stateKind == "playerState" then
+				local okP, pVal, pErr = decodeTaggedValue(cmd.player)
+				if not okP then
+					return { ok = false, error = pErr or "failed to resolve player" }
+				end
+				targetArg = pVal
+				local okHas = pcall(handle.get, targetArg)
+				if not okHas then
+					return { ok = false, error = "player has no active state entry (may have left)" }
+				end
+			elseif stateKind == "publicMap" or stateKind == "privateMap" then
+				local okK, kVal, kErr = decodeTaggedValue(cmd.key)
+				if not okK then
+					return { ok = false, error = kErr or "failed to resolve map key" }
+				end
+				targetArg = kVal
+				if action == "patch" or action == "remove" or (action == "replace" and cmd.keyKind == "Player") then
+					local okGet, existing = pcall(handle.get, targetArg)
+					if not okGet or existing == nil then
+						return { ok = false, error = "row does not exist for key: " .. tostring(targetArg) }
+					end
+				end
+			end
+
+			local decodedAddValue: any = nil
+			local hasDecodedAddValue = false
+			if (stateKind == "publicMap" or stateKind == "privateMap") and action == "add" and cmd.value ~= nil then
+				local okV, val, vErr = decodeTaggedValue(cmd.value)
+				if not okV then
+					return { ok = false, error = vErr or "invalid row value" }
+				end
+				decodedAddValue = val
+				hasDecodedAddValue = true
+			end
+
+			local thread = coroutine.running()
+			local prevCtx = handlerContextByThread[thread]
+			handlerContextByThread[thread] = "Inspector"
+			local okExec, execErr = pcall(function()
+				if stateKind == "state" then
+					if action == "replace" then
+						local okV, val, vErr = decodeTaggedValue(cmd.value)
+						if not okV then
+							error(vErr or "invalid value")
+						end
+						handle.set(val)
+					else
+						handle.update(function(draft: any)
+							applyPatchOps(draft, cmd.ops)
+						end)
+					end
+				elseif stateKind == "playerState" then
+					if action == "replace" then
+						local okV, val, vErr = decodeTaggedValue(cmd.value)
+						if not okV then
+							error(vErr or "invalid value")
+						end
+						handle.set(targetArg, val)
+					else
+						handle.update(targetArg, function(draft: any)
+							applyPatchOps(draft, cmd.ops)
+						end)
+					end
+				else
+					if action == "add" then
+						local existedBefore = false
+						local okPre, preVal = pcall(handle.get, targetArg)
+						if okPre and preVal ~= nil then
+							existedBefore = true
+						end
+						handle.add(targetArg)
+						if hasDecodedAddValue then
+							local okSet, setErr = pcall(handle.set, targetArg, decodedAddValue)
+							if not okSet then
+								if not existedBefore then
+									pcall(handle.remove, targetArg)
+								end
+								error(setErr)
+							end
+						end
+					elseif action == "remove" then
+						handle.remove(targetArg)
+					elseif action == "replace" then
+						local okV, val, vErr = decodeTaggedValue(cmd.value)
+						if not okV then
+							error(vErr or "invalid row value")
+						end
+						handle.set(targetArg, val)
+					else
+						handle.update(targetArg, function(draft: any)
+							applyPatchOps(draft, cmd.ops)
+						end)
+					end
+				end
+			end)
+			handlerContextByThread[thread] = prevCtx
+
+			if not okExec then
+				return { ok = false, error = tostring(execErr) }
+			end
+			if env.flushStates ~= nil then
+				pcall(env.flushStates)
+			end
+			stateVersion += 1
+			local newSnap: any = nil
+			if stateKind == "state" then
+				local okGet, snap = pcall(handle.get)
+				if okGet then
+					newSnap = encode(snap)
+				end
+			elseif action ~= "remove" then
+				local okGet, snap = pcall(handle.get, targetArg)
+				if okGet then
+					newSnap = encode(snap)
+				end
+			end
+			return {
+				ok = true,
+				result = {
+					store = storeKey,
+					action = action,
+					value = newSnap,
+				},
+			}
+		elseif kind == "setViewers" then
+			local storeKey = cmd.store
+			local handle = if env.playerStates ~= nil then env.playerStates[storeKey] else nil
+			if handle == nil or type(handle.viewers) ~= "function" then
+				return { ok = false, error = "privateMap store not registered: " .. tostring(storeKey) }
+			end
+			local okK, kVal, kErr = decodeTaggedValue(cmd.key)
+			if not okK then
+				return { ok = false, error = kErr or "failed to resolve map key" }
+			end
+			local okRow, existingRow = pcall(handle.get, kVal)
+			if not okRow or existingRow == nil then
+				return { ok = false, error = "row does not exist for key: " .. tostring(kVal) }
+			end
+			local viewerPlayers: { any } = {}
+			if type(cmd.viewers) == "table" then
+				for _, vNode in ipairs(cmd.viewers) do
+					local okP, pVal, pErr = decodeTaggedValue(vNode)
+					if not okP then
+						return { ok = false, error = pErr or "failed to resolve viewer player" }
+					end
+					table.insert(viewerPlayers, pVal)
+				end
+			end
+			local thread = coroutine.running()
+			local prevCtx = handlerContextByThread[thread]
+			handlerContextByThread[thread] = "Inspector"
+			local okExec, execErr = pcall(handle.viewers, kVal, viewerPlayers)
+			handlerContextByThread[thread] = prevCtx
+			if not okExec then
+				return { ok = false, error = tostring(execErr) }
+			end
+			if env.flushStates ~= nil then
+				pcall(env.flushStates)
+			end
+			stateVersion += 1
+			local viewerInfos: { any } = {}
+			for _, vp in ipairs(viewerPlayers) do
+				local info = extractPlayerInfo(vp)
+				if info ~= nil then
+					table.insert(viewerInfos, info)
+				end
+			end
+			return {
+				ok = true,
+				result = {
+					store = storeKey,
+					viewers = viewerInfos,
+				},
+			}
+		elseif kind == "callEndpoint" then
+			local epKey = cmd.endpoint
+			local spec = registeredEndpoints[epKey]
+			if type(spec) ~= "table" then
+				return { ok = false, error = "endpoint not registered on server: " .. tostring(epKey) }
+			end
+			local okP, playerVal, pErr = decodeTaggedValue(cmd.player)
+			if not okP then
+				return { ok = false, error = pErr or "failed to resolve player" }
+			end
+			local argNodes = if type(cmd.args) == "table" then cmd.args else {}
+			local argCount = if type(cmd.argCount) == "number" then cmd.argCount else #argNodes
+			local decodedArgs = table.create(argCount)
+			for i = 1, argCount do
+				local node = argNodes[i]
+				if node ~= nil then
+					local okA, valA, errA = decodeTaggedValue(node)
+					if not okA then
+						return { ok = false, error = string.format("arg #%d: %s", i, tostring(errA)) }
+					end
+					decodedArgs[i] = valA
+				else
+					decodedArgs[i] = nil
+				end
+			end
+
+			local epSchema = spec.epSchema
+			local packed = table.create(argCount)
+			for i = 1, argCount do
+				packed[i] = decodedArgs[i]
+			end
+			(packed :: any).n = argCount
+			local trace = instance.beginTrace(
+				"c2s",
+				spec.modulePath,
+				spec.endpointName,
+				epSchema.kind,
+				playerVal,
+				packed,
+				spec.remoteName,
+				nil
+			)
+
+			-- Validate args: standard `validateArgs`, or buffer wire `encodeArgs` -> `decodeArgs` round-trip
+			local validateArgs = epSchema.validateArgs
+			if validateArgs ~= nil then
+				local callOk, argsOk, argsErr = pcall(validateArgs, table.unpack(decodedArgs, 1, argCount))
+				if not callOk then
+					argsOk = false
+					argsErr = "validator error"
+				end
+				if not argsOk then
+					local errText = tostring(argsErr)
+					instance.finishTrace(trace, "invalid", errText, nil, false)
+					return {
+						ok = true,
+						result = { endpoint = epKey, outcome = "invalid", detail = errText },
+					}
+				end
+			elseif epSchema.wire == "buffer" and epSchema.encodeArgs ~= nil then
+				local callOk, encOk, bufOrErr, refs, rc =
+					pcall(epSchema.encodeArgs, table.unpack(decodedArgs, 1, argCount))
+				if not callOk or not encOk then
+					local errText = tostring(if callOk then bufOrErr else encOk)
+					instance.finishTrace(trace, "invalid", errText, nil, false)
+					return {
+						ok = true,
+						result = { endpoint = epKey, outcome = "invalid", detail = errText },
+					}
+				end
+				if epSchema.decodeArgs ~= nil and bufOrErr ~= nil then
+					local decPack: { any }
+					if epSchema.kind == "request" then
+						if type(refs) == "table" and (rc or 0) > 0 then
+							decPack = table.pack(epSchema.decodeArgs(bufOrErr, 0, table.unpack(refs, 1, rc)))
+						else
+							decPack = table.pack(epSchema.decodeArgs(bufOrErr, 0))
+						end
+					else
+						if type(refs) == "table" and (rc or 0) > 0 then
+							decPack = table.pack(epSchema.decodeArgs(bufOrErr, table.unpack(refs, 1, rc)))
+						else
+							decPack = table.pack(epSchema.decodeArgs(bufOrErr))
+						end
+					end
+					if not decPack[1] then
+						local errText = tostring(decPack[2])
+						instance.finishTrace(trace, "invalid", errText, nil, false)
+						return {
+							ok = true,
+							result = { endpoint = epKey, outcome = "invalid", detail = errText },
+						}
+					end
+					local newCount = (decPack :: any).n - 1
+					decodedArgs = table.create(newCount)
+					for i = 1, newCount do
+						decodedArgs[i] = decPack[i + 1]
+					end
+					argCount = newCount
+				end
+			end
+
+			if spec.combinedChecks ~= nil and spec.runChecksAsync ~= nil then
+				local status, detail = spec.runChecksAsync(
+					spec.combinedChecks,
+					epSchema.kind,
+					spec.remoteName,
+					spec.endpointInfo,
+					playerVal,
+					trace,
+					spec.checkLabels,
+					table.unpack(decodedArgs, 1, argCount)
+				)
+				if status ~= "pass" then
+					local mappedOutcome: "rejected" | "error" | "left" = if status == "reject"
+						then "rejected"
+						elseif status == "left" then "left"
+						else "error"
+					instance.finishTrace(trace, mappedOutcome, detail, nil, false)
+					return {
+						ok = true,
+						result = { endpoint = epKey, outcome = mappedOutcome, detail = detail },
+					}
+				end
+			end
+
+			instance.enterHandler(spec.remoteName)
+			local okRun, res = pcall(spec.handler, playerVal, table.unpack(decodedArgs, 1, argCount))
+			instance.leaveHandler()
+			if not okRun then
+				local errStr = tostring(res)
+				instance.finishTrace(trace, "error", errStr, nil, false)
+				return {
+					ok = true,
+					result = { endpoint = epKey, outcome = "error", detail = errStr },
+				}
+			end
+
+			if epSchema.kind == "request" then
+				if epSchema.validateReturn ~= nil then
+					local rOk, rErr = epSchema.validateReturn(res)
+					if not rOk then
+						local errStr = "invalid return value: " .. tostring(rErr)
+						instance.finishTrace(trace, "error", errStr, nil, false)
+						return {
+							ok = true,
+							result = { endpoint = epKey, outcome = "error", detail = errStr },
+						}
+					end
+				elseif epSchema.wire == "buffer" and epSchema.encodeReturn ~= nil then
+					local callOk, encOk, encErr = pcall(epSchema.encodeReturn, res)
+					if not callOk or not encOk then
+						local errStr = "invalid return value: " .. tostring(if callOk then encErr else encOk)
+						instance.finishTrace(trace, "error", errStr, nil, false)
+						return {
+							ok = true,
+							result = { endpoint = epKey, outcome = "error", detail = errStr },
+						}
+					end
+				end
+			end
+
+			if (epSchema.kind == "request" or epSchema.kind == "event") and env.flushStates ~= nil then
+				pcall(env.flushStates)
+			end
+			local isReq = epSchema.kind == "request"
+			instance.finishTrace(trace, "ok", nil, if isReq then res else nil, isReq)
+			local encodedReply = if isReq and res ~= nil then encode(res) else nil
+			return {
+				ok = true,
+				result = {
+					endpoint = epKey,
+					outcome = "ok",
+					reply = encodedReply,
+				},
+			}
+		end
+		return { ok = false, error = "unknown command kind: " .. tostring(kind) }
+	end
+
+	local function executeCommand(rawArg: any): any
+		local asJsonString = type(rawArg) == "string"
+		local cmd: any = rawArg
+		if asJsonString then
+			local okDec, decoded = pcall(function()
+				return (game :: any):GetService("HttpService"):JSONDecode(rawArg)
+			end)
+			if not okDec or type(decoded) ~= "table" then
+				local errResp = { ok = false, error = "invalid command JSON" }
+				local okEnc, encStr = pcall(function()
+					return (game :: any):GetService("HttpService"):JSONEncode(errResp)
+				end)
+				return if okEnc then encStr else errResp
+			end
+			cmd = decoded
+		end
+
+		local response: { [string]: any }
+		if
+			commandKey == nil
+			or type(cmd) ~= "table"
+			or type(cmd.commandKey) ~= "string"
+			or not constantTimeEq(cmd.commandKey, commandKey)
+		then
+			response = { ok = false, error = "invalid or missing commandKey" }
+		elseif type(cmd.sessionId) == "string" and cmd.sessionId ~= "" and cmd.sessionId ~= sessionId then
+			response = { ok = false, error = "command sessionId mismatch" }
+		elseif type(cmd.buildId) == "number" and cmd.buildId > 0 and cmd.buildId ~= buildId then
+			response = { ok = false, error = "command buildId mismatch" }
+		else
+			local tSvc = if env.getTask ~= nil then env.getTask() else task
+			local done = false
+			local resBox: { [string]: any }? = nil
+			local caller = coroutine.running()
+			tSvc.spawn(function()
+				local okRun, out = pcall(runCommandInner, cmd)
+				if not done then
+					done = true
+					resBox = if okRun
+						then out
+						else { ok = false, error = tostring(out) }
+					if coroutine.status(caller) == "suspended" then
+						tSvc.spawn(caller)
+					end
+				end
+			end)
+			if not done then
+				tSvc.delay(4.5, function()
+					if not done then
+						done = true
+						resBox = { ok = false, error = "command execution timed out after 4.5s" }
+						if coroutine.status(caller) == "suspended" then
+							tSvc.spawn(caller)
+						end
+					end
+				end)
+				coroutine.yield()
+			end
+			response = resBox or { ok = false, error = "command returned no response" }
+		end
+
+		if asJsonString then
+			local okEnc, encStr = pcall(function()
+				return (game :: any):GetService("HttpService"):JSONEncode(response)
+			end)
+			if okEnc then
+				return encStr
+			end
+			return "{\"ok\":false,\"error\":\"failed to encode command response\"}"
+		end
+		return response
 	end
 
 	local function drain(afterSeq: number?): { [string]: any }
@@ -776,7 +1518,10 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 					projectName = projectName,
 					buildId = buildId,
 					revision = revision,
+					pollKey = pollKey,
 				}
+			elseif cmd == "exec" then
+				return executeCommand(arg)
 			end
 			return nil
 		end
@@ -784,12 +1529,16 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		bindable = bf
 	end
 
-	local instance = {}
-
 	instance.sessionId = sessionId
 	instance.clock = clock
 	instance.resolveCheckLabels = resolveCheckLabels
 	instance.drain = drain
+
+	function instance.registerServerEndpoint(spec: any)
+		if type(spec) == "table" and type(spec.remoteName) == "string" then
+			registeredEndpoints[spec.remoteName] = spec
+		end
+	end
 
 	function instance.markStateDirty()
 		stateVersion += 1

@@ -49,6 +49,7 @@ rogrid dev [path] [OPTIONS]
 | `--debounce-ms <MS>` | `150` | Debounce window in milliseconds for filesystem events. |
 | `--plugin-port <PORT>` | `34873` | Localhost port for the Studio Companion server (`127.0.0.1:<port>`). |
 | `--no-plugin` | `false` | Disable the localhost Studio Companion server and plugin auto-update check. |
+| `--read-only` | `false` | Disable interactive Inspector write commands (`set-state`, `call`, `replay`) for this dev session. |
 
 ### Watched and ignored paths
 
@@ -163,6 +164,65 @@ rogrid inspect url [path]
 | Argument | Default | Description |
 | :--- | :--- | :--- |
 | `[path]` | `.` | Path to the RoGrid project directory. |
+
+### `rogrid inspect set-state`
+
+Edits live replicated state (`RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, or `RoGrid.privateMap`) or updates `privateMap` viewers inside an active Play Solo session. Validated against the compiled type schema and replicated immediately to clients.
+
+```sh
+rogrid inspect set-state <STORE> [JSON] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<STORE>` | Required | Target state store (for example `Match.state`, `Profile.data`, or `Roles.secret`). |
+| `[JSON]` | None | JSON patch object (or full replacement value with `--replace` / optional initial row with `--add`). |
+| `--player <NAME\|ID>` | None | Target player name or UserId (for `playerState`). |
+| `--key <KEY>` | None | Target map key (for `publicMap` / `privateMap`). |
+| `--replace` | `false` | Replace the entire value/row instead of patching individual fields. |
+| `--unset <FIELD>` | None | Explicitly clear an optional field or map entry to `nil` (repeatable, dot-separated path). |
+| `--add` | `false` | Add a new row to a `string` or `number` map. |
+| `--remove` | `false` | Remove an existing row from a `string` or `number` map. |
+| `--viewers <LIST>` | None | Comma-separated player names/UserIds for `privateMap` visibility (pass `""` to clear all viewers). |
+| `--session <ID>` | Active | Target a specific live session ID. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
+
+### `rogrid inspect call`
+
+Invokes a client-to-server (`C->S`) endpoint inside live Play Solo as a chosen player, running server validation, `checks`, and the handler and returning the outcome and reply.
+
+```sh
+rogrid inspect call <ENDPOINT> --player <NAME|ID> [--args '<JSON_ARRAY>'] [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<ENDPOINT>` | Required | Target `C->S` endpoint (for example `Shop.buyItem`). |
+| `--player <NAME\|ID>` | Required | Live player name or UserId to act as. |
+| `--args <JSON>` | `[]` | JSON array of arguments. |
+| `--raw` | `false` | Bypass client arg schema compilation and feed raw JSON values to server validation (`wire = "standard"` endpoints only). |
+| `--session <ID>` | Active | Target a specific live session ID. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
+
+### `rogrid inspect replay`
+
+Replays a captured `C->S` event by sequence number (`seq`). Prefills `call` from the captured player and args, refusing burst-aggregated or truncated preview events unless `--args` is supplied explicitly.
+
+```sh
+rogrid inspect replay <SEQ> [OPTIONS]
+```
+
+| Argument / Flag | Default | Description |
+| :--- | :--- | :--- |
+| `<SEQ>` | Required | Sequence number (`seq`) from `rogrid inspect events`. |
+| `--session <ID>` | Latest | Session ID containing the captured event. |
+| `--player <NAME\|ID>` | Captured | Override the player name or UserId. |
+| `--args <JSON>` | Captured | Override the arguments JSON array. |
+| `--raw` | `false` | Bypass client arg schema compilation (`wire = "standard"` endpoints only). |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
+| `--json` | `false` | Emit raw pretty-printed JSON output. |
 
 ## `rogrid plugin`
 

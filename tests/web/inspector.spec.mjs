@@ -53,9 +53,23 @@ class FakeNode {
     this.style = {};
     this.listeners = new Map();
     this._textContent = "";
-    this.value = "";
+    this._value = "";
+    this._hasExplicitValue = false;
     this.type = "";
     this.clearCount = 0;
+  }
+  get value() {
+    if (this.tagName === "SELECT" && !this._hasExplicitValue) {
+      const opts = this.children.filter((c) => c.tagName === "OPTION");
+      const sel = opts.find((o) => o.selected);
+      if (sel) return sel.value;
+      if (opts.length > 0) return opts[0].value;
+    }
+    return this._value;
+  }
+  set value(v) {
+    this._value = String(v ?? "");
+    this._hasExplicitValue = true;
   }
   get className() {
     return this._className;
@@ -160,13 +174,14 @@ class FakeNode {
 function createHarness({ hash = "", fetchImpl }) {
   const ids = [
     "auth-gate", "auth-form", "auth-input", "auth-error", "workspace",
-    "project-name", "live-dot", "session-label", "stale-pill",
+    "project-name", "live-dot", "session-label", "stale-pill", "readonly-pill",
     "session-picker", "session-btn", "session-menu", "pause-btn", "clear-btn",
     "view-network", "view-state", "view-endpoints", "err-count", "net-search",
-    "net-rows", "net-footer-status", "net-detail", "state-rail-list",
-    "state-rail-footer", "state-title", "state-src", "state-snapshot-body",
+    "net-rows", "net-footer-status", "net-detail", "state-rail-search",
+    "state-rail-list", "state-rail-footer", "state-title", "state-src",
+    "state-entry-bar", "state-snapshot-body", "state-apply-bar",
     "mutations-count", "mutations-rows", "endpoints-summary", "ep-search",
-    "ep-sort", "ep-rows", "ep-cli-copy",
+    "ep-sort", "ep-rows", "ep-cli-copy", "ep-invoke-card",
   ];
   const byId = new Map();
   for (const id of ids) byId.set(id, new FakeNode("div", id));
@@ -196,7 +211,8 @@ function createHarness({ hash = "", fetchImpl }) {
   const docListeners = new Map();
   const storage = new Map();
   const replacedUrls = [];
-  let pendingTimer = null;
+  let nextTimerId = 1;
+  const timers = new Map();
 
   const document = {
     hidden: false,
@@ -233,12 +249,13 @@ function createHarness({ hash = "", fetchImpl }) {
     },
     navigator: {},
     fetch: fetchImpl,
-    setTimeout: (fn) => {
-      pendingTimer = fn;
-      return 1;
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms: ms || 0 });
+      return id;
     },
-    clearTimeout: () => {
-      pendingTimer = null;
+    clearTimeout: (id) => {
+      timers.delete(id);
     },
     encodeURIComponent,
     Map,
@@ -262,12 +279,12 @@ function createHarness({ hash = "", fetchImpl }) {
     filterBtns,
     navTabs,
     async flushPoll() {
-      // Allow current microtasks to settle, then trigger scheduled poll timer
+      // Allow current microtasks to settle, then trigger scheduled timers
       for (let i = 0; i < 6; i++) await Promise.resolve();
-      if (pendingTimer) {
-        const fn = pendingTimer;
-        pendingTimer = null;
-        fn();
+      if (timers.size > 0) {
+        const batch = Array.from(timers.entries());
+        for (const [id] of batch) timers.delete(id);
+        for (const [, entry] of batch) entry.fn();
         for (let i = 0; i < 6; i++) await Promise.resolve();
       }
     },
@@ -528,4 +545,264 @@ test("app.js State tab counts rendered diffs accurately and highlights array pat
   const treeRows = h.byId.get("state-snapshot-body").children;
   const changedRows = treeRows.filter((r) => r.classList.contains("changed"));
   assert.equal(changedRows.length, 2, "both coins and inventory[1] rows must highlight as changed");
+});
+
+test("app.js Interactive State rail filter, inline edit -> POST /v1/inspect/command, privateMap viewers, and --read-only lock", async () => {
+  const token = "d".repeat(64);
+  const postedCommands = [];
+  let readOnlyMode = false;
+
+  const h = createHarness({
+    hash: `#t=${token}`,
+    fetchImpl: async (url, opts) => {
+      if (url === "/v1/inspect/command" && opts.method === "POST") {
+        const body = JSON.parse(opts.body);
+        postedCommands.push(body);
+        const resp = { ok: true, id: "cmd-1", status: "pending" };
+        return { ok: true, status: 202, text: async () => JSON.stringify(resp), json: async () => resp };
+      }
+      if (url.startsWith("/v1/inspect/command/")) {
+        const resp = { ok: true, id: "cmd-1", status: "completed", result: { store: "Match::info", action: "patch" } };
+        return { ok: true, status: 200, text: async () => JSON.stringify(resp), json: async () => resp };
+      }
+      if (url.includes("/v1/inspect/state")) {
+        const payload = {
+          ok: true,
+          readOnly: readOnlyMode,
+          epoch: 1,
+          projectName: "Lab",
+          latestBuildId: 1,
+          sessionBuildId: 1,
+          sessionId: "s-1",
+          live: true,
+          staleBuild: false,
+          sessions: [{ sessionId: "s-1", live: true, eventCount: 0, failureCount: 0 }],
+          declaredStates: [
+            {
+              key: "Match::info",
+              stateKind: "state",
+              src: "src/server/Match.luau:4",
+              schema: {
+                kind: "record",
+                fields: [
+                  { name: "phase", type: '"lobby" | "playing"', optional: false, schema: { kind: "union", options: ["lobby", "playing"] } },
+                  { name: "timeLeft", type: "number", optional: false, schema: { kind: "number" } },
+                ],
+              },
+            },
+            {
+              key: "Roles::secret",
+              stateKind: "privateMap",
+              keyKind: "Player",
+              src: "src/server/Roles.luau:4",
+              schema: { kind: "record", fields: [{ name: "role", type: "string", optional: false, schema: { kind: "string" } }] },
+            },
+          ],
+          global: {
+            "Match::info": {
+              key: "Match::info",
+              stateKind: "state",
+              src: "src/server/Match.luau:4",
+              value: { phase: "lobby", timeLeft: 30 },
+            },
+          },
+          player: {},
+          privateMaps: {
+            "Roles::secret": {
+              "1": { key: { name: "Alice", userId: 1 }, viewers: [], value: { role: "Mafia" } },
+            },
+          },
+          hydrated: [{ name: "Alice", userId: 1 }],
+          players: [{ name: "Alice", userId: 1 }],
+          mutations: [],
+        };
+        const txt = JSON.stringify(payload);
+        return { ok: true, status: 200, text: async () => txt, json: async () => payload };
+      }
+      const emptyEv = { ok: true, readOnly: readOnlyMode, epoch: 1, projectName: "Lab", latestBuildId: 1, sessionId: "s-1", live: true, sessions: [], events: [] };
+      const txt = JSON.stringify(emptyEv);
+      return { ok: true, status: 200, text: async () => txt, json: async () => emptyEv };
+    },
+  });
+
+  await h.settle();
+  h.navTabs[1].dispatch("click", { target: h.navTabs[1] });
+  await h.settle();
+
+  // Filter rail down to Roles
+  const railSearch = h.byId.get("state-rail-search");
+  railSearch.value = "Roles";
+  railSearch.dispatch("input", { target: railSearch });
+  assert.ok(h.byId.get("state-rail-list").textContent.includes("Roles.secret"));
+  assert.ok(!h.byId.get("state-rail-list").textContent.includes("Match.info"));
+
+  // Click Roles.secret in rail and toggle Alice's viewer pill -> sends setViewers command
+  const roleBtns = h.byId.get("state-rail-list").querySelectorAll(".rail-item");
+  assert.equal(roleBtns.length, 1);
+  roleBtns[0].dispatch("click", { target: roleBtns[0] });
+  const viewerPills = h.byId.get("state-entry-bar").querySelectorAll(".viewer-pill");
+  assert.equal(viewerPills.length, 1);
+  viewerPills[0].dispatch("click", { target: viewerPills[0] });
+  await h.settle();
+  assert.equal(postedCommands.length, 1);
+  assert.equal(postedCommands[0].kind, "setViewers");
+  assert.equal(postedCommands[0].store, "Roles::secret");
+  assert.deepEqual(postedCommands[0].viewers, [1]);
+
+  // Clear filter, switch back to Match.info, edit `phase` union inline -> Apply sends setState patch
+  railSearch.value = "";
+  railSearch.dispatch("input", { target: railSearch });
+  const allRailBtns = h.byId.get("state-rail-list").querySelectorAll(".rail-item");
+  allRailBtns[0].dispatch("click", { target: allRailBtns[0] });
+  const valBtns = h.byId.get("state-snapshot-body").querySelectorAll(".inline-val-btn");
+  assert.equal(valBtns.length, 2);
+  valBtns[0].dispatch("click", { target: valBtns[0] });
+  const sel = h.byId.get("state-snapshot-body").querySelectorAll(".inline-select")[0];
+  assert.ok(sel, "union field must render inline select dropdown");
+  sel.value = JSON.stringify("playing");
+  sel.dispatch("change", { target: sel });
+  const applyBtn = h.byId.get("state-apply-bar").querySelectorAll(".primary-btn")[0];
+  assert.ok(applyBtn, "Apply button must appear after edit");
+  applyBtn.dispatch("click", { target: applyBtn });
+  await h.settle();
+  assert.equal(postedCommands.length, 2);
+  assert.equal(postedCommands[1].kind, "setState");
+  assert.equal(postedCommands[1].action, "patch");
+  assert.deepEqual(postedCommands[1].ops, [{ op: "set", path: ["phase"], value: "playing" }]);
+
+  // Verify --read-only displays readonly-pill and removes editable controls
+  readOnlyMode = true;
+  await h.flushPoll();
+  assert.ok(!h.byId.get("readonly-pill").classList.contains("hidden"));
+  assert.equal(h.byId.get("state-snapshot-body").querySelectorAll(".inline-val-btn").length, 0);
+});
+
+test("app.js Audit regressions (H2 target binding, H3 no-op blur & truncated read-only, H4 endpoints invoke card persistence)", async () => {
+  const token = "e".repeat(64);
+  const posted = [];
+  let bobPresent = true;
+  let epCalls = 0;
+
+  const h = createHarness({
+    hash: `#t=${token}`,
+    fetchImpl: async (url, opts) => {
+      if (url === "/v1/inspect/command" && opts.method === "POST") {
+        posted.push(JSON.parse(opts.body));
+        const resp = { ok: true, id: "cmd-9", status: "pending" };
+        return { ok: true, status: 202, text: async () => JSON.stringify(resp), json: async () => resp };
+      }
+      if (url.startsWith("/v1/inspect/command/")) {
+        epCalls++;
+        const resp = { ok: true, id: "cmd-9", status: "completed", result: { endpoint: "Shop::buy", outcome: "ok", reply: true } };
+        return { ok: true, status: 200, text: async () => JSON.stringify(resp), json: async () => resp };
+      }
+      if (url.includes("/v1/inspect/state")) {
+        const players = {
+          Alice: { player: { name: "Alice", userId: 1 }, value: { coins: 10, note: { t: "nil" }, big: { t: "string", v: "abc", len: 5000, truncated: true } } },
+        };
+        if (bobPresent) {
+          players.Bob = { player: { name: "Bob", userId: 2 }, value: { coins: 50, note: { t: "nil" }, big: { t: "string", v: "xyz", len: 5000, truncated: true } } };
+        }
+        const payload = {
+          ok: true,
+          readOnly: false,
+          epoch: 1,
+          projectName: "Lab",
+          latestBuildId: 1,
+          sessionId: "s-1",
+          live: true,
+          sessions: [{ sessionId: "s-1", live: true, eventCount: 0, failureCount: 0 }],
+          declaredStates: [
+            {
+              key: "Profile::data",
+              stateKind: "playerState",
+              src: "src/server/Profile.luau:4",
+              schema: {
+                kind: "record",
+                fields: [
+                  { name: "coins", type: "number", optional: false, schema: { kind: "number" } },
+                  { name: "note", type: "string?", optional: true, schema: { kind: "string" } },
+                  { name: "big", type: "string", optional: false, schema: { kind: "string" } },
+                ],
+              },
+            },
+          ],
+          global: {},
+          player: { "Profile::data": { key: "Profile::data", stateKind: "playerState", players } },
+          privateMaps: {},
+          hydrated: [{ name: "Alice", userId: 1 }],
+          players: [{ name: "Alice", userId: 1 }],
+          mutations: [],
+        };
+        const txt = JSON.stringify(payload);
+        return { ok: true, status: 200, text: async () => txt, json: async () => payload };
+      }
+      if (url.includes("/v1/inspect/endpoints")) {
+        const payload = {
+          ok: true,
+          readOnly: false,
+          epoch: 1,
+          projectName: "Lab",
+          latestBuildId: 1,
+          sessionId: "s-1",
+          live: true,
+          sessions: [{ sessionId: "s-1", live: true, eventCount: 0, failureCount: 0 }],
+          totals: { declared: 1, active: epCalls > 0 ? 1 : 0, unused: epCalls > 0 ? 0 : 1, calls: epCalls, rejections: 0, invalid: 0, errors: 0, sizeWarnings: 0 },
+          endpoints: [
+            { key: "Shop::buy", module: "Shop", name: "buy", kind: "request", direction: "c2s", wire: "standard", src: "src/server/Shop.luau:5", params: [{ name: "item", type: "string" }], calls: epCalls, rejections: 0, invalid: 0, errors: 0, maxMs: 0.5, unused: epCalls === 0 },
+          ],
+        };
+        const txt = JSON.stringify(payload);
+        return { ok: true, status: 200, text: async () => txt, json: async () => payload };
+      }
+      const emptyEv = { ok: true, readOnly: false, epoch: 1, projectName: "Lab", latestBuildId: 1, sessionId: "s-1", live: true, sessions: [], events: [] };
+      const txt = JSON.stringify(emptyEv);
+      return { ok: true, status: 200, text: async () => txt, json: async () => emptyEv };
+    },
+  });
+
+  await h.settle();
+  h.navTabs[1].dispatch("click", { target: h.navTabs[1] });
+  await h.settle();
+
+  // H3: truncated string `big` must NOT have an editable button (only `coins` and `note`)
+  let valBtns = h.byId.get("state-snapshot-body").querySelectorAll(".inline-val-btn");
+  assert.equal(valBtns.length, 2, "truncated preview string must be read-only");
+
+  // H3: clicking into nil optional `note` and blurring without typing must NOT queue any edit
+  valBtns[1].dispatch("click", { target: valBtns[1] });
+  const noteInput = h.byId.get("state-snapshot-body").querySelectorAll(".inline-input")[0];
+  assert.ok(noteInput);
+  noteInput.dispatch("blur", { target: noteInput });
+  assert.ok(h.byId.get("state-apply-bar").classList.contains("hidden"), "blur without edits must not queue ops");
+
+  // H2: select Bob, edit Bob's coins to 999, then Bob leaves -> edits must be discarded, NOT applied to Alice!
+  const entrySel = h.byId.get("state-entry-bar").querySelectorAll(".entry-select")[0];
+  entrySel.value = "Bob";
+  entrySel.dispatch("change", { target: entrySel });
+  valBtns = h.byId.get("state-snapshot-body").querySelectorAll(".inline-val-btn");
+  valBtns[0].dispatch("click", { target: valBtns[0] });
+  const coinsInput = h.byId.get("state-snapshot-body").querySelectorAll(".inline-input")[0];
+  coinsInput.value = "999";
+  coinsInput.dispatch("blur", { target: coinsInput });
+  assert.ok(!h.byId.get("state-apply-bar").classList.contains("hidden"));
+
+  // Bob leaves; next state poll must immediately discard Bob's unsaved Apply edits!
+  bobPresent = false;
+  await h.flushPoll();
+  assert.equal(h.byId.get("state-apply-bar").querySelectorAll(".primary-btn").length, 0, "Bob's pending Apply must be discarded immediately when Bob leaves");
+  assert.equal(posted.length, 0);
+
+  // H4: Endpoints invoke card preserves outcome/reply banner across poll triggered after Invoke!
+  h.navTabs[2].dispatch("click", { target: h.navTabs[2] });
+  await h.settle();
+  const epRow = h.byId.get("ep-rows").querySelectorAll(".ep-row")[0];
+  epRow.dispatch("click", { target: epRow });
+  const invCard = h.byId.get("ep-invoke-card");
+  assert.ok(!invCard.classList.contains("hidden"));
+  const invBtn = invCard.querySelectorAll(".primary-btn")[0];
+  invBtn.dispatch("click", { target: invBtn });
+  await h.settle();
+  await h.flushPoll();
+  assert.ok(invCard.textContent.includes("Outcome: ok"), "Endpoints invoke card must preserve outcome across polls: " + invCard.textContent);
 });

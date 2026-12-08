@@ -901,3 +901,478 @@ fn inspector_log_dedup_pre_session_stale_heartbeat_and_state_formatting() {
         false
     );
 }
+
+#[test]
+fn interactive_inspector_command_bridge_security_read_only_and_release_isolation() {
+    use rogrid::check_project_with_all_options;
+    use rogrid::inspector_commands::DevInspectorKeys;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/server")).unwrap();
+    fs::create_dir_all(root.join("src/client")).unwrap();
+    fs::create_dir_all(root.join("src/shared")).unwrap();
+
+    fs::write(
+        root.join("rogrid.toml"),
+        "[project]\nname = \"InteractiveLab\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/server/Game.luau"),
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Game = {}
+
+Game.match = RoGrid.state({
+	phase = "lobby" :: "lobby" | "playing",
+	timeLeft = 30,
+	banner = nil :: string?,
+})
+
+Game.profile = RoGrid.playerState({
+	coins = 0,
+})
+
+Game.scores = RoGrid.publicMap("string", {
+	points = 0,
+})
+
+Game.roles = RoGrid.privateMap("Player", {
+	role = "Villager",
+})
+
+Game.buy = RoGrid.request(function(_p: Player, item: string, qty: number): boolean
+	local _ = item
+	return qty > 0
+end, { wire = "standard" })
+
+Game.packedHit = RoGrid.event(function(_p: Player, dmg: RoGrid.u16)
+	local _ = dmg
+end, { wire = "buffer" })
+
+return Game
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/client/Hud.luau"),
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Hud = {}
+Hud.notify = RoGrid.event(function(msg: string)
+	local _ = msg
+end)
+return Hud
+"#,
+    )
+    .unwrap();
+
+    let dev_keys = DevInspectorKeys {
+        command_key: "c".repeat(64),
+        poll_key: "p".repeat(64),
+    };
+
+    // 1. Dev emit stamps keys into ServerScriptService/RoGridBoot.server.luau;
+    //    Release emit ignores dev_keys completely and emits zero inspector/key identifiers.
+    let dev_check =
+        check_project_with_all_options(root, None, EmitMode::Dev, 1, None, Some(&dev_keys))
+            .expect("dev check ok");
+    let dev_boot = fs::read_to_string(
+        dev_check
+            .emitted
+            .out_dir
+            .join("ServerScriptService/RoGridBoot.server.luau"),
+    )
+    .unwrap();
+    assert!(dev_boot.contains(&dev_keys.command_key));
+    assert!(dev_boot.contains(&dev_keys.poll_key));
+
+    let rel_check =
+        check_project_with_all_options(root, None, EmitMode::Release, 0, None, Some(&dev_keys))
+            .expect("release check ok");
+    let rel_boot = fs::read_to_string(
+        rel_check
+            .emitted
+            .out_dir
+            .join("ServerScriptService/RoGridBoot.server.luau"),
+    )
+    .unwrap();
+    assert!(!rel_boot.contains("SERVER_INSPECTOR_META"));
+    assert!(!rel_boot.contains("commandKey"));
+    assert!(!rel_boot.contains("pollKey"));
+    assert!(!rel_boot.contains(&dev_keys.command_key));
+    assert!(
+        !rel_check
+            .emitted
+            .out_dir
+            .join("ServerScriptService/RoGridInspector.luau")
+            .exists()
+    );
+
+    // 2. Start companion server in --read-only mode: write commands return 403 immediately
+    let config = RoGridConfig::load_from_dir(root).unwrap();
+    let index = Arc::new(EndpointIndex::from_ir(&dev_check.ir, &config, 1));
+    let ro_store = Arc::new(Mutex::new(InspectorStore::new(Arc::clone(&index))));
+    let ro_shared = Arc::new(Mutex::new(CompanionSharedState::new(
+        root.to_path_buf(),
+        config.clone(),
+        Some(dev_check.ir.clone()),
+    )));
+    let ro_server = CompanionServer::start_with_inspector_options(
+        0,
+        ro_shared,
+        ro_store,
+        Arc::new(Mutex::new(())),
+        Arc::new(|_, _| {}),
+        false,
+        true,
+        Some(dev_keys.clone()),
+    )
+    .unwrap();
+    let ro_port = ro_server.port();
+    let ro_tok = ro_server.token().to_string();
+    let body = r#"{"kind":"setState","store":"Game.match","action":"patch","ops":[{"op":"set","path":["timeLeft"],"value":5}]}"#;
+    let (st_ro, _, ro_resp) = send_raw_http(
+        ro_port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{ro_port}\r\nAuthorization: Bearer {ro_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(st_ro, 403, "read-only mode must block commands: {ro_resp}");
+    let ro_poll_body = json!({
+        "pollKey": dev_keys.poll_key,
+        "sessionId": "s-ro",
+        "projectName": "InteractiveLab",
+        "waitMs": 10
+    })
+    .to_string();
+    let (st_ro_poll, _, ro_poll_resp) = send_raw_http(
+        ro_port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{ro_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ro_poll_body}",
+            ro_poll_body.len()
+        ),
+    );
+    assert_eq!(
+        st_ro_poll, 403,
+        "read-only mode must also block plugin /v1/commands polling: {ro_poll_resp}"
+    );
+    drop(ro_server);
+
+    // 3. Start interactive companion server
+    let store = Arc::new(Mutex::new(InspectorStore::new(Arc::clone(&index))));
+    let shared = Arc::new(Mutex::new(CompanionSharedState::new(
+        root.to_path_buf(),
+        config.clone(),
+        Some(dev_check.ir.clone()),
+    )));
+    let audit_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let audit_ref = Arc::clone(&audit_logs);
+    let emitter: LogEmitter = Arc::new(move |_lvl, msg| {
+        audit_ref.lock().unwrap().push(msg.to_string());
+    });
+    let mut server = CompanionServer::start_with_inspector_options(
+        0,
+        shared,
+        Arc::clone(&store),
+        Arc::new(Mutex::new(())),
+        emitter,
+        true,
+        false,
+        Some(dev_keys.clone()),
+    )
+    .unwrap();
+    let port = server.port();
+    let token = server.token().to_string();
+
+    // 3a. Origin security checks:
+    //     - Foreign Origin and Origin: null rejected (403)
+    //     - Any Origin on plugin route `/v1/commands` rejected (403)
+    //     - Exact same-origin `http://127.0.0.1:<port>` allowed on `/v1/inspect/command`
+    let (st_evil, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(st_evil, 403);
+
+    let (st_null, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(st_null, 403);
+
+    let poll_bad = json!({ "pollKey": "wrong", "sessionId": "s-1", "projectName": "InteractiveLab", "waitMs": 10 }).to_string();
+    let (st_bad_key, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{poll_bad}",
+            poll_bad.len()
+        ),
+    );
+    assert_eq!(st_bad_key, 403, "wrong pollKey must be rejected");
+
+    let poll_origin = json!({ "pollKey": dev_keys.poll_key, "sessionId": "s-1", "projectName": "InteractiveLab", "waitMs": 10 }).to_string();
+    let (st_plug_orig, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{poll_origin}",
+            poll_origin.len()
+        ),
+    );
+    assert_eq!(
+        st_plug_orig, 403,
+        "Origin must be forbidden on plugin routes"
+    );
+
+    // 3b. Submitting with NO live Studio poller fails fast with 409 Conflict
+    let (st_no_live, _, no_live_body) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(
+        st_no_live, 409,
+        "must return 409 when no live poller is connected: {no_live_body}"
+    );
+
+    // 3c. Register live poller via valid `POST /v1/commands`
+    let (st_poll_init, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{poll_origin}",
+            poll_origin.len()
+        ),
+    );
+    assert_eq!(st_poll_init, 200);
+
+    // 3d. Validation rules:
+    //     - Invalid union literal -> 400
+    //     - Unset non-optional field -> 400
+    //     - add on Player-keyed map -> 400
+    //     - --raw on buffer-wire endpoint -> 400
+    //     - Calling s2c endpoint -> 400
+    for bad_cmd in [
+        json!({"kind":"setState","store":"Game.match","action":"patch","ops":[{"op":"set","path":["phase"],"value":"invalid"}]}),
+        json!({"kind":"setState","store":"Game.match","action":"patch","ops":[{"op":"unset","path":["timeLeft"]}]}),
+        json!({"kind":"setState","store":"Game.roles","action":"add","key":"Alice"}),
+        json!({"kind":"callEndpoint","endpoint":"Game.packedHit","player":"Alice","args":["bad"],"raw":true}),
+        json!({"kind":"callEndpoint","endpoint":"Hud.notify","player":"Alice","args":["hi"]}),
+    ] {
+        let s = bad_cmd.to_string();
+        let (st_bad, _, resp_bad) = send_raw_http(
+            port,
+            &format!(
+                "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{s}",
+                s.len()
+            ),
+        );
+        assert_eq!(st_bad, 400, "expected 400 for {bad_cmd}, got {resp_bad}");
+    }
+
+    // 3e. Full 2-way async command round-trip: submit (202) -> Studio polls & receives commandKey -> posts result -> GET status returns completed
+    let valid_patch = json!({
+        "kind": "setState",
+        "store": "Game.match",
+        "action": "patch",
+        "ops": [
+            { "op": "set", "path": ["phase"], "value": "playing" },
+            { "op": "unset", "path": ["banner"] }
+        ]
+    })
+    .to_string();
+    let (st_sub, _, sub_body) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_patch}",
+            valid_patch.len()
+        ),
+    );
+    assert_eq!(st_sub, 202, "expected 202 Accepted: {sub_body}");
+    let sub_val: Value = serde_json::from_str(&sub_body).unwrap();
+    let cmd_id = sub_val["id"].as_str().unwrap().to_string();
+
+    // Audit echo written to terminal log emitter
+    assert!(
+        audit_logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("[Inspector] set-state Game.match")),
+        "injected command must be echoed to dev terminal"
+    );
+
+    // Studio polls and receives compiled tagged ops + commandKey
+    let (st_poll, _, poll_body) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{poll_origin}",
+            poll_origin.len()
+        ),
+    );
+    assert_eq!(st_poll, 200);
+    let poll_val: Value = serde_json::from_str(&poll_body).unwrap();
+    let cmds = poll_val["commands"].as_array().unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0]["id"], cmd_id);
+    assert_eq!(cmds[0]["commandKey"], dev_keys.command_key);
+    assert_eq!(cmds[0]["ops"][0]["value"]["k"], "str");
+    assert_eq!(cmds[0]["ops"][0]["value"]["v"], "playing");
+    assert_eq!(cmds[0]["ops"][1]["op"], "unset");
+
+    // Studio posts result
+    let res_payload = json!({
+        "pollKey": dev_keys.poll_key,
+        "id": cmd_id,
+        "ok": true,
+        "result": { "store": "Game::match", "action": "patch", "value": { "phase": "playing", "timeLeft": 30 } }
+    })
+    .to_string();
+    let (st_res, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{res_payload}",
+            res_payload.len()
+        ),
+    );
+    assert_eq!(st_res, 200);
+
+    // UI/CLI polls GET /v1/inspect/command/<id>
+    let (st_get, _, get_body) = send_raw_http(
+        port,
+        &format!(
+            "GET /v1/inspect/command/{cmd_id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        ),
+    );
+    assert_eq!(st_get, 200);
+    let get_val: Value = serde_json::from_str(&get_body).unwrap();
+    assert_eq!(get_val["status"], "completed");
+    assert_eq!(get_val["result"]["value"]["phase"], "playing");
+
+    // 4. Test `extract_replayable_event` refuses aggregated & truncated events
+    let trunc_ev = json!({
+        "direction": "c2s",
+        "endpoint": "Game::buy",
+        "aggregated": false,
+        "args": [{ "t": "string", "v": "abc", "len": 5000, "truncated": true }]
+    });
+    assert!(rogrid::inspect::extract_replayable_event(&trunc_ev).is_err());
+
+    let agg_ev = json!({
+        "direction": "c2s",
+        "endpoint": "Game::buy",
+        "aggregated": true,
+        "args": ["Sword", 1]
+    });
+    assert!(rogrid::inspect::extract_replayable_event(&agg_ev).is_err());
+
+    let ok_ev = json!({
+        "direction": "c2s",
+        "endpoint": "Game::buy",
+        "aggregated": false,
+        "player": { "name": "Alice", "userId": 1 },
+        "args": ["Sword", 1]
+    });
+    let (ep, pl, args) = rogrid::inspect::extract_replayable_event(&ok_ev).unwrap();
+    assert_eq!(ep, "Game::buy");
+    assert_eq!(pl, Some(json!(1)));
+    assert_eq!(args, vec![json!("Sword"), json!(1)]);
+
+    // 5. Audit regressions:
+    //    - M3: Release init.luau has zero `devInjectors` code
+    let rel_init = fs::read_to_string(
+        rel_check
+            .emitted
+            .out_dir
+            .join("ReplicatedStorage/RoGrid/init.luau"),
+    )
+    .unwrap();
+    assert!(
+        !rel_init.contains("devInjectors"),
+        "release init.luau must not contain devInjectors"
+    );
+
+    //    - M6: explicit `value: null` on optional field succeeds; `__truncated` table rejected;
+    //      empty `[]` accepted for Map type
+    let null_patch = json!({
+        "kind": "setState",
+        "store": "Game.match",
+        "action": "patch",
+        "ops": [{ "op": "set", "path": ["banner"], "value": null }]
+    })
+    .to_string();
+    let (st_null_op, _, null_op_body) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{null_patch}",
+            null_patch.len()
+        ),
+    );
+    assert_eq!(
+        st_null_op, 202,
+        "explicit null on optional field must succeed: {null_op_body}"
+    );
+
+    //    - M4: command bound to `s-1` is NOT dequeued by a different session `s-2`
+    let poll_other = json!({
+        "pollKey": dev_keys.poll_key,
+        "sessionId": "s-2",
+        "projectName": "InteractiveLab",
+        "waitMs": 10
+    })
+    .to_string();
+    let (st_p2, _, p2_body) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{poll_other}",
+            poll_other.len()
+        ),
+    );
+    assert_eq!(st_p2, 200);
+    let p2_val: Value = serde_json::from_str(&p2_body).unwrap();
+    assert_eq!(
+        p2_val["commands"].as_array().unwrap().len(),
+        0,
+        "session s-2 must NOT dequeue command bound to s-1"
+    );
+
+    //    - M6: `__truncated` table preview rejected by `extract_replayable_event` and `compile_json_to_tagged_value`
+    let trunc_tbl = json!({
+        "direction": "c2s",
+        "endpoint": "Game::buy",
+        "aggregated": false,
+        "args": [{ "a": 1, "__truncated": true }]
+    });
+    assert!(rogrid::inspect::extract_replayable_event(&trunc_tbl).is_err());
+
+    let map_ty = rogrid::ir::TypeIR::Map {
+        key: Box::new(rogrid::ir::TypeIR::String),
+        value: Box::new(rogrid::ir::TypeIR::Boolean),
+    };
+    assert!(rogrid::inspector_commands::compile_json_to_tagged_value(&json!([]), &map_ty).is_ok());
+    assert!(
+        rogrid::inspector_commands::compile_json_to_tagged_value(
+            &json!({ "a": true, "__truncated": true }),
+            &map_ty
+        )
+        .is_err()
+    );
+
+    //    - M7: Enum method names rejected at compile time
+    let enum_ty = rogrid::ir::TypeIR::RobloxEnum("Material".to_string());
+    assert!(
+        rogrid::inspector_commands::compile_json_to_tagged_value(&json!("GetEnumItems"), &enum_ty)
+            .is_err()
+    );
+
+    server.shutdown();
+}

@@ -11,7 +11,8 @@ use crate::companion::{map_studio_log_message_with_init_set, truncate_utf8};
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
-use crate::ir::{ProjectIR, Realm};
+use crate::inspector_commands::type_ir_to_ui_schema;
+use crate::ir::{MapKeyKind, ProjectIR, Realm, TypeIR};
 
 pub const COMPANION_LOCKFILE_REL: &str = ".rogrid/companion.json";
 const MAX_RETAINED_SESSIONS: usize = 16;
@@ -131,10 +132,13 @@ pub struct DeclaredEndpointInfo {
     pub name: String,
     pub kind: String,
     pub direction: String,
+    pub wire: String,
     pub src: String,
     pub params: Vec<DeclaredParamInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub return_type: Option<String>,
+    #[serde(skip)]
+    pub param_type_irs: Vec<TypeIR>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,9 +148,17 @@ pub struct DeclaredStateInfo {
     pub module: String,
     pub name: String,
     pub scope: String,
+    pub state_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_kind: Option<String>,
     pub src: String,
     #[serde(rename = "type")]
     pub ty: String,
+    pub schema: Value,
+    #[serde(skip)]
+    pub value_type_ir: Option<TypeIR>,
+    #[serde(skip)]
+    pub map_key_kind: Option<MapKeyKind>,
 }
 
 /// Precomputed immutable index of declared endpoints, states, and init-modules rebuilt once per dev build.
@@ -194,6 +206,7 @@ impl EndpointIndex {
                         ty: p.display_type.clone(),
                     })
                     .collect();
+                let param_type_irs: Vec<TypeIR> = ep.params.iter().map(|p| p.ty.clone()).collect();
                 endpoints.insert(
                     key.clone(),
                     DeclaredEndpointInfo {
@@ -202,9 +215,11 @@ impl EndpointIndex {
                         name: ep.name.clone(),
                         kind: ep.kind.as_str().to_string(),
                         direction: direction.to_string(),
+                        wire: ep.wire.as_str().to_string(),
                         src: format!("{rel_src}:{}", ep.line),
                         params,
                         return_type: ep.return_display_type.clone(),
+                        param_type_irs,
                     },
                 );
             }
@@ -215,6 +230,7 @@ impl EndpointIndex {
                     crate::ir::StateKind::Global | crate::ir::StateKind::PublicMap => "global",
                     crate::ir::StateKind::Player | crate::ir::StateKind::PrivateMap => "player",
                 };
+                let schema = type_ir_to_ui_schema(&st.value_type);
                 states.insert(
                     key.clone(),
                     DeclaredStateInfo {
@@ -222,8 +238,13 @@ impl EndpointIndex {
                         module: m.module_path.clone(),
                         name: st.name.clone(),
                         scope: scope.to_string(),
+                        state_kind: st.kind.as_str().to_string(),
+                        key_kind: st.key_kind.map(|k| k.as_str().to_string()),
                         src: format!("{rel_src}:{}", st.line),
                         ty: st.display_type.clone(),
+                        schema,
+                        value_type_ir: Some(st.value_type.clone()),
+                        map_key_kind: st.key_kind,
                     },
                 );
             }
@@ -426,7 +447,9 @@ struct InspectorSession {
     logs: VecDeque<InspectorLogEntry>,
     global_states: BTreeMap<String, StateSnapshotEntry>,
     player_states: BTreeMap<String, BTreeMap<String, PlayerStateSnapshotEntry>>,
+    private_map_rows: BTreeMap<String, Value>,
     hydrated_players: Vec<HydratedPlayerInfo>,
+    live_players: Vec<PlayerRef>,
     endpoint_stats: BTreeMap<String, EndpointRuntimeStats>,
 }
 
@@ -453,7 +476,9 @@ impl InspectorSession {
             logs: VecDeque::new(),
             global_states: BTreeMap::new(),
             player_states: BTreeMap::new(),
+            private_map_rows: BTreeMap::new(),
             hydrated_players: Vec::new(),
+            live_players: Vec::new(),
             endpoint_stats: BTreeMap::new(),
         }
     }
@@ -592,6 +617,8 @@ struct DirectEnrichedEvent<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     src: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wire: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     params: Option<&'a [DeclaredParamInfo]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     return_type: Option<&'a str>,
@@ -601,6 +628,7 @@ struct DirectEnrichedEvent<'a> {
 #[serde(rename_all = "camelCase")]
 struct EventsResponse<'a> {
     ok: bool,
+    read_only: bool,
     epoch: u64,
     project_name: &'a str,
     latest_build_id: u64,
@@ -633,6 +661,12 @@ struct GlobalStateEntryOut<'a> {
     src: Option<&'a str>,
     #[serde(rename = "type")]
     ty: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<&'a Value>,
     value: &'a Value,
     updated_at: u64,
 }
@@ -644,6 +678,12 @@ struct PlayerStateStoreOut<'a> {
     src: Option<&'a str>,
     #[serde(rename = "type")]
     ty: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_kind: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<&'a Value>,
     players: BTreeMap<&'a str, &'a PlayerStateSnapshotEntry>,
 }
 
@@ -651,6 +691,7 @@ struct PlayerStateStoreOut<'a> {
 #[serde(rename_all = "camelCase")]
 struct StateResponse<'a> {
     ok: bool,
+    read_only: bool,
     epoch: u64,
     project_name: &'a str,
     latest_build_id: u64,
@@ -664,7 +705,9 @@ struct StateResponse<'a> {
     declared_states: Vec<&'a DeclaredStateInfo>,
     global: BTreeMap<&'a str, GlobalStateEntryOut<'a>>,
     player: BTreeMap<&'a str, PlayerStateStoreOut<'a>>,
+    private_maps: BTreeMap<&'a str, &'a Value>,
     hydrated: &'a [HydratedPlayerInfo],
+    players: &'a [PlayerRef],
     mutations: Vec<&'a StateMutationRecord>,
 }
 
@@ -676,6 +719,7 @@ struct EndpointRowOut<'a> {
     name: &'a str,
     kind: &'a str,
     direction: &'a str,
+    wire: &'a str,
     src: &'a str,
     params: &'a [DeclaredParamInfo],
     return_type: Option<&'a str>,
@@ -707,6 +751,7 @@ struct EndpointsTotals {
 #[serde(rename_all = "camelCase")]
 struct EndpointsResponse<'a> {
     ok: bool,
+    read_only: bool,
     epoch: u64,
     project_name: &'a str,
     latest_build_id: u64,
@@ -954,6 +999,7 @@ pub struct IngestOutcome {
 /// Thread-safe telemetry store owned by `CompanionServer`, isolated from `emit_lock`.
 pub struct InspectorStore {
     epoch: u64,
+    read_only: bool,
     index: Arc<EndpointIndex>,
     sessions: Vec<InspectorSession>,
     standalone_logs: VecDeque<InspectorLogEntry>,
@@ -966,6 +1012,7 @@ impl InspectorStore {
     pub fn new(index: Arc<EndpointIndex>) -> Self {
         Self {
             epoch: now_unix_ms(),
+            read_only: false,
             index,
             sessions: Vec::new(),
             standalone_logs: VecDeque::new(),
@@ -973,6 +1020,10 @@ impl InspectorStore {
             pending_client_logs: VecDeque::new(),
             recent_log_dedup: VecDeque::new(),
         }
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     pub fn update_index(&mut self, index: Arc<EndpointIndex>) {
@@ -1239,6 +1290,14 @@ impl InspectorStore {
                     }
                 }
             }
+            if let Some(Value::Object(pm_map)) = states_obj.remove("privateMaps") {
+                if full {
+                    sess.private_map_rows.clear();
+                }
+                for (store_key, store_val) in pm_map {
+                    sess.private_map_rows.insert(store_key, store_val);
+                }
+            }
             if let Some(Value::Array(hydrated_arr)) = states_obj.remove("hydrated") {
                 let mut list = Vec::with_capacity(hydrated_arr.len());
                 for item in hydrated_arr {
@@ -1247,6 +1306,15 @@ impl InspectorStore {
                     }
                 }
                 sess.hydrated_players = list;
+            }
+            if let Some(Value::Array(players_arr)) = states_obj.remove("players") {
+                let mut list = Vec::with_capacity(players_arr.len());
+                for item in players_arr {
+                    if let Ok(info) = serde_json::from_value::<PlayerRef>(item) {
+                        list.push(info);
+                    }
+                }
+                sess.live_players = list;
             }
         }
 
@@ -1373,6 +1441,7 @@ impl InspectorStore {
         let Some(sess) = self.resolve_session(q.session_id.as_deref()) else {
             return EventsResponse {
                 ok: true,
+                read_only: self.read_only,
                 epoch: self.epoch,
                 project_name: &self.index.project_name,
                 latest_build_id: self.index.latest_build_id,
@@ -1422,6 +1491,7 @@ impl InspectorStore {
                 matched.push(DirectEnrichedEvent {
                     ev,
                     src: decl.map(|d| d.src.as_str()),
+                    wire: decl.map(|d| d.wire.as_str()),
                     params: decl.map(|d| d.params.as_slice()),
                     return_type: decl.and_then(|d| d.return_type.as_deref()),
                 });
@@ -1435,6 +1505,7 @@ impl InspectorStore {
 
         EventsResponse {
             ok: true,
+            read_only: self.read_only,
             epoch: self.epoch,
             project_name: &self.index.project_name,
             latest_build_id: self.index.latest_build_id,
@@ -1464,6 +1535,7 @@ impl InspectorStore {
         let Some(sess) = self.resolve_session(q.session_id.as_deref()) else {
             return StateResponse {
                 ok: true,
+                read_only: self.read_only,
                 epoch: self.epoch,
                 project_name: &self.index.project_name,
                 latest_build_id: self.index.latest_build_id,
@@ -1475,7 +1547,9 @@ impl InspectorStore {
                 declared_states,
                 global: BTreeMap::new(),
                 player: BTreeMap::new(),
+                private_maps: BTreeMap::new(),
                 hydrated: &[],
+                players: &[],
                 mutations: Vec::new(),
             };
         };
@@ -1497,6 +1571,9 @@ impl InspectorStore {
                     key: k.as_str(),
                     src: decl.map(|d| d.src.as_str()),
                     ty: decl.map(|d| d.ty.as_str()),
+                    state_kind: decl.map(|d| d.state_kind.as_str()),
+                    key_kind: decl.and_then(|d| d.key_kind.as_deref()),
+                    schema: decl.map(|d| &d.schema),
                     value: &v.value,
                     updated_at: v.updated_at,
                 },
@@ -1526,9 +1603,22 @@ impl InspectorStore {
                     key: store_key.as_str(),
                     src: decl.map(|d| d.src.as_str()),
                     ty: decl.map(|d| d.ty.as_str()),
+                    state_kind: decl.map(|d| d.state_kind.as_str()),
+                    key_kind: decl.and_then(|d| d.key_kind.as_deref()),
+                    schema: decl.map(|d| &d.schema),
                     players: per_player,
                 },
             );
+        }
+
+        let mut private_maps = BTreeMap::new();
+        for (store_key, rows_val) in &sess.private_map_rows {
+            if let Some(ref sf) = store_filter
+                && !sf.matches(store_key)
+            {
+                continue;
+            }
+            private_maps.insert(store_key.as_str(), rows_val);
         }
 
         let mutations: Vec<&StateMutationRecord> = sess
@@ -1554,6 +1644,7 @@ impl InspectorStore {
 
         StateResponse {
             ok: true,
+            read_only: self.read_only,
             epoch: self.epoch,
             project_name: &self.index.project_name,
             latest_build_id: self.index.latest_build_id,
@@ -1565,7 +1656,9 @@ impl InspectorStore {
             declared_states,
             global,
             player,
+            private_maps,
             hydrated: &sess.hydrated_players,
+            players: &sess.live_players,
             mutations,
         }
     }
@@ -1614,6 +1707,7 @@ impl InspectorStore {
                 name: &decl.name,
                 kind: &decl.kind,
                 direction: &decl.direction,
+                wire: &decl.wire,
                 src: &decl.src,
                 params: &decl.params,
                 return_type: decl.return_type.as_deref(),
@@ -1631,6 +1725,7 @@ impl InspectorStore {
 
         EndpointsResponse {
             ok: true,
+            read_only: self.read_only,
             epoch: self.epoch,
             project_name: &self.index.project_name,
             latest_build_id: self.index.latest_build_id,
@@ -1777,6 +1872,32 @@ impl InspectorStore {
     /// Directly serializes `/v1/inspect/events` into JSON bytes (zero intermediate `Value` tree).
     pub fn query_events_json(&self, q: &EventQuery) -> Vec<u8> {
         serde_json::to_vec(&self.build_events_response(q)).unwrap_or_else(|_| b"{}".to_vec())
+    }
+
+    /// Looks up a single event by `(session_id, seq)` across both the general and failure rings.
+    pub fn query_event_by_seq_json(&self, session_id: Option<&str>, seq: u64) -> Option<Vec<u8>> {
+        let sess = self.resolve_session(session_id)?;
+        let ev_arc = sess
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.seq == seq)
+            .or_else(|| sess.failure_events.iter().rev().find(|e| e.seq == seq))?;
+        let ev = ev_arc.as_ref();
+        let decl = self.index.endpoints.get(&ev.endpoint);
+        let enriched = DirectEnrichedEvent {
+            ev,
+            src: decl.map(|d| d.src.as_str()),
+            wire: decl.map(|d| d.wire.as_str()),
+            params: decl.map(|d| d.params.as_slice()),
+            return_type: decl.and_then(|d| d.return_type.as_deref()),
+        };
+        let payload = serde_json::json!({
+            "ok": true,
+            "sessionId": sess.session_id,
+            "event": enriched,
+        });
+        serde_json::to_vec(&payload).ok()
     }
 
     /// Directly serializes `/v1/inspect/state` into JSON bytes.

@@ -31,6 +31,7 @@
         </div>
 
         <span class="stale-pill hidden" id="stale-pill" title="Roblox Studio is running an older dev build than disk"></span>
+        <span class="stale-pill hidden" id="readonly-pill" title="Inspector write commands are disabled (--read-only)">Read-Only</span>
       </div>
 
       <nav class="nav-tabs" role="tablist" aria-label="Inspector sections">
@@ -102,6 +103,9 @@
       <!-- STATE TAB -->
       <section id="view-state" class="view-section state-layout hidden">
         <aside class="state-rail">
+          <div class="rail-search-wrap">
+            <input id="state-rail-search" class="search-input rail-search" type="text" placeholder="Filter stores..." autocomplete="off" />
+          </div>
           <div class="rail-scroll" id="state-rail-list"></div>
           <div class="rail-footer" id="state-rail-footer">0 stores · 0 players hydrated</div>
         </aside>
@@ -118,9 +122,11 @@
                 <button type="button" class="seg-btn" data-mode="json">JSON</button>
               </div>
             </div>
+            <div id="state-entry-bar" class="state-entry-bar hidden"></div>
             <div id="state-snapshot-body" class="snapshot-body">
               <div class="empty-state">Start Play Solo to inspect live global and per-player replicated state.</div>
             </div>
+            <div id="state-apply-bar" class="apply-bar hidden"></div>
           </div>
 
           <div class="surface-card">
@@ -166,10 +172,11 @@
           </div>
           <div id="ep-rows" class="table-body"></div>
           <div class="table-footer">
-            <span id="ep-footer-note">Joined with RoGrid IR — declared-but-never-called endpoints appear dimmed.</span>
+            <span id="ep-footer-note">Joined with RoGrid IR — click any C→S endpoint to invoke it live in Play Solo.</span>
             <button type="button" class="cli-copy-inline" id="ep-cli-copy">rogrid inspect endpoints --unused</button>
           </div>
         </div>
+        <div id="ep-invoke-card" class="detail-card hidden"></div>
       </section>
     </main>
   </div>

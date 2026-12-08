@@ -2,9 +2,9 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::diagnostics::{Diagnostic, codes, sanitize_terminal_text};
 use crate::inspector::CompanionLockfile;
@@ -122,6 +122,118 @@ impl InspectClient {
                 format!("invalid JSON from inspector server: {e}"),
             )
         })
+    }
+
+    pub fn post_json(&self, path: &str, payload: &Value) -> Result<(u16, Value), Diagnostic> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let mut stream =
+            TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
+                Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!(
+                        "failed to connect to inspector server on 127.0.0.1:{}: {e}",
+                        self.port
+                    ),
+                )
+            })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let body_bytes = serde_json::to_vec(payload).map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!("failed to serialize command payload: {e}"),
+            )
+        })?;
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.token,
+            body_bytes.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(&body_bytes))
+            .map_err(|e| {
+                Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!("failed to send inspector command to `{path}`: {e}"),
+                )
+            })?;
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!("failed to read inspector response from `{path}`: {e}"),
+            )
+        })?;
+
+        let raw_str = String::from_utf8(raw).map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!("invalid UTF-8 response from inspector server: {e}"),
+            )
+        })?;
+        let (resp_head, body_str) = raw_str.split_once("\r\n\r\n").ok_or_else(|| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                "malformed HTTP response from inspector server",
+            )
+        })?;
+        let status_code = resp_head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed: Value = serde_json::from_str(body_str)
+            .unwrap_or_else(|_| json!({ "ok": false, "error": body_str.trim() }));
+        Ok((status_code, parsed))
+    }
+
+    /// Submits a command to `POST /v1/inspect/command` (202 Accepted) and polls
+    /// `GET /v1/inspect/command/<id>` until completion or timeout.
+    pub fn run_command(&self, payload: &Value, timeout_ms: u64) -> Result<Value, Diagnostic> {
+        let (status, submitted) = self.post_json("/v1/inspect/command", payload)?;
+        if status != 202 && status != 200 {
+            let err_msg = submitted
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("command rejected by companion server");
+            return Err(Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!("inspector command failed (HTTP {status}): {err_msg}"),
+            ));
+        }
+        let Some(cmd_id) = submitted.get("id").and_then(Value::as_str) else {
+            return Err(Diagnostic::error(
+                codes::BUILD_FAILED,
+                "companion server did not return a command id",
+            ));
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let poll_path = format!("/v1/inspect/command/{cmd_id}");
+        loop {
+            let resp = self.get_json(&poll_path)?;
+            let st = resp
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending");
+            if st != "pending" {
+                return Ok(resp);
+            }
+            if Instant::now() >= deadline {
+                return Err(Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!(
+                        "timed out waiting for Roblox Studio to execute command `{cmd_id}` (command may still complete in Studio)"
+                    ),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -525,6 +637,222 @@ pub fn format_logs_human(data: &Value) -> String {
             "[{}] {}",
             jstr(l, "level", "output"),
             sanitize_terminal_text(jstr(l, "message", ""))
+        );
+    }
+    out
+}
+
+/// Converts a JSON patch object plus optional `--unset` dot-paths into `set`/`unset` command ops.
+pub fn build_patch_ops(
+    patch_obj: Option<&Value>,
+    unset_paths: &[String],
+) -> Result<Vec<Value>, Diagnostic> {
+    let mut ops = Vec::new();
+    if let Some(val) = patch_obj {
+        let Some(map) = val.as_object() else {
+            return Err(Diagnostic::error(
+                codes::BUILD_FAILED,
+                "patch JSON must be an object (e.g. '{\"timeLeft\": 3}'); pass `--replace` to set a non-object value",
+            ));
+        };
+        for (k, v) in map {
+            if v.is_null() {
+                ops.push(json!({ "op": "unset", "path": [k] }));
+            } else {
+                ops.push(json!({ "op": "set", "path": [k], "value": v }));
+            }
+        }
+    }
+    for raw_path in unset_paths {
+        let segs: Vec<String> = raw_path
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if segs.is_empty() {
+            return Err(Diagnostic::error(
+                codes::BUILD_FAILED,
+                "`--unset` path cannot be empty",
+            ));
+        }
+        ops.push(json!({ "op": "unset", "path": segs }));
+    }
+    if ops.is_empty() {
+        return Err(Diagnostic::error(
+            codes::BUILD_FAILED,
+            "provide a JSON patch object, `--unset <field>`, `--replace`, `--add`, `--remove`, or `--viewers`",
+        ));
+    }
+    Ok(ops)
+}
+
+/// Verifies a captured Inspector event is safe to prefill & replay (non-aggregated C->S with non-truncated args).
+pub fn extract_replayable_event(
+    event: &Value,
+) -> Result<(String, Option<Value>, Vec<Value>), Diagnostic> {
+    let dir = event
+        .get("direction")
+        .and_then(Value::as_str)
+        .unwrap_or("c2s");
+    if dir != "c2s" {
+        return Err(Diagnostic::error(
+            codes::BUILD_FAILED,
+            "cannot replay a server-to-client (s2c) event; only client-to-server (c2s) events can be replayed",
+        ));
+    }
+    if event
+        .get("aggregated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(Diagnostic::error(
+            codes::BUILD_FAILED,
+            "cannot replay a burst-aggregated event (only a sample is retained); pass explicit `--args` with `rogrid inspect call` instead",
+        ));
+    }
+    let endpoint = event
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Diagnostic::error(codes::BUILD_FAILED, "captured event is missing `endpoint`")
+        })?
+        .to_string();
+    let player_sel = event.get("player").and_then(|p| {
+        p.get("userId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id != 0)
+            .map(|id| json!(id))
+            .or_else(|| p.get("name").and_then(Value::as_str).map(|n| json!(n)))
+    });
+    let raw_args = event
+        .get("args")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut clean_args = Vec::with_capacity(raw_args.len());
+    for (idx, item) in raw_args.iter().enumerate() {
+        let cleaned = unbox_preview_arg(item).map_err(|reason| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!(
+                    "cannot replay event: arg #{} is lossy/non-replayable ({reason}); pass explicit `--args` to override",
+                    idx + 1
+                ),
+            )
+        })?;
+        clean_args.push(cleaned);
+    }
+    Ok((endpoint, player_sel, clean_args))
+}
+
+fn unbox_preview_arg(val: &Value) -> Result<Value, String> {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(val.clone()),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(unbox_preview_arg(it)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => {
+            if map.get("truncated").and_then(Value::as_bool) == Some(true)
+                || map.get("__truncated").and_then(Value::as_bool) == Some(true)
+            {
+                return Err("truncated preview".to_string());
+            }
+            if let Some(tag) = map.get("t").and_then(Value::as_str)
+                && map.len() <= 4
+            {
+                return match tag {
+                    "nil" => Ok(Value::Null),
+                    "EnumItem" => map
+                        .get("v")
+                        .and_then(Value::as_str)
+                        .map(|s| json!(s))
+                        .ok_or_else(|| "malformed EnumItem preview".to_string()),
+                    "truncated" | "cycle" | "buffer" | "bytes" | "Instance" | "function"
+                    | "thread" => Err(format!("{tag} preview cannot be reconstructed")),
+                    other => Err(format!("preview tag `{other}` requires explicit `--args`")),
+                };
+            }
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), unbox_preview_arg(v)?);
+            }
+            Ok(Value::Object(out))
+        }
+    }
+}
+
+pub fn format_command_result_human(resp: &Value) -> String {
+    let mut out = String::new();
+    let status = jstr(resp, "status", "unknown");
+    let id = jstr(resp, "id", "?");
+    if status == "completed" {
+        if let Some(res) = resp.get("result") {
+            if let Some(ep) = res.get("endpoint").and_then(Value::as_str) {
+                let outcome = jstr(res, "outcome", "ok");
+                let _ = writeln!(
+                    out,
+                    "OK [{id}] call {} -> outcome={outcome}",
+                    sanitize_terminal_text(&ep.replace("::", "."))
+                );
+                if let Some(detail) = res.get("detail").and_then(Value::as_str) {
+                    let _ = writeln!(out, "  detail: {}", sanitize_terminal_text(detail));
+                }
+                if let Some(reply) = res.get("reply")
+                    && !reply.is_null()
+                {
+                    let _ = writeln!(
+                        out,
+                        "  reply: {}",
+                        sanitize_terminal_text(&serde_json::to_string(reply).unwrap_or_default())
+                    );
+                }
+                return out;
+            }
+            if let Some(store) = res.get("store").and_then(Value::as_str) {
+                if let Some(viewers) = res.get("viewers").and_then(Value::as_array) {
+                    let names: Vec<String> = viewers
+                        .iter()
+                        .filter_map(|v| v.get("name").and_then(Value::as_str))
+                        .map(sanitize_terminal_text)
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "OK [{id}] viewers updated on {} -> [{}]",
+                        sanitize_terminal_text(&store.replace("::", ".")),
+                        names.join(", ")
+                    );
+                    return out;
+                }
+                let action = jstr(res, "action", "patch");
+                let _ = writeln!(
+                    out,
+                    "OK [{id}] {action} applied to {}",
+                    sanitize_terminal_text(&store.replace("::", "."))
+                );
+                if let Some(val) = res.get("value")
+                    && !val.is_null()
+                {
+                    let _ = writeln!(
+                        out,
+                        "  value: {}",
+                        sanitize_terminal_text(&serde_json::to_string(val).unwrap_or_default())
+                    );
+                }
+                return out;
+            }
+        }
+        let _ = writeln!(out, "OK [{id}] command completed");
+    } else {
+        let err = jstr(resp, "error", "command failed");
+        let _ = writeln!(
+            out,
+            "FAILED [{id}] ({status}): {}",
+            sanitize_terminal_text(err)
         );
     }
     out

@@ -123,10 +123,10 @@ local function isSkippedReplicatedStorageDescendant(inst: Instance): boolean
 	return false
 end
 
-local function postJson(url: string, payload: any): boolean
+local function postJsonWithResponse(url: string, payload: any): (boolean, any)
 	local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
 	if not encodeOk then
-		return false
+		return false, nil
 	end
 	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
 		Url = url,
@@ -134,7 +134,16 @@ local function postJson(url: string, payload: any): boolean
 		Headers = { ["Content-Type"] = "application/json" },
 		Body = encoded,
 	})
-	return reqOk and res.Success
+	if not reqOk or not res.Success then
+		return false, nil
+	end
+	local decOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+	return true, if decOk then data else nil
+end
+
+local function postJson(url: string, payload: any): boolean
+	local ok = postJsonWithResponse(url, payload)
+	return ok
 end
 
 local activeMaxWorldNodes = MAX_WORLD_NODES
@@ -341,9 +350,11 @@ if RunService:IsRunning() then
 	local lastProjectName: string? = nil
 	local lastBuildId: number? = nil
 	local lastRevision: string? = nil
+	local activePollKey: string? = nil
 	local lastPostClock = 0
 	local flushing = false
 	local connected = false
+	local commandPollerStarted = false
 
 	local function attachBindable(inst: Instance?)
 		if inst ~= nil and inst.Name == INSPECTOR_BINDABLE_NAME and inst:IsA("BindableFunction") then
@@ -454,6 +465,90 @@ if RunService:IsRunning() then
 		table.clear(logQueue)
 	end)
 
+	local function executeQueuedCommand(bf: BindableFunction, pollKey: string, cmd: any)
+		local cmdId = if type(cmd) == "table" and type(cmd.id) == "string" then cmd.id else nil
+		if cmdId == nil then
+			return
+		end
+		local encOk, cmdJson = pcall(HttpService.JSONEncode, HttpService, cmd)
+		if not encOk then
+			postJson(`{url}/v1/commands/result`, {
+				pollKey = pollKey,
+				id = cmdId,
+				ok = false,
+				error = "plugin failed to encode command JSON",
+			})
+			return
+		end
+		local invOk, rawResp = pcall(function()
+			return bf:Invoke("exec", cmdJson)
+		end)
+		local resp: any = nil
+		if invOk and type(rawResp) == "string" then
+			local decOk, decoded = pcall(HttpService.JSONDecode, HttpService, rawResp)
+			if decOk and type(decoded) == "table" then
+				resp = decoded
+			end
+		elseif invOk and type(rawResp) == "table" then
+			resp = rawResp
+		end
+		if type(resp) == "table" then
+			postJson(`{url}/v1/commands/result`, {
+				pollKey = pollKey,
+				id = cmdId,
+				ok = resp.ok == true,
+				result = resp.result,
+				error = resp.error,
+			})
+		else
+			postJson(`{url}/v1/commands/result`, {
+				pollKey = pollKey,
+				id = cmdId,
+				ok = false,
+				error = if invOk then "malformed response from RoGridInspector" else tostring(rawResp),
+			})
+		end
+	end
+
+	local function ensureCommandPoller()
+		if commandPollerStarted or activePollKey == nil or not isLoopbackHost(host) then
+			return
+		end
+		commandPollerStarted = true
+		task.spawn(function()
+			while running do
+				if not connected or activePollKey == nil or inspectorBindable == nil or inspectorBindable.Parent == nil then
+					task.wait(0.25)
+					continue
+				end
+				local pollKey = activePollKey
+				local bf = inspectorBindable
+				local ok, data = postJsonWithResponse(`{url}/v1/commands`, {
+					pollKey = pollKey,
+					sessionId = lastSessionId or "",
+					projectName = lastProjectName or "",
+					buildId = lastBuildId or 0,
+					waitMs = 2500,
+				})
+				if not running then
+					break
+				end
+				if ok and type(data) == "table" and type(data.commands) == "table" and #data.commands > 0 then
+					for _, cmd in ipairs(data.commands) do
+						task.spawn(function()
+							executeQueuedCommand(bf, pollKey, cmd)
+							if running and connected then
+								flushTelemetry(false)
+							end
+						end)
+					end
+				elseif not ok then
+					task.wait(0.5)
+				end
+			end
+		end)
+	end
+
 	task.spawn(function()
 		while running do
 			if not connected then
@@ -462,6 +557,26 @@ if RunService:IsRunning() then
 				else
 					task.wait(1.5)
 					continue
+				end
+			end
+			if activePollKey == nil and inspectorBindable ~= nil and inspectorBindable.Parent ~= nil then
+				local okPing, pingRes = pcall(function()
+					return (inspectorBindable :: BindableFunction):Invoke("ping")
+				end)
+				if okPing and type(pingRes) == "table" then
+					if type(pingRes.sessionId) == "string" then
+						lastSessionId = pingRes.sessionId
+					end
+					if type(pingRes.projectName) == "string" then
+						lastProjectName = pingRes.projectName
+					end
+					if type(pingRes.buildId) == "number" then
+						lastBuildId = pingRes.buildId
+					end
+					if type(pingRes.pollKey) == "string" and pingRes.pollKey ~= "" then
+						activePollKey = pingRes.pollKey
+						ensureCommandPoller()
+					end
 				end
 			end
 			flushTelemetry(false)

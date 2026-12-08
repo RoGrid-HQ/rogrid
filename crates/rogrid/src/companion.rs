@@ -19,6 +19,9 @@ use crate::inspector::{
     CompanionLockfile, EndpointIndex, EventQuery, InspectorStore, StateQuery, constant_time_eq,
     generate_session_token, now_unix_ms,
 };
+use crate::inspector_commands::{
+    CommandHub, CommandSubmitError, DevInspectorKeys, SubmitCommandRequest,
+};
 use crate::ir::{ProjectIR, Realm};
 use crate::world::{MAX_WORLD_DEPTH, WorldData, WorldNode};
 
@@ -28,7 +31,8 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_WORLD_NODES: usize = DEFAULT_MAX_WORLD_NODES;
 pub const MAX_LOG_ENTRIES_PER_REQUEST: usize = 500;
 pub const MAX_LOG_ENTRY_BYTES: usize = 16 * 1024;
-pub const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 12;
+pub const MAX_LONG_POLL_CONNECTIONS: usize = 2;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_MODULE_PATH_BYTES: usize = 256;
@@ -117,6 +121,7 @@ pub struct CompanionServer {
     local_addr: SocketAddr,
     token: String,
     inspector: Arc<Mutex<InspectorStore>>,
+    command_hub: Arc<CommandHub>,
     lockfile_root: Option<PathBuf>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -154,6 +159,29 @@ impl CompanionServer {
         log_emitter: LogEmitter,
         write_lockfile: bool,
     ) -> std::io::Result<Self> {
+        Self::start_with_inspector_options(
+            port,
+            shared,
+            inspector,
+            emit_lock,
+            log_emitter,
+            write_lockfile,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_inspector_options(
+        port: u16,
+        shared: Arc<Mutex<CompanionSharedState>>,
+        inspector: Arc<Mutex<InspectorStore>>,
+        emit_lock: Arc<Mutex<()>>,
+        log_emitter: LogEmitter,
+        write_lockfile: bool,
+        read_only: bool,
+        dev_keys: Option<DevInspectorKeys>,
+    ) -> std::io::Result<Self> {
         let token = generate_session_token().map_err(std::io::Error::other)?;
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let listener = TcpListener::bind(addr)?;
@@ -184,8 +212,14 @@ impl CompanionServer {
         let running = Arc::new(AtomicBool::new(true));
         let running_thread = Arc::clone(&running);
         let active_workers = Arc::new(AtomicUsize::new(0));
+        let active_long_polls = Arc::new(AtomicUsize::new(0));
         let bound_port = local_addr.port();
+        if let Ok(mut st) = inspector.lock() {
+            st.set_read_only(read_only);
+        }
         let inspector_thread = Arc::clone(&inspector);
+        let command_hub = Arc::new(CommandHub::new(read_only, dev_keys));
+        let hub_thread = Arc::clone(&command_hub);
         let token_arc = Arc::new(token.clone());
 
         let thread = thread::Builder::new()
@@ -200,10 +234,12 @@ impl CompanionServer {
                             if try_acquire_worker(&active_workers) {
                                 let shared_ref = Arc::clone(&shared);
                                 let inspector_ref = Arc::clone(&inspector_thread);
+                                let hub_ref = Arc::clone(&hub_thread);
                                 let token_ref = Arc::clone(&token_arc);
                                 let emit_ref = Arc::clone(&emit_lock);
                                 let log_ref = Arc::clone(&log_emitter);
                                 let workers_ref = Arc::clone(&active_workers);
+                                let lp_ref = Arc::clone(&active_long_polls);
                                 let spawned = thread::Builder::new()
                                     .name("rogrid-companion-worker".to_string())
                                     .spawn(move || {
@@ -220,6 +256,8 @@ impl CompanionServer {
                                             &token_ref,
                                             &shared_ref,
                                             &inspector_ref,
+                                            &hub_ref,
+                                            &lp_ref,
                                             &emit_ref,
                                             &log_ref,
                                         );
@@ -251,6 +289,7 @@ impl CompanionServer {
             local_addr,
             token,
             inspector,
+            command_hub,
             lockfile_root,
             running,
             thread: Some(thread),
@@ -281,8 +320,13 @@ impl CompanionServer {
         Arc::clone(&self.inspector)
     }
 
+    pub fn command_hub(&self) -> Arc<CommandHub> {
+        Arc::clone(&self.command_hub)
+    }
+
     pub fn shutdown(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        self.command_hub.shutdown();
         if let Some(handle) = self.thread.take() {
             // Wake blocking `accept()` immediately via a brief loopback connect.
             let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(200));
@@ -610,6 +654,7 @@ struct ParsedRequest {
     method: String,
     path: String,
     query: String,
+    origin: Option<String>,
     authorization: Option<String>,
     body: Vec<u8>,
 }
@@ -621,6 +666,31 @@ fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
         || h == format!("[::1]:{expected_port}")
         || h == "127.0.0.1"
         || h == "localhost"
+}
+
+fn is_allowed_same_origin(origin: &str, expected_port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    if o == "null" {
+        return false;
+    }
+    o == format!("http://127.0.0.1:{expected_port}")
+        || o == format!("http://localhost:{expected_port}")
+}
+
+fn try_acquire_bounded(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    while current < limit {
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(next) => current = next,
+        }
+    }
+    false
 }
 
 fn apply_remaining_timeout(stream: &TcpStream, deadline: Instant) -> Result<(), HttpParseError> {
@@ -695,7 +765,8 @@ fn read_http_request(
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut host_header: Option<String> = None;
-    let mut has_origin = false;
+    let mut origin_header: Option<String> = None;
+    let mut duplicate_origin = false;
     let mut forbidden_fetch_site = false;
     let mut content_type: Option<String> = None;
     let mut authorization: Option<String> = None;
@@ -743,7 +814,11 @@ fn read_http_request(
                     host_header = Some(val_trimmed.to_string());
                 }
                 "origin" => {
-                    has_origin = true;
+                    if origin_header.is_some() {
+                        duplicate_origin = true;
+                    } else {
+                        origin_header = Some(val_trimmed.to_string());
+                    }
                 }
                 "sec-fetch-site" => {
                     let site = val_trimmed.to_ascii_lowercase();
@@ -768,10 +843,18 @@ fn read_http_request(
     if !is_allowed_loopback_host(&host, expected_port) {
         return Err(HttpParseError::Forbidden("disallowed Host header"));
     }
-    if has_origin || forbidden_fetch_site {
+    if duplicate_origin || forbidden_fetch_site {
         return Err(HttpParseError::Forbidden(
             "cross-origin requests are not allowed",
         ));
+    }
+    if let Some(ref origin) = origin_header {
+        let is_inspect_api = path.starts_with("/v1/inspect/");
+        if !is_inspect_api || !is_allowed_same_origin(origin, expected_port) {
+            return Err(HttpParseError::Forbidden(
+                "cross-origin requests are not allowed",
+            ));
+        }
     }
     if method == "POST" {
         let is_json = content_type
@@ -829,6 +912,7 @@ fn read_http_request(
         method,
         path,
         query,
+        origin: origin_header,
         authorization,
         body,
     })
@@ -949,12 +1033,15 @@ fn write_method_not_allowed(stream: &mut TcpStream) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     expected_port: u16,
     session_token: &str,
     shared: &Arc<Mutex<CompanionSharedState>>,
     inspector: &Arc<Mutex<InspectorStore>>,
+    command_hub: &Arc<CommandHub>,
+    active_long_polls: &Arc<AtomicUsize>,
     emit_lock: &Arc<Mutex<()>>,
     log_emitter: &LogEmitter,
 ) {
@@ -1257,6 +1344,273 @@ fn handle_connection(
             }
         }
 
+        "/v1/commands" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            if req.origin.is_some() {
+                write_json_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "ok": false, "error": "Origin header not allowed on plugin routes" }),
+                );
+                return;
+            }
+            let payload: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": format!("invalid commands poll JSON: {e}") }),
+                    );
+                    return;
+                }
+            };
+            let poll_key = payload.get("pollKey").and_then(Value::as_str);
+            let session_id = payload
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let build_id = payload.get("buildId").and_then(Value::as_u64).unwrap_or(0);
+            let wait_ms = payload
+                .get("waitMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(2_500);
+            let expected_proj = shared
+                .lock()
+                .map(|s| s.project_name.clone())
+                .unwrap_or_default();
+            if let Some(proj) = payload.get("projectName").and_then(Value::as_str)
+                && !proj.is_empty()
+                && !expected_proj.is_empty()
+                && proj != expected_proj
+            {
+                write_json_response(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    &json!({ "ok": false, "error": format!("project mismatch: expected '{expected_proj}', got '{proj}'") }),
+                );
+                return;
+            }
+
+            if !try_acquire_bounded(active_long_polls, MAX_LONG_POLL_CONNECTIONS) {
+                write_json_response(
+                    &mut stream,
+                    429,
+                    "Too Many Requests",
+                    &json!({ "ok": false, "error": "too many concurrent command pollers" }),
+                );
+                return;
+            }
+            struct LongPollGuard<'a>(&'a AtomicUsize);
+            impl Drop for LongPollGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _lp_guard = LongPollGuard(active_long_polls);
+
+            match command_hub.poll_commands(poll_key, session_id, build_id, wait_ms) {
+                Ok(commands) => {
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({ "ok": true, "commands": commands }),
+                    );
+                }
+                Err(msg) => {
+                    write_json_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                }
+            }
+        }
+
+        "/v1/commands/result" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            if req.origin.is_some() {
+                write_json_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    &json!({ "ok": false, "error": "Origin header not allowed on plugin routes" }),
+                );
+                return;
+            }
+            let payload: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": format!("invalid command result JSON: {e}") }),
+                    );
+                    return;
+                }
+            };
+            let poll_key = payload.get("pollKey").and_then(Value::as_str);
+            let Some(id) = payload.get("id").and_then(Value::as_str) else {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "ok": false, "error": "missing command `id`" }),
+                );
+                return;
+            };
+            let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let result = payload.get("result").cloned();
+            if let Some(ref res_val) = result
+                && serde_json::to_vec(res_val).map(|b| b.len()).unwrap_or(0) > 256 * 1024
+            {
+                write_json_response(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "ok": false, "error": "command result exceeds 256 KiB limit" }),
+                );
+                return;
+            }
+            let error = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .map(|s| truncate_utf8(s, 4096).to_string());
+            match command_hub.complete_command(poll_key, id, ok, result, error) {
+                Ok(found) => {
+                    write_json_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({ "ok": true, "recorded": found }),
+                    );
+                }
+                Err(msg) => {
+                    write_json_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                }
+            }
+        }
+
+        "/v1/inspect/command" => {
+            if req.method != "POST" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
+                write_json_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({ "ok": false, "error": "missing or invalid bearer token" }),
+                );
+                return;
+            }
+            let submit_req: SubmitCommandRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": format!("invalid command JSON: {e}") }),
+                    );
+                    return;
+                }
+            };
+            let index = {
+                let store = inspector.lock().unwrap_or_else(|e| e.into_inner());
+                store.index()
+            };
+            match command_hub.submit_command(submit_req, &index) {
+                Ok((id, summary)) => {
+                    log_emitter("info", &format!("[Inspector] {summary}"));
+                    write_json_response(
+                        &mut stream,
+                        202,
+                        "Accepted",
+                        &json!({ "ok": true, "id": id, "status": "pending" }),
+                    );
+                }
+                Err(CommandSubmitError::ReadOnly(msg)) => {
+                    write_json_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                }
+                Err(
+                    CommandSubmitError::NoLiveSession(msg) | CommandSubmitError::StaleBuild(msg),
+                ) => {
+                    write_json_response(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                }
+                Err(CommandSubmitError::QueueFull(msg)) => {
+                    write_json_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                }
+                Err(CommandSubmitError::BadRequest(msg)) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": msg }),
+                    );
+                }
+            }
+        }
+
+        path if path.starts_with("/v1/inspect/command/") => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
+                write_json_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    &json!({ "ok": false, "error": "missing or invalid bearer token" }),
+                );
+                return;
+            }
+            let cmd_id = &path["/v1/inspect/command/".len()..];
+            match command_hub.get_command_status(cmd_id) {
+                Some(st) => write_json_response(&mut stream, 200, "OK", &st),
+                None => write_json_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({ "ok": false, "error": format!("unknown command `{cmd_id}`") }),
+                ),
+            }
+        }
+
         "/inspector" | "/inspector/" => {
             if req.method != "GET" {
                 write_method_not_allowed(&mut stream);
@@ -1326,29 +1680,44 @@ fn handle_connection(
                             "projectName": idx.project_name,
                             "latestBuildId": idx.latest_build_id,
                             "version": env!("CARGO_PKG_VERSION"),
+                            "readOnly": command_hub.is_read_only(),
+                            "livePoller": command_hub.has_live_poller(),
+                            "pollerSessionId": command_hub.poller_session_id(),
                         }))
                         .unwrap_or_else(|_| b"{}".to_vec())
                     }
                     "/v1/inspect/events" => {
-                        let q = EventQuery {
-                            session_id,
-                            since: params
-                                .get("since")
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(0),
-                            limit: params
-                                .get("limit")
-                                .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(0),
-                            endpoint: params.get("endpoint").cloned(),
-                            player: params.get("player").cloned(),
-                            outcome: params.get("outcome").cloned(),
-                            kind: params.get("kind").cloned(),
-                            failures_only: params
-                                .get("failures")
-                                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-                        };
-                        store.query_events_json(&q)
+                        if let Some(seq_num) = params.get("seq").and_then(|s| s.parse::<u64>().ok())
+                        {
+                            match store.query_event_by_seq_json(session_id.as_deref(), seq_num) {
+                                Some(bytes) => bytes,
+                                None => serde_json::to_vec(&json!({
+                                    "ok": false,
+                                    "error": format!("event #{seq_num} not found in session")
+                                }))
+                                .unwrap_or_else(|_| b"{}".to_vec()),
+                            }
+                        } else {
+                            let q = EventQuery {
+                                session_id,
+                                since: params
+                                    .get("since")
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .unwrap_or(0),
+                                limit: params
+                                    .get("limit")
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .unwrap_or(0),
+                                endpoint: params.get("endpoint").cloned(),
+                                player: params.get("player").cloned(),
+                                outcome: params.get("outcome").cloned(),
+                                kind: params.get("kind").cloned(),
+                                failures_only: params
+                                    .get("failures")
+                                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            };
+                            store.query_events_json(&q)
+                        }
                     }
                     "/v1/inspect/state" => {
                         let q = StateQuery {

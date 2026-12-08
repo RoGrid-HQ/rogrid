@@ -20,11 +20,12 @@ use crate::diagnostics::{Diagnostic, render_diagnostics, render_diagnostics_clie
 use crate::emitter::EmitMode;
 use crate::emitter::project::build_rojo_project_json_value;
 use crate::fs_util;
-use crate::inspector::{EndpointIndex, InspectorStore};
+use crate::inspector::{EndpointIndex, InspectorStore, generate_session_token};
+use crate::inspector_commands::DevInspectorKeys;
 use crate::plugin;
 use crate::summary::format_endpoint_summary;
 use crate::world::WorldData;
-use crate::{CheckResult, check_project_with_options};
+use crate::{CheckResult, check_project_with_all_options};
 
 pub const SERVER_ERROR_OVERLAY_REL: &str =
     ".rogrid/out/ServerScriptService/RoGridDevError.server.luau";
@@ -39,6 +40,7 @@ pub struct DevOptions {
     pub sync_port: Option<u16>,
     pub plugin_port: u16,
     pub no_plugin: bool,
+    pub read_only: bool,
 }
 
 impl Default for DevOptions {
@@ -50,6 +52,7 @@ impl Default for DevOptions {
             sync_port: None,
             plugin_port: DEFAULT_COMPANION_PORT,
             no_plugin: false,
+            read_only: false,
         }
     }
 }
@@ -182,8 +185,24 @@ pub fn run_build_cycle_with_build_id(
     live_world: Option<&WorldData>,
     dev_build_id: u64,
 ) -> BuildCycleOutcome {
+    run_build_cycle_with_keys(project_root, live_world, dev_build_id, None)
+}
+
+pub fn run_build_cycle_with_keys(
+    project_root: &Path,
+    live_world: Option<&WorldData>,
+    dev_build_id: u64,
+    dev_keys: Option<&DevInspectorKeys>,
+) -> BuildCycleOutcome {
     let start = Instant::now();
-    match check_project_with_options(project_root, live_world, EmitMode::Dev, dev_build_id) {
+    match check_project_with_all_options(
+        project_root,
+        live_world,
+        EmitMode::Dev,
+        dev_build_id,
+        None,
+        dev_keys,
+    ) {
         Ok(check) => {
             clear_studio_error_overlay(project_root);
             let pm = create_package_manager(check.config.package_manager);
@@ -353,8 +372,24 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let mut last_revision: Option<String> = None;
     let mut dev_build_id: u64 = 1;
 
+    // Generate per-run Studio <-> Companion command/poll keys BEFORE the first dev build
+    // so `RoGridBoot.server.luau` stamps them into dev-only `SERVER_INSPECTOR_META`.
+    // In `--read-only` mode, never emit keys so Studio's `exec` path remains completely disarmed.
+    let dev_keys: Option<DevInspectorKeys> =
+        if options.no_plugin || options.once || options.read_only {
+            None
+        } else {
+            match (generate_session_token(), generate_session_token()) {
+                (Ok(command_key), Ok(poll_key)) => Some(DevInspectorKeys {
+                    command_key,
+                    poll_key,
+                }),
+                _ => None,
+            }
+        };
+
     // 1. Initial build cycle
-    let initial = run_build_cycle_with_build_id(project_root, None, dev_build_id);
+    let initial = run_build_cycle_with_keys(project_root, None, dev_build_id, dev_keys.as_ref());
     let initial_ok = matches!(initial, BuildCycleOutcome::Ok { .. });
     print_cycle_outcome(&initial, &mut last_revision, true);
 
@@ -409,13 +444,15 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let mut companion_server: Option<CompanionServer> = if options.no_plugin {
         None
     } else {
-        match CompanionServer::start_with_inspector(
+        match CompanionServer::start_with_inspector_options(
             options.plugin_port,
             Arc::clone(&shared_state),
             Arc::clone(&inspector_store),
             Arc::clone(&emit_lock),
             default_log_emitter(),
             true,
+            options.read_only,
+            dev_keys.clone(),
         ) {
             Ok(server) => {
                 println!(
@@ -423,6 +460,9 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                     server.port()
                 );
                 println!("[rogrid] Inspector UI -> {}", server.inspector_url());
+                if options.read_only {
+                    println!("[rogrid] Inspector write commands disabled (--read-only)");
+                }
                 Some(server)
             }
             Err(e) => {
@@ -555,10 +595,11 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                         let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let live_world =
                             shared_state.lock().ok().and_then(|s| s.live_world.clone());
-                        run_build_cycle_with_build_id(
+                        run_build_cycle_with_keys(
                             project_root,
                             live_world.as_ref(),
                             dev_build_id,
+                            dev_keys.as_ref(),
                         )
                     };
                     if let BuildCycleOutcome::Ok { ref check, .. } = outcome {

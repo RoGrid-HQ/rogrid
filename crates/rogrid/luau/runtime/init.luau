@@ -3700,6 +3700,22 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 		return list
 	end
 
+	function handle._peekViewers(key: any): { any }
+		local wk = wireByExt[key]
+		if wk == nil then
+			return {}
+		end
+		local viewers = rowViewers[wk]
+		if viewers == nil then
+			return {}
+		end
+		local list: { any } = {}
+		for p in pairs(viewers) do
+			table.insert(list, p)
+		end
+		return list
+	end
+
 	function handle._collectDirtyPatches(
 		key: string,
 		hydrated: { [any]: boolean },
@@ -3863,6 +3879,11 @@ function internal.attachInspector(inspectorModule: any, meta: { [string]: any }?
 		peekStates = peekStates,
 		getHydratedPlayers = getHydratedPlayersList,
 		getMutationSourceSite = getMutationSourceSite,
+		globalStates = globalStates,
+		playerStates = playerStates,
+		getPlayers = getPlayers,
+		getTask = getTask,
+		flushStates = internal.flushStates,
 	})
 	activeInspector = created
 	return created
@@ -6419,6 +6440,20 @@ function internal.registerServerModule(
 			end
 		else
 			error("Unsupported RoGrid server endpoint kind: " .. tostring(epSchema.kind), 2)
+		end
+
+		if activeInspector ~= nil and activeInspector.registerServerEndpoint ~= nil then
+			activeInspector.registerServerEndpoint({
+				remoteName = remoteName,
+				modulePath = modulePath,
+				endpointName = endpointName,
+				epSchema = epSchema,
+				handler = handler,
+				combinedChecks = combinedChecks,
+				endpointInfo = endpointInfo,
+				checkLabels = checkLabels,
+				runChecksAsync = runChecksAsync,
+			})
 		end
 	end
 end
