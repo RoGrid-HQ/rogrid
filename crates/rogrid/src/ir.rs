@@ -434,6 +434,9 @@ pub struct ModuleIR {
     pub states: Vec<StateDef>,
     /// `RoGrid.tag(...)` world behavior bindings discovered in this module.
     pub tags: Vec<TagBindingDef>,
+    /// Whether this module declares top-level `RoGrid.onPlayer(...)` lifecycle hooks.
+    #[serde(default)]
+    pub has_player_hooks: bool,
     /// Shared module imports referenced in endpoint type annotations: local var name -> `@shared/...`.
     pub type_imports: BTreeMap<String, String>,
 }
@@ -724,6 +727,20 @@ impl ProjectIR {
         self.modules
             .iter()
             .filter(|m| m.realm == Realm::Client && !m.tags.is_empty())
+            .collect()
+    }
+
+    pub fn server_auto_boot_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::Server && (!m.tags.is_empty() || m.has_player_hooks))
+            .collect()
+    }
+
+    pub fn client_auto_boot_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::Client && (!m.tags.is_empty() || m.has_player_hooks))
             .collect()
     }
 

@@ -223,6 +223,7 @@ pub fn parse_project_with_wire_override(
         let mut inline_module_check_labels: Option<Vec<String>> = None;
         let mut states: Vec<StateDef> = Vec::new();
         let mut tags: Vec<TagBindingDef> = Vec::new();
+        let mut has_player_hooks = false;
         let mut type_imports: BTreeMap<String, String> = BTreeMap::new();
 
         if let Some(rogrid_alias) = &pf.rogrid_alias {
@@ -233,6 +234,7 @@ pub fn parse_project_with_wire_override(
             inline_module_check_labels = decls.inline_module_check_labels;
             states = decls.states;
             tags = decls.tags;
+            has_player_hooks = decls.has_player_hooks;
             type_imports = decls.type_imports;
             diagnostics.extend(decls.diagnostics);
         }
@@ -250,6 +252,7 @@ pub fn parse_project_with_wire_override(
             inline_module_check_labels,
             states,
             tags,
+            has_player_hooks,
             type_imports,
         });
     }
@@ -518,13 +521,14 @@ const ROGRID_DECLARATION_METHODS: &[&str] = &[
     "publicMap",
     "privateMap",
     "tag",
+    "onPlayer",
 ];
 
 impl<'a> Visitor for RoGridCallCollector<'a> {
     fn visit_function_call(&mut self, call: &FunctionCall) {
         if let Some((method_name, span)) = match_rogrid_call_head(call, self.alias) {
-            // `RoGrid.flush()` is a runtime helper callable anywhere (e.g. before `player:Kick()` or `BindToClose`).
-            if method_name == "flush" {
+            // `RoGrid.flush()` and `RoGrid.onLeave(player, resource)` are runtime helpers callable anywhere.
+            if method_name == "flush" || method_name == "onLeave" {
                 return;
             }
             let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
@@ -719,6 +723,7 @@ struct ModuleDeclarations {
     inline_module_check_labels: Option<Vec<String>>,
     states: Vec<StateDef>,
     tags: Vec<TagBindingDef>,
+    has_player_hooks: bool,
     type_imports: BTreeMap<String, String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -743,6 +748,8 @@ fn extract_module_declarations(
     let mut candidates: Vec<(String, &FunctionCall)> = Vec::new();
     // Candidate top-level `RoGrid.tag(...)` calls
     let mut tag_candidates: Vec<&FunctionCall> = Vec::new();
+    // Candidate top-level `RoGrid.onPlayer(...)` calls
+    let mut on_player_candidates: Vec<&FunctionCall> = Vec::new();
     // Candidate top-level `RoGrid.checks({ ... })` calls
     let mut checks_candidates: Vec<&FunctionCall> = Vec::new();
     // Candidate same-file top-level local table literals (for M2 check count resolution)
@@ -817,7 +824,7 @@ fn extract_module_declarations(
                     }
                 }
             }
-            // Form 4: Top-level `RoGrid.tag("TagName", ...)` and `RoGrid.checks({ ... })`
+            // Form 4: Top-level `RoGrid.tag("TagName", ...)`, `RoGrid.onPlayer(...)`, and `RoGrid.checks({ ... })`
             Stmt::FunctionCall(call) => {
                 if let Some((method_name, _)) = extract_rogrid_call_args(call, rogrid_alias) {
                     if method_name == "tag" {
@@ -825,6 +832,11 @@ fn extract_module_declarations(
                             recognized_call_bytes.insert(start.bytes());
                         }
                         tag_candidates.push(call);
+                    } else if method_name == "onPlayer" {
+                        if let Some((start, _)) = call.range() {
+                            recognized_call_bytes.insert(start.bytes());
+                        }
+                        on_player_candidates.push(call);
                     } else if method_name == "checks" {
                         if let Some((start, _)) = call.range() {
                             recognized_call_bytes.insert(start.bytes());
@@ -940,13 +952,17 @@ fn extract_module_declarations(
                 "dynamic or non-top-level `RoGrid.checks(...)` call is not allowed".to_string(),
                 "declare module-wide server checks once at module top level as `RoGrid.checks({ myCheck })`, or pass `{ checks = { myCheck } }` on an individual endpoint",
             ),
+            "onPlayer" => (
+                "dynamic or non-top-level `RoGrid.onPlayer(...)` call is not allowed".to_string(),
+                "declare player lifecycle hooks at module top level as `RoGrid.onPlayer(function(player: Player) ... end)`",
+            ),
             "event" | "unreliable" | "request" | "tag" => (
                 format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed"),
-                "declare endpoints/state statically at module top level on the returned module table, or tags/checks at top level as `RoGrid.tag(...)` / `RoGrid.checks({ ... })`",
+                "declare endpoints/state statically at module top level on the returned module table, or tags/hooks/checks at top level as `RoGrid.tag(...)` / `RoGrid.onPlayer(...)` / `RoGrid.checks({ ... })`",
             ),
             other => (
                 format!("unknown `RoGrid.{other}(...)` call"),
-                "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, or `RoGrid.tag`",
+                "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.tag`, `RoGrid.onPlayer`, `RoGrid.onLeave`, or `RoGrid.flush`",
             ),
         };
         diagnostics.push(
@@ -1034,6 +1050,55 @@ fn extract_module_declarations(
             }
             Err(diag) => diagnostics.push(diag),
         }
+    }
+
+    // Validate top-level `RoGrid.onPlayer(...)` declarations
+    let mut has_player_hooks = false;
+    for call in on_player_candidates {
+        let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+        if pf.realm == Realm::Shared {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::API_DISALLOWED_REALM,
+                    "cannot declare `RoGrid.onPlayer` inside `src/shared/`".to_string(),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span)
+                .with_help("move player lifecycle hooks into `src/server/` or `src/client/`"),
+            );
+            continue;
+        }
+
+        let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
+            extract_rogrid_call_args(call, rogrid_alias)
+        else {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::API_MALFORMED_CALL,
+                    "`RoGrid.onPlayer` must be called with parentheses: `RoGrid.onPlayer(function(player: Player) ... end)`",
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        };
+
+        let arg_count = arguments.len();
+        if arg_count != 1 {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::API_MALFORMED_CALL,
+                    format!(
+                        "`RoGrid.onPlayer` expects 1 argument (handler function), found {arg_count}"
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span),
+            );
+            continue;
+        }
+
+        has_player_hooks = true;
     }
 
     // Validate top-level `RoGrid.tag(...)` declarations
@@ -1553,6 +1618,7 @@ fn extract_module_declarations(
         inline_module_check_labels,
         states,
         tags,
+        has_player_hooks,
         type_imports: used_imports,
         diagnostics,
     }

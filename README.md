@@ -146,7 +146,7 @@ end)
 local Teams = {}
 Teams.plans = RoGrid.privateMap("string", { target = "" })
 Teams.plans.add("Red")
-Teams.plans.viewers("Red", redTeamPlayers)
+Teams.plans.setViewers("Red", redTeamPlayers)
 
 -- Client (read-only view, hydrated before client/main.luau runs)
 local CombatNet = require("@net/server/Combat")
@@ -171,6 +171,7 @@ conn:Disconnect()
 | `RoGrid.publicMap` | Server → all clients | Keyed public collections (player kills/teams, team scores, plots, bosses) |
 | `RoGrid.privateMap` | Server → chosen viewers | Keyed private collections (team plans, match secrets, spectator views) |
 | `RoGrid.tag` | Server or client world | Attaching lifecycle behavior to `CollectionService`-tagged Studio objects |
+| `RoGrid.onPlayer` / `RoGrid.onLeave` | Server or client players | Running per-player setup (including players already in game) and auto-cleaning connections, instances, or save hooks on leave |
 
 ### World Tag Behaviors & Studio Place Sync (`RoGrid.tag`)
 
@@ -183,14 +184,10 @@ local RoGrid = require("@rogrid")
 
 RoGrid.tag("Door", function(door: Model)
 	local prompt = door:WaitForChild("ProximityPrompt") :: ProximityPrompt
-	local conn = prompt.Triggered:Connect(function(player: Player)
+	-- Return a connection, Instance, thread, or cleanup function
+	return prompt.Triggered:Connect(function(player: Player)
 		-- open door
 	end)
-
-	-- Optional cleanup runs automatically when untagged or removed
-	return function()
-		conn:Disconnect()
-	end
 end)
 ```
 

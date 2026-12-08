@@ -184,7 +184,7 @@ end)
     );
     assert!(
         rogrid_stub
-            .contains("read tag: <T>(tag: WorldTag, handler: (instance: T) -> (() -> ())?) -> (),")
+            .contains("read tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),")
     );
 
     // 3. Verify `RoGridBoot.server.luau` and `RoGridBoot.client.luau` auto-require tag modules BEFORE `main`
@@ -373,5 +373,138 @@ end)
     assert!(
         boot.contains("[\"Door\"] = \"Instance\","),
         "unannotated handler must relax Door guard to Instance, boot was:\n{boot}"
+    );
+}
+
+#[test]
+fn on_player_and_on_leave_compile_auto_boot_and_emit_stubs() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"player-hooks\"\n",
+    );
+    write_file(
+        dir.path(),
+        "src/server/Profile.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Profile = {}
+Profile.plans = RoGrid.privateMap("string", { target = "" })
+Profile.equip = RoGrid.event(function(player: Player, item: string)
+    local unregister = RoGrid.onLeave(player, function()
+        local _ = item
+    end)
+    unregister()
+end)
+return Profile
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/server/Setup.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+RoGrid.onPlayer(function(player: Player)
+    RoGrid.onLeave(player, function() end)
+end)
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/client/Nametags.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+RoGrid.onPlayer(function(player: Player)
+    RoGrid.onLeave(player, function() end)
+end)
+"#,
+    );
+
+    check_project(dir.path()).expect("onPlayer/onLeave project should compile cleanly");
+
+    // 1. Server and client boot scripts auto-require onPlayer-only modules
+    let server_boot = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"),
+    )
+    .unwrap();
+    assert!(
+        server_boot.contains("@game/ServerScriptService/Server/Setup"),
+        "server boot must auto-require onPlayer-only module:\n{server_boot}"
+    );
+    let client_boot = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+    )
+    .unwrap();
+    assert!(
+        client_boot.contains("./Client/Nametags"),
+        "client boot must auto-require onPlayer-only module:\n{client_boot}"
+    );
+
+    // 2. Auto-booted onPlayer-only modules get `return nil` appended so ModuleScript require succeeds
+    let emitted_setup = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ServerScriptService/Server/Setup.luau"),
+    )
+    .unwrap();
+    assert!(
+        emitted_setup.trim_end().ends_with("return nil"),
+        "onPlayer-only server module must end with return nil:\n{emitted_setup}"
+    );
+
+    // 3. `@rogrid` stub exports Cleanable, onPlayer, onLeave, tag returning Cleanable?, and setViewers
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    assert!(stub.contains("export type Cleanable ="), "stub:\n{stub}");
+    assert!(
+        stub.contains("read onPlayer: (handler: (player: Player) -> Cleanable?) -> (),"),
+        "stub:\n{stub}"
+    );
+    assert!(
+        stub.contains("read onLeave: (player: Player, resource: Cleanable) -> () -> (),"),
+        "stub:\n{stub}"
+    );
+    assert!(
+        stub.contains("{ read Destroy: (self: any) -> () }"),
+        "stub:\n{stub}"
+    );
+    assert!(
+        stub.contains("read tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),"),
+        "stub:\n{stub}"
+    );
+    assert!(stub.contains("read setViewers:"), "stub:\n{stub}");
+    assert!(!stub.contains("read viewers:"), "stub:\n{stub}");
+
+    // 4. Reject RoGrid.onPlayer in src/shared/
+    let d_shared = TempDir::new().unwrap();
+    write_file(d_shared.path(), "rogrid.toml", "[project]\nname = \"s\"\n");
+    write_file(
+        d_shared.path(),
+        "src/shared/Bad.luau",
+        "local RoGrid = require(\"@rogrid\")\nRoGrid.onPlayer(function(p: Player) end)\nreturn {}\n",
+    );
+    let err_shared = check_project(d_shared.path()).err().unwrap();
+    assert!(
+        err_shared
+            .iter()
+            .any(|d| d.code == codes::API_DISALLOWED_REALM),
+        "{err_shared:#?}"
+    );
+
+    // 5. Reject non-top-level RoGrid.onPlayer
+    let d_nested = TempDir::new().unwrap();
+    write_file(d_nested.path(), "rogrid.toml", "[project]\nname = \"n\"\n");
+    write_file(
+        d_nested.path(),
+        "src/server/Nested.luau",
+        "local RoGrid = require(\"@rogrid\")\nlocal function f() RoGrid.onPlayer(function(p: Player) end) end\nreturn { f = f }\n",
+    );
+    let err_nested = check_project(d_nested.path()).err().unwrap();
+    assert!(
+        err_nested
+            .iter()
+            .any(|d| d.code == codes::API_MALFORMED_CALL),
+        "{err_nested:#?}"
     );
 }

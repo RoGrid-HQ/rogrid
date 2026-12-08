@@ -3719,7 +3719,7 @@ test("RoGrid.publicMap('string' & 'number'): add/set/update/remove, no-op semant
 	RoGrid._internal.resetEnv()
 end)
 
-test("RoGrid.privateMap: strict viewer isolation, dynamic viewers(), and PlayerRemoving pruning", function()
+test("RoGrid.privateMap: strict viewer isolation, dynamic setViewers(), and PlayerRemoving pruning", function()
 	local env = createMockEnv()
 	local alice = env.addPlayer("Alice")
 	local bob = env.addPlayer("Bob")
@@ -3801,7 +3801,7 @@ test("RoGrid.privateMap: strict viewer isolation, dynamic viewers(), and PlayerR
 	assertEqual(#charlieMsgs, 0)
 
 	-- Grant viewers = { alice, bob } -> Alice and Bob see "Red", Charlie NEVER gets a packet
-	Secrets.plans.viewers("Red", { alice, bob })
+	Secrets.plans.setViewers("Red", { alice, bob })
 	RoGrid._internal.flushStates()
 	task.wait()
 	assertEqual(plansClient.get("Red").target, "Vault", "Alice now sees Red plan")
@@ -3810,20 +3810,20 @@ test("RoGrid.privateMap: strict viewer isolation, dynamic viewers(), and PlayerR
 
 	-- Replace viewers = { bob } -> Alice receives removal delta, Charlie still gets 0 packets
 	table.clear(bobMsgs)
-	Secrets.plans.viewers("Red", { bob })
+	Secrets.plans.setViewers("Red", { bob })
 	RoGrid._internal.flushStates()
 	task.wait()
-	assertEqual(plansClient.get("Red"), nil, "Alice lost access after viewers() replaced")
+	assertEqual(plansClient.get("Red"), nil, "Alice lost access after setViewers() replaced")
 	assertEqual(#charlieMsgs, 0)
 
 	-- Share Bob's private Player role with Alice (e.g. teammates / mafia)
 	Secrets.roles.update(bob, function(r: any)
 		r.role = "Mafia"
 	end)
-	Secrets.roles.viewers(bob, { bob, alice })
+	Secrets.roles.setViewers(bob, { bob, alice })
 	RoGrid._internal.flushStates()
 	task.wait()
-	assertEqual(rolesClient.get(bob).role, "Mafia", "Alice sees Bob's role after viewers() granted")
+	assertEqual(rolesClient.get(bob).role, "Mafia", "Alice sees Bob's role after setViewers() granted")
 	assertEqual(#charlieMsgs, 0, "Charlie still never receives Bob's role")
 
 	-- Bob leaves -> Alice receives removal of Bob's role
@@ -3910,7 +3910,7 @@ test("RoGrid.publicMap('Player'): buffers client deltas arriving before Players.
 	RoGrid._internal.resetEnv()
 end)
 
-test("Map hardening: pre-bind validation, repeat snapshot dedup, viewers() array check, and UserId ownership", function()
+test("Map hardening: pre-bind validation, repeat snapshot dedup, setViewers() array check, and UserId ownership", function()
 	-- 1. M1: pre-bound invalid row must fail loudly in _bind (never poison hydration)
 	do
 		local env = createMockEnv()
@@ -4033,15 +4033,15 @@ test("Map hardening: pre-bind validation, repeat snapshot dedup, viewers() array
 		Secrets.plans.add("Red")
 
 		local okDict = pcall(function()
-			Secrets.plans.viewers("Red", { [alice] = true } :: any)
+			Secrets.plans.setViewers("Red", { [alice] = true } :: any)
 		end)
-		assertFalse(okDict, "viewers() must reject dictionary table")
+		assertFalse(okDict, "setViewers() must reject dictionary table")
 
 		local okHole = pcall(function()
 			local sparse: any = { [1] = alice, [3] = bob }
-			Secrets.plans.viewers("Red", sparse)
+			Secrets.plans.setViewers("Red", sparse)
 		end)
-		assertFalse(okHole, "viewers() must reject sparse array with nil hole")
+		assertFalse(okHole, "setViewers() must reject sparse array with nil hole")
 		RoGrid._internal.resetEnv()
 	end
 
@@ -4462,6 +4462,311 @@ test("Interactive Inspector exec: commandKey auth, setState (all 4 primitives), 
 	assertTrue(rBufOk.ok)
 	assertEqual(rBufOk.result.outcome, "ok")
 	assertEqual(bufHits[1], 42)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.onPlayer + RoGrid.onLeave: existing/joining, LIFO, state ordering, late cleanup, dedupe, and tag cleanables", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-player-hooks",
+		server = {},
+		client = {},
+		playerState = {
+			Profile = {
+				data = {
+					validateValue = function(v: any)
+						return type(v) == "table" and type(v.coins) == "number", nil
+					end,
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(schema)
+	local Profile = {
+		data = RoGrid.playerState({ coins = 10 }),
+	}
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.markServerReady()
+
+	local joined: { string } = {}
+	local order: { string } = {}
+	local savedCoins: { [string]: number } = {}
+	local connDisconnected = 0
+	local petDestroyed = 0
+	local dupRuns = 0
+
+	local mockConn = {
+		Disconnect = function()
+			connDisconnected += 1
+			table.insert(order, "conn")
+		end,
+	}
+	local mockPet = {
+		Destroy = function()
+			petDestroyed += 1
+			table.insert(order, "pet")
+		end,
+	}
+	local dupFn = function()
+		dupRuns += 1
+		table.insert(order, "dup")
+	end
+
+	-- Handler registered AFTER Alice is already in game
+	RoGrid.onPlayer(function(player: any)
+		table.insert(joined, player.Name)
+		Profile.data.set(player, { coins = if player == alice then 77 else 25 })
+		if player == alice then
+			RoGrid.onLeave(player, dupFn)
+			RoGrid.onLeave(player, dupFn) -- deduplicated!
+			RoGrid.onLeave(player, mockConn)
+			RoGrid.onLeave(player, mockPet)
+			RoGrid.onLeave(player, function()
+				table.insert(order, "boom")
+				error("simulated cleanup failure")
+			end)
+			RoGrid.onLeave(player, function()
+				-- Profile.data.get(player) must still be readable before deferred state drop!
+				savedCoins[player.Name] = Profile.data.get(player).coins
+				table.insert(order, "save")
+			end)
+		else
+			-- Shorthand return of a cleanable object works on onPlayer too
+			return {
+				Disconnect = function()
+					table.insert(order, "bob-ret")
+				end,
+			}
+		end
+	end)
+
+	task.wait()
+	assertEqual(#joined, 1, "existing player Alice received onPlayer")
+	assertEqual(joined[1], "Alice")
+
+	-- Newly joining player Bob
+	local bob = env.addPlayer("Bob")
+	task.wait()
+	assertEqual(#joined, 2, "joining player Bob received onPlayer")
+	assertEqual(joined[2], "Bob")
+
+	-- Non-cleanable argument to onLeave must error loudly
+	local okBad = pcall(function()
+		RoGrid.onLeave(alice, 123 :: any)
+	end)
+	assertFalse(okBad, "RoGrid.onLeave must reject non-cleanable values")
+
+	-- Alice leaves: cleanups run LIFO, error is isolated, save reads live coins, dup runs once
+	env.removePlayer(alice)
+	task.wait()
+	assertEqual(savedCoins["Alice"], 77, "onLeave must read playerState before deferred drop")
+	assertEqual(connDisconnected, 1, "connection disconnected on leave")
+	assertEqual(petDestroyed, 1, "instance destroyed on leave")
+	assertEqual(dupRuns, 1, "duplicate resource cleaned only once")
+	assertEqual(order[1], "save", "LIFO 1: save")
+	assertEqual(order[2], "boom", "LIFO 2: boom (isolated)")
+	assertEqual(order[3], "pet", "LIFO 3: pet")
+	assertEqual(order[4], "conn", "LIFO 4: conn")
+	assertEqual(order[5], "dup", "LIFO 5: dup")
+
+	-- Late RoGrid.onLeave after player already left cleans up IMMEDIATELY (no leak)
+	local lateCleaned = false
+	RoGrid.onLeave(alice, {
+		Disconnect = function()
+			lateCleaned = true
+		end,
+	})
+	assertTrue(lateCleaned, "late onLeave after player left must clean up immediately")
+
+	-- Bob leaves: returned cleanable from onPlayer runs
+	env.removePlayer(bob)
+	task.wait()
+	assertEqual(order[6], "bob-ret", "returned cleanable from onPlayer ran on Bob leave")
+
+	-- RoGrid.tag shorthand: returning a connection or Instance directly (normal + mid-yield removal)
+	local doorConnClosed = 0
+	local doorPart = env.makeInstance("Model", "Door1")
+	RoGrid.tag("DoorShort", function(_door: any)
+		return {
+			Disconnect = function()
+				doorConnClosed += 1
+			end,
+		}
+	end)
+	env.CollectionService:AddTag(doorPart, "DoorShort")
+	task.wait()
+	assertEqual(doorConnClosed, 0)
+	env.CollectionService:RemoveTag(doorPart, "DoorShort")
+	task.wait()
+	assertEqual(doorConnClosed, 1, "RoGrid.tag returning a connection must disconnect on untag")
+
+	local yieldPart = env.makeInstance("Model", "Door2")
+	local yieldDestroyed = 0
+	RoGrid.tag("DoorYield", function(_door: any)
+		task.wait(0.03)
+		return {
+			Destroy = function()
+				yieldDestroyed += 1
+			end,
+		}
+	end)
+	env.CollectionService:AddTag(yieldPart, "DoorYield")
+	env.CollectionService:RemoveTag(yieldPart, "DoorYield")
+	task.wait(0.06)
+	assertEqual(yieldDestroyed, 1, "RoGrid.tag mid-yield removal must destroy returned Instance")
+
+	RoGrid._internal.resetEnv()
+
+	-- Standalone (client-like, without initServer) onPlayer + onLeave
+	local env2 = createMockEnv()
+	local eve = env2.addPlayer("Eve")
+	RoGrid._internal.setEnv(env2)
+	local eveJoined = 0
+	local eveLeft = 0
+	RoGrid.onPlayer(function(p: any)
+		eveJoined += 1
+		RoGrid.onLeave(p, function()
+			eveLeft += 1
+		end)
+	end)
+	task.wait()
+	assertEqual(eveJoined, 1)
+	env2.removePlayer(eve)
+	task.wait()
+	assertEqual(eveLeft, 1, "standalone client-style onPlayer + onLeave works without initServer")
+	RoGrid._internal.resetEnv()
+end)
+
+test("onPlayer/onLeave Mythos regressions: H1 throwing/yielding table, M1 ready gate, M2 player guard, M3 unregister, L2 thread, L3 strict __index", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-mythos-lifecycle",
+		server = {},
+		client = {},
+		playerState = {
+			Profile = {
+				data = {
+					validateValue = function(v: any)
+						return type(v) == "table" and type(v.coins) == "number", nil
+					end,
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(schema)
+	local Profile = {
+		data = RoGrid.playerState({ coins = 0 }),
+	}
+
+	-- M1: registering onPlayer BEFORE markServerReady must NOT dispatch until markServerReady()!
+	local preReadyCalls = 0
+	RoGrid.onPlayer(function(player: any)
+		preReadyCalls += 1
+		Profile.data.set(player, { coins = 55 })
+	end)
+	task.wait()
+	assertEqual(preReadyCalls, 0, "M1: onPlayer must wait for markServerReady before dispatching existing players")
+
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.markServerReady()
+	task.wait()
+	assertEqual(preReadyCalls, 1, "M1: markServerReady dispatches queued onPlayer handlers after state is bound")
+	assertEqual(Profile.data.get(alice).coins, 55)
+
+	-- M2: non-Player and colon call must error cleanly (never destroy Player!)
+	local aliceDestroyed = false
+	alice.Destroy = function()
+		aliceDestroyed = true
+	end
+	local okStr = pcall(function()
+		RoGrid.onLeave("Alice" :: any, function() end)
+	end)
+	assertFalse(okStr, "M2: non-Player string must be rejected")
+	local okColon, colonErr = pcall(function()
+		(RoGrid :: any):onLeave(alice, function() end)
+	end)
+	assertFalse(okColon, "M2: colon call RoGrid:onLeave must be rejected")
+	assertFalse(aliceDestroyed, "M2: colon call must never destroy Player")
+	assertTrue(string.find(tostring(colonErr), "dot", 1, true) ~= nil, "M2: colon error mentions dot syntax")
+
+	-- L3: strict throwing __index table in isCleanable raises intended onLeave error (not metatable crash)
+	local strictObj = setmetatable({}, {
+		__index = function(_self, k)
+			error("forbidden field " .. tostring(k))
+		end,
+	})
+	local okStrict, strictErr = pcall(function()
+		RoGrid.onLeave(alice, strictObj :: any)
+	end)
+	assertFalse(okStrict, "L3: strict __index non-cleanable rejected")
+	assertTrue(string.find(tostring(strictErr), "RoGrid.onLeave expects", 1, true) ~= nil, "L3: raises intended onLeave assert")
+
+	-- M3: unregister function removes registration cleanly without running it
+	local cancelledRan = false
+	local cancelReg = RoGrid.onLeave(alice, function()
+		cancelledRan = true
+	end)
+	cancelReg()
+
+	-- L2: suspended thread cleanable is cancelled on leave
+	local threadDone = false
+	local bgThread = task.spawn(function()
+		task.wait(10)
+		threadDone = true
+	end)
+	RoGrid.onLeave(alice, bgThread)
+
+	-- H1: throwing __index guard + yielding table Destroy must NOT skip earlier save callback or dropPlayer!
+	local saveSawCoins: number? = nil
+	RoGrid.onLeave(alice, function()
+		saveSawCoins = Profile.data.get(alice).coins
+	end)
+
+	local yieldingDestroyRan = false
+	local yieldingTable = {
+		Destroy = function()
+			yieldingDestroyRan = true
+			task.wait(0.05)
+		end,
+	}
+	RoGrid.onLeave(alice, yieldingTable)
+
+	local poisonArmed = false
+	local poisonedTable = setmetatable({
+		Destroy = function() end,
+	}, {
+		__index = function(_self, k)
+			if poisonArmed then
+				error("use after destroy: " .. tostring(k))
+			end
+			return nil
+		end,
+	})
+	RoGrid.onLeave(alice, poisonedTable)
+	-- Now clear Destroy and arm throwing __index before leave!
+	rawset(poisonedTable :: any, "Destroy", nil)
+	poisonArmed = true
+
+	env.removePlayer(alice)
+	task.wait(0.02)
+	assertEqual(saveSawCoins, 55, "H1: earlier save callback must still run despite poisoned/yielding tables")
+	assertTrue(yieldingDestroyRan, "H1: yielding table Destroy started")
+	assertFalse(cancelledRan, "M3: unregistered callback must not run")
+	assertEqual(coroutine.status(bgThread), "dead", "L2: suspended thread cancelled on leave")
+	assertFalse(threadDone, "L2: cancelled thread must not resume")
+
+	-- Deferred _dropPlayer must still have run even with poisoned & yielding cleanables!
+	local okReadAfterDrop = pcall(function()
+		return Profile.data.get(alice)
+	end)
+	assertFalse(okReadAfterDrop, "H1: playerState must still be dropped after leave")
 
 	RoGrid._internal.resetEnv()
 end)

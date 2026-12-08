@@ -14,14 +14,10 @@ local RoGrid = require("@rogrid")
 
 RoGrid.tag("Door", function(door: Model)
 	local prompt = door:WaitForChild("ProximityPrompt") :: ProximityPrompt
-	local conn = prompt.Triggered:Connect(function(player: Player)
+	-- Return a connection, Instance, thread, or cleanup function
+	return prompt.Triggered:Connect(function(player: Player)
 		print(`{player.Name} opened {door.Name}`)
 	end)
-
-	-- Runs automatically when the door is untagged or destroyed
-	return function()
-		conn:Disconnect()
-	end
 end)
 ```
 
@@ -33,22 +29,20 @@ local RunService = game:GetService("RunService")
 local RoGrid = require("@rogrid")
 
 RoGrid.tag("Coin", function(coin: BasePart)
-	local conn = RunService.RenderStepped:Connect(function(dt: number)
+	return RunService.RenderStepped:Connect(function(dt: number)
 		coin.CFrame *= CFrame.Angles(0, dt * 2, 0)
 	end)
-
-	return function()
-		conn:Disconnect()
-	end
 end)
 ```
+
+If you have multiple resources to clean up, return a `function() ... end` closure as before.
 
 ## How `RoGrid.tag` works in your game
 
 - **Loaded automatically:** Any file under `src/server/` or `src/client/` containing `RoGrid.tag(...)` is loaded automatically before `main.luau` runs. Tag-only files do not need a `return` statement at the bottom.
 - **Handles existing and newly spawned objects:** RoGrid runs your function for every object already carrying the tag and for any object tagged or cloned later at runtime.
 - **Isolated per object:** Each tagged instance runs in its own protected thread, so an error on one broken door will not stop the rest of your map from working.
-- **Safe cleanup, even with `WaitForChild`:** If your handler returns a `function() ... end`, RoGrid runs it when the tag or object is removed. Even if your handler yields on `WaitForChild` and the object is destroyed before setup finishes, RoGrid still runs your returned cleanup function right away so connections never leak.
+- **Safe cleanup, even with `WaitForChild`:** If your handler returns a connection, `StateConnection`, `Instance`, `thread`, or `function() ... end`, RoGrid cleans it up automatically when the tag or object is removed. If your handler yields on `WaitForChild` and the object is removed before setup finishes, RoGrid runs your returned cleanup as soon as the handler returns so connections do not leak.
 - **Automatic class checks:** If you annotate `function(coin: BasePart)` and someone accidentally tags a `Folder` as `"Coin"` in Studio, RoGrid logs a clear warning and skips that object instead of crashing.
 
 ### Quick rules

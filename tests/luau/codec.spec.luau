@@ -2402,7 +2402,7 @@ local _ = Arena.stats.all()
 		p.target = "Bridge"
 		p.priority = 1
 	end)
-	Arena.plans.viewers("Red", { alice })
+	Arena.plans.setViewers("Red", { alice })
 
 	-- Hydrate Alice as local client
 	env.setLocalPlayer(alice)
@@ -2453,7 +2453,7 @@ local _ = Arena.stats.all()
 
 	-- Revoke Alice from viewers -> binary map op=0 deletes "Red" on Alice
 	table.clear(stateRemote._s2cLog)
-	Arena.plans.viewers("Red", { bob })
+	Arena.plans.setViewers("Red", { bob })
 	RoGrid._internal.flushStates()
 	expectEq(#stateRemote._s2cLog, 2, "both Alice (remove) and Bob (add) receive private binary delta")
 	expectEq(plansProxy.get("Red"), nil, "Alice no longer sees Red plan after binary removal delta")

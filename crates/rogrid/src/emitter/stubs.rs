@@ -156,7 +156,7 @@ export type PrivatePlayerMapHandle<T> = {{
 	--- Mutates a cloned row draft in place; must not yield or return a value.
 	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
 	--- Replaces the list of players allowed to see `player`'s row.
-	read viewers: (player: Player, players: {{ Player }}) -> (),
+	read setViewers: (player: Player, players: {{ Player }}) -> (),
 }}
 
 export type PrivateKeyedMapHandle<K, T> = {{
@@ -164,7 +164,7 @@ export type PrivateKeyedMapHandle<K, T> = {{
 	read get: (key: K) -> T?,
 	--- Returns a frozen snapshot of all rows.
 	read all: () -> {{ [K]: T }},
-	--- Creates a row for `key` from the default row if it does not already exist (visible to nobody until `.viewers()` is called).
+	--- Creates a row for `key` from the default row if it does not already exist (visible to nobody until `.setViewers()` is called).
 	read add: (key: K) -> (),
 	--- Creates or replaces the row for `key` after runtime validation.
 	read set: (key: K, nextRow: T) -> (),
@@ -173,12 +173,20 @@ export type PrivateKeyedMapHandle<K, T> = {{
 	--- Removes the row for `key` if present.
 	read remove: (key: K) -> (),
 	--- Replaces the list of players allowed to see `key`'s row.
-	read viewers: (key: K, players: {{ Player }}) -> (),
+	read setViewers: (key: K, players: {{ Player }}) -> (),
 }}
 
 export type StateConnection = {{
 	read Disconnect: (self: StateConnection) -> (),
 }}
+
+export type Cleanable =
+	(() -> ...any)
+	| RBXScriptConnection
+	| StateConnection
+	| Instance
+	| {{ read Destroy: (self: any) -> () }}
+	| thread
 
 export type Validator = (value: any) -> (boolean, string?)
 
@@ -233,7 +241,11 @@ export type RoGridApi = {{
 		(<T>(keyKind: "Player", defaultRow: T) -> PrivatePlayerMapHandle<T>)
 		& (<T>(keyKind: "string", defaultRow: T) -> PrivateKeyedMapHandle<string, T>)
 		& (<T>(keyKind: "number", defaultRow: T) -> PrivateKeyedMapHandle<number, T>),
-	read tag: <T>(tag: WorldTag, handler: (instance: T) -> (() -> ())?) -> (),
+	read tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),
+	--- Runs `handler` for every player already in the game and each player who joins (auto-booted in `src/server/` and `src/client/`).
+	read onPlayer: (handler: (player: Player) -> Cleanable?) -> (),
+	--- Registers a connection, Instance, Destroyable object, thread, or cleanup function to run when `player` leaves (or immediately if they already left). Returns a function that cancels the registration.
+	read onLeave: (player: Player, resource: Cleanable) -> () -> (),
 	--- Synchronously flushes any queued reliable events, request replies, and dirty replicated state immediately.
 	read flush: () -> (),
 }}
