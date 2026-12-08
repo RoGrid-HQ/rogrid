@@ -8,8 +8,8 @@ RoGrid gives you four server-owned state primitives, depending on whether you ar
 
 | | **Public (whole server)** | **Private (limited players)** |
 | :--- | :--- | :--- |
-| **One value** | **`RoGrid.state`**<br>Best for server-wide info: round timer, match phase, weather | **`RoGrid.playerState`**<br>Best for a player's own personal data: coins, inventory, settings |
-| **Multiple entries** *(by Player, Team, or ID)* | **`RoGrid.publicMap`**<br>Best for shared lists: leaderboards, team scores, plots, bosses | **`RoGrid.privateMap`**<br>Best for group or hidden data: Mafia roles, dungeon parties, team callouts |
+| **One value** | **`RoGrid.state`**<br />Best for server-wide info: round timer, match phase, weather | **`RoGrid.playerState`**<br />Best for a player's own personal data: coins, inventory, settings |
+| **Multiple entries** *(by Player, Team, or ID)* | **`RoGrid.publicMap`**<br />Best for shared lists: leaderboards, team scores, plots, bosses | **`RoGrid.privateMap`**<br />Best for group or hidden data: Mafia roles, dungeon parties, team callouts |
 
 :::caution[Live session sync is NOT DataStore saving]
 Replicated state keeps client UI in sync while players are in the server. It does **not** save to Roblox DataStores automatically. Load and save with `DataStoreService` in `PlayerAdded` and `PlayerRemoving` (pattern below).
