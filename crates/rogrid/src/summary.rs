@@ -119,11 +119,19 @@ fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
     for m in ir.server_state_modules() {
         for st in &m.states {
             let scope = match st.kind {
-                crate::ir::StateKind::Global => "global (all players)",
-                crate::ir::StateKind::Player => "private (per-player)",
+                crate::ir::StateKind::Global => "global (all players)".to_string(),
+                crate::ir::StateKind::Player => "private (per-player)".to_string(),
+                crate::ir::StateKind::PublicMap => format!(
+                    "public map ({})",
+                    st.key_kind.map(|k| k.as_str()).unwrap_or("string")
+                ),
+                crate::ir::StateKind::PrivateMap => format!(
+                    "private map ({})",
+                    st.key_kind.map(|k| k.as_str()).unwrap_or("string")
+                ),
             };
             state_rows.push((
-                scope.to_string(),
+                scope,
                 st.kind.as_str().to_string(),
                 clean_cell(&format!("{}.{}", m.module_path, st.name)),
                 clean_cell(&st.display_type),

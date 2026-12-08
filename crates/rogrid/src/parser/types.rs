@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use full_moon::ast::luau::{IndexedTypeInfo, TypeDeclaration, TypeFieldKey, TypeInfo};
+use full_moon::ast::{Expression, Field, Index, Prefix, Suffix, UnOp, Var};
 use full_moon::node::Node;
-use full_moon::tokenizer::{TokenReference, TokenType};
+use full_moon::tokenizer::{Symbol, TokenReference, TokenType};
 
 use crate::diagnostics::{Diagnostic, SourceSpan, codes};
 use crate::ir::{CompactNumberKind, PropertyAccess, Realm, RecordField, TypeIR};
@@ -598,6 +599,307 @@ fn resolve_inner(
             codes::TYPE_UNSUPPORTED,
             format!("unsupported Luau type `{}` in RoGrid endpoint", type_info),
             None,
+        )),
+    }
+}
+
+/// Infers a widened `TypeIR` from a static Luau literal expression (with optional `:: Type` casts).
+/// Used for zero-type state declarations (`RoGrid.publicMap`, `RoGrid.privateMap`, and unannotated
+/// `RoGrid.state` / `RoGrid.playerState` factories).
+pub fn infer_literal_type(
+    index: &TypeIndex,
+    current_key: &(Realm, String),
+    expr: &Expression,
+    source_file: &PathBuf,
+) -> Result<TypeResolveResult, Diagnostic> {
+    let mut used_shared_imports = BTreeMap::new();
+    let mut used_local_alias = false;
+    let ty = infer_literal_inner(
+        index,
+        current_key,
+        expr,
+        source_file,
+        &mut used_shared_imports,
+        &mut used_local_alias,
+    )?;
+    Ok(TypeResolveResult {
+        ty,
+        used_shared_imports,
+        used_local_alias,
+    })
+}
+
+fn infer_literal_inner(
+    index: &TypeIndex,
+    current_key: &(Realm, String),
+    expr: &Expression,
+    source_file: &PathBuf,
+    used_shared_imports: &mut BTreeMap<String, String>,
+    used_local_alias: &mut bool,
+) -> Result<TypeIR, Diagnostic> {
+    let span = node_span(expr);
+    let make_err = |code: &'static str, msg: String, help: Option<&str>| {
+        let mut d = Diagnostic::error(code, msg).with_file(source_file.clone());
+        if let Some(s) = span {
+            d = d.with_span(s);
+        }
+        if let Some(h) = help {
+            d = d.with_help(h);
+        }
+        d
+    };
+
+    match expr {
+        Expression::Parentheses { expression, .. } => infer_literal_inner(
+            index,
+            current_key,
+            expression,
+            source_file,
+            used_shared_imports,
+            used_local_alias,
+        ),
+
+        Expression::TypeAssertion { type_assertion, .. } => {
+            let res = resolve_type_info(index, current_key, type_assertion.cast_to(), source_file)?;
+            for (k, v) in res.used_shared_imports {
+                used_shared_imports.insert(k, v);
+            }
+            if res.used_local_alias {
+                *used_local_alias = true;
+            }
+            Ok(res.ty)
+        }
+
+        Expression::Number(_) => Ok(TypeIR::Number),
+
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => {
+            let mut inner = expression.as_ref();
+            while let Expression::Parentheses { expression: p, .. } = inner {
+                inner = p.as_ref();
+            }
+            if matches!(inner, Expression::Number(_)) {
+                Ok(TypeIR::Number)
+            } else {
+                Err(make_err(
+                    codes::TYPE_UNSUPPORTED,
+                    "cannot infer type from non-literal unary expression".to_string(),
+                    Some("use a numeric literal or add an explicit `:: number` cast"),
+                ))
+            }
+        }
+
+        Expression::String(_) => Ok(TypeIR::String),
+
+        Expression::Symbol(tok) => match tok.token_type() {
+            TokenType::Symbol {
+                symbol: Symbol::True | Symbol::False,
+            } => Ok(TypeIR::Boolean),
+            TokenType::Symbol {
+                symbol: Symbol::Nil,
+            } => Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                "cannot infer type from `nil`".to_string(),
+                Some(
+                    "add an explicit optional type cast, e.g. `nil :: string?` or `nil :: Player?`",
+                ),
+            )),
+            _ => Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                "cannot infer type from this symbol".to_string(),
+                Some("use a concrete literal value or add a `:: Type` cast"),
+            )),
+        },
+
+        Expression::TableConstructor(tbl) => {
+            let fields: Vec<&Field> = tbl.fields().iter().collect();
+            if fields.is_empty() {
+                return Err(make_err(
+                    codes::TYPE_UNSUPPORTED,
+                    "cannot infer type from empty table `{}`".to_string(),
+                    Some(
+                        "add an explicit type cast, e.g. `{} :: { string }` or `{} :: { [string]: number }`",
+                    ),
+                ));
+            }
+
+            let all_named = fields.iter().all(|f| matches!(f, Field::NameKey { .. }));
+            let all_array = fields.iter().all(|f| matches!(f, Field::NoKey(_)));
+
+            if all_named {
+                let mut record_fields = Vec::with_capacity(fields.len());
+                let mut seen = HashSet::new();
+                for field in fields {
+                    if let Field::NameKey { key, value, .. } = field {
+                        let field_name = extract_ident(key);
+                        if !seen.insert(field_name.clone()) {
+                            return Err(Diagnostic::error(
+                                codes::TYPE_UNSUPPORTED,
+                                format!("duplicate field `{field_name}` in table literal"),
+                            )
+                            .with_file(source_file.clone())
+                            .with_span(token_span(key)));
+                        }
+                        let field_ty = infer_literal_inner(
+                            index,
+                            current_key,
+                            value,
+                            source_file,
+                            used_shared_imports,
+                            used_local_alias,
+                        )?;
+                        record_fields.push(RecordField {
+                            name: field_name,
+                            ty: field_ty,
+                            access: PropertyAccess::ReadWrite,
+                        });
+                    }
+                }
+                return Ok(TypeIR::Record(record_fields));
+            }
+
+            if all_array {
+                let mut elem_ty: Option<TypeIR> = None;
+                for field in fields {
+                    if let Field::NoKey(elem) = field {
+                        let ty = infer_literal_inner(
+                            index,
+                            current_key,
+                            elem,
+                            source_file,
+                            used_shared_imports,
+                            used_local_alias,
+                        )?;
+                        match &elem_ty {
+                            None => elem_ty = Some(ty),
+                            Some(first) if *first == ty => {}
+                            Some(_) => {
+                                return Err(make_err(
+                                    codes::TYPE_UNSUPPORTED,
+                                    "cannot infer array element type from mixed element literals"
+                                        .to_string(),
+                                    Some(
+                                        "add an explicit array cast, e.g. `{ ... } :: { number | string }`",
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Ok(TypeIR::Array(Box::new(elem_ty.unwrap())));
+            }
+
+            Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                "cannot infer type from mixed or computed-key table literal".to_string(),
+                Some(
+                    "use named fields `{ kills = 0, alive = true }` or add an explicit `:: Type` cast",
+                ),
+            ))
+        }
+
+        Expression::FunctionCall(call) => {
+            let suffixes: Vec<&Suffix> = call.suffixes().collect();
+            if let Prefix::Name(prefix_tok) = call.prefix()
+                && suffixes.len() == 2
+                && let Suffix::Index(Index::Dot {
+                    name: method_tok, ..
+                }) = suffixes[0]
+                && matches!(suffixes[1], Suffix::Call(_))
+            {
+                let cls = extract_ident(prefix_tok);
+                let method = extract_ident(method_tok);
+                if cls == "buffer" && matches!(method.as_str(), "create" | "fromstring") {
+                    return Ok(TypeIR::Buffer);
+                }
+                if roblox_api::is_datatype(&cls) {
+                    if is_unreplicable_datatype(&cls) {
+                        return Err(make_err(
+                            codes::TYPE_UNSUPPORTED,
+                            format!(
+                                "Roblox datatype `{cls}` cannot be replicated across Roblox remotes"
+                            ),
+                            Some("replace it with a serializable Luau or Roblox datatype"),
+                        ));
+                    }
+                    let canonical = if cls == "CoordinateFrame" {
+                        "CFrame".to_string()
+                    } else {
+                        cls
+                    };
+                    return Ok(TypeIR::RobloxDataType(canonical));
+                }
+            }
+            Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                "cannot infer type from function call expression".to_string(),
+                Some(
+                    "use a literal value or add an explicit `:: Type` cast (for example `expr :: string`)",
+                ),
+            ))
+        }
+
+        Expression::Var(Var::Expression(var_expr)) => {
+            if let Prefix::Name(prefix_tok) = var_expr.prefix() {
+                let base = extract_ident(prefix_tok);
+                let mut dots: Vec<String> = Vec::new();
+                let mut all_dots = true;
+                for s in var_expr.suffixes() {
+                    if let Suffix::Index(Index::Dot { name, .. }) = s {
+                        dots.push(extract_ident(name));
+                    } else {
+                        all_dots = false;
+                        break;
+                    }
+                }
+                if all_dots {
+                    if base == "Enum" && dots.len() == 2 {
+                        let enum_name = &dots[0];
+                        if roblox_api::is_enum(enum_name) {
+                            return Ok(TypeIR::RobloxEnum(enum_name.clone()));
+                        }
+                        return Err(make_err(
+                            codes::TYPE_UNRESOLVED,
+                            format!("unknown Roblox Enum `Enum.{enum_name}`"),
+                            Some("verify the enum name against the official Roblox API"),
+                        ));
+                    }
+                    if dots.len() == 1 && roblox_api::is_datatype(&base) {
+                        if is_unreplicable_datatype(&base) {
+                            return Err(make_err(
+                                codes::TYPE_UNSUPPORTED,
+                                format!(
+                                    "Roblox datatype `{base}` cannot be replicated across Roblox remotes"
+                                ),
+                                Some("replace it with a serializable Luau or Roblox datatype"),
+                            ));
+                        }
+                        let canonical = if base == "CoordinateFrame" {
+                            "CFrame".to_string()
+                        } else {
+                            base
+                        };
+                        return Ok(TypeIR::RobloxDataType(canonical));
+                    }
+                }
+            }
+            Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                "cannot infer type from variable or property expression".to_string(),
+                Some(
+                    "use a literal value or add an explicit `:: Type` cast (for example `value :: string`)",
+                ),
+            ))
+        }
+
+        _ => Err(make_err(
+            codes::TYPE_UNSUPPORTED,
+            "cannot infer type from this expression".to_string(),
+            Some(
+                "use a literal value (number, string, boolean, table, Enum, or Roblox datatype constructor) or add a `:: Type` cast",
+            ),
         )),
     }
 }

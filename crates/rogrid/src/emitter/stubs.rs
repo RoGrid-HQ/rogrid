@@ -120,6 +120,62 @@ export type PlayerStateHandle<T> = {{
 	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
 }}
 
+export type PublicPlayerMapHandle<T> = {{
+	--- Returns the latest frozen row for `player`.
+	read get: (player: Player) -> T,
+	--- Returns a frozen snapshot of all active player rows.
+	read all: () -> {{ [Player]: T }},
+	--- Replaces the row for `player` after runtime validation.
+	read set: (player: Player, nextRow: T) -> (),
+	--- Mutates a cloned row draft in place; must not yield or return a value.
+	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+}}
+
+export type PublicKeyedMapHandle<K, T> = {{
+	--- Returns the latest frozen row for `key`, or `nil` if absent.
+	read get: (key: K) -> T?,
+	--- Returns a frozen snapshot of all rows.
+	read all: () -> {{ [K]: T }},
+	--- Creates a row for `key` from the default row if it does not already exist.
+	read add: (key: K) -> (),
+	--- Creates or replaces the row for `key` after runtime validation.
+	read set: (key: K, nextRow: T) -> (),
+	--- Mutates a cloned row draft in place (warns and no-ops if `key` is missing); must not yield or return a value.
+	read update: (key: K, mutator: (draft: T) -> ()) -> (),
+	--- Removes the row for `key` if present.
+	read remove: (key: K) -> (),
+}}
+
+export type PrivatePlayerMapHandle<T> = {{
+	--- Returns the latest frozen row for `player`.
+	read get: (player: Player) -> T,
+	--- Returns a frozen snapshot of all active player rows.
+	read all: () -> {{ [Player]: T }},
+	--- Replaces the row for `player` after runtime validation.
+	read set: (player: Player, nextRow: T) -> (),
+	--- Mutates a cloned row draft in place; must not yield or return a value.
+	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+	--- Replaces the list of players allowed to see `player`'s row.
+	read viewers: (player: Player, players: {{ Player }}) -> (),
+}}
+
+export type PrivateKeyedMapHandle<K, T> = {{
+	--- Returns the latest frozen row for `key`, or `nil` if absent.
+	read get: (key: K) -> T?,
+	--- Returns a frozen snapshot of all rows.
+	read all: () -> {{ [K]: T }},
+	--- Creates a row for `key` from the default row if it does not already exist (visible to nobody until `.viewers()` is called).
+	read add: (key: K) -> (),
+	--- Creates or replaces the row for `key` after runtime validation.
+	read set: (key: K, nextRow: T) -> (),
+	--- Mutates a cloned row draft in place (warns and no-ops if `key` is missing); must not yield or return a value.
+	read update: (key: K, mutator: (draft: T) -> ()) -> (),
+	--- Removes the row for `key` if present.
+	read remove: (key: K) -> (),
+	--- Replaces the list of players allowed to see `key`'s row.
+	read viewers: (key: K, players: {{ Player }}) -> (),
+}}
+
 export type StateConnection = {{
 	read Disconnect: (self: StateConnection) -> (),
 }}
@@ -167,6 +223,16 @@ export type RoGridApi = {{
 	read state: <T>(factory: () -> T) -> StateHandle<T>,
 	--- Private per-player replicated state (replicated only to that Player). Factory must not yield.
 	read playerState: <T>(factory: (player: Player) -> T) -> PlayerStateHandle<T>,
+	--- Public keyed replicated state map (replicated to all players).
+	read publicMap:
+		(<T>(keyKind: "Player", defaultRow: T) -> PublicPlayerMapHandle<T>)
+		& (<T>(keyKind: "string", defaultRow: T) -> PublicKeyedMapHandle<string, T>)
+		& (<T>(keyKind: "number", defaultRow: T) -> PublicKeyedMapHandle<number, T>),
+	--- Private keyed replicated state map (replicated only to each row's configured viewers).
+	read privateMap:
+		(<T>(keyKind: "Player", defaultRow: T) -> PrivatePlayerMapHandle<T>)
+		& (<T>(keyKind: "string", defaultRow: T) -> PrivateKeyedMapHandle<string, T>)
+		& (<T>(keyKind: "number", defaultRow: T) -> PrivateKeyedMapHandle<number, T>),
 	read tag: <T>(tag: WorldTag, handler: (instance: T) -> (() -> ())?) -> (),
 	--- Synchronously flushes any queued reliable events, request replies, and dirty replicated state immediately.
 	read flush: () -> (),
@@ -255,17 +321,46 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     for st in &m.states {
         let ro_name = format!("ReadOnly_{}", st.name);
         writeln!(buf, "\tread {}: {{", st.name).unwrap();
-        writeln!(buf, "\t\tread get: () -> {ro_name},").unwrap();
-        writeln!(
-            buf,
-            "\t\t--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`."
-        )
-        .unwrap();
-        writeln!(
-            buf,
-            "\t\tread watch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
-        )
-        .unwrap();
+        match st.kind {
+            StateKind::Global | StateKind::Player => {
+                writeln!(buf, "\t\tread get: () -> {ro_name},").unwrap();
+                writeln!(
+                    buf,
+                    "\t\t--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`."
+                )
+                .unwrap();
+                writeln!(
+                    buf,
+                    "\t\tread watch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
+                )
+                .unwrap();
+            }
+            StateKind::PublicMap | StateKind::PrivateMap => {
+                let key_ty = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
+                writeln!(buf, "\t\tread get: (key: {key_ty}) -> {ro_name}?,").unwrap();
+                writeln!(buf, "\t\tread all: () -> {{ [{key_ty}]: {ro_name} }},").unwrap();
+                writeln!(
+                    buf,
+                    "\t\t--- Fires immediately once with `(value, nil)`, then on every change or removal for `key`."
+                )
+                .unwrap();
+                writeln!(
+                    buf,
+                    "\t\tread watch: (key: {key_ty}, fn: (value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
+                )
+                .unwrap();
+                writeln!(
+                    buf,
+                    "\t\t--- Fires immediately for every visible row, then on every add, change, or removal (`value == nil` when removed)."
+                )
+                .unwrap();
+                writeln!(
+                    buf,
+                    "\t\tread watchAll: (fn: (key: {key_ty}, value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
+                )
+                .unwrap();
+            }
+        }
         writeln!(buf, "\t}},").unwrap();
     }
     writeln!(buf, "}}\n").unwrap();
@@ -381,17 +476,48 @@ fn emit_server_net_proxy(m: &ModuleIR, base_dir: &Path) -> Result<()> {
         }
     }
     for st in &m.states {
-        let ctor = match st.kind {
-            StateKind::Global => "createGlobalStateProxy",
-            StateKind::Player => "createPlayerStateProxy",
-        };
-        writeln!(
-            buf,
-            "\t{} = RoGrid._internal.{ctor}({mod_lit}, {}),",
-            st.name,
-            luau_string_literal(&st.name),
-        )
-        .unwrap();
+        match st.kind {
+            StateKind::Global => {
+                writeln!(
+                    buf,
+                    "\t{} = RoGrid._internal.createGlobalStateProxy({mod_lit}, {}),",
+                    st.name,
+                    luau_string_literal(&st.name),
+                )
+                .unwrap();
+            }
+            StateKind::Player => {
+                writeln!(
+                    buf,
+                    "\t{} = RoGrid._internal.createPlayerStateProxy({mod_lit}, {}),",
+                    st.name,
+                    luau_string_literal(&st.name),
+                )
+                .unwrap();
+            }
+            StateKind::PublicMap => {
+                let key_kind_str = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
+                writeln!(
+                    buf,
+                    "\t{} = RoGrid._internal.createPublicMapProxy({mod_lit}, {}, {}),",
+                    st.name,
+                    luau_string_literal(&st.name),
+                    luau_string_literal(key_kind_str),
+                )
+                .unwrap();
+            }
+            StateKind::PrivateMap => {
+                let key_kind_str = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
+                writeln!(
+                    buf,
+                    "\t{} = RoGrid._internal.createPrivateMapProxy({mod_lit}, {}, {}),",
+                    st.name,
+                    luau_string_literal(&st.name),
+                    luau_string_literal(key_kind_str),
+                )
+                .unwrap();
+            }
+        }
     }
     writeln!(buf, "}})").unwrap();
 

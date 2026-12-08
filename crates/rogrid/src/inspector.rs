@@ -212,8 +212,8 @@ impl EndpointIndex {
             for st in &m.states {
                 let key = format!("{}::{}", m.module_path, st.name);
                 let scope = match st.kind {
-                    crate::ir::StateKind::Global => "global",
-                    crate::ir::StateKind::Player => "player",
+                    crate::ir::StateKind::Global | crate::ir::StateKind::PublicMap => "global",
+                    crate::ir::StateKind::Player | crate::ir::StateKind::PrivateMap => "player",
                 };
                 states.insert(
                     key.clone(),

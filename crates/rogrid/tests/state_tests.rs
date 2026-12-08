@@ -435,7 +435,7 @@ return Dynamic
         diag3.help
     );
 
-    // 4. Missing return annotation on RoGrid.state -> type/unsupported
+    // 4. Missing return annotation on non-literal RoGrid.state -> type/unsupported
     let d4 = TempDir::new().unwrap();
     write_file(d4.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -445,7 +445,8 @@ return Dynamic
 local RoGrid = require("@rogrid")
 local NoRet = {}
 NoRet.state = RoGrid.state(function()
-	return { x = 1 }
+	local x = 1
+	return { x = x }
 end)
 return NoRet
 "#,
@@ -455,7 +456,7 @@ return NoRet
         codes::TYPE_UNSUPPORTED,
     );
 
-    // 5. Missing player: Player on RoGrid.playerState -> api/missing-player
+    // 5. Missing player parameter on RoGrid.playerState -> api/missing-player
     let d5 = TempDir::new().unwrap();
     write_file(d5.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
@@ -473,5 +474,291 @@ return NoPlayer
     expect_error_code(
         &check_project(d5.path()).err().unwrap(),
         codes::API_MISSING_PLAYER,
+    );
+}
+
+#[test]
+fn compiles_public_and_private_maps_with_zero_type_inference_and_casts() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        r#"
+[project]
+name = "maps-test"
+"#,
+    );
+
+    write_file(
+        dir.path(),
+        "src/server/Combat.luau",
+        r#"local RoGrid = require("@rogrid")
+
+local Combat = {}
+
+Combat.stats = RoGrid.publicMap("Player", {
+	kills = 0,
+	alive = true,
+	team = "Lobby" :: "Lobby" | "Red" | "Blue",
+	target = nil :: Player?,
+	items = {} :: { string },
+})
+
+Combat.teams = RoGrid.publicMap("string", {
+	score = 0,
+	spawn = Vector3.new(0, 5, 0),
+	material = Enum.Material.Plastic,
+})
+
+Combat.secrets = RoGrid.privateMap("number", {
+	code = "",
+	ready = false,
+})
+
+-- Zero-type unannotated RoGrid.state & RoGrid.playerState factories
+Combat.round = RoGrid.state(function()
+	return { phase = "lobby", timeLeft = 30 }
+end)
+
+Combat.bag = RoGrid.playerState(function(player)
+	return { coins = 0 }
+end)
+
+return Combat
+"#,
+    );
+
+    write_file(
+        dir.path(),
+        "src/client/main.luau",
+        r#"local Combat = require("@net/server/Combat")
+local _ = Combat.stats.all()
+"#,
+    );
+
+    let res = check_project(dir.path()).expect("map state project must compile cleanly");
+    assert_eq!(res.ir.total_states(), 5);
+
+    // 1. Editor @rogrid stub exposes all 4 map handles + overloaded constructors
+    let rogrid_stub =
+        fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    assert!(rogrid_stub.contains("export type PublicPlayerMapHandle<T>"));
+    assert!(rogrid_stub.contains("export type PublicKeyedMapHandle<K, T>"));
+    assert!(rogrid_stub.contains("export type PrivatePlayerMapHandle<T>"));
+    assert!(rogrid_stub.contains("export type PrivateKeyedMapHandle<K, T>"));
+    assert!(rogrid_stub.contains("read publicMap:"));
+    assert!(rogrid_stub.contains("read privateMap:"));
+
+    // 2. Client @net/server/Combat stub has key-typed get/all/watch/watchAll
+    let net_stub =
+        fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Combat.luau")).unwrap();
+    assert!(net_stub.contains("export type ReadOnly_stats ="));
+    assert!(net_stub.contains("read get: (key: Player) -> ReadOnly_stats?,"));
+    assert!(net_stub.contains("read all: () -> { [Player]: ReadOnly_stats },"));
+    assert!(net_stub.contains("read watch: (key: Player, fn: (value: ReadOnly_stats?, previous: ReadOnly_stats?) -> ()) -> StateConnection,"));
+    assert!(net_stub.contains("read watchAll: (fn: (key: Player, value: ReadOnly_stats?, previous: ReadOnly_stats?) -> ()) -> StateConnection,"));
+    assert!(net_stub.contains("read get: (key: string) -> ReadOnly_teams?,"));
+    assert!(net_stub.contains("read get: (key: number) -> ReadOnly_secrets?,"));
+    assert!(net_stub.contains("read get: () -> ReadOnly_round,"));
+    assert!(net_stub.contains("read get: () -> ReadOnly_bag,"));
+
+    // 3. Runtime client proxy uses createPublicMapProxy / createPrivateMapProxy
+    let net_proxy = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/Net/Server/Combat.luau"),
+    )
+    .unwrap();
+    assert!(net_proxy.contains(r#"createPublicMapProxy("Combat", "stats", "Player")"#));
+    assert!(net_proxy.contains(r#"createPublicMapProxy("Combat", "teams", "string")"#));
+    assert!(net_proxy.contains(r#"createPrivateMapProxy("Combat", "secrets", "number")"#));
+
+    // 4. Schema.luau emits publicMap & privateMap with binary state codecs and exact globalStateCount
+    let schema = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(schema.contains("stateWire = \"buffer\","));
+    // 3 global-scope states: round (Global), stats (PublicMap), teams (PublicMap)
+    assert!(schema.contains("globalStateCount = 3,"));
+    assert!(schema.contains("publicMap = {"));
+    assert!(schema.contains("privateMap = {"));
+    assert!(schema.contains("kind = \"publicMap\","));
+    assert!(schema.contains("kind = \"privateMap\","));
+    assert!(schema.contains("keyKind = \"Player\","));
+    assert!(schema.contains("keyKind = \"string\","));
+    assert!(schema.contains("keyKind = \"number\","));
+
+    // 5. Changing keyKind changes the deterministic schema revision hash
+    let rev_before = res.ir.revision.clone();
+    write_file(
+        dir.path(),
+        "src/server/Combat.luau",
+        r#"local RoGrid = require("@rogrid")
+
+local Combat = {}
+
+Combat.stats = RoGrid.publicMap("string", {
+	kills = 0,
+	alive = true,
+	team = "Lobby" :: "Lobby" | "Red" | "Blue",
+	target = nil :: Player?,
+	items = {} :: { string },
+})
+
+Combat.teams = RoGrid.publicMap("string", {
+	score = 0,
+	spawn = Vector3.new(0, 5, 0),
+	material = Enum.Material.Plastic,
+})
+
+Combat.secrets = RoGrid.privateMap("number", {
+	code = "",
+	ready = false,
+})
+
+Combat.round = RoGrid.state(function()
+	return { phase = "lobby", timeLeft = 30 }
+end)
+
+Combat.bag = RoGrid.playerState(function(player)
+	return { coins = 0 }
+end)
+
+return Combat
+"#,
+    );
+    let res_after = check_project(dir.path()).expect("modified map project must compile");
+    assert_ne!(
+        rev_before, res_after.ir.revision,
+        "changing map keyKind must bump schema revision"
+    );
+}
+
+#[test]
+fn rejects_invalid_map_declarations_and_uninferrable_literals() {
+    // 1. Disallowed key kind "Instance"
+    let d1 = TempDir::new().unwrap();
+    write_file(d1.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d1.path(),
+        "src/server/BadKey.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.doors = RoGrid.publicMap("Instance", { open = false })
+return M
+"#,
+    );
+    expect_error_code(
+        &check_project(d1.path()).err().unwrap(),
+        codes::API_MALFORMED_CALL,
+    );
+
+    // 2. Primitive default row instead of table literal
+    let d2 = TempDir::new().unwrap();
+    write_file(d2.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d2.path(),
+        "src/server/Prim.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.kills = RoGrid.publicMap("Player", 0)
+return M
+"#,
+    );
+    expect_error_code(
+        &check_project(d2.path()).err().unwrap(),
+        codes::API_MALFORMED_CALL,
+    );
+
+    // 3. Empty default row `{}` -> type/unsupported with hint
+    let d3 = TempDir::new().unwrap();
+    write_file(d3.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d3.path(),
+        "src/server/Empty.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.stats = RoGrid.publicMap("Player", {})
+return M
+"#,
+    );
+    expect_error_code(
+        &check_project(d3.path()).err().unwrap(),
+        codes::TYPE_UNSUPPORTED,
+    );
+
+    // 4. Bare `nil` field -> type/unsupported with `nil ::` hint
+    let d4 = TempDir::new().unwrap();
+    write_file(d4.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d4.path(),
+        "src/server/BareNil.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.stats = RoGrid.publicMap("Player", { kills = 0, target = nil })
+return M
+"#,
+    );
+    let err4 = check_project(d4.path()).err().unwrap();
+    let diag4 = expect_error_code(&err4, codes::TYPE_UNSUPPORTED);
+    assert!(
+        diag4.help.as_deref().is_some_and(|h| h.contains("nil ::")),
+        "expected nil cast hint, got: {:?}",
+        diag4.help
+    );
+
+    // 5. Empty nested table `{}` -> type/unsupported with `{} ::` hint
+    let d5 = TempDir::new().unwrap();
+    write_file(d5.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d5.path(),
+        "src/server/EmptyNested.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.stats = RoGrid.publicMap("Player", { kills = 0, items = {} })
+return M
+"#,
+    );
+    let err5 = check_project(d5.path()).err().unwrap();
+    let diag5 = expect_error_code(&err5, codes::TYPE_UNSUPPORTED);
+    assert!(
+        diag5.help.as_deref().is_some_and(|h| h.contains("{} ::")),
+        "expected empty table cast hint, got: {:?}",
+        diag5.help
+    );
+
+    // 6. publicMap in src/client/ -> api/disallowed-realm
+    let d6 = TempDir::new().unwrap();
+    write_file(d6.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d6.path(),
+        "src/client/Bad.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.stats = RoGrid.publicMap("Player", { kills = 0 })
+return M
+"#,
+    );
+    expect_error_code(
+        &check_project(d6.path()).err().unwrap(),
+        codes::API_DISALLOWED_REALM,
+    );
+
+    // 7. Top-level `read` field via type cast -> state/invalid-type
+    let d7 = TempDir::new().unwrap();
+    write_file(d7.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
+    write_file(
+        d7.path(),
+        "src/server/ReadOnlyRow.luau",
+        r#"local RoGrid = require("@rogrid")
+local M = {}
+M.stats = RoGrid.publicMap("Player", { kills = 0 } :: { read kills: number })
+return M
+"#,
+    );
+    expect_error_code(
+        &check_project(d7.path()).err().unwrap(),
+        codes::STATE_INVALID_TYPE,
     );
 }

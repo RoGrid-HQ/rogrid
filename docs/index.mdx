@@ -50,7 +50,7 @@ No `RemoteEvent` objects to create. No manual `typeof(itemId) ~= "string"` check
 
 ## Everything you need in one API
 
-RoGrid gives you six focused building blocks on `require("@rogrid")`:
+RoGrid gives you focused building blocks on `require("@rogrid")`:
 
 | API | What it does | Example |
 | :--- | :--- | :--- |
@@ -58,7 +58,9 @@ RoGrid gives you six focused building blocks on `require("@rogrid")`:
 | `RoGrid.unreliable` | High-frequency, droppable updates | Aim vectors, footstep VFX, camera tilt |
 | `RoGrid.request` | Client asks the server for a typed answer | Buy an item, claim a daily reward |
 | `RoGrid.state` | Live game state synced from server to every player | Match phase, round timer, current map |
-| `RoGrid.playerState` | Live session state synced privately to one player | Coins, inventory, player settings |
+| `RoGrid.playerState` | Live session state synced strictly to one player | Coins, inventory, player settings |
+| `RoGrid.publicMap` | Keyed state synced to every player (`"Player"`, `"string"`, `"number"`) | Player kills and teams, team scores, plots, bosses |
+| `RoGrid.privateMap` | Keyed state synced only to chosen viewer players | Team plans, spectator views, shared plot secrets |
 | `RoGrid.tag` | Typed lifecycle scripts for `CollectionService`-tagged objects | Coins, doors, jump pads, hazards |
 
 ## Performance

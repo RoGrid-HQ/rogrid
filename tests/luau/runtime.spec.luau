@@ -407,7 +407,10 @@ local function createMockEnv(): MockEnv
 	local replicatedStorage = createInstance("ReplicatedStorage", "ReplicatedStorage")
 	local serverStorage = createInstance("ServerStorage", "ServerStorage")
 	local players = createInstance("Players", "Players")
+	local playerAdded = createSignal()
 	local playerRemoving = createSignal()
+	local nextUserId = 100
+	players.PlayerAdded = playerAdded
 	players.PlayerRemoving = playerRemoving
 	players.GetPlayers = function()
 		return table.clone(playersList)
@@ -500,8 +503,11 @@ local function createMockEnv(): MockEnv
 		end,
 		addPlayer = function(name: string)
 			local p = createInstance("Player", name)
+			nextUserId += 1
+			p.UserId = nextUserId
 			p.Parent = players
 			table.insert(playersList, p)
+			playerAdded:Fire(p)
 			return p
 		end,
 		removePlayer = function(player: any)
@@ -3499,6 +3505,418 @@ test("State: structural sharing in applyPatch preserves untouched frozen subtree
 	assertEqual(applied2.a.x, 42)
 	assertEqual(applied2.b, prev.b, "untouched subtree b remains shared after key removal")
 	assertTrue(table.isfrozen(applied2) and table.isfrozen(applied2.a))
+end)
+
+--------------------------------------------------------------------------------
+-- 10. Keyed State Maps (RoGrid.publicMap & RoGrid.privateMap)
+--------------------------------------------------------------------------------
+
+test("RoGrid.publicMap('Player'): join auto-init, update, watch/watchAll, deferred leave cleanup", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local rowValidator = Validators.record({
+		kills = Validators.number,
+		team = Validators.string,
+		alive = Validators.boolean,
+	})
+
+	local schema = {
+		revision = "rev-pubmap-player-1",
+		server = {},
+		client = {},
+		state = {},
+		playerState = {},
+		publicMap = {
+			Combat = {
+				stats = {
+					kind = "publicMap" :: "publicMap",
+					keyKind = "Player" :: "Player",
+					validateValue = rowValidator,
+				},
+			},
+		},
+		privateMap = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Combat = {
+		stats = RoGrid.publicMap("Player", { kills = 0, team = "Lobby", alive = true }),
+	}
+	-- Player map must NOT expose add/remove/viewers
+	assertEqual((Combat.stats :: any).add, nil, "Player publicMap must not expose .add")
+	assertEqual((Combat.stats :: any).remove, nil, "Player publicMap must not expose .remove")
+	assertEqual((Combat.stats :: any).viewers, nil, "publicMap must not expose .viewers")
+
+	RoGrid._internal.registerServerModule("Combat", Combat, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local CombatClient = {
+		stats = RoGrid._internal.createPublicMapProxy("Combat", "stats", "Player"),
+	}
+
+	-- Alice already existed when _bind ran -> hydrated immediately with defaults
+	assertEqual(CombatClient.stats.get(alice).kills, 0)
+	assertEqual(CombatClient.stats.get(alice).team, "Lobby")
+	assertTrue(table.isfrozen(CombatClient.stats.all()), "client .all() must be frozen")
+
+	local allEvents: { { key: any, val: any, prev: any } } = {}
+	local connAll = CombatClient.stats.watchAll(function(player: any, val: any, prev: any)
+		table.insert(allEvents, { key = player, val = val, prev = prev })
+	end)
+	assertEqual(#allEvents, 1, "watchAll fires immediately for existing Alice")
+	assertEqual(allEvents[1].key, alice)
+	assertEqual(allEvents[1].val.kills, 0)
+	assertEqual(allEvents[1].prev, nil)
+
+	-- Bob joins after hydration -> PlayerAdded auto-creates his row and broadcasts to Alice
+	local bob = env.addPlayer("Bob")
+	assertEqual(Combat.stats.get(bob).kills, 0, "server auto-created Bob row on PlayerAdded")
+	env.Heartbeat:Fire()
+	task.wait()
+
+	assertEqual(CombatClient.stats.get(bob).kills, 0, "Alice sees Bob's default row")
+	assertEqual(#allEvents, 2, "watchAll fires on Bob join")
+	assertEqual(allEvents[2].key, bob)
+	assertEqual(allEvents[2].val.kills, 0)
+	assertEqual(allEvents[2].prev, nil)
+
+	-- Watch Bob specifically
+	local bobEvents: { { val: any, prev: any } } = {}
+	local connBob = CombatClient.stats.watch(bob, function(val: any, prev: any)
+		table.insert(bobEvents, { val = val, prev = prev })
+	end)
+	assertEqual(#bobEvents, 1)
+	assertEqual(bobEvents[1].val.kills, 0)
+
+	-- Update Bob's kills
+	Combat.stats.update(bob, function(s: any)
+		s.kills += 3
+		s.team = "Red"
+	end)
+	assertEqual(Combat.stats.get(bob).kills, 3)
+	env.Heartbeat:Fire()
+	task.wait()
+
+	assertEqual(CombatClient.stats.get(bob).kills, 3)
+	assertEqual(CombatClient.stats.get(bob).team, "Red")
+	assertEqual(#bobEvents, 2)
+	assertEqual(bobEvents[2].val.kills, 3)
+	assertEqual(bobEvents[2].prev.kills, 0)
+
+	-- Deferred PlayerRemoving preserves server .get(bob) in synchronous handler, then removes & replicates
+	local savedKills = -1
+	env.Players.PlayerRemoving:Connect(function(p: any)
+		if p == bob then
+			savedKills = Combat.stats.get(p).kills
+			-- Late write while leaving warns and no-ops
+			Combat.stats.update(p, function(s: any)
+				s.kills = 999
+			end)
+		end
+	end)
+	env.removePlayer(bob)
+	assertEqual(savedKills, 3, "synchronous PlayerRemoving handler can still read Bob's row")
+	assertEqual(Combat.stats.get(bob).kills, 3, "leaving write was ignored")
+
+	task.wait() -- run deferred drop
+	env.Heartbeat:Fire()
+	task.wait()
+
+	assertEqual(CombatClient.stats.get(bob), nil, "Bob removed from client map after leave")
+	assertEqual(allEvents[#allEvents].key, bob, "watchAll removal passes exact Bob Player object")
+	assertEqual(allEvents[#allEvents].val, nil, "watchAll removal passes nil value")
+	assertEqual(allEvents[#allEvents].prev.kills, 3, "watchAll removal passes previous row")
+	assertEqual(bobEvents[#bobEvents].val, nil, "watch(bob) receives nil on leave")
+
+	connBob:Disconnect()
+	connAll:Disconnect()
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.publicMap('string' & 'number'): add/set/update/remove, no-op semantics & guards", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-pubmap-kv-1",
+		server = {},
+		client = {},
+		state = {},
+		playerState = {},
+		publicMap = {
+			Teams = {
+				scores = {
+					kind = "publicMap" :: "publicMap",
+					keyKind = "string" :: "string",
+					validateValue = Validators.record({ score = Validators.number }),
+				},
+				slots = {
+					kind = "publicMap" :: "publicMap",
+					keyKind = "number" :: "number",
+					validateValue = Validators.record({ label = Validators.string }),
+				},
+			},
+		},
+		privateMap = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Teams = {
+		scores = RoGrid.publicMap("string", { score = 0 }),
+		slots = RoGrid.publicMap("number", { label = "empty" }),
+	}
+	RoGrid._internal.registerServerModule("Teams", Teams, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local scoresClient = RoGrid._internal.createPublicMapProxy("Teams", "scores", "string")
+	local slotsClient = RoGrid._internal.createPublicMapProxy("Teams", "slots", "number")
+
+	-- update on missing key warns and never creates/resurrects
+	local warnsBefore = #env.warnings
+	Teams.scores.update("Ghost", function(t: any)
+		t.score += 1
+	end)
+	assertTrue(#env.warnings > warnsBefore, "update on missing key must warn")
+	assertEqual(Teams.scores.get("Ghost"), nil, "update on missing key must not create row")
+
+	-- add creates from default, second add is a no-op (does not reset!)
+	Teams.scores.add("Red")
+	Teams.scores.update("Red", function(t: any)
+		t.score += 5
+	end)
+	Teams.scores.add("Red")
+	assertEqual(Teams.scores.get("Red").score, 5, "add on existing key must be a no-op")
+
+	-- Number keys (including 0 and negative integers) round-trip as numbers
+	Teams.slots.add(0)
+	Teams.slots.set(-5, { label = "neg" })
+	Teams.slots.set(42, { label = "answer" })
+	-- Non-integer number key must error
+	local okFloat = pcall(function()
+		Teams.slots.add(1.5)
+	end)
+	assertFalse(okFloat, "non-integer number key must error")
+
+	env.Heartbeat:Fire()
+	task.wait()
+
+	assertEqual(scoresClient.get("Red").score, 5)
+	assertEqual(slotsClient.get(0).label, "empty")
+	assertEqual(slotsClient.get(-5).label, "neg")
+	assertEqual(slotsClient.get(42).label, "answer")
+
+	-- remove deletes row and updates client
+	Teams.scores.remove("Red")
+	Teams.scores.remove("Red") -- idempotent
+	env.Heartbeat:Fire()
+	task.wait()
+	assertEqual(scoresClient.get("Red"), nil)
+
+	-- Late update after remove does NOT resurrect
+	Teams.scores.update("Red", function(t: any)
+		t.score = 99
+	end)
+	assertEqual(Teams.scores.get("Red"), nil)
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.privateMap: strict viewer isolation, dynamic viewers(), and PlayerRemoving pruning", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	local bob = env.addPlayer("Bob")
+	local charlie = env.addPlayer("Charlie")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-privmap-1",
+		server = {},
+		client = {},
+		state = {},
+		playerState = {},
+		publicMap = {},
+		privateMap = {
+			Secrets = {
+				plans = {
+					kind = "privateMap" :: "privateMap",
+					keyKind = "string" :: "string",
+					validateValue = Validators.record({ target = Validators.string }),
+				},
+				roles = {
+					kind = "privateMap" :: "privateMap",
+					keyKind = "Player" :: "Player",
+					validateValue = Validators.record({ role = Validators.string }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Secrets = {
+		plans = RoGrid.privateMap("string", { target = "" }),
+		roles = RoGrid.privateMap("Player", { role = "Innocent" }),
+	}
+	RoGrid._internal.registerServerModule("Secrets", Secrets, schema)
+	RoGrid._internal.markServerReady()
+
+	-- Hydrate Alice via initClient
+	RoGrid._internal.initClient(schema)
+	local plansClient = RoGrid._internal.createPrivateMapProxy("Secrets", "plans", "string")
+	local rolesClient = RoGrid._internal.createPrivateMapProxy("Secrets", "roles", "Player")
+
+	-- Every privateMap row starts visible to nobody until viewers() is called
+	assertEqual(rolesClient.get(alice), nil, "Alice must not see her own privateMap row until viewers() is called")
+	assertEqual(rolesClient.get(bob), nil, "Alice must not see Bob's private role initially")
+	assertEqual(rolesClient.get(charlie), nil, "Alice must not see Charlie's private role")
+
+	-- Track what Bob & Charlie receive on __RoGridState
+	local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+	local bobMsgs: { any } = {}
+	local charlieMsgs: { any } = {}
+	stateRemote:GetClientSignalFor(bob):Connect(function(msgType: any, payload: any)
+		table.insert(bobMsgs, { msgType = msgType, payload = payload })
+	end)
+	stateRemote:GetClientSignalFor(charlie):Connect(function(msgType: any, payload: any)
+		table.insert(charlieMsgs, { msgType = msgType, payload = payload })
+	end)
+
+	-- Hydrate Bob & Charlie
+	env.setLocalPlayer(bob)
+	stateRemote:FireServer("hello")
+	env.setLocalPlayer(charlie)
+	stateRemote:FireServer("hello")
+	env.setLocalPlayer(alice)
+	task.wait()
+	table.clear(bobMsgs)
+	table.clear(charlieMsgs)
+
+	-- Add a string privateMap row: visible to NOBODY until viewers() is called
+	Secrets.plans.add("Red")
+	Secrets.plans.update("Red", function(p: any)
+		p.target = "Vault"
+	end)
+	RoGrid._internal.flushStates()
+	task.wait()
+	assertEqual(plansClient.get("Red"), nil, "new string privateMap row starts visible to nobody")
+	assertEqual(#bobMsgs, 0)
+	assertEqual(#charlieMsgs, 0)
+
+	-- Grant viewers = { alice, bob } -> Alice and Bob see "Red", Charlie NEVER gets a packet
+	Secrets.plans.viewers("Red", { alice, bob })
+	RoGrid._internal.flushStates()
+	task.wait()
+	assertEqual(plansClient.get("Red").target, "Vault", "Alice now sees Red plan")
+	assertEqual(#bobMsgs, 1, "Bob received Red plan delta")
+	assertEqual(#charlieMsgs, 0, "Charlie must never receive Red plan")
+
+	-- Replace viewers = { bob } -> Alice receives removal delta, Charlie still gets 0 packets
+	table.clear(bobMsgs)
+	Secrets.plans.viewers("Red", { bob })
+	RoGrid._internal.flushStates()
+	task.wait()
+	assertEqual(plansClient.get("Red"), nil, "Alice lost access after viewers() replaced")
+	assertEqual(#charlieMsgs, 0)
+
+	-- Share Bob's private Player role with Alice (e.g. teammates / mafia)
+	Secrets.roles.update(bob, function(r: any)
+		r.role = "Mafia"
+	end)
+	Secrets.roles.viewers(bob, { bob, alice })
+	RoGrid._internal.flushStates()
+	task.wait()
+	assertEqual(rolesClient.get(bob).role, "Mafia", "Alice sees Bob's role after viewers() granted")
+	assertEqual(#charlieMsgs, 0, "Charlie still never receives Bob's role")
+
+	-- Bob leaves -> Alice receives removal of Bob's role
+	env.removePlayer(bob)
+	task.wait()
+	RoGrid._internal.flushStates()
+	task.wait()
+	assertEqual(rolesClient.get(bob), nil, "Bob's private Player row removed from Alice after Bob leaves")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("RoGrid.publicMap('Player'): buffers client deltas arriving before Players.PlayerAdded", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-pubmap-race-1",
+		server = {},
+		client = {},
+		state = {},
+		playerState = {},
+		publicMap = {
+			Combat = {
+				stats = {
+					kind = "publicMap" :: "publicMap",
+					keyKind = "Player" :: "Player",
+					validateValue = Validators.record({ kills = Validators.number }),
+				},
+			},
+		},
+		privateMap = {},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local Combat = {
+		stats = RoGrid.publicMap("Player", { kills = 0 }),
+	}
+	RoGrid._internal.registerServerModule("Combat", Combat, schema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(schema)
+
+	local CombatClient = {
+		stats = RoGrid._internal.createPublicMapProxy("Combat", "stats", "Player"),
+	}
+	local seenJoins: { { player: any, kills: number } } = {}
+	CombatClient.stats.watchAll(function(player: any, row: any)
+		if row ~= nil then
+			table.insert(seenJoins, { player = player, kills = row.kills })
+		end
+	end)
+	assertEqual(#seenJoins, 1) -- Alice
+
+	-- Simulate a state delta arriving for a brand-new Player UserId 9999 BEFORE Players.PlayerAdded fires!
+	local stateRemote = env.ReplicatedStorage:FindFirstChild("__RoGridNet"):FindFirstChild("__RoGridState")
+	stateRemote:FireClient(alice, "delta", {
+		{
+			scope = "global",
+			key = "Combat::stats",
+			replace = false,
+			set = {
+				{ path = { "9999" }, value = { kills = 7 } },
+			},
+		},
+	})
+	task.wait()
+	-- Not exposed yet because Player 9999 hasn't replicated into game.Players
+	assertEqual(#seenJoins, 1, "unmatched UserId row must be buffered until PlayerAdded")
+
+	-- Now Roblox finishes replicating Player 9999 and fires PlayerAdded
+	local latePlayer = env.makeInstance("Player", "LateBob")
+	latePlayer.UserId = 9999
+	latePlayer.Parent = env.Players
+	env.Players.PlayerAdded:Fire(latePlayer)
+	task.wait()
+
+	assertEqual(CombatClient.stats.get(latePlayer).kills, 7, "buffered row promoted immediately on PlayerAdded")
+	assertEqual(#seenJoins, 2, "watchAll fires once PlayerAdded resolves buffered row")
+	assertEqual(seenJoins[2].player, latePlayer)
+	assertEqual(seenJoins[2].kills, 7)
+
+	RoGrid._internal.resetEnv()
 end)
 
 --------------------------------------------------------------------------------

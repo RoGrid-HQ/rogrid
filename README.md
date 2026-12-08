@@ -116,44 +116,42 @@ Notifications.show.fireExcept(player, "Someone joined")
 
 Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[import/cross-realm]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
 
-### Replicated State (`RoGrid.state` & `RoGrid.playerState`)
+### Replicated State (`RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`)
 
-Declare server-authoritative global state (replicated to all players) and private per-player state (replicated only to its owning `Player`) with automatic delta batching, late-joiner hydration, and causal ordering ahead of reliable events and request replies:
+Choose the state primitive by what you are storing:
+
+| | **Public (whole server)** | **Private (limited players)** |
+| :--- | :--- | :--- |
+| **One value** | **`RoGrid.state`** (round timer, match phase, weather) | **`RoGrid.playerState`** (a player's own coins, inventory, settings) |
+| **Multiple entries** *(by Player, Team, or ID)* | **`RoGrid.publicMap`** (leaderboards, team scores, plots, bosses) | **`RoGrid.privateMap`** (Mafia roles, dungeon parties, team callouts) |
+
+All four support zero-type literal inference, automatic delta batching, late-joiner hydration, and causal ordering ahead of reliable events and request replies:
 
 ```luau
--- Server (src/server/Match.luau & src/server/Profile.luau)
+-- Server (src/server/Combat.luau, Match.luau & Profile.luau)
 local RoGrid = require("@rogrid")
-local Types = require("@shared/Types")
 
-local Match = {}
-Match.state = RoGrid.state(function(): Types.MatchState
-	return { phase = "lobby", timeLeft = 30, mapName = "Arena" }
-end)
-Match.state.update(function(s)
-	s.timeLeft -= 1 -- mutates cloned draft in place (no return, no yield)
+local Combat = {}
+Combat.stats = RoGrid.publicMap("Player", { kills = 0, team = "Lobby" })
+Combat.stats.update(killer, function(s)
+	s.kills += 1
 end)
 
-local Profile = {}
-Profile.data = RoGrid.playerState(function(player: Player): Types.PlayerData
-	return { loaded = false, coins = 0, inventory = {} }
-end)
-Profile.data.update(player, function(d)
-	d.coins += 50
-end)
+local Teams = {}
+Teams.plans = RoGrid.privateMap("string", { target = "" })
+Teams.plans.add("Red")
+Teams.plans.viewers("Red", redTeamPlayers)
 
--- Client (src/client/main.luau: read-only view, hydrated before client/main.luau runs)
-local MatchNet = require("@net/server/Match")
-local ProfileNet = require("@net/server/Profile")
-
-local current = MatchNet.state.get()
-local conn = ProfileNet.data.watch(function(data, previous)
-	-- Fires immediately once with `(value, nil)`, then on every future change
-	coinsLabel.Text = `Coins: {data.coins}`
+-- Client (read-only view, hydrated before client/main.luau runs)
+local CombatNet = require("@net/server/Combat")
+local conn = CombatNet.stats.watchAll(function(player, stats, prev)
+	if stats == nil then removeRow(player) return end
+	updateRow(player, stats.kills, stats.team)
 end)
 conn:Disconnect()
 ```
 
-> **Note:** `RoGrid.playerState` is sent to its owning player's client. Never store server-only secrets (such as anti-cheat flags or internal moderation notes) in `playerState`.
+> **Note:** `RoGrid.publicMap` is sent to every client, and `RoGrid.playerState` is sent to its owning player's client. Never store server-only secrets (such as anti-cheat flags or internal moderation notes) in replicated state.
 
 ### Which Primitive When?
 
@@ -162,8 +160,10 @@ conn:Disconnect()
 | `RoGrid.event` | Reliable client↔server | Something happened (button clicked, round started, toast shown) |
 | `RoGrid.unreliable` | Unreliable client↔server | Frequent or transient updates (aim direction, movement ticks) |
 | `RoGrid.request` | Client → server RPC | Asking the server for an answer (purchase item, fetch loadout) |
-| `RoGrid.state` | Server → all clients | Shared global truth (match phase, timer, leaderboard) |
-| `RoGrid.playerState` | Server → owning client | Private player truth (coins, inventory, settings) |
+| `RoGrid.state` | Server → all clients | One shared global value (match phase, round timer, current map) |
+| `RoGrid.playerState` | Server → owning client | Strictly private player truth (coins, inventory, settings) |
+| `RoGrid.publicMap` | Server → all clients | Keyed public collections (player kills/teams, team scores, plots, bosses) |
+| `RoGrid.privateMap` | Server → chosen viewers | Keyed private collections (team plans, match secrets, spectator views) |
 | `RoGrid.tag` | Server or client world | Attaching lifecycle behavior to `CollectionService`-tagged Studio objects |
 
 ### World Tag Behaviors & Studio Place Sync (`RoGrid.tag`)

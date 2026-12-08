@@ -96,7 +96,7 @@ Common causes:
 **Network import targets a module with no exported endpoints or state.**
 
 Common causes:
-- Importing `@net/server/<Module>` or `@net/client/<Module>` where the target module declares no `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`.
+- Importing `@net/server/<Module>` or `@net/client/<Module>` where the target module declares no `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, or `RoGrid.privateMap`.
 
 **Fix:** Declare at least one RoGrid endpoint or state in the target module, or remove the `@net/*` import.
 
@@ -109,16 +109,16 @@ Common causes:
 Common causes:
 - Declaring `RoGrid.request(...)` inside `src/client/`. Invoking a client from the server (`InvokeClient`) is disallowed because it can hang server threads indefinitely.
 - Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, or `RoGrid.tag` inside `src/shared/`.
-- Declaring `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.checks` outside `src/server/` (in `src/client/` or `src/shared/`).
+- Declaring `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, or `RoGrid.checks` outside `src/server/` (in `src/client/` or `src/shared/`).
 
-**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move `RoGrid.state`, `RoGrid.playerState`, and `RoGrid.checks` into `src/server/`.
+**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, and `RoGrid.checks` into `src/server/`.
 
 ### `api/malformed-call`
 
 **Malformed, unknown, dynamic, or non-top-level `RoGrid.*` call.**
 
 Common causes:
-- Calling `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, or `RoGrid.tag` inside a function, loop, or conditional block instead of statically at module top level.
+- Calling `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, or `RoGrid.tag` inside a function, loop, or conditional block instead of statically at module top level.
 - Calling `RoGrid.checks(...)` more than once in the same server module, or in a server module that declares no endpoints.
 - Passing a variable reference instead of an inline `function(...) ... end` literal.
 - Calling `RoGrid.*` without parentheses, with the wrong number of arguments, or chaining calls on the result.
@@ -142,7 +142,7 @@ Common causes:
 **Endpoint or state assigned to a non-returned table.**
 
 Common causes:
-- Assigning `Foo.bar = RoGrid.event(...)` (or `state` / `playerState` / `request` / `unreliable`) when the module returns a different table or does not `return Foo` at the bottom.
+- Assigning `Foo.bar = RoGrid.event(...)` (or `state` / `playerState` / `publicMap` / `privateMap` / `request` / `unreliable`) when the module returns a different table or does not `return Foo` at the bottom.
 
 **Fix:** Assign RoGrid declarations to the same module table returned at the bottom of the file (`return Foo`).
 
@@ -175,7 +175,7 @@ Common causes:
 **Unsupported or missing Luau type.**
 
 Common causes:
-- Missing type annotation on an endpoint parameter, or missing explicit return type annotation on `RoGrid.request`, `RoGrid.state`, or `RoGrid.playerState`.
+- Missing type annotation on an endpoint parameter, missing explicit return type annotation on `RoGrid.request`, or an uninferrable literal (`{}`, `nil`, or non-literal expression) in `RoGrid.publicMap`, `RoGrid.privateMap`, or an unannotated `RoGrid.state` / `RoGrid.playerState` factory.
 - Using disallowed types: `any`, `unknown`, `never`, `thread`, `userdata`, generic functions/types, recursive type aliases, function/callback types, intersections (`&`), `typeof(...)`, variadic/generic packs, or multi-value tuple returns.
 - Using one of the 17 unreplicable Roblox DataTypes (`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `RaycastResult`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`).
 - Mixing named record fields and `[key]: value` indexers in one table type, or declaring multiple index signatures.
@@ -199,8 +199,8 @@ Common causes:
 **Invalid replicated state type.**
 
 Common causes:
-- Marking a top-level field of a `RoGrid.state` or `RoGrid.playerState` record as `read` (prevents `.update()` draft mutation).
-- Using a non-`string` map key anywhere inside replicated state (for example `{ [Player]: number }` or `{ [number]: string }`).
+- Marking a top-level field of a `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, or `RoGrid.privateMap` record as `read` (prevents `.update()` draft mutation).
+- Passing a non-record or empty table to `RoGrid.publicMap` / `RoGrid.privateMap`, or using a non-`string` map key inside replicated state (for example `{ [Player]: number }` or `{ [number]: string }`).
 
 **Fix:**
 - Remove `read` from top-level fields on the state record type (nested value types may still use `read`).
