@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod add_datastore;
 pub mod assets;
 pub mod companion;
 pub mod config;
@@ -32,6 +33,7 @@ pub struct CheckResult {
     pub ir: ProjectIR,
     pub emitted: EmitOutput,
     pub package_report: PackageSyncReport,
+    pub template_notices: Vec<String>,
 }
 
 pub struct BuildResult {
@@ -108,11 +110,18 @@ pub fn check_project_with_all_options(
         PackageSyncReport::default()
     };
 
+    let template_notices = if mode == EmitMode::Dev {
+        add_datastore::collect_template_notices(project_root, &config)
+    } else {
+        Vec::new()
+    };
+
     Ok(CheckResult {
         config,
         ir,
         emitted,
         package_report,
+        template_notices,
     })
 }
 

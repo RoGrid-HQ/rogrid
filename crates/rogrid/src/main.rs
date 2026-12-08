@@ -3,6 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use rogrid::add_datastore::{
+    AddDatastoreOptions, AddDatastoreOutcome, DatastoreLibrary, add_datastore,
+};
 use rogrid::companion::DEFAULT_COMPANION_PORT;
 use rogrid::config::{PackageManagerKind, SyncBackendKind};
 use rogrid::dev::{DevOptions, run_dev};
@@ -55,6 +58,11 @@ enum Command {
         /// Accept defaults/flags non-interactively without prompting
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Add optional user-owned integrations (such as DataStore templates) to an existing project
+    Add {
+        #[command(subcommand)]
+        action: AddCommand,
     },
     /// Watch `src/` for changes, rebuild live, push Studio error overlays, and run sync backend
     Dev {
@@ -119,6 +127,37 @@ enum Command {
         /// Override wire encoding for the ejected project (`standard` emits readable validators)
         #[arg(long, value_enum)]
         wire: Option<rogrid::config::WireEncoding>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AddCommand {
+    /// Generate an updatable, user-owned `DataStore.luau` wired to `RoGrid.savedState` / `RoGrid.mirrorState`
+    Datastore {
+        /// DataStore library (`profilestore`, `profileservice`, `lapis`, `documentservice`, `datakeep`, `lyra`, `raw`)
+        #[arg(value_enum)]
+        library: DatastoreLibrary,
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Server state module name (defaults to `Data` or the stamped module on `--diff`/`--update`)
+        #[arg(long)]
+        module: Option<String>,
+        /// Exported savedState/mirrorState field name (defaults to `profile` or the stamped field on `--diff`/`--update`)
+        #[arg(long)]
+        state: Option<String>,
+        /// Output server module name for the generated DataStore wiring (defaults to `DataStore`)
+        #[arg(long, default_value = "DataStore")]
+        out: String,
+        /// Show a unified diff against the latest RoGrid template without modifying files
+        #[arg(long, conflicts_with = "update")]
+        diff: bool,
+        /// Update an unmodified stamped `DataStore.luau` to the latest RoGrid template
+        #[arg(long, conflicts_with = "diff")]
+        update: bool,
+        /// Overwrite a customized `DataStore.luau` or switch to a different library
+        #[arg(short = 'f', long)]
+        force: bool,
     },
 }
 
@@ -533,6 +572,121 @@ fn main() -> ExitCode {
             },
         },
 
+        Command::Add { action } => match action {
+            AddCommand::Datastore {
+                library,
+                path,
+                module,
+                state,
+                out,
+                diff,
+                update,
+                force,
+            } => {
+                let root = rogrid::fs_util::canonicalize_clean(&path);
+                let opts = AddDatastoreOptions {
+                    library,
+                    module,
+                    state,
+                    out,
+                    diff,
+                    update,
+                    force,
+                };
+                match add_datastore(&root, &opts) {
+                    Ok(AddDatastoreOutcome::Created {
+                        data_file,
+                        datastore_file,
+                        install_hint,
+                    }) => {
+                        println!(
+                            "Added {} DataStore template (v{}, targets {}):",
+                            library.display_name(),
+                            library.latest_version(),
+                            library.tested_upstream_version()
+                        );
+                        if let Some(df) = data_file {
+                            println!("  created {}", df.display());
+                        }
+                        println!("  created {}", datastore_file.display());
+                        if let Some(hint) = install_hint {
+                            println!("  note: {hint}");
+                        }
+                        println!(
+                            "  next: run `rogrid check` to verify types and stubs (`DataStore.luau` auto-loads on server boot)."
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Ok(AddDatastoreOutcome::Updated {
+                        datastore_file,
+                        from_version,
+                        to_version,
+                        switched_from,
+                    }) => {
+                        if let Some(prev) = switched_from {
+                            eprintln!(
+                                "  warning: switched template from `{}` to `{}`; existing Roblox DataStore saves are NOT migrated automatically.",
+                                prev.display_name(),
+                                library.display_name()
+                            );
+                        }
+                        println!(
+                            "Updated {} -> datastore/{} v{} (was v{}).",
+                            datastore_file.display(),
+                            library.slug(),
+                            to_version,
+                            from_version
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Ok(AddDatastoreOutcome::UpToDate {
+                        datastore_file,
+                        version,
+                        ..
+                    }) => {
+                        println!(
+                            "{} is already up to date (datastore/{} v{}).",
+                            datastore_file.display(),
+                            library.slug(),
+                            version
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Ok(AddDatastoreOutcome::Diff {
+                        datastore_file,
+                        from_version,
+                        to_version,
+                        unified_diff,
+                        locally_modified,
+                    }) => {
+                        if unified_diff.is_empty() {
+                            println!(
+                                "{} matches datastore/{} v{} with no differences.",
+                                datastore_file.display(),
+                                library.slug(),
+                                to_version
+                            );
+                        } else {
+                            if locally_modified {
+                                println!(
+                                    "note: {} has local edits (template v{} -> v{}):",
+                                    datastore_file.display(),
+                                    from_version,
+                                    to_version
+                                );
+                            }
+                            print!("{unified_diff}");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(diag) => {
+                        eprint!("{}", diag.render());
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+
         Command::Check { path } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
             match rogrid::check_project(&root) {
@@ -543,6 +697,9 @@ fn main() -> ExitCode {
                         res.ir.modules.len()
                     );
                     for notice in &res.package_report.notices {
+                        println!("  {notice}");
+                    }
+                    for notice in &res.template_notices {
                         println!("  {notice}");
                     }
                     for warn in &res.package_report.warnings {

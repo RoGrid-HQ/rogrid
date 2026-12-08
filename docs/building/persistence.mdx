@@ -14,12 +14,67 @@ RoGrid does not replace your DataStore library. Instead, it gives you two DataSt
 | **`RoGrid.mirrorState`** | **Lyra** (or any async-transaction / callback-driven store) | Your DataStore library owns writes (`store:updateAsync`, `store:txAsync`). Push snapshots into RoGrid with `Data.profile.sync(player, data)` inside `changedCallbacks` to replicate them to the client. |
 
 :::tip[Autosave, save on leave, save on crash, and custom saves]
-Because your DataStore library stays in charge of `DataStoreService`, every saving strategy your library provides works out of the box: automatic periodic saves, save on leave, `BindToClose` crash saves, and custom saves (such as a "Save Now" button, checkpoint, or trade commit via `profile:Save()`, `doc:save()`, `doc:SaveAsync()`, `keep:Save()`, or `store:saveAsync(player)`).
+Because your DataStore library stays in charge of `DataStoreService`, every saving strategy your library provides works out of the box: automatic periodic saves, save on leave, `BindToClose` crash saves, and custom saves (such as a "Save Now" button, checkpoint, or trade commit via `DataStore.saveNow(player)`).
 :::
 
-## Choose your DataStore library
+## Quick setup (`rogrid add datastore`)
 
-Pick your library below. Every tab implements the exact same `coins` + `inventory` store so you can copy the pattern straight into your project.
+Instead of pasting ~50 lines of DataStore boilerplate into your game modules, run one command:
+
+```sh
+rogrid add datastore profilestore
+```
+
+Supported libraries: `profilestore`, `profileservice`, `lapis`, `documentservice`, `datakeep`, `lyra`, and `raw`.
+
+This creates two clean server files you own completely:
+1. **`src/server/Data.luau`** (skipped if it already exists): holds your `DEFAULTS`, `CONFIG` (store name, key prefix, kick messages), `RoGrid.savedState(DEFAULTS)` (or `mirrorState` for Lyra), and game logic, with **zero DataStore boilerplate**:
+
+```luau title="src/server/Data.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+local DEFAULTS = {
+	coins = 0,
+	inventory = {} :: { string },
+}
+
+local Data = {}
+
+Data.CONFIG = {
+	storeName = "PlayerData_v1",
+	keyPrefix = "Player_",
+	loadFailMessage = "Failed to load your saved data. Please rejoin.",
+	sessionEndMessage = "Your data session ended. Please rejoin.",
+}
+
+Data.DEFAULTS = DEFAULTS
+Data.profile = RoGrid.savedState(DEFAULTS)
+
+function Data.awardCoins(player: Player, amount: number)
+	if Data.profile.canWrite(player) then
+		Data.profile.update(player, function(d)
+			d.coins += amount
+		end)
+	end
+end
+
+return Data
+```
+
+2. **`src/server/DataStore.luau`**: auto-runs on server boot via top-level `RoGrid.onPlayer(...)` (nothing to wire in `Data.luau`), connects your chosen DataStore library, and exports `DataStore.saveNow(player)` and `DataStore.getSession(player)` (or `DataStore.update(player, fn)` for Lyra).
+
+### Updating generated templates (`--diff` & `--update`)
+
+Line 2 of `src/server/DataStore.luau` carries a lightweight template stamp (`-- @rogrid-template datastore/<lib> v1 ...`). When you upgrade RoGrid and a newer template version ships:
+
+- `rogrid check` prints a non-fatal notice letting you know an update is available.
+- Run `rogrid add datastore profilestore --diff` to preview the exact template changes without touching disk.
+- Run `rogrid add datastore profilestore --update` to upgrade cleanly if you have not edited `DataStore.luau` (your store name, key prefix, and kick messages stay untouched in `Data.CONFIG`). If you customized `DataStore.luau`, `--update` refuses unless you pass `--force` so your edits are never overwritten silently.
+
+## Choose your DataStore library (manual reference)
+
+Every tab below shows the full lifecycle wiring for each library if you prefer to read or write it manually.
 
 <Tabs syncKey="datastore">
 <TabItem label="ProfileStore">
