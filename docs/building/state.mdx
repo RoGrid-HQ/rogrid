@@ -19,44 +19,20 @@ Never put server-only secrets (anti-cheat strikes, admin flags, hidden loot roll
 
 ## Shared game state (`RoGrid.state`)
 
-Define shared types in `src/shared/Types.luau`:
-
-```luau title="src/shared/Types.luau"
---!strict
-
-export type MatchState = {
-	phase: "lobby" | "playing",
-	timeLeft: number,
-	mapName: string,
-}
-
-export type PlayerProfile = {
-	loaded: boolean,
-	coins: number,
-	inventory: { string },
-}
-
-return {}
-```
-
-Create `RoGrid.state` in `src/server/` with a factory function that returns the initial value:
+Pass the starting value directly in `src/server/`. RoGrid infers field types automatically (zero type annotations required), and you can add optional `::` casts whenever you want strict unions or shared types:
 
 ```luau title="src/server/Match.luau"
---!strict
 local RoGrid = require("@rogrid")
-local Types = require("@shared/Types")
 
 local Match = {}
 
-Match.state = RoGrid.state(function(): Types.MatchState
-	return {
-		phase = "lobby",
-		timeLeft = 30,
-		mapName = "Arena",
-	}
-end)
+Match.state = RoGrid.state({
+	phase = "lobby" :: "lobby" | "playing",
+	timeLeft = 30,
+	mapName = "Arena",
+})
 
-function Match.startRound(mapName: string)
+function Match.startRound(mapName)
 	Match.state.update(function(s)
 		s.phase = "playing"
 		s.timeLeft = 90
@@ -69,24 +45,20 @@ return Match
 
 ## Per-player session state (`RoGrid.playerState`)
 
-`RoGrid.playerState` takes a factory function with `player: Player` and creates a separate slice per player, replicated only to that player:
+`RoGrid.playerState` takes the starting value for each player and replicates a separate slice strictly to that player:
 
 ```luau title="src/server/Profile.luau"
---!strict
 local RoGrid = require("@rogrid")
-local Types = require("@shared/Types")
 
 local Profile = {}
 
-Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerProfile
-	return {
-		loaded = false,
-		coins = 0,
-		inventory = {},
-	}
-end)
+Profile.data = RoGrid.playerState({
+	loaded = false,
+	coins = 0,
+	inventory = {} :: { string },
+})
 
-function Profile.awardCoins(player: Player, amount: number)
+function Profile.awardCoins(player, amount)
 	Profile.data.update(player, function(d)
 		d.coins += amount
 	end)
@@ -95,7 +67,7 @@ end
 return Profile
 ```
 
-`RoGrid.state` and `RoGrid.playerState` also support zero-type literal inference when the factory returns a literal table directly (for example `RoGrid.state(function() return { phase = "lobby", timeLeft = 30 } end)` or `RoGrid.playerState(function(player) return { coins = 0 } end)`), while keeping explicit type annotations optional whenever you want strict unions or shared types.
+If you prefer keeping shared type definitions in `src/shared/Types.luau`, cast the starting table with `::` (for example `RoGrid.state({ ... } :: Types.MatchState)` or `RoGrid.playerState({ ... } :: Types.PlayerProfile)`).
 
 ## Keyed state maps (`RoGrid.publicMap` & `RoGrid.privateMap`)
 
@@ -235,7 +207,7 @@ Always call state methods with dot syntax (`.`), not colon syntax (`:`).
 
 ### Rules to keep in mind
 
-- **Never yield inside factories or `.update()`:** Do not call `DataStoreService:GetAsync` or `task.wait` inside a factory or `.update()`. Return a default `{ loaded = false, ... }` in the factory, load asynchronously in `PlayerAdded`, and call `.set(player, loadedData)` when it finishes.
+- **Never yield inside `.update()`:** Do not call `DataStoreService:GetAsync` or `task.wait` inside `.update()`. Start with default values like `{ loaded = false, ... }`, load asynchronously in `PlayerAdded`, and call `.set(player, loadedData)` when it finishes.
 - **Mutate the draft in place:** Inside `.update(function(s) ... end)`, edit fields on `s` and return nothing. Use `.set(...)` if you want to replace the whole table.
 - **No nested `.set()` or `.update()`:** Do not call `.set()` or `.update()` on the same state while an `.update()` callback is still running.
 - **Top-level fields must be writable ([`state/invalid-type`](/docs/reference/error-codes/#state-invalid-type)):** Do not mark top-level fields of a state record as `read` (nested value types can still have `read` fields).

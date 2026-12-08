@@ -1559,14 +1559,12 @@ test("RoGrid.state: global hydration, explicit {set, remove} patches, atomic arr
 	RoGrid._internal.initServer(schema)
 
 	local Match = {
-		state = RoGrid.state(function()
-			return {
-				phase = "lobby",
-				timeLeft = 30,
-				banner = "Warmup",
-				scores = { 1, 2 },
-			}
-		end),
+		state = RoGrid.state({
+			phase = "lobby",
+			timeLeft = 30,
+			banner = "Warmup",
+			scores = { 1, 2 },
+		}),
 	}
 
 	RoGrid._internal.registerServerModule("Match", Match, schema)
@@ -1659,12 +1657,10 @@ test("RoGrid.playerState: strict per-player isolation & late-joiner hydration", 
 
 	RoGrid._internal.initServer(schema)
 	local Profile = {
-		data = RoGrid.playerState(function(_player: any)
-			return {
-				coins = 0,
-				inventory = {},
-			}
-		end),
+		data = RoGrid.playerState({
+			coins = 0,
+			inventory = {},
+		}),
 	}
 	RoGrid._internal.registerServerModule("Profile", Profile, schema)
 	RoGrid._internal.markServerReady()
@@ -1753,14 +1749,10 @@ test("Replicated state ordering: flushes BEFORE reliable client events and reque
 	RoGrid._internal.initServer(schema)
 
 	local Match = {
-		state = RoGrid.state(function()
-			return { phase = "lobby" }
-		end),
+		state = RoGrid.state({ phase = "lobby" }),
 	}
 	local Profile = {
-		data = RoGrid.playerState(function(_p: any)
-			return { coins = 100 }
-		end),
+		data = RoGrid.playerState({ coins = 100 }),
 	}
 	local Shop = {
 		buy = RoGrid.request(function(player: any, cost: number)
@@ -1824,12 +1816,25 @@ test("State guards: non-yielding, no-return, rollback on error, re-entrancy, fro
 	local alice = env.addPlayer("Alice")
 	RoGrid._internal.setEnv(env)
 
-	local st = RoGrid.state(function()
-		return { count = 1 }
+	-- Passing a factory function to state / playerState must error
+	local okStateFn, errStateFn = pcall(function()
+		RoGrid.state(function()
+			return { count = 1 }
+		end)
 	end)
-	local ps = RoGrid.playerState(function(_p: any)
-		return { coins = 10 }
+	assertFalse(okStateFn, "passing a function to RoGrid.state must error")
+	assertTrue(string.find(tostring(errStateFn), "not a factory function", 1, true) ~= nil)
+
+	local okPlayerStateFn, errPlayerStateFn = pcall(function()
+		RoGrid.playerState(function()
+			return { coins = 10 }
+		end)
 	end)
+	assertFalse(okPlayerStateFn, "passing a function to RoGrid.playerState must error")
+	assertTrue(string.find(tostring(errPlayerStateFn), "not a factory function", 1, true) ~= nil)
+
+	local st = RoGrid.state({ count = 1 })
+	local ps = RoGrid.playerState({ coins = 10 })
 
 	-- Yield inside update fails and leaves state untouched
 	local okYield, errYield = pcall(function()
@@ -1922,9 +1927,7 @@ test("Deferred PlayerRemoving cleanup preserves .get(player) for saves and ignor
 
 	RoGrid._internal.initServer(schema)
 	local Profile = {
-		data = RoGrid.playerState(function(_p: any)
-			return { coins = 0 }
-		end),
+		data = RoGrid.playerState({ coins = 0 }),
 	}
 	RoGrid._internal.registerServerModule("Profile", Profile, schema)
 	RoGrid._internal.markServerReady()
@@ -1980,9 +1983,7 @@ test("Anti-DoS: state snapshot 'hello' handshake is rate-limited per player", fu
 
 	RoGrid._internal.initServer(schema)
 	local Match = {
-		state = RoGrid.state(function()
-			return { phase = "lobby" }
-		end),
+		state = RoGrid.state({ phase = "lobby" }),
 	}
 	RoGrid._internal.registerServerModule("Match", Match, schema)
 	RoGrid._internal.markServerReady()
@@ -2216,14 +2217,10 @@ test("PlayerRemoving: rejects post-leave state handshake and clears player track
 
 	RoGrid._internal.initServer(schema)
 	local Match = {
-		state = RoGrid.state(function()
-			return { phase = "lobby" }
-		end),
+		state = RoGrid.state({ phase = "lobby" }),
 	}
 	local Profile = {
-		data = RoGrid.playerState(function(_p: any)
-			return { coins = 10 }
-		end),
+		data = RoGrid.playerState({ coins = 10 }),
 	}
 	RoGrid._internal.registerServerModule("Match", Match, schema)
 	RoGrid._internal.registerServerModule("Profile", Profile, schema)
@@ -3022,12 +3019,8 @@ test("Inspector: traces every arrival, records check labels/timings, peeks state
 
 	local allowGold = false
 	local Shop: any = {}
-	Shop.globalCount = RoGrid.state(function()
-		return { n = 0 }
-	end)
-	Shop.profile = RoGrid.playerState(function(_p: any)
-		return { gold = 100 }
-	end)
+	Shop.globalCount = RoGrid.state({ n = 0 })
+	Shop.profile = RoGrid.playerState({ gold = 100 })
 	Shop.buy = RoGrid.request(function(player: any, _item: string, _qty: number): boolean
 		Shop.profile.update(player, function(d: any)
 			d.gold -= 25
@@ -3197,9 +3190,7 @@ test("Inspector: S->C tracing, mid-burst errors, encoder edge cases, global stat
 		payload = RoGrid.event(function(_p: any, _a: any, _b: any, _c: any, _d: any, _e: any, _f: any) end),
 	}
 	local Match = {
-		board = RoGrid.state(function()
-			return { round = 1, meta = { map = "Arena", bonus = 10 } }
-		end),
+		board = RoGrid.state({ round = 1, meta = { map = "Arena", bonus = 10 } }),
 	}
 	RoGrid._internal.registerServerModule("Edge", Edge, schema)
 	RoGrid._internal.registerServerModule("Match", Match, schema)

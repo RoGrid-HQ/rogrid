@@ -2218,11 +2218,13 @@ function RoGrid.flush()
 	flushClientBatch()
 end
 
-function RoGrid.state<T>(factory: () -> T): StateHandle<T>
-	assert(type(factory) == "function", "RoGrid.state expects an initializer function")
+function RoGrid.state<T>(initial: T): StateHandle<T>
+	assert(
+		type(initial) ~= "function",
+		"RoGrid.state expects an initial value directly, not a factory function"
+	)
 
-	local initialRaw = State.runSyncNoYield("RoGrid.state factory", factory)
-	local current: any = State.deepFreeze(State.deepClone(initialRaw))
+	local current: any = State.deepFreeze(State.deepClone(initial))
 	local lastSent: any = current
 	local dirty = false
 	local inUpdate = false
@@ -2323,7 +2325,7 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 			if not ok then
 				error(
 					string.format(
-						"RoGrid: initial value from %s factory failed validation: %s",
+						"RoGrid: initial value for %s failed validation: %s",
 						key,
 						tostring(err)
 					),
@@ -2368,8 +2370,11 @@ function RoGrid.state<T>(factory: () -> T): StateHandle<T>
 	return table.freeze(handle) :: StateHandle<T>
 end
 
-function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T>
-	assert(type(factory) == "function", "RoGrid.playerState expects an initializer function")
+function RoGrid.playerState<T>(initial: T): PlayerStateHandle<T>
+	assert(
+		type(initial) ~= "function",
+		"RoGrid.playerState expects an initial value directly, not a factory function"
+	)
 
 	type PlayerEntry = {
 		current: any,
@@ -2378,6 +2383,7 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		inUpdate: boolean,
 	}
 
+	local defaultTemplate: any = State.deepFreeze(State.deepClone(initial))
 	local entries: { [any]: PlayerEntry } = {}
 	local validator: Validator? = nil
 	local stateLabel = "playerState"
@@ -2416,23 +2422,8 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 		if not isPlayerCurrentlyInGame(player) then
 			return nil
 		end
-		local initialRaw = State.runSyncNoYield(stateLabel .. " factory", factory, player)
-		if validator ~= nil then
-			local ok, err = validator(initialRaw)
-			if not ok then
-				error(
-					string.format(
-						"RoGrid: initial value from %s factory failed validation: %s",
-						stateLabel,
-						tostring(err)
-					),
-					2
-				)
-			end
-		end
-		local frozen = State.deepFreeze(State.deepClone(initialRaw))
 		local entry: PlayerEntry = {
-			current = frozen,
+			current = defaultTemplate,
 			lastSent = nil,
 			dirty = false,
 			inUpdate = false,
@@ -2589,6 +2580,33 @@ function RoGrid.playerState<T>(factory: (player: any) -> T): PlayerStateHandle<T
 	function handle._bind(key: string, validateValue: Validator?)
 		stateLabel = key
 		validator = validateValue
+		if validator ~= nil then
+			local ok, err = validator(defaultTemplate)
+			if not ok then
+				error(
+					string.format(
+						"RoGrid: initial value for %s failed validation: %s",
+						key,
+						tostring(err)
+					),
+					2
+				)
+			end
+			for p, entry in pairs(entries) do
+				local eOk, eErr = validator(entry.current)
+				if not eOk then
+					error(
+						string.format(
+							"RoGrid: pre-bound state for player '%s' in %s failed validation: %s",
+							tostring(p),
+							key,
+							tostring(eErr)
+						),
+						2
+					)
+				end
+			end
+		end
 		playerStates[key] = handle
 		if activeInspector ~= nil then
 			activeInspector.markStateDirty()

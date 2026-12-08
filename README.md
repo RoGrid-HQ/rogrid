@@ -128,8 +128,14 @@ Choose the state primitive by what you are storing:
 All four support zero-type literal inference, automatic delta batching, late-joiner hydration, and causal ordering ahead of reliable events and request replies:
 
 ```luau
--- Server (src/server/Combat.luau, Match.luau & Profile.luau)
+-- Server (src/server/Match.luau, Profile.luau & Combat.luau)
 local RoGrid = require("@rogrid")
+
+local Match = {}
+Match.info = RoGrid.state({ phase = "lobby", timeLeft = 30 })
+
+local Profile = {}
+Profile.data = RoGrid.playerState({ coins = 0, inventory = {} :: { string } })
 
 local Combat = {}
 Combat.stats = RoGrid.publicMap("Player", { kills = 0, team = "Lobby" })

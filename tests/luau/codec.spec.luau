@@ -1724,19 +1724,17 @@ return {}
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 local Match = {}
-Match.state = RoGrid.state(function(): Types.MatchState
-	return {
-		phase = "lobby",
-		timeLeft = 60,
-		meta = { map = "Arena", round = 1 },
-		bonus = nil,
-		units = {},
-		tags = { "ranked" },
-		sig = buffer.create(4),
-		anchor = nil,
-		bigBlob = "",
-	}
-end)
+Match.state = RoGrid.state({
+	phase = "lobby",
+	timeLeft = 60,
+	meta = { map = "Arena", round = 1 },
+	bonus = nil,
+	units = {},
+	tags = { "ranked" },
+	sig = buffer.create(4),
+	anchor = nil,
+	bigBlob = "",
+} :: Types.MatchState)
 return Match
 ]]
 	)
@@ -1746,9 +1744,7 @@ return Match
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 local World = {}
-World.flags = RoGrid.state(function(): Types.WorldFlags
-	return { storm = false, gravity = 196.2 }
-end)
+World.flags = RoGrid.state({ storm = false, gravity = 196.2 } :: Types.WorldFlags)
 return World
 ]]
 	)
@@ -1758,9 +1754,7 @@ return World
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 local Profile = {}
-Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerData
-	return { coins = 100, scores = { wins = 0 }, title = nil }
-end)
+Profile.data = RoGrid.playerState({ coins = 100, scores = { wins = 0 }, title = nil } :: Types.PlayerData)
 return Profile
 ]]
 	)
@@ -1816,35 +1810,29 @@ return Profile
 	buffer.writeu32(sigInit, 0, 0xCAFEBABE)
 
 	local Match = {
-		state = RoGrid.state(function()
-			return {
-				phase = "lobby",
-				timeLeft = 60,
-				meta = { map = "Arena", round = 1 },
-				bonus = nil,
-				units = {
-					hero = { hp = 100, pos = roblox.Vector3.new(1, 2, 3), alive = true },
-				},
-				tags = { "ranked" },
-				sig = sigInit,
-				anchor = mockPartA,
-				bigBlob = "",
-			}
-		end),
+		state = RoGrid.state({
+			phase = "lobby",
+			timeLeft = 60,
+			meta = { map = "Arena", round = 1 },
+			bonus = nil,
+			units = {
+				hero = { hp = 100, pos = roblox.Vector3.new(1, 2, 3), alive = true },
+			},
+			tags = { "ranked" },
+			sig = sigInit,
+			anchor = mockPartA,
+			bigBlob = "",
+		}),
 	}
 	local World = {
-		flags = RoGrid.state(function()
-			return { storm = false, gravity = 196.2 }
-		end),
+		flags = RoGrid.state({ storm = false, gravity = 196.2 }),
 	}
 	local Profile = {
-		data = RoGrid.playerState(function(p: any)
-			return {
-				coins = if p == alice then 100 else 500,
-				scores = { wins = 1 },
-				title = nil,
-			}
-		end),
+		data = RoGrid.playerState({
+			coins = 100,
+			scores = { wins = 1 },
+			title = nil,
+		}),
 	}
 
 	RoGrid._internal.initServer(StateSchema)
@@ -2059,9 +2047,7 @@ local Types = require("@shared/Types")
 
 local Game = {}
 
-Game.state = RoGrid.state(function(): Types.MatchState
-	return { phase = "lobby", round = 1 }
-end)
+Game.state = RoGrid.state({ phase = "lobby", round = 1 } :: Types.MatchState)
 
 Game.setReady = RoGrid.event(function(_p: Player, ready: boolean)
 	local _ = ready
@@ -2139,9 +2125,7 @@ return Feed
 	local hitLog: { number } = {}
 	local bigLog: { number } = {}
 	local Game = {
-		state = RoGrid.state(function()
-			return { phase = "lobby", round = 1 }
-		end),
+		state = RoGrid.state({ phase = "lobby", round = 1 }),
 		setReady = RoGrid.event(function(_p: any, r: boolean)
 			table.insert(readyLog, r)
 		end),

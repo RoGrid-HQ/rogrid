@@ -74,14 +74,12 @@ local Types = require("@shared/Types")
 
 local Match = {}
 
-Match.state = RoGrid.state(function(): Types.MatchState
-	return {
-		phase = "lobby",
-		timeLeft = 30,
-		mapName = "Arena",
-		featuredLoadouts = {},
-	}
-end)
+Match.state = RoGrid.state({
+	phase = "lobby",
+	timeLeft = 30,
+	mapName = "Arena",
+	featuredLoadouts = {},
+} :: Types.MatchState)
 
 return Match
 "#,
@@ -96,14 +94,12 @@ local Types = require("@shared/Types")
 
 local Profile = {}
 
-Profile.data = RoGrid.playerState(function(_player: Player): Types.PlayerData
-	return {
-		loaded = false,
-		coins = 0,
-		inventory = {},
-		scoresByKey = {},
-	}
-end)
+Profile.data = RoGrid.playerState({
+	loaded = false,
+	coins = 0,
+	inventory = {},
+	scoresByKey = {},
+} :: Types.PlayerData)
 
 return Profile
 "#,
@@ -133,12 +129,8 @@ local _ = current
     let rogrid_stub = fs::read_to_string(root.join(".rogrid/stubs/rogrid/init.luau")).unwrap();
     assert!(rogrid_stub.contains("export type StateHandle<T>"));
     assert!(rogrid_stub.contains("export type PlayerStateHandle<T>"));
-    assert!(rogrid_stub.contains("read state: <T>(factory: () -> T) -> StateHandle<T>"));
-    assert!(
-        rogrid_stub.contains(
-            "read playerState: <T>(factory: (player: Player) -> T) -> PlayerStateHandle<T>"
-        )
-    );
+    assert!(rogrid_stub.contains("read state: <T>(initial: T) -> StateHandle<T>"));
+    assert!(rogrid_stub.contains("read playerState: <T>(initial: T) -> PlayerStateHandle<T>"));
     let parsed_rogrid = full_moon::parse_fallible(&rogrid_stub, LuaVersion::luau());
     assert!(
         parsed_rogrid.errors().is_empty(),
@@ -314,9 +306,7 @@ type BadState = {
 	read timeLeft: number,
 }
 local Match = {}
-Match.state = RoGrid.state(function(): BadState
-	return { timeLeft = 10 }
-end)
+Match.state = RoGrid.state({ timeLeft = 10 } :: BadState)
 return Match
 "#,
     );
@@ -346,9 +336,7 @@ type ScoreState = {
 	points: { [Player]: number },
 }
 local Scores = {}
-Scores.state = RoGrid.state(function(): ScoreState
-	return { points = {} }
-end)
+Scores.state = RoGrid.state({ points = {} } :: ScoreState)
 return Scores
 "#,
     );
@@ -376,9 +364,7 @@ fn rejects_state_in_client_shared_inside_function_or_missing_annotations() {
         r#"--!strict
 local RoGrid = require("@rogrid")
 local Bad = {}
-Bad.state = RoGrid.state(function(): { x: number }
-	return { x = 1 }
-end)
+Bad.state = RoGrid.state({ x = 1 })
 return Bad
 "#,
     );
@@ -396,9 +382,7 @@ return Bad
         r#"--!strict
 local RoGrid = require("@rogrid")
 local Bad = {}
-Bad.data = RoGrid.playerState(function(_p: Player): { x: number }
-	return { x = 1 }
-end)
+Bad.data = RoGrid.playerState({ x = 1 })
 return Bad
 "#,
     );
@@ -417,9 +401,7 @@ return Bad
 local RoGrid = require("@rogrid")
 local Dynamic = {}
 function Dynamic.setup()
-	local _s = RoGrid.state(function(): { x: number }
-		return { x = 1 }
-	end)
+	local _s = RoGrid.state({ x = 1 })
 end
 return Dynamic
 "#,
@@ -435,45 +417,44 @@ return Dynamic
         diag3.help
     );
 
-    // 4. Missing return annotation on non-literal RoGrid.state -> type/unsupported
+    // 4. Passing a factory function to RoGrid.state -> api/malformed-call
     let d4 = TempDir::new().unwrap();
     write_file(d4.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
         d4.path(),
-        "src/server/NoRet.luau",
+        "src/server/FactoryState.luau",
         r#"--!strict
 local RoGrid = require("@rogrid")
-local NoRet = {}
-NoRet.state = RoGrid.state(function()
-	local x = 1
-	return { x = x }
+local FactoryState = {}
+FactoryState.state = RoGrid.state(function()
+	return { x = 1 }
 end)
-return NoRet
+return FactoryState
 "#,
     );
     expect_error_code(
         &check_project(d4.path()).err().unwrap(),
-        codes::TYPE_UNSUPPORTED,
+        codes::API_MALFORMED_CALL,
     );
 
-    // 5. Missing player parameter on RoGrid.playerState -> api/missing-player
+    // 5. Passing a factory function to RoGrid.playerState -> api/malformed-call
     let d5 = TempDir::new().unwrap();
     write_file(d5.path(), "rogrid.toml", "[project]\nname = \"t\"\n");
     write_file(
         d5.path(),
-        "src/server/NoPlayer.luau",
+        "src/server/FactoryPlayer.luau",
         r#"--!strict
 local RoGrid = require("@rogrid")
-local NoPlayer = {}
-NoPlayer.data = RoGrid.playerState(function(): { coins: number }
+local FactoryPlayer = {}
+FactoryPlayer.data = RoGrid.playerState(function(_p: Player)
 	return { coins = 0 }
 end)
-return NoPlayer
+return FactoryPlayer
 "#,
     );
     expect_error_code(
         &check_project(d5.path()).err().unwrap(),
-        codes::API_MISSING_PLAYER,
+        codes::API_MALFORMED_CALL,
     );
 }
 
@@ -515,14 +496,10 @@ Combat.secrets = RoGrid.privateMap("number", {
 	ready = false,
 })
 
--- Zero-type unannotated RoGrid.state & RoGrid.playerState factories
-Combat.round = RoGrid.state(function()
-	return { phase = "lobby", timeLeft = 30 }
-end)
+-- Zero-type RoGrid.state & RoGrid.playerState with plain starting values
+Combat.round = RoGrid.state({ phase = "lobby", timeLeft = 30 })
 
-Combat.bag = RoGrid.playerState(function(player)
-	return { coins = 0 }
-end)
+Combat.bag = RoGrid.playerState({ coins = 0 })
 
 return Combat
 "#,
@@ -617,13 +594,9 @@ Combat.secrets = RoGrid.privateMap("number", {
 	ready = false,
 })
 
-Combat.round = RoGrid.state(function()
-	return { phase = "lobby", timeLeft = 30 }
-end)
+Combat.round = RoGrid.state({ phase = "lobby", timeLeft = 30 })
 
-Combat.bag = RoGrid.playerState(function(player)
-	return { coins = 0 }
-end)
+Combat.bag = RoGrid.playerState({ coins = 0 })
 
 return Combat
 "#,

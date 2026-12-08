@@ -219,10 +219,10 @@ export type RoGridApi = {{
 	read request: <F>(handler: F, options: EndpointOptions?) -> F,
 	--- Applies server checks to every endpoint exported by this module (src/server/ only).
 	read checks: (list: {{ read Check }}) -> (),
-	--- Global replicated state (replicated to all players). Factory must not yield.
-	read state: <T>(factory: () -> T) -> StateHandle<T>,
-	--- Private per-player replicated state (replicated only to that Player). Factory must not yield.
-	read playerState: <T>(factory: (player: Player) -> T) -> PlayerStateHandle<T>,
+	--- Global replicated state (replicated to all players).
+	read state: <T>(initial: T) -> StateHandle<T>,
+	--- Private per-player replicated state (replicated only to that Player).
+	read playerState: <T>(initial: T) -> PlayerStateHandle<T>,
 	--- Public keyed replicated state map (replicated to all players).
 	read publicMap:
 		(<T>(keyKind: "Player", defaultRow: T) -> PublicPlayerMapHandle<T>)

@@ -123,7 +123,7 @@ Common causes:
 - Passing a variable reference instead of an inline `function(...) ... end` literal.
 - Calling `RoGrid.*` without parentheses, with the wrong number of arguments, or chaining calls on the result.
 - Passing a non-literal or empty tag name to `RoGrid.tag`.
-- Giving `RoGrid.state` an initializer with parameters (use `RoGrid.playerState` for per-player state).
+- Passing a function literal to `RoGrid.state` or `RoGrid.playerState` (pass the starting value directly instead).
 - Calling an unknown method on `RoGrid`.
 
 **Fix:** Declare endpoints and state statically at module top level on the returned module table with inline function literals, and declare `RoGrid.tag("TagName", function(inst: Model) ... end)` as a top-level statement.
@@ -164,9 +164,8 @@ Common causes:
 
 Common causes:
 - A server endpoint (`RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request` in `src/server/`) does not declare `player: Player` as its first parameter.
-- A `RoGrid.playerState` initializer does not take exactly one parameter annotated as `Player`.
 
-**Fix:** Add `player: Player` as the first parameter of the server endpoint handler or the single parameter of the `RoGrid.playerState` factory.
+**Fix:** Add `player: Player` as the first parameter of the server endpoint handler.
 
 ## Types and replicated state
 
@@ -175,7 +174,7 @@ Common causes:
 **Unsupported or missing Luau type.**
 
 Common causes:
-- Missing type annotation on an endpoint parameter, missing explicit return type annotation on `RoGrid.request`, or an uninferrable literal (`{}`, `nil`, or non-literal expression) in `RoGrid.publicMap`, `RoGrid.privateMap`, or an unannotated `RoGrid.state` / `RoGrid.playerState` factory.
+- Missing type annotation on an endpoint parameter, missing explicit return type annotation on `RoGrid.request`, or an uninferrable literal (`{}`, `nil`, or non-literal expression) in `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, or `RoGrid.privateMap`.
 - Using disallowed types: `any`, `unknown`, `never`, `thread`, `userdata`, generic functions/types, recursive type aliases, function/callback types, intersections (`&`), `typeof(...)`, variadic/generic packs, or multi-value tuple returns.
 - Using one of the 17 unreplicable Roblox DataTypes (`RBXScriptSignal`, `RBXScriptConnection`, `Function`, `SharedTable`, `Secret`, `OverlapParams`, `RaycastParams`, `RaycastResult`, `PathWaypoint`, `Random`, `TweenInfo`, `CatalogSearchParams`, `DockWidgetPluginGuiInfo`, `PluginDrag`, `SecurityCapabilities`, `RotationCurveKey`, `FloatCurveKey`).
 - Mixing named record fields and `[key]: value` indexers in one table type, or declaring multiple index signatures.
