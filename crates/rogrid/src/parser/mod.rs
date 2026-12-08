@@ -518,6 +518,8 @@ const ROGRID_DECLARATION_METHODS: &[&str] = &[
     "checks",
     "state",
     "playerState",
+    "savedState",
+    "mirrorState",
     "publicMap",
     "privateMap",
     "tag",
@@ -527,8 +529,8 @@ const ROGRID_DECLARATION_METHODS: &[&str] = &[
 impl<'a> Visitor for RoGridCallCollector<'a> {
     fn visit_function_call(&mut self, call: &FunctionCall) {
         if let Some((method_name, span)) = match_rogrid_call_head(call, self.alias) {
-            // `RoGrid.flush()` and `RoGrid.onLeave(player, resource)` are runtime helpers callable anywhere.
-            if method_name == "flush" || method_name == "onLeave" {
+            // `RoGrid.flush()`, `RoGrid.onLeave(player, resource)`, and `RoGrid.detach(player)` are runtime helpers callable anywhere.
+            if method_name == "flush" || method_name == "onLeave" || method_name == "detach" {
                 return;
             }
             let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
@@ -755,12 +757,36 @@ fn extract_module_declarations(
     // Candidate same-file top-level local table literals (for M2 check count resolution)
     let mut local_table_candidates: HashMap<String, &TableConstructor> = HashMap::new();
     let mut poisoned_local_tables: HashSet<String> = HashSet::new();
+    // Candidate same-file top-level local defaults (`local DEFAULTS = { ... }` / `local DEFAULTS: T = { ... }`)
+    // Tuple is (def_end_byte, optional type specifier, initializer expr).
+    let mut local_const_defs: HashMap<
+        String,
+        (
+            usize,
+            Option<&full_moon::ast::luau::TypeSpecifier>,
+            &Expression,
+        ),
+    > = HashMap::new();
+    let mut poisoned_local_consts: HashSet<String> = HashSet::new();
 
     // Form 1: `<ReturnedTable>.<endpointName> = RoGrid.<kind>(...)`
     for stmt in pf.ast.nodes().stmts() {
         match stmt {
             Stmt::Assignment(assign) => {
                 let vars: Vec<_> = assign.variables().iter().collect();
+                for var in &vars {
+                    match var {
+                        Var::Name(tok) => {
+                            poisoned_local_consts.insert(extract_ident(tok));
+                        }
+                        Var::Expression(var_expr) => {
+                            if let Prefix::Name(tok) = var_expr.prefix() {
+                                poisoned_local_consts.insert(extract_ident(tok));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let exprs: Vec<_> = assign.expressions().iter().collect();
                 if vars.len() == 1
                     && exprs.len() == 1
@@ -799,6 +825,14 @@ fn extract_module_declarations(
                 let exprs: Vec<_> = assign.expressions().iter().collect();
                 if names.len() == 1 && exprs.len() == 1 {
                     let local_name = extract_ident(names[0]);
+                    let type_spec = assign.type_specifiers().next().flatten();
+                    let def_end = assign.range().map(|(_, e)| e.bytes()).unwrap_or(0);
+                    if local_const_defs
+                        .insert(local_name.clone(), (def_end, type_spec, exprs[0]))
+                        .is_some()
+                    {
+                        poisoned_local_consts.insert(local_name.clone());
+                    }
                     if pf.returned_ident.as_deref() == Some(local_name.as_str())
                         && let Expression::TableConstructor(tbl) = exprs[0]
                     {
@@ -820,7 +854,9 @@ fn extract_module_declarations(
                     }
                 } else {
                     for n in names {
-                        poisoned_local_tables.insert(extract_ident(n));
+                        let ident = extract_ident(n);
+                        poisoned_local_tables.insert(ident.clone());
+                        poisoned_local_consts.insert(ident);
                     }
                 }
             }
@@ -940,6 +976,15 @@ fn extract_module_declarations(
                     .to_string(),
                 "declare per-player state statically at module top level as `<Module>.data = RoGrid.playerState({ ... })`",
             ),
+            "savedState" => (
+                "dynamic or non-top-level `RoGrid.savedState(...)` call is not allowed".to_string(),
+                "declare saved per-player state statically at module top level as `<Module>.data = RoGrid.savedState(DEFAULTS)`",
+            ),
+            "mirrorState" => (
+                "dynamic or non-top-level `RoGrid.mirrorState(...)` call is not allowed"
+                    .to_string(),
+                "declare mirrored per-player state statically at module top level as `<Module>.data = RoGrid.mirrorState(DEFAULTS)`",
+            ),
             "publicMap" => (
                 "dynamic or non-top-level `RoGrid.publicMap(...)` call is not allowed".to_string(),
                 "declare a public state map statically at module top level as `<Module>.stats = RoGrid.publicMap(\"Player\", { kills = 0 })`",
@@ -962,7 +1007,7 @@ fn extract_module_declarations(
             ),
             other => (
                 format!("unknown `RoGrid.{other}(...)` call"),
-                "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.tag`, `RoGrid.onPlayer`, `RoGrid.onLeave`, or `RoGrid.flush`",
+                "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.tag`, `RoGrid.onPlayer`, `RoGrid.onLeave`, `RoGrid.detach`, or `RoGrid.flush`",
             ),
         };
         diagnostics.push(
@@ -1254,14 +1299,16 @@ fn extract_module_declarations(
             continue;
         };
 
-        // Dispatch `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, and `RoGrid.privateMap` declarations
+        // Dispatch `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, and `RoGrid.privateMap` declarations
         if matches!(
             method_name.as_str(),
-            "state" | "playerState" | "publicMap" | "privateMap"
+            "state" | "playerState" | "savedState" | "mirrorState" | "publicMap" | "privateMap"
         ) {
             let state_kind = match method_name.as_str() {
                 "state" => StateKind::Global,
                 "playerState" => StateKind::Player,
+                "savedState" => StateKind::SavedPlayer,
+                "mirrorState" => StateKind::MirrorPlayer,
                 "publicMap" => StateKind::PublicMap,
                 "privateMap" => StateKind::PrivateMap,
                 _ => unreachable!(),
@@ -1274,6 +1321,8 @@ fn extract_module_declarations(
                 call_span,
                 type_index,
                 &current_key,
+                &local_const_defs,
+                &poisoned_local_consts,
                 &mut seen_names,
                 &mut diagnostics,
             ) {
@@ -1295,7 +1344,7 @@ fn extract_module_declarations(
                     .with_file(pf.source_file.clone())
                     .with_span(call_span)
                     .with_help(
-                        "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, or `RoGrid.privateMap`",
+                        "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, or `RoGrid.privateMap`",
                     ),
                 );
                 continue;
@@ -1625,14 +1674,23 @@ fn extract_module_declarations(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_state_declaration(
+fn validate_state_declaration<'a>(
     pf: &ParsedFile,
     state_name: &str,
     kind: StateKind,
-    func_args: &FunctionArgs,
+    func_args: &'a FunctionArgs,
     call_span: SourceSpan,
     type_index: &TypeIndex,
     current_key: &(Realm, String),
+    local_const_defs: &HashMap<
+        String,
+        (
+            usize,
+            Option<&'a full_moon::ast::luau::TypeSpecifier>,
+            &'a Expression,
+        ),
+    >,
+    poisoned_local_consts: &HashSet<String>,
     seen_names: &mut HashSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<StateDef> {
@@ -1746,26 +1804,76 @@ fn validate_state_declaration(
         return None;
     }
 
-    let res = match infer_literal_type(type_index, current_key, init_expr, &pf.source_file) {
-        Ok(r) => r,
-        Err(diag) => {
-            diagnostics.push(diag);
-            return None;
-        }
-    };
-    let res_ty = res.ty;
-    let display_type = if let Expression::TypeAssertion { type_assertion, .. } = unwrapped
-        && !res.used_local_alias
+    let init_start_byte = init_expr.range().map(|(s, _)| s.bytes()).unwrap_or(0);
+    let (res_ty, display_type) = if let Expression::Var(Var::Name(name_tok)) = unwrapped
+        && let name = extract_ident(name_tok)
+        && !poisoned_local_consts.contains(&name)
+        && let Some((def_end_byte, opt_spec, const_expr)) = local_const_defs.get(&name)
+        && *def_end_byte <= init_start_byte
     {
-        clean_type_display(&type_assertion.cast_to().to_string())
+        if let Some(type_spec) = opt_spec {
+            match resolve_type_info(
+                type_index,
+                current_key,
+                type_spec.type_info(),
+                &pf.source_file,
+            ) {
+                Ok(r) => {
+                    let disp = if !r.used_local_alias {
+                        clean_type_display(&type_spec.type_info().to_string())
+                    } else {
+                        r.ty.to_luau_type()
+                    };
+                    (r.ty, disp)
+                }
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    return None;
+                }
+            }
+        } else {
+            match infer_literal_type(type_index, current_key, const_expr, &pf.source_file) {
+                Ok(r) => {
+                    let disp = if let Expression::TypeAssertion { type_assertion, .. } = const_expr
+                        && !r.used_local_alias
+                    {
+                        clean_type_display(&type_assertion.cast_to().to_string())
+                    } else {
+                        r.ty.to_luau_type()
+                    };
+                    (r.ty, disp)
+                }
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    return None;
+                }
+            }
+        }
     } else {
-        res_ty.to_luau_type()
+        let res = match infer_literal_type(type_index, current_key, init_expr, &pf.source_file) {
+            Ok(r) => r,
+            Err(diag) => {
+                diagnostics.push(diag);
+                return None;
+            }
+        };
+        let disp = if let Expression::TypeAssertion { type_assertion, .. } = unwrapped
+            && !res.used_local_alias
+        {
+            clean_type_display(&type_assertion.cast_to().to_string())
+        } else {
+            res.ty.to_luau_type()
+        };
+        (res.ty, disp)
     };
 
     // Compile-time state type checks:
-    // 1. Top-level record fields MUST NOT be marked `read` (so `.update(function(s) ... end)` can mutate drafts).
+    // 1. Top-level record fields MUST NOT be marked `read` on stores that support `.update()` drafts.
+    //    `RoGrid.mirrorState` is push-only (no `.update()`), so top-level `read` fields are allowed there.
     let mut state_type_ok = true;
-    if let TypeIR::Record(fields) = &res_ty {
+    if kind != StateKind::MirrorPlayer
+        && let TypeIR::Record(fields) = &res_ty
+    {
         for field in fields {
             if field.access == PropertyAccess::Read {
                 diagnostics.push(
@@ -1791,6 +1899,35 @@ fn validate_state_declaration(
     if !validate_replicable_state_type(&res_ty, state_name, &pf.source_file, init_span, diagnostics)
     {
         state_type_ok = false;
+    }
+
+    // 3. DataStore-safe type check for `RoGrid.savedState` / `RoGrid.mirrorState`.
+    if kind.is_managed() {
+        if !matches!(res_ty, TypeIR::Record(_)) {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::STATE_INVALID_TYPE,
+                    format!(
+                        "`RoGrid.{ctor_name}` `{state_name}` must use a top-level record table (found `{display_type}`)"
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(init_span)
+                .with_help(format!(
+                    "wrap your saved fields in a record table, e.g. `RoGrid.{ctor_name}({{ coins = 0 }})`"
+                )),
+            );
+            state_type_ok = false;
+        } else if !validate_datastore_safe_type(
+            &res_ty,
+            ctor_name,
+            state_name,
+            &pf.source_file,
+            init_span,
+            diagnostics,
+        ) {
+            state_type_ok = false;
+        }
     }
 
     if !state_type_ok {
@@ -2057,6 +2194,124 @@ fn validate_replicable_state_type(
             let mut ok = true;
             for v in variants {
                 if !validate_replicable_state_type(v, state_name, source_file, span, diagnostics) {
+                    ok = false;
+                }
+            }
+            ok
+        }
+        _ => true,
+    }
+}
+
+fn validate_datastore_safe_type(
+    ty: &TypeIR,
+    ctor_name: &str,
+    state_name: &str,
+    source_file: &Path,
+    span: SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    match ty {
+        TypeIR::RobloxInstance(_)
+        | TypeIR::RobloxDataType(_)
+        | TypeIR::RobloxEnum(_)
+        | TypeIR::RobloxEnumItem { .. }
+        | TypeIR::Buffer => {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::STATE_INVALID_TYPE,
+                    format!(
+                        "type `{}` cannot be stored in Roblox DataStores for `RoGrid.{ctor_name}` `{state_name}`",
+                        ty.to_luau_type()
+                    ),
+                )
+                .with_file(source_file.to_path_buf())
+                .with_span(span)
+                .with_help(
+                    "use JSON-safe types (`boolean`, `number`, `string`, arrays, records, string-keyed maps, and literal unions) in saved/mirrored state",
+                ),
+            );
+            false
+        }
+        TypeIR::Array(inner) => {
+            if matches!(inner.as_ref(), TypeIR::Optional(_) | TypeIR::Nil) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::STATE_INVALID_TYPE,
+                        format!(
+                            "array of optional values `{}` is not allowed in `RoGrid.{ctor_name}` `{state_name}` (nil holes corrupt DataStore JSON arrays)",
+                            ty.to_luau_type()
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(span)
+                    .with_help("use a dense array `{ T }` or a string-keyed map `{ [string]: T }` instead"),
+                );
+                return false;
+            }
+            validate_datastore_safe_type(
+                inner,
+                ctor_name,
+                state_name,
+                source_file,
+                span,
+                diagnostics,
+            )
+        }
+        TypeIR::Optional(inner) => validate_datastore_safe_type(
+            inner,
+            ctor_name,
+            state_name,
+            source_file,
+            span,
+            diagnostics,
+        ),
+        TypeIR::Map { key, value } => {
+            let ok_k = validate_datastore_safe_type(
+                key,
+                ctor_name,
+                state_name,
+                source_file,
+                span,
+                diagnostics,
+            );
+            let ok_v = validate_datastore_safe_type(
+                value,
+                ctor_name,
+                state_name,
+                source_file,
+                span,
+                diagnostics,
+            );
+            ok_k && ok_v
+        }
+        TypeIR::Record(fields) => {
+            let mut ok = true;
+            for f in fields {
+                if !validate_datastore_safe_type(
+                    &f.ty,
+                    ctor_name,
+                    state_name,
+                    source_file,
+                    span,
+                    diagnostics,
+                ) {
+                    ok = false;
+                }
+            }
+            ok
+        }
+        TypeIR::Union(variants) => {
+            let mut ok = true;
+            for v in variants {
+                if !validate_datastore_safe_type(
+                    v,
+                    ctor_name,
+                    state_name,
+                    source_file,
+                    span,
+                    diagnostics,
+                ) {
                     ok = false;
                 }
             }

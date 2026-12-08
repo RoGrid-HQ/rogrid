@@ -121,6 +121,8 @@ fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
             let scope = match st.kind {
                 crate::ir::StateKind::Global => "global (all players)".to_string(),
                 crate::ir::StateKind::Player => "private (per-player)".to_string(),
+                crate::ir::StateKind::SavedPlayer => "saved (per-player)".to_string(),
+                crate::ir::StateKind::MirrorPlayer => "mirror (per-player)".to_string(),
                 crate::ir::StateKind::PublicMap => format!(
                     "public map ({})",
                     st.key_kind.map(|k| k.as_str()).unwrap_or("string")

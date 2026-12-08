@@ -703,6 +703,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 					storeMap[pKey] = {
 						player = pInfo,
 						value = encode(item.value),
+						status = item.status,
 					}
 					anyChanged = true
 				end
@@ -1031,6 +1032,17 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			end
 			if handle == nil then
 				return { ok = false, error = "state store not registered at runtime: " .. tostring(storeKey) }
+			end
+			if
+				stateKind == "savedState"
+				or stateKind == "mirrorState"
+				or handle.kind == "savedState"
+				or handle.kind == "mirrorState"
+			then
+				return {
+					ok = false,
+					error = "cannot edit DataStore-backed " .. tostring(handle.kind or stateKind) .. " from Inspector: " .. tostring(storeKey),
+				}
 			end
 
 			local targetArg: any = nil

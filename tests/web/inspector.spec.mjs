@@ -806,3 +806,89 @@ test("app.js Audit regressions (H2 target binding, H3 no-op blur & truncated rea
   await h.flushPoll();
   assert.ok(invCard.textContent.includes("Outcome: ok"), "Endpoints invoke card must preserve outcome across polls: " + invCard.textContent);
 });
+
+test("app.js renders savedState and mirrorState in dedicated rail groups as read-only", async () => {
+  const token = "f".repeat(64);
+  const now = Date.now();
+  const h = createHarness({
+    hash: `#t=${token}`,
+    fetchImpl: async (url) => {
+      if (url.includes("/v1/inspect/state")) {
+        const payload = {
+          ok: true,
+          readOnly: false,
+          epoch: 1,
+          projectName: "Saved",
+          latestBuildId: 1,
+          sessionBuildId: 1,
+          sessionId: "s-saved-1",
+          live: true,
+          staleBuild: false,
+          sessions: [{ sessionId: "s-saved-1", live: true, eventCount: 0, failureCount: 0 }],
+          declaredStates: [
+            {
+              key: "Data::profile",
+              stateKind: "savedState",
+              readOnly: true,
+              src: "src/server/Data.luau:8",
+              schema: { kind: "record", fields: [{ name: "coins", type: "number", optional: false, schema: { kind: "number" } }] },
+            },
+            {
+              key: "Data::lyra",
+              stateKind: "mirrorState",
+              readOnly: true,
+              src: "src/server/Data.luau:9",
+              schema: { kind: "record", fields: [{ name: "gems", type: "number", optional: false, schema: { kind: "number" } }] },
+            },
+          ],
+          global: {},
+          player: {
+            "Data::profile": {
+              key: "Data::profile",
+              stateKind: "savedState",
+              src: "src/server/Data.luau:8",
+              players: {
+                Alice: { player: { name: "Alice", userId: 1 }, value: { coins: 42 }, status: "attached", updatedAt: now },
+              },
+            },
+            "Data::lyra": {
+              key: "Data::lyra",
+              stateKind: "mirrorState",
+              src: "src/server/Data.luau:9",
+              players: {
+                Alice: { player: { name: "Alice", userId: 1 }, value: { gems: 7 }, status: "attached", updatedAt: now },
+              },
+            },
+          },
+          hydrated: [{ name: "Alice", userId: 1 }],
+          mutations: [],
+        };
+        const txt = JSON.stringify(payload);
+        return { ok: true, status: 200, text: async () => txt, json: async () => payload };
+      }
+      const emptyEv = { ok: true, readOnly: false, epoch: 1, projectName: "Saved", latestBuildId: 1, sessionId: "s-saved-1", live: true, sessions: [], events: [] };
+      const txt = JSON.stringify(emptyEv);
+      return { ok: true, status: 200, text: async () => txt, json: async () => emptyEv };
+    },
+  });
+
+  await h.settle();
+  h.navTabs[1].dispatch("click", { target: h.navTabs[1] });
+  await h.settle();
+
+  const railText = h.byId.get("state-rail-list").textContent;
+  assert.ok(railText.includes("Saved · savedState"), "rail must show savedState group: " + railText);
+  assert.ok(railText.includes("Mirrored · mirrorState"), "rail must show mirrorState group: " + railText);
+
+  // Default selection picks `Data::lyra` (alphabetically first) -> mirrored read-only label & 0 edit buttons
+  assert.equal(h.byId.get("state-snapshot-body").querySelectorAll(".inline-val-btn").length, 0, "mirrorState must not render inline edit buttons");
+  assert.ok(h.byId.get("state-entry-bar").textContent.includes("Read-only (mirrored from DataStore)"));
+
+  // Click `Data::profile` (`savedState`) in the rail -> savedState read-only label & 0 edit buttons
+  const railBtns = h.byId.get("state-rail-list").querySelectorAll(".rail-item");
+  const profileBtn = railBtns.find((b) => b.textContent.includes("Data.profile"));
+  assert.ok(profileBtn, "Data.profile must be listed in rail");
+  profileBtn.dispatch("click", { target: profileBtn });
+  assert.equal(h.byId.get("state-snapshot-body").querySelectorAll(".inline-val-btn").length, 0, "savedState must not render inline edit buttons");
+  assert.ok(h.byId.get("state-entry-bar").textContent.includes("Read-only (DataStore-backed)"));
+});

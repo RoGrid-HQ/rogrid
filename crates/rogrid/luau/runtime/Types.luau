@@ -187,8 +187,10 @@ export type StateApplyDeltaFn = (
 export type MapKeyKind = "Player" | "string" | "number"
 
 export type StateSchema = {
-	kind: "state" | "playerState" | "publicMap" | "privateMap",
+	kind: "state" | "playerState" | "savedState" | "mirrorState" | "publicMap" | "privateMap",
 	keyKind: MapKeyKind?,
+	managed: boolean?,
+	reconcileShape: any?,
 	id: number?,
 	key: string?,
 	hasRefs: boolean?,
@@ -213,6 +215,52 @@ export type PlayerStateHandle<T = any> = {
 	get: (player: any) -> T,
 	set: (player: any, nextState: T) -> (),
 	update: (player: any, mutator: (draft: T) -> ()) -> (),
+}
+
+export type SavedStateStatus = "pending" | "attached" | "detached"
+
+export type SavedStateAttachReason =
+	"player_left"
+	| "already_attached"
+	| "detached"
+	| "session_dead"
+	| "invalid_data"
+	| "commit_failed"
+
+export type SavedStateSession = {
+	alive: () -> boolean,
+	release: () -> (),
+}
+
+export type SavedStateBinding<T = any> = {
+	commit: (nextState: T) -> (),
+	read: (() -> any)?,
+	alive: (() -> boolean)?,
+	release: (() -> ())?,
+	session: SavedStateSession?,
+}
+
+export type SavedStateHandle<T = any> = {
+	__rogrid_state: boolean,
+	kind: "savedState",
+	get: (player: any) -> T,
+	attach: (player: any, loadedData: any, binding: SavedStateBinding<T>) -> (boolean, SavedStateAttachReason?, string?),
+	set: (player: any, nextState: T) -> (),
+	update: (player: any, mutator: (draft: T) -> ()) -> (),
+	finalize: (player: any) -> (),
+	detach: (player: any) -> (),
+	beforeDetach: (player: any, fn: () -> ()) -> () -> (),
+	status: (player: any) -> SavedStateStatus,
+	canWrite: (player: any) -> boolean,
+}
+
+export type MirrorStateHandle<T = any> = {
+	__rogrid_state: boolean,
+	kind: "mirrorState",
+	get: (player: any) -> T,
+	sync: (player: any, data: T) -> (boolean, string?),
+	detach: (player: any) -> (),
+	status: (player: any) -> SavedStateStatus,
 }
 
 export type PublicPlayerMapHandle<T = any> = {
@@ -276,6 +324,12 @@ export type ClientStateProxy<T = any> = {
 	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
 }
 
+export type ClientManagedStateProxy<T = any> = {
+	isReady: () -> boolean,
+	get: () -> T,
+	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
+}
+
 export type ClientMapProxy<K = any, T = any> = {
 	get: (key: K) -> T?,
 	all: () -> { [K]: T },
@@ -294,6 +348,8 @@ export type RuntimeSchema = {
 	client: { [string]: { [string]: ClientEndpointSchema } },
 	state: { [string]: { [string]: StateSchema } }?,
 	playerState: { [string]: { [string]: StateSchema } }?,
+	savedState: { [string]: { [string]: StateSchema } }?,
+	mirrorState: { [string]: { [string]: StateSchema } }?,
 	publicMap: { [string]: { [string]: StateSchema } }?,
 	privateMap: { [string]: { [string]: StateSchema } }?,
 	serverTags: { [string]: string }?,
@@ -341,6 +397,7 @@ export type RuntimeEnv = {
 	constructors: { [string]: any }?,
 	Enum: any?,
 	stateChunkBytes: number?,
+	bindToClose: ((callback: () -> ()) -> ())?,
 }
 
 return {}

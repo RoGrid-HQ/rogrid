@@ -167,7 +167,8 @@ conn:Disconnect()
 | `RoGrid.unreliable` | Unreliable client↔server | Frequent or transient updates (aim direction, movement ticks) |
 | `RoGrid.request` | Client → server RPC | Asking the server for an answer (purchase item, fetch loadout) |
 | `RoGrid.state` | Server → all clients | One shared global value (match phase, round timer, current map) |
-| `RoGrid.playerState` | Server → owning client | Strictly private player truth (coins, inventory, settings) |
+| `RoGrid.playerState` | Server → owning client | Strictly private session truth (temp buffs, match inventory, settings) |
+| `RoGrid.savedState` / `RoGrid.mirrorState` | Server → owning client | DataStore-backed player data wired to ProfileStore, ProfileService, Lapis, DocumentService, DataKeep, Lyra, or raw `DataStoreService` |
 | `RoGrid.publicMap` | Server → all clients | Keyed public collections (player kills/teams, team scores, plots, bosses) |
 | `RoGrid.privateMap` | Server → chosen viewers | Keyed private collections (team plans, match secrets, spectator views) |
 | `RoGrid.tag` | Server or client world | Attaching lifecycle behavior to `CollectionService`-tagged Studio objects |

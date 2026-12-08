@@ -1,8 +1,17 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
+
+const websiteAnchor = resolve(import.meta.dirname, './package.json');
+const requireFromWebsite = createRequire(websiteAnchor);
+const requireFromStarlight = createRequire(
+  requireFromWebsite.resolve('@astrojs/starlight/components'),
+);
+const satteriExternalUrl = pathToFileURL(requireFromStarlight.resolve('satteri')).href;
 
 const versionsManifest = JSON.parse(
   readFileSync(resolve(import.meta.dirname, './versions.json'), 'utf8'),
@@ -99,6 +108,26 @@ export default defineConfig({
   base: docsBase,
   outDir,
   trailingSlash: 'ignore',
+  vite: {
+    plugins: [
+      {
+        name: 'rogrid-resolve-docs-starlight-components',
+        enforce: 'pre',
+        resolveId(source, importer) {
+          if (source === 'satteri') {
+            return { id: satteriExternalUrl, external: true };
+          }
+          if (
+            source === '@astrojs/starlight/components' &&
+            importer &&
+            !importer.startsWith(import.meta.dirname)
+          ) {
+            return this.resolve(source, websiteAnchor, { skipSelf: true });
+          }
+        },
+      },
+    ],
+  },
   integrations: [
     diagnosticHeadingIdsIntegration(),
     rewriteDocsBaseIntegration(),
@@ -139,6 +168,7 @@ export default defineConfig({
             { label: 'Client-Server Networking', slug: 'building/networking' },
             { label: 'Validating Client Input', slug: 'building/validation' },
             { label: 'Game & Player State', slug: 'building/state' },
+            { label: 'DataStores & Saved State', slug: 'building/persistence' },
             { label: 'Tagged World Objects', slug: 'building/world-tags' },
           ],
         },

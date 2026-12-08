@@ -1051,6 +1051,8 @@ fn compile_command_payload(
             let state_kind = match decl.state_kind.as_str() {
                 "state" => StateKind::Global,
                 "playerState" => StateKind::Player,
+                "savedState" => StateKind::SavedPlayer,
+                "mirrorState" => StateKind::MirrorPlayer,
                 "publicMap" => StateKind::PublicMap,
                 "privateMap" => StateKind::PrivateMap,
                 _ => {
@@ -1060,6 +1062,18 @@ fn compile_command_payload(
                     )));
                 }
             };
+            if state_kind == StateKind::MirrorPlayer {
+                return Err(CommandSubmitError::BadRequest(format!(
+                    "`{}` is a `RoGrid.mirrorState` (read-only in Inspector; mutate through your DataStore library)",
+                    decl.key.replace("::", ".")
+                )));
+            }
+            if state_kind == StateKind::SavedPlayer {
+                return Err(CommandSubmitError::BadRequest(format!(
+                    "`{}` is a `RoGrid.savedState` (read-only in Inspector by default to protect DataStore saves)",
+                    decl.key.replace("::", ".")
+                )));
+            }
             let action = req.action.as_deref().unwrap_or("patch");
             if !matches!(action, "patch" | "replace" | "add" | "remove") {
                 return Err(CommandSubmitError::BadRequest(format!(
@@ -1079,7 +1093,7 @@ fn compile_command_payload(
                         ));
                     }
                 }
-                StateKind::Player => {
+                StateKind::Player | StateKind::SavedPlayer | StateKind::MirrorPlayer => {
                     if matches!(action, "add" | "remove") {
                         return Err(CommandSubmitError::BadRequest(
                             "`add`/`remove` does not apply to `RoGrid.playerState`".to_string(),

@@ -32,11 +32,28 @@ pub fn luau_string_literal(s: &str) -> String {
 
 /// Generates a Luau validator expression referencing `Validators.*` from a `TypeIR`.
 pub fn render_validator_expr(ty: &TypeIR) -> String {
+    render_validator_expr_inner(ty, false)
+}
+
+/// Generates a DataStore-safe Luau validator expression:
+/// - Validates UTF-8 on every string value and map key (`Validators.utf8String`)
+/// - Rejects metatable-bearing tables and circular structures (`Validators.plain*`)
+pub fn render_datastore_validator_expr(ty: &TypeIR) -> String {
+    render_validator_expr_inner(ty, true)
+}
+
+fn render_validator_expr_inner(ty: &TypeIR, datastore_safe: bool) -> String {
     match ty {
         TypeIR::Boolean => "Validators.boolean".to_string(),
         TypeIR::Number => "Validators.number".to_string(),
         TypeIR::CompactNumber(k) => format!("Validators.{}", k.as_str()),
-        TypeIR::String => "Validators.string".to_string(),
+        TypeIR::String => {
+            if datastore_safe {
+                "Validators.utf8String".to_string()
+            } else {
+                "Validators.string".to_string()
+            }
+        }
         TypeIR::Buffer => "Validators.buffer".to_string(),
         TypeIR::Nil => "Validators.nilType".to_string(),
         TypeIR::LiteralBool(b) => format!("Validators.literal({b})"),
@@ -57,16 +74,33 @@ pub fn render_validator_expr(ty: &TypeIR) -> String {
             luau_string_literal(enum_name),
             luau_string_literal(item_name)
         ),
-        TypeIR::Optional(inner) => format!("Validators.optional({})", render_validator_expr(inner)),
-        TypeIR::Array(elem) => format!("Validators.array({})", render_validator_expr(elem)),
+        TypeIR::Optional(inner) => format!(
+            "Validators.optional({})",
+            render_validator_expr_inner(inner, datastore_safe)
+        ),
+        TypeIR::Array(elem) => format!(
+            "Validators.{}({})",
+            if datastore_safe {
+                "plainArray"
+            } else {
+                "array"
+            },
+            render_validator_expr_inner(elem, datastore_safe)
+        ),
         TypeIR::Map { key, value } => format!(
-            "Validators.map({}, {})",
-            render_validator_expr(key),
-            render_validator_expr(value)
+            "Validators.{}({}, {})",
+            if datastore_safe { "plainMap" } else { "map" },
+            render_validator_expr_inner(key, datastore_safe),
+            render_validator_expr_inner(value, datastore_safe)
         ),
         TypeIR::Record(fields) => {
+            let fn_name = if datastore_safe {
+                "plainRecord"
+            } else {
+                "record"
+            };
             if fields.is_empty() {
-                return "Validators.record({})".to_string();
+                return format!("Validators.{fn_name}({{}})");
             }
             let parts: Vec<String> = fields
                 .iter()
@@ -74,17 +108,45 @@ pub fn render_validator_expr(ty: &TypeIR) -> String {
                     format!(
                         "[{}] = {}",
                         luau_string_literal(&f.name),
-                        render_validator_expr(&f.ty)
+                        render_validator_expr_inner(&f.ty, datastore_safe)
                     )
                 })
                 .collect();
-            format!("Validators.record({{ {} }})", parts.join(", "))
+            format!("Validators.{fn_name}({{ {} }})", parts.join(", "))
         }
         TypeIR::Union(variants) => {
-            let parts: Vec<String> = variants.iter().map(render_validator_expr).collect();
+            let parts: Vec<String> = variants
+                .iter()
+                .map(|v| render_validator_expr_inner(v, datastore_safe))
+                .collect();
             format!("Validators.union({{ {} }})", parts.join(", "))
         }
     }
+}
+
+/// Generates a compact type-directed reconcile descriptor for `RoGrid.savedState`.
+/// Only fills missing required `Record` fields (never `Optional`, `Map`, `Array`, or `Union`).
+fn render_reconcile_shape_expr(ty: &TypeIR) -> Option<String> {
+    let TypeIR::Record(fields) = ty else {
+        return None;
+    };
+    let mut parts = Vec::new();
+    for f in fields {
+        if matches!(f.ty, TypeIR::Optional(_) | TypeIR::Nil) {
+            continue;
+        }
+        let val_expr = match &f.ty {
+            TypeIR::Record(_) => {
+                render_reconcile_shape_expr(&f.ty).unwrap_or_else(|| "true".to_string())
+            }
+            _ => "true".to_string(),
+        };
+        parts.push(format!("[{}] = {}", luau_string_literal(&f.name), val_expr));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("{{ {} }}", parts.join(", ")))
 }
 
 fn render_endpoint_schema(
@@ -228,7 +290,10 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
                     StateKind::Global | StateKind::PublicMap => {
                         global_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
                     }
-                    StateKind::Player | StateKind::PrivateMap => {
+                    StateKind::Player
+                    | StateKind::SavedPlayer
+                    | StateKind::MirrorPlayer
+                    | StateKind::PrivateMap => {
                         player_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
                     }
                 }
@@ -363,6 +428,85 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
                 body,
                 "\t\t\t\tvalidateValue = {},",
                 render_validator_expr(&st.value_type)
+            )
+            .unwrap();
+            if binary_state {
+                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
+                let state_key = format!("{}::{}", m.module_path, st.name);
+                codec_emitter.as_mut().unwrap().render_state_codecs(
+                    &mut body,
+                    state_id,
+                    &state_key,
+                    &st.value_type,
+                );
+            }
+            writeln!(body, "\t\t\t}},").unwrap();
+        }
+        writeln!(body, "\t\t}},").unwrap();
+    }
+    writeln!(body, "\t}},").unwrap();
+
+    // Emit saved per-player replicated state schemas (`RoGrid.savedState`)
+    writeln!(body, "\tsavedState = {{").unwrap();
+    for m in ir.server_state_modules() {
+        let saved_states: Vec<_> = m
+            .states
+            .iter()
+            .filter(|s| s.kind == StateKind::SavedPlayer)
+            .collect();
+        if saved_states.is_empty() {
+            continue;
+        }
+        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        for st in saved_states {
+            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
+            writeln!(body, "\t\t\t\tkind = \"savedState\",").unwrap();
+            writeln!(body, "\t\t\t\tmanaged = true,").unwrap();
+            writeln!(
+                body,
+                "\t\t\t\tvalidateValue = {},",
+                render_datastore_validator_expr(&st.value_type)
+            )
+            .unwrap();
+            if let Some(shape_expr) = render_reconcile_shape_expr(&st.value_type) {
+                writeln!(body, "\t\t\t\treconcileShape = {shape_expr},").unwrap();
+            }
+            if binary_state {
+                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
+                let state_key = format!("{}::{}", m.module_path, st.name);
+                codec_emitter.as_mut().unwrap().render_state_codecs(
+                    &mut body,
+                    state_id,
+                    &state_key,
+                    &st.value_type,
+                );
+            }
+            writeln!(body, "\t\t\t}},").unwrap();
+        }
+        writeln!(body, "\t\t}},").unwrap();
+    }
+    writeln!(body, "\t}},").unwrap();
+
+    // Emit mirrored per-player replicated state schemas (`RoGrid.mirrorState`)
+    writeln!(body, "\tmirrorState = {{").unwrap();
+    for m in ir.server_state_modules() {
+        let mirror_states: Vec<_> = m
+            .states
+            .iter()
+            .filter(|s| s.kind == StateKind::MirrorPlayer)
+            .collect();
+        if mirror_states.is_empty() {
+            continue;
+        }
+        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        for st in mirror_states {
+            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
+            writeln!(body, "\t\t\t\tkind = \"mirrorState\",").unwrap();
+            writeln!(body, "\t\t\t\tmanaged = true,").unwrap();
+            writeln!(
+                body,
+                "\t\t\t\tvalidateValue = {},",
+                render_datastore_validator_expr(&st.value_type)
             )
             .unwrap();
             if binary_state {

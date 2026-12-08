@@ -155,6 +155,8 @@ pub struct DeclaredStateInfo {
     #[serde(rename = "type")]
     pub ty: String,
     pub schema: Value,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     #[serde(skip)]
     pub value_type_ir: Option<TypeIR>,
     #[serde(skip)]
@@ -228,7 +230,10 @@ impl EndpointIndex {
                 let key = format!("{}::{}", m.module_path, st.name);
                 let scope = match st.kind {
                     crate::ir::StateKind::Global | crate::ir::StateKind::PublicMap => "global",
-                    crate::ir::StateKind::Player | crate::ir::StateKind::PrivateMap => "player",
+                    crate::ir::StateKind::Player
+                    | crate::ir::StateKind::SavedPlayer
+                    | crate::ir::StateKind::MirrorPlayer
+                    | crate::ir::StateKind::PrivateMap => "player",
                 };
                 let schema = type_ir_to_ui_schema(&st.value_type);
                 states.insert(
@@ -243,6 +248,7 @@ impl EndpointIndex {
                         src: format!("{rel_src}:{}", st.line),
                         ty: st.display_type.clone(),
                         schema,
+                        read_only: st.kind.is_managed(),
                         value_type_ir: Some(st.value_type.clone()),
                         map_key_kind: st.key_kind,
                     },
