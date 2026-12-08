@@ -245,7 +245,7 @@ export type PrivatePlayerMapHandle<T = any> = {
 	all: () -> { [any]: T },
 	set: (player: any, nextRow: T) -> (),
 	update: (player: any, mutator: (draft: T) -> ()) -> (),
-	viewers: (player: any, players: { any }) -> (),
+	setViewers: (player: any, players: { any }) -> (),
 }
 
 export type PrivateKeyedMapHandle<K = any, T = any> = {
@@ -258,12 +258,18 @@ export type PrivateKeyedMapHandle<K = any, T = any> = {
 	set: (key: K, nextRow: T) -> (),
 	update: (key: K, mutator: (draft: T) -> ()) -> (),
 	remove: (key: K) -> (),
-	viewers: (key: K, players: { any }) -> (),
+	setViewers: (key: K, players: { any }) -> (),
 }
 
 export type StateConnection = {
 	Disconnect: (self: any) -> (),
 }
+
+export type Destroyable = {
+	Destroy: (self: any) -> (),
+}
+
+export type Cleanable = (() -> ...any) | RBXScriptConnection | StateConnection | Instance | Destroyable | thread
 
 export type ClientStateProxy<T = any> = {
 	get: () -> T,

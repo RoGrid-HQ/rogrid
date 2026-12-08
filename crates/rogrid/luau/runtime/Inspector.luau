@@ -726,7 +726,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			for key, ps in pairs(env.playerStates) do
 				if
 					type(ps) == "table"
-					and type(ps.viewers) == "function"
+					and type(ps.setViewers) == "function"
 					and type(ps.all) == "function"
 					and type(ps._peekViewers) == "function"
 				then
@@ -1161,7 +1161,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		elseif kind == "setViewers" then
 			local storeKey = cmd.store
 			local handle = if env.playerStates ~= nil then env.playerStates[storeKey] else nil
-			if handle == nil or type(handle.viewers) ~= "function" then
+			if handle == nil or type(handle.setViewers) ~= "function" then
 				return { ok = false, error = "privateMap store not registered: " .. tostring(storeKey) }
 			end
 			local okK, kVal, kErr = decodeTaggedValue(cmd.key)
@@ -1185,7 +1185,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			local thread = coroutine.running()
 			local prevCtx = handlerContextByThread[thread]
 			handlerContextByThread[thread] = "Inspector"
-			local okExec, execErr = pcall(handle.viewers, kVal, viewerPlayers)
+			local okExec, execErr = pcall(handle.setViewers, kVal, viewerPlayers)
 			handlerContextByThread[thread] = prevCtx
 			if not okExec then
 				return { ok = false, error = tostring(execErr) }

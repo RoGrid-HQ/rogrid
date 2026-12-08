@@ -193,15 +193,15 @@ pub fn emit_bootstrap_scripts(
     }
     writeln!(sbuf, "RoGrid._internal.markServerReady()").unwrap();
 
-    // Auto-require server modules that register `RoGrid.tag(...)` (excluding `main`, loaded last)
-    let server_tag_mods: Vec<_> = ir
-        .server_tag_modules()
+    // Auto-require server modules that register `RoGrid.tag(...)` or `RoGrid.onPlayer(...)` (excluding `main`, loaded last)
+    let server_auto_mods: Vec<_> = ir
+        .server_auto_boot_modules()
         .into_iter()
         .filter(|m| m.module_path != "main" && required_server.insert(m.module_path.as_str()))
         .collect();
-    if !server_tag_mods.is_empty() {
+    if !server_auto_mods.is_empty() {
         writeln!(sbuf).unwrap();
-        for m in server_tag_mods {
+        for m in server_auto_mods {
             writeln!(
                 sbuf,
                 "require({})",
@@ -254,15 +254,15 @@ pub fn emit_bootstrap_scripts(
         .unwrap();
     }
 
-    // Auto-require client modules that register `RoGrid.tag(...)` (excluding `main`, loaded last)
-    let client_tag_mods: Vec<_> = ir
-        .client_tag_modules()
+    // Auto-require client modules that register `RoGrid.tag(...)` or `RoGrid.onPlayer(...)` (excluding `main`, loaded last)
+    let client_auto_mods: Vec<_> = ir
+        .client_auto_boot_modules()
         .into_iter()
         .filter(|m| m.module_path != "main" && required_client.insert(m.module_path.as_str()))
         .collect();
-    if !client_tag_mods.is_empty() {
+    if !client_auto_mods.is_empty() {
         writeln!(cbuf).unwrap();
-        for m in client_tag_mods {
+        for m in client_auto_mods {
             writeln!(
                 cbuf,
                 "require({})",

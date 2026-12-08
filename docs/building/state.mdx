@@ -124,10 +124,10 @@ return Teams
 
 ### Private keyed maps (`RoGrid.privateMap`)
 
-`RoGrid.privateMap` works the same way, except each row is only sent to the players you allow with `.viewers(key, players)`:
-- **Every row starts visible to nobody** (for `"Player"`, `"string"`, and `"number"` keys alike) until you call `.viewers(key, players)`.
-- `.viewers(key, players)` replaces the viewer list for that row and automatically prunes players who leave.
-- Tip: When sharing group data (like a team or dungeon party), key by the group ID (`"Red"`, `"party_3"`) so membership changes only need one `.viewers()` call.
+`RoGrid.privateMap` works the same way, except each row is only sent to the players you allow with `.setViewers(key, players)`:
+- **Every row starts visible to nobody** (for `"Player"`, `"string"`, and `"number"` keys alike) until you call `.setViewers(key, players)`.
+- `.setViewers(key, players)` replaces the viewer list for that row and automatically prunes players who leave.
+- Tip: When sharing group data (like a team or dungeon party), key by the group ID (`"Red"`, `"party_3"`) so membership changes only need one `.setViewers()` call.
 
 ```luau title="src/server/TeamPlans.luau"
 local RoGrid = require("@rogrid")
@@ -141,7 +141,7 @@ function TeamPlans.assign(teamName, target, teamPlayers)
 	TeamPlans.plans.update(teamName, function(p)
 		p.target = target
 	end)
-	TeamPlans.plans.viewers(teamName, teamPlayers)
+	TeamPlans.plans.setViewers(teamName, teamPlayers)
 end
 
 return TeamPlans
@@ -203,7 +203,7 @@ Always call state methods with dot syntax (`.`), not colon syntax (`:`).
 | `.set` | `(nextValue: T) -> ()` | `(player: Player, nextValue: T) -> ()` | `(key, nextRow) -> ()` | Creates or replaces the value and schedules sync |
 | `.update` | `(fn: (draft: T) -> ()) -> ()` | `(player: Player, fn: (draft: T) -> ()) -> ()` | `(key, fn: (draft: Row) -> ()) -> ()` | Mutates a draft in place, validates, and schedules sync |
 | `.remove` | - | - | `(key) -> ()` (`"string"` / `"number"` only) | Deletes a row if present |
-| `.viewers` | - | - | `(key, players) -> ()` (`privateMap` only) | Replaces which players can see that row |
+| `.setViewers` | - | - | `(key, players) -> ()` (`privateMap` only) | Replaces which players can see that row |
 
 ### Rules to keep in mind
 
@@ -242,16 +242,26 @@ Key client details:
 - **`.watch` runs safely:** Each callback runs in its own protected thread, so an error in one UI widget will not break others.
 - **State arrives before events and replies:** Multiple changes in one frame are batched into small diffs on `Heartbeat`. If you update state and then fire a reliable `RoGrid.event` or return from a `RoGrid.request`, RoGrid flushes the state update first so the client's `.get()` already shows the new values when the event or reply arrives.
 
-## Loading and saving with DataStores
+## Player lifecycle and DataStores (`RoGrid.onPlayer` & `RoGrid.onLeave`)
 
-Because `RoGrid.playerState` handles live replication while a player is online, pair it with `PlayerAdded` and `PlayerRemoving` for permanent saves:
+Because `RoGrid.playerState` handles live replication while a player is online, pair it with `RoGrid.onPlayer` and `RoGrid.onLeave` for per-player setup, cleanup, and DataStore saves:
 
-```luau title="src/server/main.luau"
+```luau title="src/server/PlayerData.luau"
 --!strict
-local Players = game:GetService("Players")
+local RoGrid = require("@rogrid")
 local Profile = require("@server/Profile")
 
-Players.PlayerAdded:Connect(function(player: Player)
+RoGrid.onPlayer(function(player: Player)
+	-- Register onLeave before yielding so leaving mid-load still runs cleanly
+	RoGrid.onLeave(player, function()
+		-- Read Profile.data.get(player) synchronously before any yield inside onLeave
+		local data = Profile.data.get(player)
+		if not data.loaded then
+			return
+		end
+		saveToDataStore(player.UserId, data)
+	end)
+
 	local saved = loadFromDataStore(player.UserId)
 	-- If the player left while DataStore was loading, RoGrid safely ignores .set()
 	Profile.data.set(player, {
@@ -260,19 +270,12 @@ Players.PlayerAdded:Connect(function(player: Player)
 		inventory = saved.inventory or {},
 	})
 end)
-
-Players.PlayerRemoving:Connect(function(player: Player)
-	-- Profile.data.get(player) stays readable during synchronous PlayerRemoving handlers
-	local data = Profile.data.get(player)
-	if not data.loaded then
-		return
-	end
-	saveToDataStore(player.UserId, data)
-end)
 ```
 
-Notice two helpful details built into `playerState`:
-1. If an async DataStore load finishes after the player has already left, `.set(player, ...)` logs a warning and does nothing instead of leaking memory.
-2. When `PlayerRemoving` fires, RoGrid keeps the player's data readable during synchronous `PlayerRemoving` handlers before cleaning it up on the next defer. Always check a `loaded` flag before saving so a player who leaves mid-load never overwrites their saved file with zeros.
+Key details built into `RoGrid.onPlayer` and `RoGrid.onLeave`:
+1. **Handles existing and joining players automatically:** Any top-level `RoGrid.onPlayer(...)` module under `src/server/` or `src/client/` is auto-loaded before `main.luau` (no `return` needed) and runs for players already in the game as well as new joiners.
+2. **Safe cleanup for connections, instances, threads, and functions:** Pass any `RBXScriptConnection`, `StateConnection` (from `.watch()`), `Instance`, object with `:Destroy()`, `thread`, or cleanup function to `RoGrid.onLeave(player, resource)`. It returns a cancel function if you want to unregister a resource early (for example when unequipping a pet), and cleans the resource up immediately if the player already left while your code yielded.
+3. **Guaranteed leave ordering with `playerState`:** `RoGrid.onLeave` callbacks start in reverse (LIFO) order inside `PlayerRemoving` before RoGrid drops the player's `playerState` row on the next defer, so reading `.get(player)` synchronously at the top of your `onLeave` callback always sees the latest data. Always check a `loaded` flag before saving so a player who leaves mid-load never overwrites their saved file with defaults.
+4. **Client note:** On the client, `RoGrid.onPlayer` works for tracking other players (such as overhead nametags), while `RoGrid.onLeave(Players.LocalPlayer, ...)` is not guaranteed to run when the local client disconnects.
 
 For delta diffing details, wire format, and hydration retry/rate-limit behavior, see [How RoGrid Works](/docs/reference/how-rogrid-works/).

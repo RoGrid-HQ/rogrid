@@ -164,6 +164,13 @@ local serverReliableConnection: any = nil
 local clientReliableConnection: any = nil
 local requestRemoteStates: { [any]: RequestRemoteState } = {}
 local tagConnections: { any } = {}
+local playerHandlers: { (player: any) -> any } = {}
+local playerDispatchedByHandler: { [(player: any) -> any]: { [any]: boolean } } = {}
+local playerCleanups: { [any]: { any } } = {}
+local playerCleanupSets: { [any]: { [any]: boolean } } = {}
+local hookPlayerAddedConn: any = nil
+local hookPlayerRemovingConn: any = nil
+local serverInitPendingReady = false
 local activeTagClasses: { [string]: string }? = nil
 local activeServerChecks: { [string]: ServerModuleCheckMeta }? = nil
 local activeInspector: any = nil
@@ -289,6 +296,23 @@ local function clearRuntimeState()
 		end)
 	end
 	table.clear(tagConnections)
+	if hookPlayerAddedConn ~= nil then
+		pcall(function()
+			hookPlayerAddedConn:Disconnect()
+		end)
+		hookPlayerAddedConn = nil
+	end
+	if hookPlayerRemovingConn ~= nil then
+		pcall(function()
+			hookPlayerRemovingConn:Disconnect()
+		end)
+		hookPlayerRemovingConn = nil
+	end
+	table.clear(playerHandlers)
+	table.clear(playerDispatchedByHandler)
+	table.clear(playerCleanups)
+	table.clear(playerCleanupSets)
+	serverInitPendingReady = false
 	activeTagClasses = nil
 	activeServerChecks = nil
 	if activeInspector ~= nil then
@@ -916,14 +940,141 @@ function RoGrid.request<T>(handler: T, options: EndpointOptions?): RequestMarker
 	}, ENDPOINT_METATABLE)) :: any) :: RequestMarker<T>
 end
 
+local function isCleanable(resource: any): boolean
+	local t = type(resource)
+	if t == "function" or t == "thread" then
+		return true
+	end
+	local rbxType = getTypeof(resource)
+	if rbxType == "RBXScriptConnection" or rbxType == "Instance" then
+		return true
+	end
+	if t == "table" then
+		local okDisc, disc = pcall(function()
+			return resource.Disconnect
+		end)
+		if okDisc and type(disc) == "function" then
+			return true
+		end
+		local okDest, dest = pcall(function()
+			return resource.Destroy
+		end)
+		if okDest and type(dest) == "function" then
+			return true
+		end
+	end
+	return false
+end
+
+local function isResourceDeadForCompaction(resource: any): boolean
+	local t = type(resource)
+	if t == "thread" then
+		return coroutine.status(resource) == "dead"
+	end
+	if getTypeof(resource) == "RBXScriptConnection" then
+		local ok, connected = pcall(function()
+			return resource.Connected
+		end)
+		return ok and connected == false
+	end
+	return false
+end
+
+local function compactPlayerCleanups(player: any, list: { any }, seen: { [any]: boolean })
+	local writeIdx = 0
+	for readIdx = 1, #list do
+		local item = list[readIdx]
+		if item ~= nil and seen[item] and not isResourceDeadForCompaction(item) then
+			writeIdx += 1
+			list[writeIdx] = item
+		elseif item ~= nil then
+			seen[item] = nil
+		end
+	end
+	for i = writeIdx + 1, #list do
+		list[i] = nil
+	end
+end
+
+local function runCleanable(resource: any, contextLabel: string)
+	local ok, err = pcall(function()
+		local t = type(resource)
+		if t == "function" then
+			resource()
+		elseif t == "thread" then
+			local status = coroutine.status(resource)
+			local taskApi = getTask()
+			if taskApi.cancel ~= nil then
+				if status == "suspended" then
+					taskApi.cancel(resource)
+				elseif status == "running" or status == "normal" then
+					local deferFn = taskApi.defer or taskApi.spawn
+					deferFn(function()
+						if coroutine.status(resource) == "suspended" then
+							pcall(taskApi.cancel, resource)
+						end
+					end)
+				end
+			end
+		elseif getTypeof(resource) == "RBXScriptConnection" then
+			if resource.Connected ~= false then
+				resource:Disconnect()
+			end
+		elseif getTypeof(resource) == "Instance" then
+			resource:Destroy()
+		elseif t == "table" then
+			local okDisc, disc = pcall(function()
+				return resource.Disconnect
+			end)
+			if okDisc and type(disc) == "function" then
+				disc(resource)
+				return
+			end
+			local okDest, dest = pcall(function()
+				return resource.Destroy
+			end)
+			if okDest and type(dest) == "function" then
+				dest(resource)
+				return
+			end
+			if not okDisc then
+				error(disc, 0)
+			elseif not okDest then
+				error(dest, 0)
+			end
+		end
+	end)
+	if not ok then
+		local okStr, errStr = pcall(tostring, err)
+		logWarn(
+			string.format(
+				"[RoGrid] Error in %s: %s",
+				contextLabel,
+				if okStr then errStr else "<error>"
+			)
+		)
+	end
+end
+
+local function runCleanableIsolated(resource: any, contextLabel: string)
+	local t = type(resource)
+	if t == "function" or t == "table" then
+		getTask().spawn(function()
+			runCleanable(resource, contextLabel)
+		end)
+	else
+		runCleanable(resource, contextLabel)
+	end
+end
+
 type TagMountEntry = {
 	state: "mounting" | "mounted" | "removed",
-	cleanup: (() -> ())?,
+	cleanup: any,
 }
 
 function RoGrid.tag(
 	tagName: string,
-	handler: (instance: any) -> (() -> ())?,
+	handler: (instance: any) -> any,
 	expectedClassName: string?
 )
 	assert(type(tagName) == "string" and #tagName > 0, "RoGrid.tag expects a non-empty string tag name")
@@ -976,14 +1127,15 @@ function RoGrid.tag(
 			end
 
 			if entry.state == "removed" then
-				if type(result) == "function" then
-					local cleanOk, cleanErr = pcall(result)
-					if not cleanOk then
+				if result ~= nil then
+					if isCleanable(result) then
+						runCleanableIsolated(result, string.format("tag cleanup '%s'", tagName))
+					else
 						logWarn(
 							string.format(
-								"[RoGrid] Error in tag cleanup '%s': %s",
+								"[RoGrid] Tag '%s' handler returned a non-cleanable value of type '%s' — ignoring",
 								tagName,
-								tostring(cleanErr)
+								typeof(result)
 							)
 						)
 					end
@@ -992,8 +1144,18 @@ function RoGrid.tag(
 			end
 
 			entry.state = "mounted"
-			if type(result) == "function" then
-				entry.cleanup = result
+			if result ~= nil then
+				if isCleanable(result) then
+					entry.cleanup = result
+				else
+					logWarn(
+						string.format(
+							"[RoGrid] Tag '%s' handler returned a non-cleanable value of type '%s' — ignoring",
+							tagName,
+							typeof(result)
+						)
+					)
+				end
 			end
 		end)
 	end
@@ -1012,16 +1174,7 @@ function RoGrid.tag(
 
 		entry.state = "removed"
 		if entry.cleanup ~= nil then
-			local cleanOk, cleanErr = pcall(entry.cleanup)
-			if not cleanOk then
-				logWarn(
-					string.format(
-						"[RoGrid] Error in tag cleanup '%s': %s",
-						tagName,
-						tostring(cleanErr)
-					)
-				)
-			end
+			runCleanableIsolated(entry.cleanup, string.format("tag cleanup '%s'", tagName))
 		end
 	end
 
@@ -1054,6 +1207,199 @@ local function isPlayerCurrentlyInGame(player: any): boolean
 		end
 	end
 	return false
+end
+
+local function flushPlayerCleanups(player: any)
+	local list = playerCleanups[player]
+	playerCleanups[player] = nil
+	playerCleanupSets[player] = nil
+	for _, dispatched in pairs(playerDispatchedByHandler) do
+		dispatched[player] = nil
+	end
+	if list ~= nil then
+		local label = string.format("onLeave cleanup for '%s'", tostring(player))
+		for i = #list, 1, -1 do
+			runCleanableIsolated(list[i], label)
+		end
+	end
+end
+
+local function dispatchPlayerToHandler(handler: (player: any) -> any, player: any)
+	if playerLifecycle[player] == "leaving" then
+		return
+	end
+	local dispatched = playerDispatchedByHandler[handler]
+	if dispatched == nil then
+		dispatched = {}
+		playerDispatchedByHandler[handler] = dispatched
+	end
+	if dispatched[player] then
+		return
+	end
+	dispatched[player] = true
+
+	getTask().spawn(function()
+		local ok, result = pcall(handler, player)
+		if not ok then
+			logWarn(
+				string.format(
+					"[RoGrid] Error in onPlayer handler for '%s': %s",
+					tostring(player),
+					tostring(result)
+				)
+			)
+			return
+		end
+		if result ~= nil then
+			if isCleanable(result) then
+				RoGrid.onLeave(player, result)
+			else
+				logWarn(
+					string.format(
+						"[RoGrid] onPlayer handler returned a non-cleanable value of type '%s' — ignoring",
+						typeof(result)
+					)
+				)
+			end
+		end
+	end)
+end
+
+local function dispatchAllPlayerHandlers(player: any)
+	for i = 1, #playerHandlers do
+		dispatchPlayerToHandler(playerHandlers[i], player)
+	end
+end
+
+local function ensureStandalonePlayerListeners()
+	if playerRemovingConnection ~= nil or hookPlayerRemovingConn ~= nil then
+		return
+	end
+	local okPlayers, players = pcall(getPlayers)
+	if not okPlayers or players == nil then
+		return
+	end
+	if players.PlayerAdded ~= nil then
+		hookPlayerAddedConn = players.PlayerAdded:Connect(function(player: any)
+			if playerLifecycle[player] == nil then
+				playerLifecycle[player] = "active"
+			end
+			dispatchAllPlayerHandlers(player)
+		end)
+	end
+	if players.PlayerRemoving ~= nil then
+		hookPlayerRemovingConn = players.PlayerRemoving:Connect(function(player: any)
+			playerLifecycle[player] = "leaving"
+			local t = getTask()
+			local deferFn = t.defer or t.spawn
+			deferFn(function()
+				if playerLifecycle[player] == "leaving" then
+					playerLifecycle[player] = nil
+				end
+			end)
+			flushPlayerCleanups(player)
+		end)
+	end
+end
+
+local function dispatchAllExistingPlayers()
+	local ok, playersList = pcall(function()
+		return getPlayers():GetPlayers()
+	end)
+	if ok and type(playersList) == "table" then
+		for _, player in ipairs(playersList) do
+			if playerLifecycle[player] ~= "leaving" then
+				if playerLifecycle[player] == nil then
+					playerLifecycle[player] = "active"
+				end
+				dispatchAllPlayerHandlers(player)
+			end
+		end
+	end
+end
+
+function RoGrid.onPlayer(handler: (player: any) -> any)
+	assert(type(handler) == "function", "RoGrid.onPlayer expects a handler function")
+	ensureStandalonePlayerListeners()
+	table.insert(playerHandlers, handler)
+	playerDispatchedByHandler[handler] = {}
+
+	-- During server boot (before markServerReady), defer existing-player dispatch until all
+	-- server modules have registered their endpoints and state so handlers see consistent state.
+	if serverInitPendingReady then
+		return
+	end
+
+	local ok, playersList = pcall(function()
+		return getPlayers():GetPlayers()
+	end)
+	if ok and type(playersList) == "table" then
+		for _, player in ipairs(playersList) do
+			if playerLifecycle[player] ~= "leaving" then
+				if playerLifecycle[player] == nil then
+					playerLifecycle[player] = "active"
+				end
+				dispatchPlayerToHandler(handler, player)
+			end
+		end
+	end
+end
+
+local function noopUnregister() end
+
+function RoGrid.onLeave(player: any, resource: any): () -> ()
+	if player == RoGrid then
+		error(
+			"RoGrid.onLeave must be called with a dot (RoGrid.onLeave(player, resource)), not a colon",
+			2
+		)
+	end
+	assert(
+		player ~= nil and checkInstanceClass(player, "Player"),
+		"RoGrid.onLeave expects a Player instance as its first argument"
+	)
+	assert(
+		isCleanable(resource),
+		"RoGrid.onLeave expects a function, RBXScriptConnection, StateConnection, Instance, Destroyable object, or thread"
+	)
+	ensureStandalonePlayerListeners()
+	if not isPlayerCurrentlyInGame(player) then
+		runCleanableIsolated(resource, string.format("onLeave cleanup for '%s'", tostring(player)))
+		return noopUnregister
+	end
+	local seen = playerCleanupSets[player]
+	if seen == nil then
+		seen = {}
+		playerCleanupSets[player] = seen
+	end
+	local list = playerCleanups[player]
+	if list == nil then
+		list = {}
+		playerCleanups[player] = list
+	end
+	if not seen[resource] then
+		if #list >= 64 and (#list % 64 == 0) then
+			compactPlayerCleanups(player, list, seen)
+		end
+		seen[resource] = true
+		table.insert(list, resource)
+	end
+	return function()
+		local curSeen = playerCleanupSets[player]
+		if curSeen == nil or not curSeen[resource] then
+			return
+		end
+		curSeen[resource] = nil
+		local curList = playerCleanups[player]
+		if curList ~= nil then
+			for i = #curList, 1, -1 do
+				if curList[i] == resource then
+					table.remove(curList, i)
+					break
+				end
+			end
+		end
+	end
 end
 
 local function getStateChunkBytes(): number
@@ -3508,9 +3854,9 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 		recordInspectorForViewers(viewers, prevByViewer)
 	end
 
-	function handle.viewers(key: any, players: { any })
-		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "viewers")
-		assert(type(players) == "table", "RoGrid: privateMap.viewers expects a table of Players")
+	function handle.setViewers(key: any, players: { any })
+		local wk, normKey = encodeMapKey(keyKind, key, handle, stateLabel, "setViewers")
+		assert(type(players) == "table", "RoGrid: privateMap.setViewers expects a table of Players")
 		if keyKind == "Player" then
 			if
 				playerLifecycle[normKey] == "leaving"
@@ -3518,7 +3864,7 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 			then
 				logWarn(
 					string.format(
-						"[RoGrid] Ignoring %s.viewers() for player '%s' who has already left",
+						"[RoGrid] Ignoring %s.setViewers() for player '%s' who has already left",
 						stateLabel,
 						tostring(normKey)
 					)
@@ -3533,7 +3879,7 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 		elseif rowsByWire[wk] == nil then
 			logWarn(
 				string.format(
-					"[RoGrid] Ignoring %s.viewers() for missing key '%s' (call .add() or .set() first)",
+					"[RoGrid] Ignoring %s.setViewers() for missing key '%s' (call .add() or .set() first)",
 					stateLabel,
 					tostring(normKey)
 				)
@@ -3547,7 +3893,7 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 			if type(k) ~= "number" or k < 1 or k > expectedLen or k % 1 ~= 0 then
 				error(
 					string.format(
-						"RoGrid: %s.viewers() expects an array of Player instances (got non-array key '%s')",
+						"RoGrid: %s.setViewers() expects an array of Player instances (got non-array key '%s')",
 						stateLabel,
 						tostring(k)
 					),
@@ -3559,7 +3905,7 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 		if keyCount ~= expectedLen then
 			error(
 				string.format(
-					"RoGrid: %s.viewers() expects a contiguous array of Player instances (no nil holes)",
+					"RoGrid: %s.setViewers() expects a contiguous array of Player instances (no nil holes)",
 					stateLabel
 				),
 				2
@@ -3572,7 +3918,7 @@ function RoGrid.privateMap<T>(keyKind: MapKeyKind, defaultRow: T): any
 			if p == nil or not checkInstanceClass(p, "Player") then
 				error(
 					string.format(
-						"RoGrid: %s.viewers() expects an array of Player instances",
+						"RoGrid: %s.setViewers() expects an array of Player instances",
 						stateLabel
 					),
 					2
@@ -3902,6 +4248,7 @@ function internal.initServer(
 	assert(type(schema.revision) == "string", "RoGrid schema must include a string revision")
 
 	clearRuntimeState()
+	serverInitPendingReady = true
 	activeTagClasses = serverTags or schema.serverTags
 	activeServerChecks = serverChecks
 	serverBinaryStateMode, serverBinaryStatesById, serverBinaryGlobalCount, serverBinaryHasRefs =
@@ -4319,6 +4666,9 @@ function internal.initServer(
 					ps._onPlayerAdded(player)
 				end
 			end
+			if not serverInitPendingReady then
+				dispatchAllPlayerHandlers(player)
+			end
 		end)
 	end
 	playerRemovingConnection = players.PlayerRemoving:Connect(function(player: any)
@@ -4332,7 +4682,7 @@ function internal.initServer(
 		helloRateState[player] = nil
 		warnRateState[player] = nil
 		-- Mark leaving immediately so late async writes warn & no-op, while keeping `.get(player)`
-		-- readable during user `PlayerRemoving` / `BindToClose` save handlers before deferred cleanup.
+		-- readable during `RoGrid.onLeave` / `PlayerRemoving` / `BindToClose` save handlers before deferred cleanup.
 		playerLifecycle[player] = "leaving"
 		local t = getTask()
 		local deferFn = t.defer or t.spawn
@@ -4345,11 +4695,14 @@ function internal.initServer(
 			for _, ps in pairs(playerStates) do
 				ps._dropPlayer(player)
 			end
-			playerLifecycle[player] = nil
+			if playerLifecycle[player] == "leaving" then
+				playerLifecycle[player] = nil
+			end
 			if activeInspector ~= nil then
 				activeInspector.markStateDirty()
 			end
 		end)
+		flushPlayerCleanups(player)
 	end)
 end
 
@@ -6463,6 +6816,8 @@ function internal.markServerReady()
 	local root = replicatedStorage:FindFirstChild(ROOT_FOLDER_NAME)
 	assert(root ~= nil, "RoGrid server not initialized; call initServer first")
 	root:SetAttribute("Ready", true)
+	serverInitPendingReady = false
+	dispatchAllExistingPlayers()
 end
 
 function internal.initClient(schema: RuntimeSchema)
