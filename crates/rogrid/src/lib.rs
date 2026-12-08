@@ -110,7 +110,7 @@ pub fn check_project_with_all_options(
         PackageSyncReport::default()
     };
 
-    let template_notices = if mode == EmitMode::Dev {
+    let template_notices = if mode == EmitMode::Dev && dev_keys.is_none() {
         add_datastore::collect_template_notices(project_root, &config)
     } else {
         Vec::new()

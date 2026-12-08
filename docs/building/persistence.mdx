@@ -71,6 +71,7 @@ Line 2 of `src/server/DataStore.luau` carries a lightweight template stamp (`-- 
 - `rogrid check` prints a non-fatal notice letting you know an update is available.
 - Run `rogrid add datastore profilestore --diff` to preview the exact template changes without touching disk.
 - Run `rogrid add datastore profilestore --update` to upgrade cleanly if you have not edited `DataStore.luau` (your store name, key prefix, and kick messages stay untouched in `Data.CONFIG`). If you customized `DataStore.luau`, `--update` refuses unless you pass `--force` so your edits are never overwritten silently.
+- When wiring into an existing `Data.luau` (or `Data/init.luau`), RoGrid verifies that the returned module table exports `DEFAULTS` and `<state> = RoGrid.savedState(...)` (or `RoGrid.mirrorState(...)` for Lyra), and refuses if it already calls `RoGrid.onPlayer(...)` or `<state>.attach(...)` to prevent double-loading. Pass `--force` if your module has an unrelated `RoGrid.onPlayer` hook.
 
 ## Choose your DataStore library (manual reference)
 
@@ -395,9 +396,18 @@ local activeDocs: { [Player]: any } = {}
 
 RoGrid.onPlayer(function(player: Player)
 	local doc = Store:GetDocument(`Player_{player.UserId}`)
-	local openResult = doc:OpenAsync()
-	if not openResult.success then
-		player:Kick("Failed to load your saved data. Please rejoin.")
+	local okOpen, openResult = pcall(function()
+		return doc:Open()
+	end)
+	if not okOpen or not openResult or not openResult.success then
+		if not okOpen then
+			warn(`[Data] DocumentService Open error for {player.Name}: {openResult}`)
+		elseif openResult then
+			warn(`[Data] DocumentService Open failed for {player.Name}: {openResult.reason}`)
+		end
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
 		return
 	end
 
@@ -415,7 +425,7 @@ RoGrid.onPlayer(function(player: Player)
 		closing = true
 		activeDocs[player] = nil
 		if doc:IsOpen() then
-			local res = doc:CloseAsync()
+			local res = doc:Close()
 			if res.success or not doc:IsOpen() then
 				closed = true
 			else
@@ -444,7 +454,9 @@ RoGrid.onPlayer(function(player: Player)
 		release = closeDoc,
 	})
 	if not ok then
-		warn(`[Data] DocumentService attach failed for {player.Name} ({reason}): {detail}`)
+		if reason ~= "player_left" then
+			warn(`[Data] DocumentService attach failed for {player.Name} ({reason}): {detail}`)
+		end
 		if reason ~= "player_left" and reason ~= "detached" then
 			closeDoc()
 		end
@@ -470,7 +482,7 @@ end
 function Data.saveNow(player: Player)
 	local doc = activeDocs[player]
 	if doc ~= nil and doc:IsOpen() then
-		doc:SaveAsync()
+		doc:Save()
 	end
 end
 
@@ -544,6 +556,7 @@ RoGrid.onPlayer(function(player: Player)
 			return active and keep:IsActive()
 		end,
 		release = function()
+			activeKeeps[player] = nil
 			if active then
 				active = false
 				keep:Release()
@@ -551,9 +564,14 @@ RoGrid.onPlayer(function(player: Player)
 		end,
 	})
 	if not ok then
-		warn(`[Data] DataKeep attach failed for {player.Name} ({reason}): {detail}`)
+		if reason ~= "player_left" then
+			warn(`[Data] DataKeep attach failed for {player.Name} ({reason}): {detail}`)
+		end
 		active = false
-		keep:Release()
+		activeKeeps[player] = nil
+		if reason ~= "player_left" and reason ~= "detached" then
+			keep:Release()
+		end
 		if reason ~= "player_left" and player.Parent == Players then
 			player:Kick("Failed to attach your saved data. Please rejoin.")
 		end
@@ -691,13 +709,19 @@ Data.profile = RoGrid.savedState(DEFAULTS)
 
 local Store = DataStoreService:GetDataStore("PlayerData_v1")
 local latestByPlayer: { [Player]: typeof(DEFAULTS) } = {}
+local aliveByPlayer: { [Player]: boolean } = {}
 local savingByUserId: { [number]: boolean } = {}
 
-local function saveSnapshotWithRetry(userId: number, snapshot: typeof(DEFAULTS))
+local function saveSnapshotWithRetry(userId: number, getSnapshot: () -> typeof(DEFAULTS)?)
 	while savingByUserId[userId] do
 		task.wait(0.05)
 	end
 	savingByUserId[userId] = true
+	local snapshot = getSnapshot()
+	if snapshot == nil then
+		savingByUserId[userId] = nil
+		return
+	end
 	for attempt = 1, 3 do
 		local ok, err = pcall(function()
 			Store:UpdateAsync(`Player_{userId}`, function()
@@ -724,7 +748,9 @@ RoGrid.onPlayer(function(player: Player)
 		return Store:GetAsync(`Player_{player.UserId}`)
 	end)
 	if not okLoad then
-		player:Kick("Failed to load your saved data. Please rejoin.")
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
 		return
 	end
 
@@ -746,16 +772,22 @@ RoGrid.onPlayer(function(player: Player)
 				return
 			end
 			alive = false
+			aliveByPlayer[player] = nil
 			local finalSnap = latestByPlayer[player]
 			latestByPlayer[player] = nil
 			if finalSnap ~= nil then
-				saveSnapshotWithRetry(player.UserId, finalSnap)
+				saveSnapshotWithRetry(player.UserId, function()
+					return finalSnap
+				end)
 			end
 		end,
 	})
 	if not ok then
-		warn(`[Data] Raw DataStore attach failed for {player.Name} ({reason}): {detail}`)
+		if reason ~= "player_left" then
+			warn(`[Data] Raw DataStore attach failed for {player.Name} ({reason}): {detail}`)
+		end
 		alive = false
+		aliveByPlayer[player] = nil
 		latestByPlayer[player] = nil
 		if reason ~= "player_left" and player.Parent == Players then
 			player:Kick("Failed to attach your saved data. Please rejoin.")
@@ -763,19 +795,23 @@ RoGrid.onPlayer(function(player: Player)
 		return
 	end
 
-	-- Periodic autosave while the session is alive (cancelled cleanly on leave)
-	RoGrid.onLeave(
-		player,
-		task.spawn(function()
-			while alive do
-				task.wait(60)
-				local snap = latestByPlayer[player]
-				if alive and snap ~= nil then
-					saveSnapshotWithRetry(player.UserId, snap)
-				end
+	aliveByPlayer[player] = true
+
+	-- Exit via `alive` instead of `task.cancel` so leaving mid-autosave never leaks `savingByUserId`
+	task.spawn(function()
+		while alive do
+			task.wait(60)
+			if not alive then
+				break
 			end
-		end)
-	)
+			saveSnapshotWithRetry(player.UserId, function()
+				if not alive then
+					return nil
+				end
+				return latestByPlayer[player]
+			end)
+		end
+	end)
 end)
 
 function Data.awardCoins(player: Player, amount: number)
@@ -789,10 +825,15 @@ end
 
 -- Optional: trigger an immediate save (checkpoint, trade, or "Save Now" button)
 function Data.saveNow(player: Player)
-	local snap = latestByPlayer[player]
-	if snap ~= nil then
-		saveSnapshotWithRetry(player.UserId, snap)
+	if not aliveByPlayer[player] then
+		return
 	end
+	saveSnapshotWithRetry(player.UserId, function()
+		if not aliveByPlayer[player] then
+			return nil
+		end
+		return latestByPlayer[player]
+	end)
 end
 
 return Data

@@ -3,11 +3,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
+use full_moon::LuaVersion;
+use full_moon::ast::{
+    Call, Expression, Field, FunctionCall, Index, LastStmt, Prefix, Stmt, Suffix, TableConstructor,
+    Var,
+};
+use full_moon::visitors::Visitor;
 use walkdir::WalkDir;
 
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, codes};
-use crate::fs_util::safe_write_file;
+use crate::fs_util::{ensure_no_symlink_or_escape, safe_write_file};
+use crate::parser::rewriter::extract_top_level_requires;
+use crate::parser::types::extract_ident;
 
 type TemplateRenderer = fn(&TemplateVars) -> String;
 
@@ -104,7 +112,7 @@ impl DatastoreLibrary {
             Self::ProfileService => "legacy (frozen)",
             Self::Lapis => "0.3.4",
             Self::DocumentService => "1.x",
-            Self::DataKeep => "6.x",
+            Self::DataKeep => "6.x / 7.x",
             Self::Lyra => "0.6.x",
             Self::Raw => "Roblox DataStoreService",
         }
@@ -173,17 +181,18 @@ pub enum AddDatastoreOutcome {
         data_file: Option<PathBuf>,
         datastore_file: PathBuf,
         install_hint: Option<String>,
+        warnings: Vec<String>,
     },
     Updated {
         datastore_file: PathBuf,
         from_version: u32,
         to_version: u32,
         switched_from: Option<DatastoreLibrary>,
+        warnings: Vec<String>,
     },
     UpToDate {
         datastore_file: PathBuf,
         version: u32,
-        locally_modified: bool,
     },
     Diff {
         datastore_file: PathBuf,
@@ -203,23 +212,69 @@ struct ResolvedPackageRequire {
     manifest_declared: bool,
 }
 
-/// Validates a Luau identifier used as a generated module or state field name (blocks path traversal).
-fn validate_ident(label: &str, value: &str) -> Result<String, Diagnostic> {
-    let trimmed = value.trim();
-    let mut chars = trimmed.chars();
-    let valid = match chars.next() {
+const LUAU_KEYWORDS: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local",
+    "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+];
+
+/// Template-local identifiers that `--module` must not shadow.
+const RESERVED_TEMPLATE_LOCALS: &[&str] = &[
+    "Players",
+    "DataStoreService",
+    "ReplicatedStorage",
+    "ServerStorage",
+    "RoGrid",
+    "Store",
+    "StorePromise",
+    "Collection",
+    "CONFIG",
+    "DataStore",
+    "ProfileStore",
+    "ProfileService",
+    "Lapis",
+    "DocumentService",
+    "DataKeep",
+    "Lyra",
+];
+
+fn is_valid_luau_ident(value: &str) -> bool {
+    let mut chars = value.chars();
+    let ok_chars = match chars.next() {
         Some(first) if first.is_ascii_alphabetic() || first == '_' => {
             chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         }
         _ => false,
     };
-    if !valid || trimmed.is_empty() {
+    ok_chars && !value.is_empty() && !LUAU_KEYWORDS.contains(&value)
+}
+
+/// Validates a Luau identifier used as a generated module or state field name (blocks path traversal,
+/// Luau keywords, `init` collisions, and shadowing of template-local bindings).
+fn validate_ident(label: &str, value: &str) -> Result<String, Diagnostic> {
+    let trimmed = value.trim();
+    if !is_valid_luau_ident(trimmed) {
         return Err(Diagnostic::error(
             codes::CONFIG_INVALID,
             format!(
-                "invalid `{label}` identifier `{value}`; expected a plain Luau identifier (letters, digits, underscores)"
+                "invalid `{label}` identifier `{value}`; expected a valid non-keyword Luau identifier (letters, digits, underscores)"
             ),
         ));
+    }
+    if label == "out" && trimmed == "init" {
+        return Err(Diagnostic::error(
+            codes::CONFIG_INVALID,
+            "`--out init` is reserved for directory module entrypoints (`init.luau`)",
+        )
+        .with_help("choose a module name such as `--out DataStore`"));
+    }
+    if label == "module" && RESERVED_TEMPLATE_LOCALS.contains(&trimmed) {
+        return Err(Diagnostic::error(
+            codes::CONFIG_INVALID,
+            format!(
+                "`--module {trimmed}` conflicts with a local variable used in the generated DataStore template"
+            ),
+        )
+        .with_help("choose another module name such as `--module Data` or `--module PlayerData`"));
     }
     Ok(trimmed.to_string())
 }
@@ -346,11 +401,31 @@ pub fn collect_template_notices(project_root: &Path, config: &RoGridConfig) -> V
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let rel_in_server = path.strip_prefix(&server_dir).ok();
+            let direct_stem = rel_in_server.and_then(|r| {
+                if r.components().count() == 1 {
+                    r.file_stem().and_then(|s| s.to_str())
+                } else {
+                    None
+                }
+            });
+            let cmd_hint = match direct_stem {
+                Some("DataStore") => {
+                    format!(
+                        " - run `rogrid add datastore {} --diff`",
+                        stamp.library.slug()
+                    )
+                }
+                Some(custom) => format!(
+                    " - run `rogrid add datastore {} --out {custom} --diff`",
+                    stamp.library.slug()
+                ),
+                None => String::new(),
+            };
             notices.push(format!(
-                "note: `{rel}` uses RoGrid template datastore/{} v{} (v{latest} available) - run `rogrid add datastore {} --diff`",
+                "note: `{rel}` uses RoGrid template datastore/{} v{} (v{latest} available){cmd_hint}",
                 stamp.library.slug(),
                 stamp.version,
-                stamp.library.slug(),
             ));
         }
     }
@@ -385,6 +460,12 @@ fn scan_dir_for_package(dir: &Path, target_norm: &str) -> Option<String> {
     names.into_iter().next()
 }
 
+fn extract_pkg_name_from_spec(spec: &str) -> &str {
+    // Handles specs like `lm-loleris/profilestore@1.0.3` or `scope/pkg`
+    let without_ver = spec.split('@').next().unwrap_or(spec);
+    without_ver.rsplit('/').next().unwrap_or(without_ver)
+}
+
 fn scan_manifest_for_package(
     project_root: &Path,
     target_norm: &str,
@@ -400,8 +481,9 @@ fn scan_manifest_for_package(
             if let Some(tbl) = doc.get(section).and_then(toml::Value::as_table) {
                 for (alias, val) in tbl {
                     let val_str = val.as_str().unwrap_or("");
+                    let pkg_part = extract_pkg_name_from_spec(val_str);
                     if normalize_pkg_key(alias) == target_norm
-                        || normalize_pkg_key(val_str).contains(target_norm)
+                        || normalize_pkg_key(pkg_part) == target_norm
                     {
                         return Some((service, folder, alias.clone()));
                     }
@@ -409,24 +491,31 @@ fn scan_manifest_for_package(
             }
         }
     }
-    // Check pesde.toml ([server_dependencies] then [dependencies])
+    // Check pesde.toml ([dependencies] and [peer_dependencies]; target = "roblox_server" -> ServerPackages)
     if let Ok(raw) = fs::read_to_string(project_root.join("pesde.toml"))
         && let Ok(doc) = raw.parse::<toml::Value>()
     {
-        for (section, service, folder) in [
-            ("server_dependencies", "ServerStorage", "ServerPackages"),
-            ("dependencies", "ReplicatedStorage", "Packages"),
-        ] {
+        for section in ["dependencies", "peer_dependencies"] {
             if let Some(tbl) = doc.get(section).and_then(toml::Value::as_table) {
                 for (alias, val) in tbl {
-                    let pkg_name = val
-                        .as_table()
+                    let tbl_val = val.as_table();
+                    let pkg_name = tbl_val
                         .and_then(|t| t.get("name").or_else(|| t.get("wally")))
                         .and_then(toml::Value::as_str)
                         .unwrap_or("");
+                    let pkg_part = extract_pkg_name_from_spec(pkg_name);
                     if normalize_pkg_key(alias) == target_norm
-                        || normalize_pkg_key(pkg_name).contains(target_norm)
+                        || normalize_pkg_key(pkg_part) == target_norm
                     {
+                        let is_server = tbl_val
+                            .and_then(|t| t.get("target"))
+                            .and_then(toml::Value::as_str)
+                            == Some("roblox_server");
+                        let (service, folder) = if is_server {
+                            ("ServerStorage", "ServerPackages")
+                        } else {
+                            ("ReplicatedStorage", "Packages")
+                        };
                         return Some((service, folder, alias.clone()));
                     }
                 }
@@ -466,6 +555,20 @@ fn resolve_package_require(
         });
     }
 
+    // Match Pesde pure-Luau `luau_packages/` fallback from `adapters/packages.rs`.
+    if config.paths.packages.is_none() {
+        let luau_pkg_dir = project_root.join("luau_packages");
+        if let Some(found) = scan_dir_for_package(&luau_pkg_dir, &target_norm) {
+            return Some(ResolvedPackageRequire {
+                service: "ReplicatedStorage",
+                folder: "Packages",
+                name: found,
+                installed_on_disk: true,
+                manifest_declared: true,
+            });
+        }
+    }
+
     if let Some((service, folder, alias)) = scan_manifest_for_package(project_root, &target_norm) {
         return Some(ResolvedPackageRequire {
             service,
@@ -476,13 +579,125 @@ fn resolve_package_require(
         });
     }
 
+    // Server-only DataStore libraries default to ServerStorage.ServerPackages when not yet installed.
     Some(ResolvedPackageRequire {
-        service: "ReplicatedStorage",
-        folder: "Packages",
+        service: "ServerStorage",
+        folder: "ServerPackages",
         name: default_name.to_string(),
         installed_on_disk: false,
         manifest_declared: false,
     })
+}
+
+fn resolve_existing_data_module(server_dir: &Path, module_name: &str) -> Option<PathBuf> {
+    let direct = server_dir.join(format!("{module_name}.luau"));
+    if direct.exists() {
+        return Some(direct);
+    }
+    let dir_init = server_dir.join(module_name).join("init.luau");
+    if dir_init.exists() {
+        return Some(dir_init);
+    }
+    None
+}
+
+fn match_rogrid_ctor_expr(expr: &Expression, rogrid_alias: &str) -> Option<String> {
+    let Expression::FunctionCall(call) = expr else {
+        return None;
+    };
+    let Prefix::Name(prefix_tok) = call.prefix() else {
+        return None;
+    };
+    if extract_ident(prefix_tok) != rogrid_alias {
+        return None;
+    }
+    let mut suffixes = call.suffixes();
+    let Some(Suffix::Index(Index::Dot { name, .. })) = suffixes.next() else {
+        return None;
+    };
+    let Some(Suffix::Call(Call::AnonymousCall(_))) = suffixes.next() else {
+        return None;
+    };
+    if suffixes.next().is_some() {
+        return None;
+    }
+    Some(extract_ident(name))
+}
+
+fn inspect_table_fields(
+    tbl: &TableConstructor,
+    rogrid_alias: Option<&str>,
+    state_name: &str,
+    found_defaults: &mut bool,
+    found_state_ctor: &mut Option<String>,
+    found_state_field: &mut bool,
+) {
+    for field in tbl.fields() {
+        if let Field::NameKey { key, value, .. } = field {
+            let k = extract_ident(key);
+            if k == "DEFAULTS" {
+                *found_defaults = true;
+            }
+            if k == state_name {
+                *found_state_field = true;
+                if let Some(alias) = rogrid_alias
+                    && let Some(ctor) = match_rogrid_ctor_expr(value, alias)
+                {
+                    *found_state_ctor = Some(ctor);
+                }
+            }
+        }
+    }
+}
+
+struct LoadingCallScanner<'a> {
+    rogrid_alias: Option<&'a str>,
+    state_name: &'a str,
+    has_on_player: bool,
+    has_attach_or_sync: bool,
+}
+
+impl Visitor for LoadingCallScanner<'_> {
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        if let Prefix::Name(prefix_tok) = call.prefix() {
+            let head = extract_ident(prefix_tok);
+            let suffixes: Vec<&Suffix> = call.suffixes().collect();
+            if self.rogrid_alias == Some(head.as_str())
+                && suffixes.len() >= 2
+                && let Suffix::Index(Index::Dot { name, .. }) = suffixes[0]
+                && matches!(suffixes[1], Suffix::Call(_))
+                && extract_ident(name) == "onPlayer"
+            {
+                self.has_on_player = true;
+            }
+        }
+        // Detect `<anything>.<state_name>.attach(...)` / `.sync(...)` or `<state_name>.attach(...)` / `.sync(...)`
+        let mut names_in_chain: Vec<String> = Vec::new();
+        if let Prefix::Name(prefix_tok) = call.prefix() {
+            names_in_chain.push(extract_ident(prefix_tok));
+        }
+        for s in call.suffixes() {
+            match s {
+                Suffix::Index(Index::Dot { name, .. }) => names_in_chain.push(extract_ident(name)),
+                Suffix::Call(Call::MethodCall(mc)) => {
+                    let method = extract_ident(mc.name());
+                    if (method == "attach" || method == "sync")
+                        && names_in_chain.last().map(String::as_str) == Some(self.state_name)
+                    {
+                        self.has_attach_or_sync = true;
+                    }
+                }
+                Suffix::Call(Call::AnonymousCall(_)) if names_in_chain.len() >= 2 => {
+                    let last = names_in_chain[names_in_chain.len() - 1].as_str();
+                    let prev = names_in_chain[names_in_chain.len() - 2].as_str();
+                    if prev == self.state_name && (last == "attach" || last == "sync") {
+                        self.has_attach_or_sync = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn validate_existing_data_module(
@@ -490,7 +705,8 @@ fn validate_existing_data_module(
     module_name: &str,
     state_name: &str,
     library: DatastoreLibrary,
-) -> Result<(), Diagnostic> {
+    force: bool,
+) -> Result<Vec<String>, Diagnostic> {
     let src = fs::read_to_string(data_path).map_err(|e| {
         Diagnostic::error(
             codes::CONFIG_INVALID,
@@ -498,93 +714,207 @@ fn validate_existing_data_module(
         )
     })?;
 
-    // Strip `--` line comments so commented-out examples never trigger false positives.
-    let code_only: String = src
-        .lines()
-        .map(|l| l.split("--").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let parsed = full_moon::parse_fallible(&src, LuaVersion::luau());
+    if !parsed.errors().is_empty() {
+        return Err(Diagnostic::error(
+            codes::SOURCE_SYNTAX_ERROR,
+            format!(
+                "`{}` has Luau syntax errors; fix them before running `rogrid add datastore`",
+                data_path.display()
+            ),
+        ));
+    }
+    let ast = parsed.into_ast();
 
-    // 1. Refuse if the existing module already contains DataStore loading code (prevents double-attach & kicking).
-    if code_only.contains("RoGrid.onPlayer")
-        || code_only.contains(&format!("{state_name}.attach("))
-        || code_only.contains(&format!("{state_name}.sync("))
-    {
+    let rogrid_alias = extract_top_level_requires(&ast)
+        .into_iter()
+        .find(|(_, req_path, _, _)| req_path == "@rogrid")
+        .map(|(local_name, _, _, _)| local_name);
+
+    // 1. Inspect AST for player loading / attach / sync calls (ignores comments & strings completely).
+    let mut warnings = Vec::new();
+    let mut scanner = LoadingCallScanner {
+        rogrid_alias: rogrid_alias.as_deref(),
+        state_name,
+        has_on_player: false,
+        has_attach_or_sync: false,
+    };
+    scanner.visit_ast(&ast);
+    if scanner.has_attach_or_sync {
         return Err(Diagnostic::error(
             codes::CONFIG_INVALID,
             format!(
-                "`{}` already contains player loading / attach logic; adding `DataStore.luau` would load each player twice and kick them",
+                "`{}` already calls `{state_name}.attach(...)` or `{state_name}.sync(...)`; adding `DataStore.luau` would load each player twice and kick them",
                 data_path.display()
             ),
         )
         .with_help(
-            "remove the old `RoGrid.onPlayer(...)` loading block from your data module first, or pass `--module <NewName>` to scaffold a fresh state module",
+            "remove the old loading block from your data module first, or pass `--module <NewName>` to scaffold a fresh state module",
         ));
     }
+    if scanner.has_on_player {
+        if force {
+            warnings.push(format!(
+                "`{}` calls `RoGrid.onPlayer(...)`; make sure it does not also load or attach `{module_name}.{state_name}`.",
+                data_path.display()
+            ));
+        } else {
+            return Err(Diagnostic::error(
+                codes::CONFIG_INVALID,
+                format!(
+                    "`{}` already calls `RoGrid.onPlayer(...)`; adding `DataStore.luau` may load each player twice and kick them",
+                    data_path.display()
+                ),
+            )
+            .with_help(
+                "remove the old `RoGrid.onPlayer(...)` loading block from your data module, pass `--module <NewName>`, or pass `--force` if that `onPlayer` hook is unrelated to DataStores",
+            ));
+        }
+    }
 
-    // 2. Check that `<module>.<state>` uses the right state constructor (`savedState` vs `mirrorState`).
-    let expected_ctor = library.expected_state_ctor();
-    let expected_decl = format!("RoGrid.{expected_ctor}(");
-    let wrong_ctors = match expected_ctor {
-        "savedState" => [
-            "RoGrid.mirrorState(",
-            "RoGrid.playerState(",
-            "RoGrid.state(",
-        ],
-        _ => ["RoGrid.savedState(", "RoGrid.playerState(", "RoGrid.state("],
-    };
-    let field_prefix = format!("{module_name}.{state_name}");
-    if let Some(line) = code_only
-        .lines()
-        .find(|l| l.contains(&field_prefix) && l.contains('='))
-    {
-        if !line.contains(&expected_decl) {
-            for wrong in wrong_ctors {
-                if line.contains(wrong) {
-                    return Err(Diagnostic::error(
-                        codes::STATE_INVALID_TYPE,
-                        format!(
-                            "`{field_prefix}` in `{}` uses `{wrong}...)`, but {} requires `RoGrid.{expected_ctor}(...)`",
-                            data_path.display(),
-                            library.display_name()
-                        ),
-                    )
-                    .with_help(format!(
-                        "change `{field_prefix}` to `RoGrid.{expected_ctor}(DEFAULTS)`"
-                    )));
+    // 2. Determine returned module table (`return M` or `return { ... }`) and inspect exported fields.
+    let mut returned_ident: Option<String> = None;
+    let mut returned_inline_table: Option<&TableConstructor> = None;
+    if let Some(LastStmt::Return(ret)) = ast.nodes().last_stmt() {
+        let returns: Vec<&Expression> = ret.returns().iter().collect();
+        if returns.len() == 1 {
+            match returns[0] {
+                Expression::Var(Var::Name(tok)) => {
+                    returned_ident = Some(extract_ident(tok));
                 }
+                Expression::TableConstructor(tbl) => {
+                    returned_inline_table = Some(tbl);
+                }
+                _ => {}
             }
         }
-    } else {
+    }
+
+    let mut found_defaults = false;
+    let mut found_state_field = false;
+    let mut found_state_ctor: Option<String> = None;
+
+    if let Some(tbl) = returned_inline_table {
+        inspect_table_fields(
+            tbl,
+            rogrid_alias.as_deref(),
+            state_name,
+            &mut found_defaults,
+            &mut found_state_ctor,
+            &mut found_state_field,
+        );
+    } else if let Some(ref ret_ident) = returned_ident {
+        for stmt in ast.nodes().stmts() {
+            match stmt {
+                Stmt::LocalAssignment(assign) => {
+                    let names: Vec<_> = assign.names().iter().collect();
+                    let exprs: Vec<_> = assign.expressions().iter().collect();
+                    if names.len() == 1
+                        && exprs.len() == 1
+                        && extract_ident(names[0]) == *ret_ident
+                        && let Expression::TableConstructor(tbl) = exprs[0]
+                    {
+                        inspect_table_fields(
+                            tbl,
+                            rogrid_alias.as_deref(),
+                            state_name,
+                            &mut found_defaults,
+                            &mut found_state_ctor,
+                            &mut found_state_field,
+                        );
+                    }
+                }
+                Stmt::Assignment(assign) => {
+                    let vars: Vec<_> = assign.variables().iter().collect();
+                    let exprs: Vec<_> = assign.expressions().iter().collect();
+                    if vars.len() == 1
+                        && exprs.len() == 1
+                        && let Var::Expression(ve) = vars[0]
+                        && let Prefix::Name(prefix_tok) = ve.prefix()
+                        && extract_ident(prefix_tok) == *ret_ident
+                    {
+                        let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+                        if suffixes.len() == 1
+                            && let Suffix::Index(Index::Dot { name, .. }) = suffixes[0]
+                        {
+                            let field = extract_ident(name);
+                            if field == "DEFAULTS" {
+                                found_defaults = true;
+                            }
+                            if field == state_name {
+                                found_state_field = true;
+                                if let Some(ref alias) = rogrid_alias
+                                    && let Some(ctor) = match_rogrid_ctor_expr(exprs[0], alias)
+                                {
+                                    found_state_ctor = Some(ctor);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let expected_ctor = library.expected_state_ctor();
+    let field_display = format!("{module_name}.{state_name}");
+    if !found_state_field {
         return Err(Diagnostic::error(
             codes::CONFIG_INVALID,
             format!(
-                "`{}` does not declare `{field_prefix} = RoGrid.{expected_ctor}(DEFAULTS)`",
+                "`{}` does not export `{field_display} = RoGrid.{expected_ctor}(DEFAULTS)`",
                 data_path.display()
             ),
         )
         .with_help(format!(
-            "export `{module_name}.DEFAULTS = DEFAULTS` and `{field_prefix} = RoGrid.{expected_ctor}(DEFAULTS)`, or pass `--module` / `--state`"
+            "export `DEFAULTS` and `{state_name} = RoGrid.{expected_ctor}(DEFAULTS)` on the returned module table, or pass `--module` / `--state`"
         )));
     }
+    match found_state_ctor.as_deref() {
+        Some(actual) if actual == expected_ctor => {}
+        Some(actual) => {
+            return Err(Diagnostic::error(
+                codes::STATE_INVALID_TYPE,
+                format!(
+                    "`{field_display}` in `{}` uses `RoGrid.{actual}(...)`, but {} requires `RoGrid.{expected_ctor}(...)`",
+                    data_path.display(),
+                    library.display_name()
+                ),
+            )
+            .with_help(format!(
+                "change `{field_display}` to `RoGrid.{expected_ctor}(DEFAULTS)`"
+            )));
+        }
+        None => {
+            return Err(Diagnostic::error(
+                codes::STATE_INVALID_TYPE,
+                format!(
+                    "`{field_display}` in `{}` must be declared with `RoGrid.{expected_ctor}(DEFAULTS)`",
+                    data_path.display()
+                ),
+            )
+            .with_help(format!(
+                "assign `{field_display} = RoGrid.{expected_ctor}(DEFAULTS)`"
+            )));
+        }
+    }
 
-    // 3. Ensure `<module>.DEFAULTS` is exported so `DataStore.luau` can pass it to the library.
-    let defaults_export = format!("{module_name}.DEFAULTS");
-    if !code_only.contains(&defaults_export) {
+    if !found_defaults {
         return Err(Diagnostic::error(
             codes::CONFIG_INVALID,
             format!(
-                "`{}` must export `{defaults_export} = DEFAULTS` so `DataStore.luau` can pass your template to {}",
+                "`{}` must export `DEFAULTS` on its returned module table so `DataStore.luau` can pass your template to {}",
                 data_path.display(),
                 library.display_name()
             ),
         )
         .with_help(format!(
-            "add `{defaults_export} = DEFAULTS` right above `{field_prefix} = RoGrid.{expected_ctor}(DEFAULTS)`"
+            "export `DEFAULTS = DEFAULTS` on the returned table right above `{state_name} = RoGrid.{expected_ctor}(DEFAULTS)`"
         )));
     }
 
-    Ok(())
+    Ok(warnings)
 }
 
 /// Runs `rogrid add datastore <library>`.
@@ -617,12 +947,11 @@ pub fn add_datastore(
     };
     let existing_stamp = existing_raw.as_deref().and_then(parse_template_stamp);
 
-    // Inherit module/state from existing stamp when running --diff or --update unless explicitly overridden
+    // Inherit module/state from existing stamp whenever the target file already has a stamp
+    // (`--diff`, `--update`, or `--force`), unless explicitly overridden on the CLI.
     let module_name = if let Some(m) = &opts.module {
         validate_ident("module", m)?
-    } else if (opts.diff || opts.update)
-        && let Some((stamp, _)) = &existing_stamp
-    {
+    } else if let Some((stamp, _)) = &existing_stamp {
         validate_ident("module", &stamp.module)?
     } else {
         "Data".to_string()
@@ -630,9 +959,7 @@ pub fn add_datastore(
 
     let state_name = if let Some(s) = &opts.state {
         validate_ident("state", s)?
-    } else if (opts.diff || opts.update)
-        && let Some((stamp, _)) = &existing_stamp
-    {
+    } else if let Some((stamp, _)) = &existing_stamp {
         validate_ident("state", &stamp.state)?
     } else {
         "profile".to_string()
@@ -696,19 +1023,26 @@ pub fn add_datastore(
                 ),
             ));
         }
+        if stamp.library == opts.library && stamp.version > latest_ver {
+            return Err(Diagnostic::error(
+                codes::CONFIG_INVALID,
+                format!(
+                    "`{}` is stamped at template v{}, which is newer than this RoGrid CLI (v{latest_ver}); upgrade RoGrid before diffing",
+                    datastore_file.display(),
+                    stamp.version
+                ),
+            ));
+        }
 
         let current_hash = hash_template_body(&existing_body);
         let locally_modified = current_hash != stamp.hash;
 
-        // If upgrading from an older template version of the same library, show a clean vOld -> vLatest diff
-        // (without mixing in the user's own local edits!). Otherwise diff the user's file against latest.
+        // If upgrading from an older template version that this CLI knows how to render, show a clean
+        // `vOld -> vLatest` diff without mixing in the user's own edits. Otherwise diff the user's file against latest.
         let (old_label, new_label, old_text, new_text) = if stamp.library == opts.library
             && stamp.version < latest_ver
+            && let Some(old_body) = stamp.library.render_version(stamp.version, &vars)
         {
-            let old_body = stamp
-                .library
-                .render_version(stamp.version, &vars)
-                .unwrap_or_else(|| existing_body.clone());
             let old_full = format_stamped_template(stamp.library, stamp.version, &vars, &old_body);
             (
                 format!("template v{}", stamp.version),
@@ -749,12 +1083,24 @@ pub fn add_datastore(
         };
         let Some((stamp, existing_body)) = existing_stamp else {
             if opts.force {
+                let mut warnings = Vec::new();
+                if let Some(existing_data) = resolve_existing_data_module(&server_dir, &module_name)
+                {
+                    warnings = validate_existing_data_module(
+                        &existing_data,
+                        &module_name,
+                        &state_name,
+                        opts.library,
+                        opts.force,
+                    )?;
+                }
                 safe_write_file(project_root, &datastore_file, latest_full.as_bytes())?;
                 return Ok(AddDatastoreOutcome::Updated {
                     datastore_file,
                     from_version: 0,
                     to_version: latest_ver,
                     switched_from: None,
+                    warnings,
                 });
             }
             return Err(Diagnostic::error(
@@ -771,7 +1117,7 @@ pub fn add_datastore(
                 return Err(Diagnostic::error(
                     codes::CONFIG_INVALID,
                     format!(
-                        "`{}` currently uses `datastore/{}`, not `datastore/{}`; pass `--force` to switch libraries (existing Roblox DataStore saves are NOT migrated automatically)",
+                        "`{}` currently uses `datastore/{}`, not `datastore/{}`; pass `--force` to switch libraries (WARNING: existing Roblox DataStore saves are NOT migrated and may be overwritten or reset if you keep the same `storeName`)",
                         datastore_file.display(),
                         stamp.library.slug(),
                         opts.library.slug()
@@ -814,20 +1160,20 @@ pub fn add_datastore(
             return Ok(AddDatastoreOutcome::UpToDate {
                 datastore_file,
                 version: latest_ver,
-                locally_modified,
             });
         }
 
-        if switched_from.is_some() {
-            let data_file_path = server_dir.join(format!("{module_name}.luau"));
-            if data_file_path.exists() {
-                validate_existing_data_module(
-                    &data_file_path,
-                    &module_name,
-                    &state_name,
-                    opts.library,
-                )?;
-            }
+        let mut warnings = Vec::new();
+        if switched_from.is_some()
+            && let Some(existing_data) = resolve_existing_data_module(&server_dir, &module_name)
+        {
+            warnings = validate_existing_data_module(
+                &existing_data,
+                &module_name,
+                &state_name,
+                opts.library,
+                opts.force,
+            )?;
         }
 
         safe_write_file(project_root, &datastore_file, latest_full.as_bytes())?;
@@ -837,6 +1183,7 @@ pub fn add_datastore(
             from_version: stamp.version,
             to_version: latest_ver,
             switched_from,
+            warnings,
         });
     }
 
@@ -855,15 +1202,39 @@ pub fn add_datastore(
         )));
     }
 
+    // Pre-check target path safety for both files before writing either one so a symlink error never leaves a stray starter.
+    ensure_no_symlink_or_escape(project_root, &datastore_file)?;
+    let existing_data = resolve_existing_data_module(&server_dir, &module_name);
     let data_file_path = server_dir.join(format!("{module_name}.luau"));
-    let created_data_file = if data_file_path.exists() {
-        validate_existing_data_module(&data_file_path, &module_name, &state_name, opts.library)?;
+    if existing_data.is_none() {
+        ensure_no_symlink_or_escape(project_root, &data_file_path)?;
+    }
+
+    let mut warnings = Vec::new();
+    let created_data_file = if let Some(existing_data_path) = existing_data {
+        warnings = validate_existing_data_module(
+            &existing_data_path,
+            &module_name,
+            &state_name,
+            opts.library,
+            opts.force,
+        )?;
         None
     } else {
         let data_src = render_data_module(&module_name, &state_name, opts.library);
         safe_write_file(project_root, &data_file_path, data_src.as_bytes())?;
         Some(data_file_path)
     };
+
+    if let Some((ref stamp, _)) = existing_stamp
+        && stamp.library != opts.library
+    {
+        warnings.push(format!(
+            "switched template from `{}` to `{}`; existing Roblox DataStore saves are NOT migrated and may be overwritten or reset if you keep the same `CONFIG.storeName`.",
+            stamp.library.display_name(),
+            opts.library.display_name()
+        ));
+    }
 
     safe_write_file(project_root, &datastore_file, latest_full.as_bytes())?;
 
@@ -897,10 +1268,18 @@ pub fn add_datastore(
         data_file: created_data_file,
         datastore_file,
         install_hint,
+        warnings,
     })
 }
 
-/// Simple deterministic unified diff between two small text files (zero extra dependencies).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+/// Deterministic unified diff with `@@ -a,b +c,d @@` hunks (3 lines of context, zero extra dependencies).
 pub fn format_unified_diff(
     old_label: &str,
     new_label: &str,
@@ -926,30 +1305,84 @@ pub fn format_unified_diff(
         }
     }
 
-    let mut out = String::new();
-    out.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
+    let mut ops: Vec<DiffOp<'_>> = Vec::with_capacity(n + m);
     let mut i = 0;
     let mut j = 0;
     while i < n && j < m {
         if a[i] == b[j] {
-            out.push_str(&format!(" {}\n", a[i]));
+            ops.push(DiffOp::Equal(a[i]));
             i += 1;
             j += 1;
         } else if dp[i + 1][j] >= dp[i][j + 1] {
-            out.push_str(&format!("-{}\n", a[i]));
+            ops.push(DiffOp::Delete(a[i]));
             i += 1;
         } else {
-            out.push_str(&format!("+{}\n", b[j]));
+            ops.push(DiffOp::Insert(b[j]));
             j += 1;
         }
     }
     while i < n {
-        out.push_str(&format!("-{}\n", a[i]));
+        ops.push(DiffOp::Delete(a[i]));
         i += 1;
     }
     while j < m {
-        out.push_str(&format!("+{}\n", b[j]));
+        ops.push(DiffOp::Insert(b[j]));
         j += 1;
+    }
+
+    // Collect changed op ranges merged within 2 * CONTEXT lines.
+    const CONTEXT: usize = 3;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if !matches!(op, DiffOp::Equal(_)) {
+            let start = idx.saturating_sub(CONTEXT);
+            let end = (idx + CONTEXT + 1).min(ops.len());
+            if let Some(last) = ranges.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+    }
+
+    // Precompute 1-based (old_line, new_line) cursor before each op.
+    let mut old_pos = Vec::with_capacity(ops.len() + 1);
+    let mut new_pos = Vec::with_capacity(ops.len() + 1);
+    let (mut ol, mut nl) = (1usize, 1usize);
+    for op in &ops {
+        old_pos.push(ol);
+        new_pos.push(nl);
+        match op {
+            DiffOp::Equal(_) => {
+                ol += 1;
+                nl += 1;
+            }
+            DiffOp::Delete(_) => ol += 1,
+            DiffOp::Insert(_) => nl += 1,
+        }
+    }
+    old_pos.push(ol);
+    new_pos.push(nl);
+
+    let mut out = String::new();
+    out.push_str(&format!("--- {old_label}\n+++ {new_label}\n"));
+    for (start, end) in ranges {
+        let old_start = old_pos[start];
+        let new_start = new_pos[start];
+        let old_count = old_pos[end] - old_pos[start];
+        let new_count = new_pos[end] - new_pos[start];
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Equal(line) => out.push_str(&format!(" {line}\n")),
+                DiffOp::Delete(line) => out.push_str(&format!("-{line}\n")),
+                DiffOp::Insert(line) => out.push_str(&format!("+{line}\n")),
+            }
+        }
     }
     out
 }
@@ -1017,12 +1450,22 @@ return {module}
     }
 }
 
+fn format_luau_child_access(name: &str) -> String {
+    if is_valid_luau_ident(name) {
+        format!(".{name}")
+    } else {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("[\"{escaped}\"]")
+    }
+}
+
 fn render_pkg_import(vars: &TemplateVars, var_name: &str) -> String {
-    let service = vars.require_service.unwrap_or("ReplicatedStorage");
-    let folder = vars.require_folder.unwrap_or("Packages");
+    let service = vars.require_service.unwrap_or("ServerStorage");
+    let folder = vars.require_folder.unwrap_or("ServerPackages");
     let name = vars.require_name.as_deref().unwrap_or(var_name);
+    let child_access = format_luau_child_access(name);
     format!(
-        "local {service} = game:GetService(\"{service}\")\nlocal {var_name} = require({service}.{folder}.{name})"
+        "local {service} = game:GetService(\"{service}\")\nlocal {var_name} = require({service}.{folder}{child_access})"
     )
 }
 
@@ -1074,6 +1517,8 @@ RoGrid.onPlayer(function(player: Player)
 	profile:AddUserId(player.UserId)
 	profile:Reconcile()
 
+	local attached = false
+
 	profile.OnLastSave:Connect(function()
 		pcall({m}.{s}.finalize, player)
 	end)
@@ -1081,7 +1526,7 @@ RoGrid.onPlayer(function(player: Player)
 	profile.OnSessionEnd:Connect(function()
 		activeProfiles[player] = nil
 		{m}.{s}.detach(player)
-		if player.Parent == Players then
+		if attached and player.Parent == Players then
 			player:Kick(SESSION_END_MSG)
 		end
 	end)
@@ -1101,7 +1546,9 @@ RoGrid.onPlayer(function(player: Player)
 		end,
 	}})
 	if not ok then
-		warn(`[DataStore] ProfileStore attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		if reason ~= "player_left" then
+			warn(`[DataStore] ProfileStore attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		end
 		if reason ~= "player_left" and reason ~= "detached" then
 			profile:EndSession()
 		end
@@ -1111,6 +1558,7 @@ RoGrid.onPlayer(function(player: Player)
 		return
 	end
 
+	attached = true
 	activeProfiles[player] = profile
 end)
 
@@ -1172,10 +1620,12 @@ RoGrid.onPlayer(function(player: Player)
 	profile:AddUserId(player.UserId)
 	profile:Reconcile()
 
+	local attached = false
+
 	profile:ListenToRelease(function()
 		activeProfiles[player] = nil
 		{m}.{s}.detach(player)
-		if player.Parent == Players then
+		if attached and player.Parent == Players then
 			player:Kick(SESSION_END_MSG)
 		end
 	end)
@@ -1195,7 +1645,9 @@ RoGrid.onPlayer(function(player: Player)
 		end,
 	}})
 	if not ok then
-		warn(`[DataStore] ProfileService attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		if reason ~= "player_left" then
+			warn(`[DataStore] ProfileService attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		end
 		if reason ~= "player_left" and reason ~= "detached" then
 			profile:Release()
 		end
@@ -1205,6 +1657,7 @@ RoGrid.onPlayer(function(player: Player)
 		return
 	end
 
+	attached = true
 	activeProfiles[player] = profile
 end)
 
@@ -1294,7 +1747,9 @@ RoGrid.onPlayer(function(player: Player)
 		end,
 	}})
 	if not ok then
-		warn(`[DataStore] Lapis attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		if reason ~= "player_left" then
+			warn(`[DataStore] Lapis attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		end
 		open = false
 		if reason ~= "player_left" and reason ~= "detached" then
 			doc:close():catch(function(err)
@@ -1319,7 +1774,9 @@ end
 function DataStore.saveNow(player: Player)
 	local doc = activeDocs[player]
 	if doc ~= nil then
-		doc:save()
+		doc:save():catch(function(err)
+			warn(`[DataStore] Lapis saveNow failed for {{player.Name}}: {{err}}`)
+		end)
 	end
 end
 
@@ -1361,8 +1818,15 @@ local activeDocs: {{ [Player]: any }} = {{}}
 
 RoGrid.onPlayer(function(player: Player)
 	local doc = Store:GetDocument(`{{KEY_PREFIX}}{{player.UserId}}`)
-	local openResult = doc:OpenAsync()
-	if not openResult.success then
+	local okOpen, openResult = pcall(function()
+		return doc:Open()
+	end)
+	if not okOpen or not openResult or not openResult.success then
+		if not okOpen then
+			warn(`[DataStore] DocumentService Open error for {{player.Name}}: {{openResult}}`)
+		elseif openResult then
+			warn(`[DataStore] DocumentService Open failed for {{player.Name}}: {{openResult.reason}}`)
+		end
 		if player.Parent == Players then
 			player:Kick(LOAD_FAIL_MSG)
 		end
@@ -1383,7 +1847,7 @@ RoGrid.onPlayer(function(player: Player)
 		closing = true
 		activeDocs[player] = nil
 		if doc:IsOpen() then
-			local res = doc:CloseAsync()
+			local res = doc:Close()
 			if res.success or not doc:IsOpen() then
 				closed = true
 			else
@@ -1412,7 +1876,9 @@ RoGrid.onPlayer(function(player: Player)
 		release = closeDoc,
 	}})
 	if not ok then
-		warn(`[DataStore] DocumentService attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		if reason ~= "player_left" then
+			warn(`[DataStore] DocumentService attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		end
 		if reason ~= "player_left" and reason ~= "detached" then
 			closeDoc()
 		end
@@ -1434,7 +1900,7 @@ end
 function DataStore.saveNow(player: Player)
 	local doc = activeDocs[player]
 	if doc ~= nil and doc:IsOpen() then
-		doc:SaveAsync()
+		doc:Save()
 	end
 end
 
@@ -1448,7 +1914,7 @@ fn render_datakeep_v1(vars: &TemplateVars) -> String {
     let m = &vars.module;
     let s = &vars.state;
     format!(
-        r#"-- DataKeep (v6.x) integration for `@server/{m}.{s}`
+        r#"-- DataKeep (v6.x / v7.x) integration for `@server/{m}.{s}`
 -- Auto-loaded by RoGrid via top-level `RoGrid.onPlayer(...)`.
 local Players = game:GetService("Players")
 {pkg_import}
@@ -1469,6 +1935,9 @@ local activeKeeps: {{ [Player]: any }} = {{}}
 RoGrid.onPlayer(function(player: Player)
 	local okStore, Store = StorePromise:await()
 	if not okStore or Store == nil then
+		if not okStore then
+			warn(`[DataStore] DataKeep GetStore error for {{player.Name}}: {{Store}}`)
+		end
 		if player.Parent == Players then
 			player:Kick(LOAD_FAIL_MSG)
 		end
@@ -1477,6 +1946,9 @@ RoGrid.onPlayer(function(player: Player)
 
 	local okLoad, keep = Store:LoadKeep(`{{KEY_PREFIX}}{{player.UserId}}`):await()
 	if not okLoad or keep == nil then
+		if not okLoad then
+			warn(`[DataStore] DataKeep LoadKeep error for {{player.Name}}: {{keep}}`)
+		end
 		if player.Parent == Players then
 			player:Kick(LOAD_FAIL_MSG)
 		end
@@ -1487,6 +1959,7 @@ RoGrid.onPlayer(function(player: Player)
 	keep:Reconcile()
 
 	local active = true
+	local attached = false
 	local function onSessionLost()
 		if not active then
 			return
@@ -1494,7 +1967,12 @@ RoGrid.onPlayer(function(player: Player)
 		active = false
 		activeKeeps[player] = nil
 		{m}.{s}.detach(player)
-		if player.Parent == Players then
+		if keep:IsActive() then
+			pcall(function()
+				keep:Release()
+			end)
+		end
+		if attached and player.Parent == Players then
 			player:Kick(SESSION_END_MSG)
 		end
 	end
@@ -1512,6 +1990,7 @@ RoGrid.onPlayer(function(player: Player)
 			return active and keep:IsActive()
 		end,
 		release = function()
+			activeKeeps[player] = nil
 			if active then
 				active = false
 				keep:Release()
@@ -1519,8 +1998,11 @@ RoGrid.onPlayer(function(player: Player)
 		end,
 	}})
 	if not ok then
-		warn(`[DataStore] DataKeep attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		if reason ~= "player_left" then
+			warn(`[DataStore] DataKeep attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		end
 		active = false
+		activeKeeps[player] = nil
 		if reason ~= "player_left" and reason ~= "detached" then
 			keep:Release()
 		end
@@ -1530,6 +2012,7 @@ RoGrid.onPlayer(function(player: Player)
 		return
 	end
 
+	attached = true
 	activeKeeps[player] = keep
 end)
 
@@ -1580,7 +2063,10 @@ local Store = Lyra.createPlayerStore({{
 		function(userId: string, newData: any)
 			local player = Players:GetPlayerByUserId(tonumber(userId) or 0)
 			if player ~= nil then
-				{m}.{s}.sync(player, newData)
+				local okSync, reasonSync, detailSync = {m}.{s}.sync(player, newData)
+				if not okSync and reasonSync ~= "player_left" then
+					warn(`[DataStore] Lyra sync failed for {{player.Name}} ({{reasonSync}}): {{detailSync}}`)
+				end
 			end
 		end,
 	}},
@@ -1659,13 +2145,19 @@ local LOAD_FAIL_MSG: string = CONFIG.loadFailMessage or "Failed to load your sav
 
 local Store = DataStoreService:GetDataStore(STORE_NAME)
 local latestByPlayer: {{ [Player]: any }} = {{}}
+local aliveByPlayer: {{ [Player]: boolean }} = {{}}
 local savingByUserId: {{ [number]: boolean }} = {{}}
 
-local function saveSnapshotWithRetry(userId: number, snapshot: any)
+local function saveSnapshotWithRetry(userId: number, getSnapshot: () -> any)
 	while savingByUserId[userId] do
 		task.wait(0.05)
 	end
 	savingByUserId[userId] = true
+	local snapshot = getSnapshot()
+	if snapshot == nil then
+		savingByUserId[userId] = nil
+		return
+	end
 	for attempt = 1, 3 do
 		local ok, err = pcall(function()
 			Store:UpdateAsync(`{{KEY_PREFIX}}{{userId}}`, function()
@@ -1716,16 +2208,22 @@ RoGrid.onPlayer(function(player: Player)
 				return
 			end
 			alive = false
+			aliveByPlayer[player] = nil
 			local finalSnap = latestByPlayer[player]
 			latestByPlayer[player] = nil
 			if finalSnap ~= nil then
-				saveSnapshotWithRetry(player.UserId, finalSnap)
+				saveSnapshotWithRetry(player.UserId, function()
+					return finalSnap
+				end)
 			end
 		end,
 	}})
 	if not ok then
-		warn(`[DataStore] Raw DataStore attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		if reason ~= "player_left" then
+			warn(`[DataStore] Raw DataStore attach failed for {{player.Name}} ({{reason}}): {{detail}}`)
+		end
 		alive = false
+		aliveByPlayer[player] = nil
 		latestByPlayer[player] = nil
 		if reason ~= "player_left" and player.Parent == Players then
 			player:Kick(LOAD_FAIL_MSG)
@@ -1733,20 +2231,23 @@ RoGrid.onPlayer(function(player: Player)
 		return
 	end
 
-	latestByPlayer[player] = initialData
+	aliveByPlayer[player] = true
 
-	RoGrid.onLeave(
-		player,
-		task.spawn(function()
-			while alive do
-				task.wait(60)
-				local snap = latestByPlayer[player]
-				if alive and snap ~= nil then
-					saveSnapshotWithRetry(player.UserId, snap)
-				end
+	-- Exit via `alive` instead of `task.cancel` so leaving during an autosave never leaks `savingByUserId`.
+	task.spawn(function()
+		while alive do
+			task.wait(60)
+			if not alive then
+				break
 			end
-		end)
-	)
+			saveSnapshotWithRetry(player.UserId, function()
+				if not alive then
+					return nil
+				end
+				return latestByPlayer[player]
+			end)
+		end
+	end)
 end)
 
 local DataStore = {{}}
@@ -1756,10 +2257,15 @@ function DataStore.getSession(player: Player): any
 end
 
 function DataStore.saveNow(player: Player)
-	local snap = latestByPlayer[player]
-	if snap ~= nil then
-		saveSnapshotWithRetry(player.UserId, snap)
+	if not aliveByPlayer[player] then
+		return
 	end
+	saveSnapshotWithRetry(player.UserId, function()
+		if not aliveByPlayer[player] then
+			return nil
+		end
+		return latestByPlayer[player]
+	end)
 end
 
 return DataStore

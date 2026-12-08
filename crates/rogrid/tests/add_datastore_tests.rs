@@ -200,7 +200,7 @@ return Data
         },
     )
     .unwrap_err();
-    assert!(err3.message.contains("Data.DEFAULTS"));
+    assert!(err3.message.contains("DEFAULTS"));
 
     // 4. Existing valid Data.luau WITHOUT Data.CONFIG -> preserved untouched, DataStore.luau created & compiles!
     let d4 = new_project("preserve-data");
@@ -308,11 +308,7 @@ fn add_datastore_package_detection_update_diff_crlf_and_check_notices() {
     .unwrap();
     assert!(matches!(
         up_to_date,
-        AddDatastoreOutcome::UpToDate {
-            version: 1,
-            locally_modified: false,
-            ..
-        }
+        AddDatastoreOutcome::UpToDate { version: 1, .. }
     ));
 
     // Simulate older template v0 with valid body hash -> `rogrid check` prints notice, `--update` upgrades!
@@ -404,6 +400,7 @@ fn add_datastore_package_detection_update_diff_crlf_and_check_notices() {
         } => {
             assert!(locally_modified);
             assert!(unified_diff.contains("--- "));
+            assert!(unified_diff.contains("@@ "));
             assert!(unified_diff.contains("-- custom edit"));
         }
         other => panic!("expected Diff, got {other:?}"),
@@ -458,12 +455,8 @@ fn add_datastore_package_detection_update_diff_crlf_and_check_notices() {
     assert!(
         ejected
             .ejected_dir
-            .join("src/server/DataStore.luau")
+            .join("ServerScriptService/Server/DataStore.luau")
             .exists()
-            || ejected
-                .ejected_dir
-                .join("ServerScriptService/Server/DataStore.luau")
-                .exists()
     );
 }
 
@@ -542,6 +535,7 @@ return Data
             data_file,
             datastore_file,
             install_hint,
+            ..
         } => {
             assert!(data_file.is_none());
             let hint = install_hint.expect("should remind user to run package manager install");
@@ -568,4 +562,909 @@ return Data
     )
     .unwrap_err();
     assert!(err_lyra_switch.message.contains("mirrorState"));
+}
+
+#[test]
+fn add_datastore_ast_preflight_styles_keywords_dir_modules_packages_and_custom_out() {
+    // 1. M1: `local M = {}`, inline `return { ... }`, `--[[ RoGrid.onPlayer ]]` block comment,
+    // and `M.profileCount = RoGrid.state(...)` must ALL pass cleanly!
+    let d1 = new_project("ast-styles");
+    write_file(
+        d1.path(),
+        "src/server/Data.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+--[[
+RoGrid.onPlayer(function() end)
+]]
+local DEFAULTS = { coins = 0 }
+local M = {}
+M.DEFAULTS = DEFAULTS
+M.profileCount = RoGrid.state({ total = 0 })
+M.profile = RoGrid.savedState(DEFAULTS)
+return M
+"#,
+    );
+    let ok1 = add_datastore(
+        d1.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        ok1,
+        AddDatastoreOutcome::Created {
+            data_file: None,
+            ..
+        }
+    ));
+    assert!(check_project(d1.path()).is_ok());
+
+    // Inline `return { ... }` + unrelated `RoGrid.onPlayer` bypassed with `--force` produces a warning
+    let d2 = new_project("inline-return-force");
+    write_file(
+        d2.path(),
+        "src/server/Data.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local DEFAULTS = { coins = 0 }
+RoGrid.onPlayer(function(_p: Player) end)
+return {
+	DEFAULTS = DEFAULTS,
+	profile = RoGrid.savedState(DEFAULTS),
+}
+"#,
+    );
+    assert!(
+        add_datastore(
+            d2.path(),
+            &AddDatastoreOptions {
+                library: DatastoreLibrary::Raw,
+                module: None,
+                state: None,
+                out: "DataStore".to_string(),
+                diff: false,
+                update: false,
+                force: false,
+            },
+        )
+        .is_err()
+    );
+    let ok2 = add_datastore(
+        d2.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::Raw,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: true,
+        },
+    )
+    .unwrap();
+    match ok2 {
+        AddDatastoreOutcome::Created { warnings, .. } => {
+            assert!(!warnings.is_empty(), "expected onPlayer warning on --force");
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+
+    // 2. M5: `--force` without `--update` preserves stamped `module=` and `state=`
+    let d3 = new_project("force-preserves-stamp");
+    add_datastore(
+        d3.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: Some("Vault".to_string()),
+            state: Some("save".to_string()),
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    let reforced = add_datastore(
+        d3.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: true,
+        },
+    )
+    .unwrap();
+    match reforced {
+        AddDatastoreOutcome::Created {
+            data_file,
+            datastore_file,
+            ..
+        } => {
+            assert!(data_file.is_none(), "must NOT create a second Data.luau");
+            let ds = fs::read_to_string(&datastore_file).unwrap();
+            assert!(ds.contains("require(\"@server/Vault\")"));
+            assert!(ds.contains("Vault.save.attach("));
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+    assert!(!d3.path().join("src/server/Data.luau").exists());
+
+    // 3. M6: Keywords, shadowed template locals, and `--out init` are rejected
+    for (module, state, out) in [
+        (None, Some("end"), "DataStore"),
+        (Some("Store"), None, "DataStore"),
+        (Some("Players"), None, "DataStore"),
+        (None, None, "init"),
+    ] {
+        let err = add_datastore(
+            d3.path(),
+            &AddDatastoreOptions {
+                library: DatastoreLibrary::ProfileStore,
+                module: module.map(str::to_string),
+                state: state.map(str::to_string),
+                out: out.to_string(),
+                diff: false,
+                update: false,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(!err.message.is_empty());
+    }
+
+    // 4. M7: Directory-style `src/server/Data/init.luau` is detected and NOT duplicated
+    let d4 = new_project("dir-module");
+    write_file(
+        d4.path(),
+        "src/server/Data/init.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local DEFAULTS = { coins = 0 }
+local Data = {}
+Data.DEFAULTS = DEFAULTS
+Data.profile = RoGrid.savedState(DEFAULTS)
+return Data
+"#,
+    );
+    let ok4 = add_datastore(
+        d4.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::Raw,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        ok4,
+        AddDatastoreOutcome::Created {
+            data_file: None,
+            ..
+        }
+    ));
+    assert!(!d4.path().join("src/server/Data.luau").exists());
+    assert!(check_project(d4.path()).is_ok());
+
+    // 5. M8 + M9: Non-identifier package name (`Packages/profile-store`), `pesde.toml` + `luau_packages`,
+    // and custom `--out PlayerStore` notice includes `--out PlayerStore`.
+    let d5 = new_project("hyphen-pkg-and-custom-out");
+    write_file(d5.path(), "Packages/profile-store/init.luau", "return {}");
+    let ok5 = add_datastore(
+        d5.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "PlayerStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    let ps_path = match ok5 {
+        AddDatastoreOutcome::Created { datastore_file, .. } => datastore_file,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let ps_src = fs::read_to_string(&ps_path).unwrap();
+    assert!(ps_src.contains("ReplicatedStorage.Packages[\"profile-store\"]"));
+    let v0_ps = ps_src.replace("datastore/profilestore v1 ", "datastore/profilestore v0 ");
+    fs::write(&ps_path, v0_ps).unwrap();
+    let checked5 = check_project(d5.path()).unwrap();
+    assert_eq!(checked5.template_notices.len(), 1);
+    assert!(
+        checked5.template_notices[0]
+            .contains("rogrid add datastore profilestore --out PlayerStore --diff")
+    );
+
+    // Newer stamp `--diff` returns a clear error instead of a downgrade diff
+    let v99_ps = ps_src.replace("datastore/profilestore v1 ", "datastore/profilestore v99 ");
+    fs::write(&ps_path, v99_ps).unwrap();
+    let err_newer_diff = add_datastore(
+        d5.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::ProfileStore,
+            module: None,
+            state: None,
+            out: "PlayerStore".to_string(),
+            diff: true,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_newer_diff
+            .message
+            .contains("newer than this RoGrid CLI")
+    );
+
+    // Pesde manifest & `luau_packages` fallback + strict spec matching (no false substring match)
+    let d6 = new_project("pesde-manifest");
+    write_file(
+        d6.path(),
+        "pesde.toml",
+        r#"
+[dependencies]
+not_lyra = { name = "lyra-scope/unrelated-pkg", version = "^1.0.0" }
+MyDoc = { name = "anthony0br/documentservice", version = "^1.2.2", target = "roblox_server" }
+"#,
+    );
+    let ok6_doc = add_datastore(
+        d6.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::DocumentService,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    match ok6_doc {
+        AddDatastoreOutcome::Created { datastore_file, .. } => {
+            let src = fs::read_to_string(&datastore_file).unwrap();
+            assert!(src.contains("ServerStorage.ServerPackages.MyDoc"));
+            assert!(src.contains("doc:Open()"));
+            assert!(src.contains("doc:Close()"));
+            assert!(src.contains("doc:Save()"));
+            assert!(!src.contains("OpenAsync"));
+            assert!(!src.contains("CloseAsync"));
+            assert!(!src.contains("SaveAsync"));
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+    // `not_lyra` must NOT match `lyra` via scope substring!
+    let ok6_lyra = add_datastore(
+        d6.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::Lyra,
+            module: Some("LyraData".to_string()),
+            state: None,
+            out: "LyraStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    match ok6_lyra {
+        AddDatastoreOutcome::Created { datastore_file, .. } => {
+            let src = fs::read_to_string(&datastore_file).unwrap();
+            assert!(!src.contains("not_lyra"));
+            assert!(src.contains("ServerStorage.ServerPackages.Lyra"));
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+#[test]
+fn add_datastore_runtime_executes_raw_documentservice_and_datakeep_templates() {
+    use std::process::Command;
+
+    // Locate `lune` (always present in CI; skip gracefully only if unavailable locally).
+    let lune_check = Command::new("lune").arg("--version").output();
+    if lune_check.is_err() || !lune_check.unwrap().status.success() {
+        return;
+    }
+
+    // Scaffold & compile `raw`, `documentservice`, and `datakeep` projects
+    let raw_dir = new_project("lune-raw");
+    add_datastore(
+        raw_dir.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::Raw,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    check_project(raw_dir.path()).unwrap();
+
+    let doc_dir = new_project("lune-docservice");
+    add_datastore(
+        doc_dir.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::DocumentService,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    check_project(doc_dir.path()).unwrap();
+
+    let dk_dir = new_project("lune-datakeep");
+    add_datastore(
+        dk_dir.path(),
+        &AddDatastoreOptions {
+            library: DatastoreLibrary::DataKeep,
+            module: None,
+            state: None,
+            out: "DataStore".to_string(),
+            diff: false,
+            update: false,
+            force: false,
+        },
+    )
+    .unwrap();
+    check_project(dk_dir.path()).unwrap();
+
+    let harness_dir = TempDir::new().unwrap();
+    let harness_path = harness_dir.path().join("verify_templates.luau");
+    fs::write(
+        &harness_path,
+        r#"
+local fs = require("@lune/fs")
+local luau = require("@lune/luau")
+local process = require("@lune/process")
+local task = require("@lune/task")
+
+local rawOut = process.args[1]
+local docOut = process.args[2]
+local dkOut = process.args[3]
+
+local function createSignal()
+	local listeners = {}
+	local sig = {}
+	function sig:Connect(fn)
+		table.insert(listeners, fn)
+		local active = true
+		return {
+			Disconnect = function()
+				if not active then return end
+				active = false
+				local idx = table.find(listeners, fn)
+				if idx then table.remove(listeners, idx) end
+			end,
+		}
+	end
+	function sig:Fire(...)
+		for _, fn in table.clone(listeners) do
+			task.spawn(fn, ...)
+		end
+	end
+	function sig:FireSync(...)
+		for _, fn in table.clone(listeners) do
+			fn(...)
+		end
+	end
+	return sig
+end
+
+local function makeRemote(name, className)
+	local onServer = createSignal()
+	local attrs = {}
+	local r = {
+		Name = name,
+		ClassName = className,
+		OnServerEvent = onServer,
+		FireClient = function() end,
+		FireAllClients = function() end,
+		SetAttribute = function(_, k, v) attrs[k] = v end,
+		GetAttribute = function(_, k) return attrs[k] end,
+		IsA = function(self, c) return self.ClassName == c end,
+		Destroy = function() end,
+	}
+	return r
+end
+
+local function makeFolder(name)
+	local children = {}
+	local attrs = {}
+	local folder = {
+		Name = name,
+		ClassName = "Folder",
+		FindFirstChild = function(_, n) return children[n] end,
+		GetChildren = function(_)
+			local list = {}
+			for _, v in children do table.insert(list, v) end
+			return list
+		end,
+		SetAttribute = function(_, k, v) attrs[k] = v end,
+		GetAttribute = function(_, k) return attrs[k] end,
+		IsA = function(self, c) return self.ClassName == c end,
+		Destroy = function() end,
+		_children = children,
+	}
+	setmetatable(folder, {
+		__index = function(self, k)
+			return children[k]
+		end,
+	})
+	return folder
+end
+
+local function createRuntimeEnv(outDir, extraServerPackages, dsHooks)
+	local runtimeSrc = fs.readFile(outDir .. "/ReplicatedStorage/RoGrid/init.luau")
+	local schemaSrc = fs.readFile(outDir .. "/ReplicatedStorage/RoGrid/Schema.luau")
+	local dataSrc = fs.readFile(outDir .. "/ServerScriptService/Server/Data.luau")
+	local dsSrc = fs.readFile(outDir .. "/ServerScriptService/Server/DataStore.luau")
+
+	local playersList = {}
+	local playerAdded = createSignal()
+	local playerRemoving = createSignal()
+	local bindToCloseFns = {}
+
+	local Players = {
+		PlayerAdded = playerAdded,
+		PlayerRemoving = playerRemoving,
+		GetPlayers = function() return table.clone(playersList) end,
+		GetPlayerByUserId = function(_, uid)
+			for _, p in playersList do
+				if p.UserId == uid then return p end
+			end
+			return nil
+		end,
+	}
+
+	local ReplicatedStorage = makeFolder("ReplicatedStorage")
+	local ServerStorage = makeFolder("ServerStorage")
+	local ServerPackages = makeFolder("ServerPackages")
+	ServerStorage._children["ServerPackages"] = ServerPackages
+
+	local moduleValues = {}
+	for pkgName, pkgVal in extraServerPackages or {} do
+		local sentinel = { Name = pkgName, ClassName = "ModuleScript" }
+		ServerPackages._children[pkgName] = sentinel
+		moduleValues[sentinel] = pkgVal
+	end
+
+	local rogridFolder = makeFolder("RoGrid")
+	local schemaMod = { Name = "Schema", ClassName = "ModuleScript" }
+	rogridFolder._children["Schema"] = schemaMod
+	ReplicatedStorage._children["RoGrid"] = rogridFolder
+
+	local serverFolder = makeFolder("Server")
+	local dataMod = { Name = "Data", ClassName = "ModuleScript" }
+	serverFolder._children["Data"] = dataMod
+
+	local RunService = {
+		IsServer = function() return true end,
+		IsClient = function() return false end,
+		IsStudio = function() return true end,
+		Heartbeat = createSignal(),
+	}
+	local CollectionService = {
+		GetTagged = function() return {} end,
+		GetInstanceAddedSignal = function() return createSignal() end,
+		GetInstanceRemovedSignal = function() return createSignal() end,
+	}
+
+	local dsData = {}
+	local DataStoreService = {
+		GetDataStore = function(_, _name)
+			return {
+				GetAsync = function(_, key)
+					if dsHooks and dsHooks.onGet then
+						return dsHooks.onGet(key, dsData)
+					end
+					return dsData[key]
+				end,
+				UpdateAsync = function(_, key, transform)
+					if dsHooks and dsHooks.onUpdate then
+						return dsHooks.onUpdate(key, transform, dsData)
+					end
+					local nextVal = transform(dsData[key])
+					dsData[key] = nextVal
+					return nextVal
+				end,
+			}
+		end,
+	}
+
+	local services = {
+		Players = Players,
+		ReplicatedStorage = ReplicatedStorage,
+		ServerStorage = ServerStorage,
+		RunService = RunService,
+		CollectionService = CollectionService,
+		DataStoreService = DataStoreService,
+		ServerScriptService = makeFolder("ServerScriptService"),
+	}
+	services.ServerScriptService._children["Server"] = serverFolder
+
+	local game = {
+		GetService = function(_, name)
+			local s = services[name]
+			if not s then error("unknown service: " .. tostring(name)) end
+			return s
+		end,
+		BindToClose = function(_, fn)
+			table.insert(bindToCloseFns, fn)
+		end,
+	}
+
+	local InstanceMock = {
+		new = function(className)
+			local obj
+			if className == "Folder" then
+				obj = makeFolder("")
+			else
+				obj = makeRemote("", className)
+			end
+			local proxy = {}
+			return setmetatable(proxy, {
+				__index = obj,
+				__newindex = function(_, k, v)
+					if k == "Parent" and v and v._children then
+						v._children[obj.Name] = obj
+					end
+					obj[k] = v
+				end,
+			})
+		end,
+	}
+
+	local scaledTask = table.clone(task)
+	scaledTask.wait = function(sec)
+		return task.wait((sec or 0) / 1000)
+	end
+
+	local loadModule
+	local rogridRelCache = {}
+	local function customRequire(target)
+		if type(target) == "string" then
+			local relName = string.match(target, "^%./(.+)$") or string.match(target, "^@self/(.+)$")
+			if relName then
+				if rogridRelCache[relName] ~= nil then
+					return rogridRelCache[relName]
+				end
+				local filePath = outDir .. "/ReplicatedStorage/RoGrid/" .. relName .. ".luau"
+				local modSrc = fs.readFile(filePath)
+				local val = loadModule(modSrc, relName, { Name = relName, Parent = rogridFolder })
+				rogridRelCache[relName] = val
+				return val
+			end
+		end
+		local v = moduleValues[target]
+		if v ~= nil then return v end
+		error("unregistered require target: " .. tostring(target))
+	end
+
+	local function mockTypeof(v)
+		if type(v) == "table" then
+			local tag = rawget(v, "__mockType")
+			if type(tag) == "string" then
+				return tag
+			end
+		end
+		return typeof(v)
+	end
+
+	loadModule = function(src, chunkName, scriptObj)
+		local env = setmetatable({
+			game = game,
+			script = scriptObj,
+			Instance = InstanceMock,
+			task = scaledTask,
+			typeof = mockTypeof,
+			require = customRequire,
+			warn = function() end,
+		}, { __index = _G })
+		local fn = luau.load(luau.compile(src), { debugName = chunkName, environment = env })
+		return fn()
+	end
+
+	local Schema = loadModule(schemaSrc, "Schema", schemaMod)
+	moduleValues[schemaMod] = Schema
+
+	local RoGrid = loadModule(runtimeSrc, "RoGrid", rogridFolder)
+	moduleValues[rogridFolder] = RoGrid
+	moduleValues["@game/ReplicatedStorage/RoGrid"] = RoGrid
+
+	RoGrid._internal.initServer(Schema)
+	local Data = loadModule(dataSrc, "Data", dataMod)
+	moduleValues[dataMod] = Data
+	moduleValues["@game/ServerScriptService/Server/Data"] = Data
+	moduleValues["./Data"] = Data
+	RoGrid._internal.registerServerModule("Data", Data, Schema)
+	RoGrid._internal.markServerReady()
+	local DataStore = loadModule(dsSrc, "DataStore", { Name = "DataStore", Parent = serverFolder })
+
+	local function makePlayer(name, userId)
+		local p
+		p = {
+			__mockType = "Instance",
+			Name = name,
+			ClassName = "Player",
+			UserId = userId,
+			Parent = Players,
+			kickedWith = nil,
+			IsA = function(_, c)
+				return c == "Player" or c == "Instance"
+			end,
+			Kick = function(self, msg)
+				self.kickedWith = msg
+				self.Parent = nil
+			end,
+		}
+		return p
+	end
+
+	local function join(p)
+		table.insert(playersList, p)
+		playerAdded:Fire(p)
+	end
+
+	local function leave(p)
+		local idx = table.find(playersList, p)
+		if idx then table.remove(playersList, idx) end
+		p.Parent = nil
+		playerRemoving:FireSync(p)
+	end
+
+	local function shutdown()
+		for _, fn in bindToCloseFns do
+			fn()
+		end
+	end
+
+	return {
+		RoGrid = RoGrid,
+		Data = Data,
+		DataStore = DataStore,
+		dsData = dsData,
+		makePlayer = makePlayer,
+		join = join,
+		leave = leave,
+		shutdown = shutdown,
+	}
+end
+
+-- =========================================================================
+-- TEST 1: Raw template (H1 first-write identity + H2 leave during autosave)
+-- =========================================================================
+do
+	local updateCalls = 0
+	local holdFirstAutosave = true
+	local autosaveStarted = false
+	local env = createRuntimeEnv(rawOut, {}, {
+		onUpdate = function(key, transform, dsData)
+			updateCalls += 1
+			if holdFirstAutosave and updateCalls == 1 then
+				autosaveStarted = true
+				-- Simulate slow DataStore UpdateAsync during which the player leaves!
+				task.wait(0.08)
+			end
+			local nextVal = transform(dsData[key])
+			dsData[key] = nextVal
+			return nextVal
+		end,
+	})
+
+	local alice = env.makePlayer("Alice", 1001)
+	env.join(alice)
+	task.wait(0.01)
+
+	-- H1 check: first write MUST succeed and NOT detach!
+	assert(env.Data.profile.canWrite(alice), "raw H1: expected canWrite=true after join")
+	env.Data.awardCoins(alice, 5)
+	assert(env.Data.profile.canWrite(alice), "raw H1: store detached after first write!")
+	assert(env.Data.profile.get(alice).coins == 5, "raw H1: expected coins=5")
+
+	-- Wait until autosave starts (60s scaled -> 0.06s), then write +100 and leave MID-autosave!
+	local deadline = os.clock() + 1.0
+	while not autosaveStarted and os.clock() < deadline do
+		task.wait(0.005)
+	end
+	assert(autosaveStarted, "raw H2: expected periodic autosave to start")
+	env.Data.awardCoins(alice, 100)
+	assert(env.Data.profile.get(alice).coins == 105, "raw H2: expected coins=105 before leave")
+
+	-- Leave while autosave UpdateAsync is still in flight
+	env.leave(alice)
+	task.wait(0.15)
+	assert(env.dsData["Player_1001"] ~= nil, "raw H2: final snapshot was NEVER saved!")
+	assert(env.dsData["Player_1001"].coins == 105, "raw H2: expected final saved coins=105, got " .. tostring(env.dsData["Player_1001"].coins))
+
+	-- Rejoin must NOT hang on leaked savingByUserId lock!
+	local alice2 = env.makePlayer("Alice", 1001)
+	env.join(alice2)
+	task.wait(0.02)
+	assert(env.Data.profile.canWrite(alice2), "raw H2: rejoin hung or failed after leave-during-autosave")
+	assert(env.Data.profile.get(alice2).coins == 105, "raw H2: rejoined player did not load 105 coins")
+	env.leave(alice2)
+	env.shutdown()
+end
+
+-- =========================================================================
+-- TEST 2: DocumentService 1.2.2 template (H3 Open/Close/Save + M2 rejoin guard)
+-- =========================================================================
+do
+	local openCount = 0
+	local closeCount = 0
+	local saveCount = 0
+	local docCache = {}
+	local mockDocumentService = {
+		DocumentStore = {
+			new = function(cfg)
+				local docsByKey = {}
+				return {
+					GetDocument = function(_, key)
+						if docsByKey[key] then return docsByKey[key] end
+						local isOpen = false
+						local isClosing = false
+						local cache = table.clone(cfg.default)
+						local hooks = {}
+						local doc = {}
+						-- DocumentService 1.2.2 API ONLY (NO OpenAsync / CloseAsync / SaveAsync!)
+						function doc:Open()
+							assert(not isOpen and not isClosing, "DocumentService 1.2.2: cannot open while already open or closing")
+							openCount += 1
+							isOpen = true
+							return { success = true, data = cache }
+						end
+						function doc:IsOpen()
+							return isOpen
+						end
+						function doc:GetCache()
+							return cache
+						end
+						function doc:SetCache(nextData)
+							cache = nextData
+							docCache[key] = nextData
+						end
+						function doc:Save()
+							saveCount += 1
+							return { success = true }
+						end
+						function doc:HookBefore(_ev, fn)
+							table.insert(hooks, fn)
+							return function() end
+						end
+						function doc:Close()
+							isClosing = true
+							for _, fn in hooks do fn() end
+							task.wait(0.05)
+							closeCount += 1
+							isOpen = false
+							isClosing = false
+							return { success = true }
+						end
+						docsByKey[key] = doc
+						return doc
+					end,
+				}
+			end,
+		},
+	}
+
+	local env = createRuntimeEnv(docOut, { DocumentService = mockDocumentService })
+	local bob = env.makePlayer("Bob", 2002)
+	env.join(bob)
+	task.wait(0.01)
+	assert(openCount == 1, "doc H3: expected doc:Open() to be called")
+	assert(env.Data.profile.canWrite(bob), "doc H3: expected canWrite=true")
+	env.Data.awardCoins(bob, 42)
+	env.DataStore.saveNow(bob)
+	assert(saveCount == 1, "doc H3: expected doc:Save() to be called")
+
+	-- Trigger leave (close takes 0.05s) and immediately rejoin same UserId -> Open() asserts!
+	task.spawn(function()
+		env.leave(bob)
+	end)
+	task.wait(0.01)
+	local bobRejoin = env.makePlayer("Bob", 2002)
+	env.join(bobRejoin)
+	task.wait(0.08)
+	assert(bobRejoin.kickedWith ~= nil, "doc M2: rejoin during Close() assertion must kick cleanly instead of stranding pending")
+	assert(closeCount == 1, "doc H3: expected doc:Close() to finish")
+end
+
+-- =========================================================================
+-- TEST 3: DataKeep template (M4 zero activeKeeps leak on normal leave)
+-- =========================================================================
+do
+	local releaseCount = 0
+	local mockDataKeep = {
+		GetStore = function(_name, defaults)
+			local store = {
+				LoadKeep = function(_, _key)
+					local active = true
+					local overwritten = createSignal()
+					local released = createSignal()
+					local keep = {
+						Data = table.clone(defaults),
+						Overwritten = overwritten,
+						Released = released,
+						AddUserId = function() end,
+						Reconcile = function() end,
+						IsActive = function() return active end,
+						Save = function() end,
+						Release = function()
+							if not active then return end
+							active = false
+							releaseCount += 1
+							released:FireSync()
+						end,
+					}
+					return {
+						await = function() return true, keep end,
+					}
+				end,
+			}
+			return {
+				await = function() return true, store end,
+			}
+		end,
+	}
+
+	local env = createRuntimeEnv(dkOut, { DataKeep = mockDataKeep })
+	local carol = env.makePlayer("Carol", 3003)
+	env.join(carol)
+	task.wait(0.01)
+	assert(env.Data.profile.canWrite(carol), "datakeep: expected canWrite=true")
+	assert(env.DataStore.getSession(carol) ~= nil, "datakeep: expected active session")
+	env.Data.awardCoins(carol, 10)
+	env.leave(carol)
+	task.wait(0.01)
+	assert(releaseCount == 1, "datakeep: expected Release() once")
+	assert(env.DataStore.getSession(carol) == nil, "datakeep M4: activeKeeps leaked player after normal leave!")
+end
+
+print("ALL_TEMPLATE_RUNTIME_TESTS_PASSED")
+"#,
+    )
+    .unwrap();
+
+    let output = Command::new("lune")
+        .arg("run")
+        .arg(&harness_path)
+        .arg(raw_dir.path().join(".rogrid/out"))
+        .arg(doc_dir.path().join(".rogrid/out"))
+        .arg(dk_dir.path().join(".rogrid/out"))
+        .output()
+        .expect("failed to run lune template runtime test");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("ALL_TEMPLATE_RUNTIME_TESTS_PASSED"),
+        "Lune template runtime verification failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }

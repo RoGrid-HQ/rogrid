@@ -598,6 +598,7 @@ fn main() -> ExitCode {
                         data_file,
                         datastore_file,
                         install_hint,
+                        warnings,
                     }) => {
                         println!(
                             "Added {} DataStore template (v{}, targets {}):",
@@ -609,11 +610,18 @@ fn main() -> ExitCode {
                             println!("  created {}", df.display());
                         }
                         println!("  created {}", datastore_file.display());
+                        for w in warnings {
+                            eprintln!("  warning: {w}");
+                        }
                         if let Some(hint) = install_hint {
                             println!("  note: {hint}");
                         }
                         println!(
-                            "  next: run `rogrid check` to verify types and stubs (`DataStore.luau` auto-loads on server boot)."
+                            "  next: run `rogrid check` to verify types and stubs (`{}` auto-loads on server boot).",
+                            datastore_file
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("DataStore.luau")
                         );
                         ExitCode::SUCCESS
                     }
@@ -622,13 +630,17 @@ fn main() -> ExitCode {
                         from_version,
                         to_version,
                         switched_from,
+                        warnings,
                     }) => {
                         if let Some(prev) = switched_from {
                             eprintln!(
-                                "  warning: switched template from `{}` to `{}`; existing Roblox DataStore saves are NOT migrated automatically.",
+                                "  warning: switched template from `{}` to `{}`; existing Roblox DataStore saves are NOT migrated and may be overwritten or reset on first join (for example, ProfileStore resets non-profile-shaped keys). Change `CONFIG.storeName` or migrate existing saves before publishing.",
                                 prev.display_name(),
                                 library.display_name()
                             );
+                        }
+                        for w in warnings {
+                            eprintln!("  warning: {w}");
                         }
                         println!(
                             "Updated {} -> datastore/{} v{} (was v{}).",
@@ -642,7 +654,6 @@ fn main() -> ExitCode {
                     Ok(AddDatastoreOutcome::UpToDate {
                         datastore_file,
                         version,
-                        ..
                     }) => {
                         println!(
                             "{} is already up to date (datastore/{} v{}).",
