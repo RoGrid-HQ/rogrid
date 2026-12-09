@@ -48,6 +48,7 @@ rogrid dev
 | Command | Description |
 | :--- | :--- |
 | `rogrid init [dir]` | Scaffold a new project (`rogrid.toml`, `.gitignore`, `.vscode/settings.json`, starter modules) and emit initial stubs/sourcemap. Supports `--name`, `--sync rojo\|argon\|studio`, `--pm none\|pesde\|wally`, and `--yes`. |
+| `rogrid add datastore <lib>` | Generate a user-owned, auto-loaded `src/server/DataStore.luau` wired to `RoGrid.savedState` / `RoGrid.mirrorState` (`profilestore`, `profileservice`, `lapis`, `documentservice`, `datakeep`, `lyra`, `raw`), with `--diff` and `--update` template upgrades. |
 | `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion & Live Inspector server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--plugin-port`, `--no-plugin`). |
 | `rogrid inspect <cmd>` | Query live or ended Studio sessions from your terminal (`events`, `state`, `endpoints`, `summary`, `logs`, `url`) with `--json` / `--ndjson` output and filters. |
 | `rogrid plugin <cmd>` | Manage the optional Roblox Studio live companion plugin (`install`, `uninstall`, `status`, `export`). |
