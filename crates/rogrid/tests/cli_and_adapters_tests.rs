@@ -693,8 +693,10 @@ name = "tree-world-build"
         "assets/world"
     );
     let rojo_status = Command::new("rojo")
-        .args(["build", "default.project.json", "-o", "ejected.rbxl"])
-        .current_dir(root)
+        .arg("build")
+        .arg(&ejected.project_json)
+        .arg("-o")
+        .arg(root.join("ejected.rbxl"))
         .status()
         .expect("run rojo build on ejected project");
     assert!(
