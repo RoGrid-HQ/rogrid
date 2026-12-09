@@ -516,6 +516,74 @@ name = "custom-tree-game"
 }
 
 #[test]
+fn rebases_tree_paths_for_rogrid_dir_validates_existence_and_preserves_optional() {
+    let dir = create_minimal_project();
+    write_file(
+        dir.path(),
+        "assets/world/TestPart.model.json",
+        r#"{ "ClassName": "Part", "Properties": { "Anchored": true } }"#,
+    );
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        r#"
+[project]
+name = "tree-paths-game"
+
+[tree.Workspace]
+"$className" = "Workspace"
+
+[tree.Workspace.World]
+"$path" = "./assets/world"
+
+[tree.ServerStorage.OptionalData]
+"$path" = { optional = "assets/optional" }
+"#,
+    );
+
+    check_project(dir.path()).expect("existing non-optional + missing optional should compile");
+    let proj_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join(".rogrid/default.project.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        proj_json["tree"]["Workspace"]["World"]["$path"],
+        "../assets/world"
+    );
+    assert_eq!(
+        proj_json["tree"]["ServerStorage"]["OptionalData"]["$path"]["optional"],
+        "../assets/optional"
+    );
+
+    // Missing non-optional `$path` must fail early in `rogrid check` with `config/invalid`
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        r#"
+[project]
+name = "tree-paths-game"
+
+[tree.Workspace.Missing]
+"$path" = "assets/does-not-exist"
+"#,
+    );
+    let diags = check_project(dir.path())
+        .err()
+        .expect("missing non-optional $path must fail rogrid check");
+    let d = expect_error_code(&diags, codes::CONFIG_INVALID);
+    assert!(
+        d.message.contains("does not exist on disk"),
+        "unexpected message: {}",
+        d.message
+    );
+    assert!(
+        d.help.as_deref().unwrap_or("").contains("optional"),
+        "help should mention optional syntax: {:?}",
+        d.help
+    );
+}
+
+#[test]
 fn rejects_net_import_targeting_module_with_zero_endpoints() {
     let dir = create_minimal_project();
     write_file(

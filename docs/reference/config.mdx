@@ -78,9 +78,15 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 
 ## `[tree]`
 
-Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project.json` (and `default.project.json` emitted by `rogrid eject`). The table is deep-merged into the generated `tree` object:
+Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project.json` (and `default.project.json` emitted by `rogrid eject`). The table deep-merges into the top-level `DataModel` tree, so you can target any Roblox service (`Workspace`, `ReplicatedStorage`, `ServerStorage`, `StarterGui`, `Lighting`, `SoundService`, `ReplicatedFirst`, and so on) as long as you do not overwrite RoGrid's managed script containers (`ReplicatedStorage.RoGrid`, `Shared`, `Net`, `ServerScriptService.Server`, and `StarterPlayer.StarterPlayerScripts.Client`):
 
 ```toml
+[tree.Workspace]
+"$className" = "Workspace"
+
+[tree.Workspace.World]
+"$path" = "assets/world"
+
 [tree.ReplicatedStorage.Audio]
 "$path" = "assets/audio"
 
@@ -94,8 +100,17 @@ Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project
 
 Validation rules for `[tree]`:
 
+- Every `$path` value is relative to your project root (RoGrid rebases paths automatically when writing `.rogrid/default.project.json` and `.rogrid/release.project.json`, and keeps them root-relative on `rogrid eject`).
 - Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
+- Non-optional `$path` targets must exist on disk during `rogrid check` (use `{ optional = "..." }` for folders that may be absent).
 - Every path is validated against the project containment rules below.
+
+### Where should my map live?
+
+You can keep your world in Studio, in repo asset files, or combine both:
+
+- **`project.place` (`.rbxl` / `.rbxlx`) + Studio Plugin:** Best when you build and edit your map visually in Roblox Studio. Gives you live `Workspace` and `CollectionService` tag autocomplete in `.rogrid/sourcemap.json`.
+- **`[tree.Workspace.*]` (`$path`):** Best when you want version-controlled `.model.json`, `.rbxm`, or `.rbxmx` asset folders synced by Rojo right alongside your code in git.
 
 ## Path safety and realm rules
 

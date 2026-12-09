@@ -483,7 +483,19 @@ fn validate_tree_path_value(
 ) -> Result<(), Diagnostic> {
     match val {
         toml::Value::String(path_str) => {
-            validate_relative_project_path(project_root, path_str, key_path, config_path)
+            validate_relative_project_path(project_root, path_str, key_path, config_path)?;
+            let trimmed = path_str.trim();
+            if !project_root.join(trimmed).exists() {
+                return Err(Diagnostic::error(
+                    codes::CONFIG_INVALID,
+                    format!("`{key_path}` (`{trimmed}`) does not exist on disk"),
+                )
+                .with_file(config_path.to_path_buf())
+                .with_help(format!(
+                    "create `{trimmed}` or mark it optional with `\"$path\" = {{ optional = \"{trimmed}\" }}`"
+                )));
+            }
+            Ok(())
         }
         toml::Value::Table(obj) => {
             if obj.is_empty() {

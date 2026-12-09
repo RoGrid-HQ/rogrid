@@ -635,3 +635,70 @@ fn inspect_cli_positional_state_level_validation_init_and_wire_legend() {
         "rogrid check summary should include WIRE legend docs link:\n{check_stdout}"
     );
 }
+
+#[test]
+fn tree_workspace_path_builds_rbxl_and_ejects_root_relative() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write_file(
+        root,
+        "rogrid.toml",
+        r#"
+[project]
+name = "tree-world-build"
+
+[tree.Workspace]
+"$className" = "Workspace"
+
+[tree.Workspace.World]
+"$path" = "assets/world"
+"#,
+    );
+    write_file(
+        root,
+        "assets/world/TestPart.model.json",
+        r#"{ "ClassName": "Part", "Properties": { "Anchored": true } }"#,
+    );
+    write_file(
+        root,
+        "src/server/main.luau",
+        "--!strict\nprint(\"hello\")\n",
+    );
+
+    // 1. `rogrid build` builds cleanly with rebased `../assets/world` in `.rogrid/release.project.json`
+    let build_res = build_project(root, Some(root.join("out.rbxl"))).expect("build must succeed");
+    assert!(build_res.output_path.is_file());
+    let release_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.join(".rogrid/release.project.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        release_json["tree"]["Workspace"]["World"]["$path"],
+        "../assets/world"
+    );
+
+    // 2. `rogrid eject` keeps `$path` root-relative (`assets/world`) for root `default.project.json`
+    let ejected = eject_project(
+        root,
+        EjectOptions {
+            force: false,
+            wire: None,
+        },
+    )
+    .expect("eject must succeed");
+    let ejected_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ejected.project_json).unwrap()).unwrap();
+    assert_eq!(
+        ejected_json["tree"]["Workspace"]["World"]["$path"],
+        "assets/world"
+    );
+    let rojo_status = Command::new("rojo")
+        .args(["build", "default.project.json", "-o", "ejected.rbxl"])
+        .current_dir(root)
+        .status()
+        .expect("run rojo build on ejected project");
+    assert!(
+        rojo_status.success(),
+        "rojo build on ejected project with [tree] must succeed"
+    );
+}

@@ -507,6 +507,17 @@ pub fn format_state_human(data: &Value) -> String {
                 .and_then(Value::as_str)
                 .map(sanitize_terminal_text)
                 .unwrap_or_default();
+            let via = m
+                .get("via")
+                .and_then(Value::as_str)
+                .map(|v| sanitize_terminal_text(&v.replace("::", ".")))
+                .unwrap_or_default();
+            let origin = match (src.is_empty(), via.is_empty()) {
+                (false, false) => format!("  ({src}, via {via})"),
+                (false, true) => format!("  ({src})"),
+                (true, false) => format!("  (via {via})"),
+                (true, true) => String::new(),
+            };
             if let Some(diffs) = m.get("diffs").and_then(Value::as_array) {
                 for d in diffs {
                     let path = jstr(d, "path", "");
@@ -529,11 +540,7 @@ pub fn format_state_human(data: &Value) -> String {
                         sanitize_terminal_text(&target),
                         sanitize_terminal_text(&old_s),
                         sanitize_terminal_text(&new_s),
-                        if src.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  ({src})")
-                        }
+                        origin
                     );
                 }
             }
@@ -636,9 +643,26 @@ pub fn format_logs_human(data: &Value) -> String {
         return out;
     }
     for l in logs {
+        let dm = l
+            .get("dm")
+            .and_then(Value::as_str)
+            .map(sanitize_terminal_text)
+            .unwrap_or_default();
+        let player = l
+            .get("player")
+            .and_then(Value::as_str)
+            .map(sanitize_terminal_text)
+            .unwrap_or_default();
+        let origin = match (dm.is_empty(), player.is_empty()) {
+            (false, false) => format!("[{dm} {player}] "),
+            (false, true) => format!("[{dm}] "),
+            (true, false) => format!("[{player}] "),
+            (true, true) => String::new(),
+        };
         let _ = writeln!(
             out,
-            "[{}] {}",
+            "{}[{}] {}",
+            origin,
             jstr(l, "level", "output"),
             sanitize_terminal_text(jstr(l, "message", ""))
         );
