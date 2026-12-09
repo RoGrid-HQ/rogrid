@@ -1601,6 +1601,24 @@ return Game
             "human logs should tag client DM and player:\n{human_logs}"
         );
 
+        // Oversized or spoofed `dm` values must be rejected to `None` (no memory amplification or bracket spoofing)
+        let spoof_dm = format!("client] [admin {}", "x".repeat(4096));
+        s.record_standalone_logs_with_dm(
+            &[("output".to_string(), "spoofed dm line".to_string())],
+            Some(&spoof_dm),
+        );
+        let logs_after = s.query_logs(Some("s-revgate-1"), None, 50);
+        let spoof_entry = logs_after["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["message"] == "spoofed dm line")
+            .expect("spoofed dm log entry present");
+        assert!(
+            spoof_entry.get("dm").is_none(),
+            "unknown/oversized dm must be normalized to None: {spoof_entry}"
+        );
+
         // `format_state_human` renders `(via Inspector)` and `(source, via Endpoint)` cleanly
         let synthetic_state = json!({
             "projectName": "RevGate",

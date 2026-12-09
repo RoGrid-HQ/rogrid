@@ -354,6 +354,73 @@ impl RoGridConfig {
             .filter(|s| !s.trim().is_empty())
             .map(|rel| project_root.join(rel))
     }
+
+    /// Returns normalized project-relative paths for all non-optional `[tree]` `$path` entries.
+    pub fn non_optional_tree_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(tree) = &self.tree {
+            collect_non_optional_tree_paths(tree, "tree", &mut out);
+        }
+        out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Verifies that every non-optional `[tree]` `$path` target exists on disk.
+    /// Kept separate from `load_from_dir` so `rogrid dev` still retains valid config
+    /// (and watches for the missing directory/file to be created).
+    pub fn validate_tree_targets_exist(&self, project_root: &Path) -> Vec<Diagnostic> {
+        let mut entries = Vec::new();
+        if let Some(tree) = &self.tree {
+            collect_non_optional_tree_paths(tree, "tree", &mut entries);
+        }
+        let config_path = project_root.join("rogrid.toml");
+        let mut diags = Vec::new();
+        for (key_path, normalized) in entries {
+            if !project_root.join(&normalized).exists() {
+                diags.push(
+                    Diagnostic::error(
+                        codes::CONFIG_INVALID,
+                        format!("`{key_path}` (`{normalized}`) does not exist on disk"),
+                    )
+                    .with_file(config_path.clone())
+                    .with_help(format!(
+                        "create `{normalized}` or mark it optional with `\"$path\" = {{ optional = \"{normalized}\" }}`"
+                    )),
+                );
+            }
+        }
+        diags
+    }
+}
+
+fn collect_non_optional_tree_paths(
+    val: &toml::Value,
+    key_path: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    match val {
+        toml::Value::Table(map) => {
+            for (k, v) in map {
+                let child_key = format!("{key_path}.{k}");
+                if k == "$path" {
+                    if let toml::Value::String(raw) = v {
+                        let normalized = raw.trim().replace('\\', "/");
+                        if !normalized.is_empty() {
+                            out.push((child_key, normalized));
+                        }
+                    }
+                } else {
+                    collect_non_optional_tree_paths(v, &child_key, out);
+                }
+            }
+        }
+        toml::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let child_key = format!("{key_path}[{idx}]");
+                collect_non_optional_tree_paths(item, &child_key, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn validate_project_name(name: &str, config_path: &Path) -> Result<(), Diagnostic> {
@@ -412,7 +479,10 @@ fn validate_relative_project_path(
         .with_file(config_path.to_path_buf()));
     }
 
-    let rel_path = Path::new(trimmed);
+    // Normalize backslashes to POSIX `/` BEFORE path-component validation so validation and
+    // emitted Rojo JSON always inspect the exact same path (blocking `x\..\..\outside` on Unix).
+    let normalized = trimmed.replace('\\', "/");
+    let rel_path = Path::new(&normalized);
     if rel_path.is_absolute() {
         return Err(Diagnostic::error(
             codes::CONFIG_INVALID,
@@ -483,19 +553,7 @@ fn validate_tree_path_value(
 ) -> Result<(), Diagnostic> {
     match val {
         toml::Value::String(path_str) => {
-            validate_relative_project_path(project_root, path_str, key_path, config_path)?;
-            let trimmed = path_str.trim();
-            if !project_root.join(trimmed).exists() {
-                return Err(Diagnostic::error(
-                    codes::CONFIG_INVALID,
-                    format!("`{key_path}` (`{trimmed}`) does not exist on disk"),
-                )
-                .with_file(config_path.to_path_buf())
-                .with_help(format!(
-                    "create `{trimmed}` or mark it optional with `\"$path\" = {{ optional = \"{trimmed}\" }}`"
-                )));
-            }
-            Ok(())
+            validate_relative_project_path(project_root, path_str, key_path, config_path)
         }
         toml::Value::Table(obj) => {
             if obj.is_empty() {

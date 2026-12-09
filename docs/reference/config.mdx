@@ -102,7 +102,7 @@ Validation rules for `[tree]`:
 
 - Every `$path` value is relative to your project root (RoGrid rebases paths automatically when writing `.rogrid/default.project.json` and `.rogrid/release.project.json`, and keeps them root-relative on `rogrid eject`).
 - Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
-- Non-optional `$path` targets must exist on disk during `rogrid check` (use `{ optional = "..." }` for folders that may be absent).
+- Non-optional `$path` targets must exist on disk during `rogrid check`, `rogrid dev`, `rogrid build`, and `rogrid eject` (use `{ optional = "..." }` for folders that may be absent).
 - Every path is validated against the project containment rules below.
 
 ### Where should my map live?

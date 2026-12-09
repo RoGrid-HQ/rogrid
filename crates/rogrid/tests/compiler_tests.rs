@@ -581,6 +581,26 @@ name = "tree-paths-game"
         "help should mention optional syntax: {:?}",
         d.help
     );
+
+    // Backslash traversal (`x\..\..\outside`) must be rejected on Unix as well as Windows
+    // in both string and `{ optional = ... }` forms so validation and emission agree.
+    fs::create_dir_all(dir.path().join("x")).unwrap();
+    for tree_entry in [
+        r#""$path" = 'x\..\..\outside'"#,
+        r#""$path" = { optional = 'x\..\..\outside' }"#,
+    ] {
+        write_file(
+            dir.path(),
+            "rogrid.toml",
+            &format!(
+                "[project]\nname = \"tree-paths-game\"\n\n[tree.Workspace.Escape]\n{tree_entry}\n"
+            ),
+        );
+        let diags = check_project(dir.path())
+            .err()
+            .unwrap_or_else(|| panic!("backslash traversal must be rejected: {tree_entry}"));
+        expect_error_code(&diags, codes::CONFIG_INVALID);
+    }
 }
 
 #[test]

@@ -158,7 +158,7 @@ rogrid inspect summary [OPTIONS]
 
 ### `rogrid inspect logs`
 
-Prints recent Studio Output logs captured during the active session (or Edit-mode Studio logs before a Play session starts), with cross-DataModel Studio broadcast duplicates automatically deduplicated.
+Prints recent Studio Output logs captured during the active session (or Edit-mode Studio logs before a Play session starts), prefixed with their origin (`[server]`, `[client <player>]`, or `[edit]`) and with cross-DataModel Studio broadcast duplicates automatically deduplicated. `--json` includes `dm` and (for client logs) `player` fields on each entry.
 
 ```sh
 rogrid inspect logs [OPTIONS]

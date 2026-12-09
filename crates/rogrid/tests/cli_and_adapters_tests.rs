@@ -701,4 +701,22 @@ name = "tree-world-build"
         rojo_status.success(),
         "rojo build on ejected project with [tree] must succeed"
     );
+
+    // 3. Removing a non-optional `[tree]` `$path` leaves `RoGridConfig::load_from_dir` working
+    //    so `rogrid dev` watches for the directory (or its ancestor) to be recreated and recovers.
+    fs::remove_dir_all(root.join("assets")).unwrap();
+    assert!(
+        RoGridConfig::load_from_dir(root).is_ok(),
+        "missing [tree] target must not fail config load"
+    );
+    assert!(
+        check_project(root).is_err(),
+        "missing [tree] target must fail check_project"
+    );
+    assert!(should_trigger_rebuild(root, &root.join("assets")));
+    assert!(should_trigger_rebuild(root, &root.join("assets/world")));
+    assert!(!should_trigger_rebuild(
+        root,
+        &root.join("assets/world/TestPart.model.json")
+    ));
 }

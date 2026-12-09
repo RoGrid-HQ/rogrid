@@ -410,6 +410,21 @@ pub struct PlayerStateSnapshotEntry {
     pub updated_at: u64,
 }
 
+/// Normalizes an incoming Studio log DataModel tag to the closed set (`"server"`, `"client"`, `"edit"`).
+/// Prevents unbounded `dm` string amplification and `[dm]` bracket spoofing in CLI output.
+fn normalize_log_dm(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("server") {
+        Some("server".to_string())
+    } else if trimmed.eq_ignore_ascii_case("client") {
+        Some("client".to_string())
+    } else if trimmed.eq_ignore_ascii_case("edit") {
+        Some("edit".to_string())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InspectorLogEntry {
@@ -1121,10 +1136,7 @@ impl InspectorStore {
             return Vec::new();
         }
         let now = now_unix_ms();
-        let dm_opt = dm
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
+        let dm_opt = normalize_log_dm(dm);
         let dm_tag = dm_opt.as_deref().unwrap_or("standalone");
 
         let mut accepted = Vec::with_capacity(mapped_logs.len());
@@ -1403,13 +1415,10 @@ impl InspectorStore {
 
         let mut deduped_logs: Vec<(String, String, Option<String>, Option<String>)> =
             Vec::with_capacity(mapped_logs.len() + mapped_client_logs.len());
-        let dm_norm = if dm.trim().is_empty() {
-            None
-        } else {
-            Some(dm.trim().to_ascii_lowercase())
-        };
+        let dm_norm = normalize_log_dm(Some(&dm));
+        let dm_dedup = dm_norm.as_deref().unwrap_or("server");
         for (level, mapped) in mapped_logs {
-            if self.accept_log_dedup(&dm, &level, &mapped, now) {
+            if self.accept_log_dedup(dm_dedup, &level, &mapped, now) {
                 deduped_logs.push((level, mapped, dm_norm.clone(), None));
             }
         }
