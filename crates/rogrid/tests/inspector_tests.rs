@@ -1559,8 +1559,8 @@ return Game
                         { "level": "warning", "message": "shared studio warning" }
                     ],
                     "clientLogs": [
-                        { "level": "warning", "message": "shared studio warning" },
-                        { "level": "output", "message": "Players.Alice.PlayerScripts.Client.Hud:2: [Client] hi" }
+                        { "level": "warning", "message": "shared studio warning", "player": "Alice" },
+                        { "level": "output", "message": "Players.Alice.PlayerScripts.Client.Hud:2: [Client] hi", "player": "Alice" }
                     ]
                 }),
                 &config,
@@ -1579,12 +1579,73 @@ return Game
                 .any(|l| l["message"] == "[Server] early pre-attach line"),
             "early synthetic s-studio-* session log must migrate into real session: {arr:?}"
         );
+        let client_entry = arr
+            .iter()
+            .find(|l| {
+                l["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("src/client/Hud.luau:2")
+            })
+            .expect("clientLogs must be ingested and mapped back to src/client");
+        assert_eq!(client_entry["dm"], "client");
+        assert_eq!(client_entry["player"], "Alice");
+
+        let human_logs = format_logs_human(&logs);
         assert!(
-            arr.iter().any(|l| l["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("src/client/Hud.luau:2")),
-            "clientLogs must be ingested and mapped back to src/client: {arr:?}"
+            human_logs.contains("[server] [output] [Server] booted"),
+            "human logs should tag server DM:\n{human_logs}"
+        );
+        assert!(
+            human_logs.contains("[client Alice] [output] src/client/Hud.luau:2: [Client] hi"),
+            "human logs should tag client DM and player:\n{human_logs}"
+        );
+
+        // Oversized or spoofed `dm` values must be rejected to `None` (no memory amplification or bracket spoofing)
+        let spoof_dm = format!("client] [admin {}", "x".repeat(4096));
+        s.record_standalone_logs_with_dm(
+            &[("output".to_string(), "spoofed dm line".to_string())],
+            Some(&spoof_dm),
+        );
+        let logs_after = s.query_logs(Some("s-revgate-1"), None, 50);
+        let spoof_entry = logs_after["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["message"] == "spoofed dm line")
+            .expect("spoofed dm log entry present");
+        assert!(
+            spoof_entry.get("dm").is_none(),
+            "unknown/oversized dm must be normalized to None: {spoof_entry}"
+        );
+
+        // `format_state_human` renders `(via Inspector)` and `(source, via Endpoint)` cleanly
+        let synthetic_state = json!({
+            "projectName": "RevGate",
+            "sessionId": "s-revgate-1",
+            "mutations": [
+                {
+                    "key": "Game::state",
+                    "via": "Inspector",
+                    "diffs": [{ "path": "score", "old": 0, "new": 37 }]
+                },
+                {
+                    "key": "Game::state",
+                    "source": "src/server/Game.luau:12",
+                    "via": "Game::award",
+                    "diffs": [{ "path": "score", "old": 37, "new": 50 }]
+                }
+            ]
+        });
+        let human_state = format_state_human(&synthetic_state);
+        assert!(
+            human_state.contains("Game.state.score : 0 -> 37  (via Inspector)"),
+            "Inspector mutation must display (via Inspector):\n{human_state}"
+        );
+        assert!(
+            human_state
+                .contains("Game.state.score : 37 -> 50  (src/server/Game.luau:12, via Game.award)"),
+            "Endpoint mutation must display source and via:\n{human_state}"
         );
         assert_eq!(
             arr.iter()

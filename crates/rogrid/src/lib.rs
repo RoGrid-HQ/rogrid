@@ -94,6 +94,10 @@ pub fn check_project_with_all_options(
     dev_keys: Option<&crate::inspector_commands::DevInspectorKeys>,
 ) -> Result<CheckResult, Vec<Diagnostic>> {
     let mut config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
+    let tree_diags = config.validate_tree_targets_exist(project_root);
+    if !tree_diags.is_empty() {
+        return Err(tree_diags);
+    }
     if let Some(wire) = wire_override {
         config.network.wire = wire;
     }

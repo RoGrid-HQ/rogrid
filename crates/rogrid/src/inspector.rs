@@ -410,6 +410,21 @@ pub struct PlayerStateSnapshotEntry {
     pub updated_at: u64,
 }
 
+/// Normalizes an incoming Studio log DataModel tag to the closed set (`"server"`, `"client"`, `"edit"`).
+/// Prevents unbounded `dm` string amplification and `[dm]` bracket spoofing in CLI output.
+fn normalize_log_dm(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("server") {
+        Some("server".to_string())
+    } else if trimmed.eq_ignore_ascii_case("client") {
+        Some("client".to_string())
+    } else if trimmed.eq_ignore_ascii_case("edit") {
+        Some("edit".to_string())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InspectorLogEntry {
@@ -417,6 +432,10 @@ pub struct InspectorLogEntry {
     pub received_at: u64,
     pub level: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -582,7 +601,14 @@ impl InspectorSession {
         self.mutations.push_back(mut_rec);
     }
 
-    fn push_log(&mut self, level: String, message: String, now: u64) {
+    fn push_log(
+        &mut self,
+        level: String,
+        message: String,
+        dm: Option<String>,
+        player: Option<String>,
+        now: u64,
+    ) {
         self.next_seq += 1;
         while self.logs.len() >= MAX_LOGS {
             self.logs.pop_front();
@@ -592,6 +618,8 @@ impl InspectorSession {
             received_at: now,
             level,
             message,
+            dm,
+            player,
         });
     }
 }
@@ -1069,7 +1097,14 @@ impl InspectorStore {
         true
     }
 
-    fn push_standalone_log(&mut self, level: String, message: String, received_at: u64) {
+    fn push_standalone_log(
+        &mut self,
+        level: String,
+        message: String,
+        dm: Option<String>,
+        player: Option<String>,
+        received_at: u64,
+    ) {
         self.standalone_log_seq += 1;
         if self.standalone_logs.len() >= MAX_LOGS {
             self.standalone_logs.pop_front();
@@ -1079,6 +1114,8 @@ impl InspectorStore {
             received_at,
             level,
             message,
+            dm,
+            player,
         });
     }
 
@@ -1099,10 +1136,8 @@ impl InspectorStore {
             return Vec::new();
         }
         let now = now_unix_ms();
-        let dm_tag = dm
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("standalone");
+        let dm_opt = normalize_log_dm(dm);
+        let dm_tag = dm_opt.as_deref().unwrap_or("standalone");
 
         let mut accepted = Vec::with_capacity(mapped_logs.len());
         for (level, msg) in mapped_logs {
@@ -1118,12 +1153,12 @@ impl InspectorStore {
         if has_live_session {
             if let Some(sess) = self.sessions.last_mut() {
                 for (level, msg) in &accepted {
-                    sess.push_log(level.clone(), msg.clone(), now);
+                    sess.push_log(level.clone(), msg.clone(), dm_opt.clone(), None, now);
                 }
             }
         } else {
             for (level, msg) in &accepted {
-                self.push_standalone_log(level.clone(), msg.clone(), now);
+                self.push_standalone_log(level.clone(), msg.clone(), dm_opt.clone(), None, now);
                 if dm_tag.eq_ignore_ascii_case("client") {
                     if self.pending_client_logs.len() >= MAX_LOGS {
                         self.pending_client_logs.pop_front();
@@ -1133,6 +1168,8 @@ impl InspectorStore {
                         received_at: now,
                         level: level.clone(),
                         message: msg.clone(),
+                        dm: dm_opt.clone(),
+                        player: None,
                     });
                 }
             }
@@ -1345,7 +1382,7 @@ impl InspectorStore {
             }
         }
 
-        let mut mapped_client_logs = Vec::new();
+        let mut mapped_client_logs: Vec<(String, String, Option<String>)> = Vec::new();
         if let Some(Value::Array(client_logs_arr)) = obj.remove("clientLogs") {
             for item in client_logs_arr.into_iter().take(500) {
                 let Value::Object(log_obj) = item else {
@@ -1359,10 +1396,16 @@ impl InspectorStore {
                     .and_then(Value::as_str)
                     .unwrap_or("output")
                     .to_ascii_lowercase();
+                let player = log_obj
+                    .get("player")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_utf8(s, 64).to_string());
                 let capped = truncate_utf8(msg, 16 * 1024);
                 let mapped =
                     map_studio_log_message_with_init_set(capped, config, init_set, project_root);
-                mapped_client_logs.push((level, mapped));
+                mapped_client_logs.push((level, mapped, player));
             }
         }
 
@@ -1370,31 +1413,44 @@ impl InspectorStore {
             sess.ended_at = Some(now);
         }
 
-        let mut deduped_logs = Vec::with_capacity(mapped_logs.len() + mapped_client_logs.len());
+        let mut deduped_logs: Vec<(String, String, Option<String>, Option<String>)> =
+            Vec::with_capacity(mapped_logs.len() + mapped_client_logs.len());
+        let dm_norm = normalize_log_dm(Some(&dm));
+        let dm_dedup = dm_norm.as_deref().unwrap_or("server");
         for (level, mapped) in mapped_logs {
-            if self.accept_log_dedup(&dm, &level, &mapped, now) {
-                deduped_logs.push((level, mapped));
+            if self.accept_log_dedup(dm_dedup, &level, &mapped, now) {
+                deduped_logs.push((level, mapped, dm_norm.clone(), None));
             }
         }
-        for (level, mapped) in mapped_client_logs {
+        for (level, mapped, player) in mapped_client_logs {
             if self.accept_log_dedup("client", &level, &mapped, now) {
-                deduped_logs.push((level, mapped));
+                deduped_logs.push((level, mapped, Some("client".to_string()), player));
             }
         }
         if !deduped_logs.is_empty() {
             let sess = &mut self.sessions[sess_idx];
-            for (level, mapped) in &deduped_logs {
-                sess.push_log(level.clone(), mapped.clone(), now);
+            for (level, mapped, log_dm, log_player) in &deduped_logs {
+                sess.push_log(
+                    level.clone(),
+                    mapped.clone(),
+                    log_dm.clone(),
+                    log_player.clone(),
+                    now,
+                );
             }
         }
 
         let accepted_logs = deduped_logs.len();
+        let emitted_logs: Vec<(String, String)> = deduped_logs
+            .into_iter()
+            .map(|(level, msg, _, _)| (level, msg))
+            .collect();
         Ok(IngestOutcome {
             accepted_events,
             rejected_events,
             accepted_mutations,
             accepted_logs,
-            mapped_logs: deduped_logs,
+            mapped_logs: emitted_logs,
         })
     }
 
@@ -1447,13 +1503,25 @@ impl InspectorStore {
             now,
         );
         for entry in carried_pre_session_logs {
-            new_sess.push_log(entry.level, entry.message, entry.received_at);
+            new_sess.push_log(
+                entry.level,
+                entry.message,
+                entry.dm,
+                entry.player,
+                entry.received_at,
+            );
         }
         // Carry over any early Client startup logs that arrived just before the Server session handshake.
         let client_cutoff = now.saturating_sub(PENDING_CLIENT_LOG_WINDOW_MS);
         while let Some(entry) = self.pending_client_logs.pop_front() {
             if entry.received_at >= client_cutoff {
-                new_sess.push_log(entry.level, entry.message, entry.received_at);
+                new_sess.push_log(
+                    entry.level,
+                    entry.message,
+                    entry.dm,
+                    entry.player,
+                    entry.received_at,
+                );
             }
         }
         self.sessions.push(new_sess);

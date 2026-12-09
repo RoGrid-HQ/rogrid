@@ -1589,9 +1589,18 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		rem.Name = CLIENT_LOGS_REMOTE_NAME
 		rem.Parent = netRoot
 		clientLogRemote = rem
-		clientLogConn = rem.OnServerEvent:Connect(function(_player: any, batch: any)
+		clientLogConn = rem.OnServerEvent:Connect(function(player: any, batch: any)
 			if type(batch) ~= "table" then
 				return
+			end
+			local playerName: string? = nil
+			if player ~= nil then
+				local okName, nameVal = pcall(function()
+					return player.Name
+				end)
+				if okName and type(nameVal) == "string" and nameVal ~= "" and utf8.len(nameVal) ~= nil then
+					playerName = (truncateValidUtf8(nameVal, 64))
+				end
 			end
 			local limit = math.min(#batch, MAX_CLIENT_LOG_BATCH)
 			for i = 1, limit do
@@ -1615,6 +1624,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 						seq = nextSeq,
 						level = level,
 						message = msg,
+						player = playerName,
 					})
 				end
 			end

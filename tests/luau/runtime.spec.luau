@@ -5340,6 +5340,7 @@ test("v0.8.0 feedback fixes: buffer-wire callEndpoint args, client log bridge, w
 	local drained = bf:Invoke("drain", 0)
 	assertTrue(type(drained.clientLogs) == "table" and #drained.clientLogs == 4, "drain must include all 4 clientLogs")
 	assertEqual(drained.clientLogs[1].message, "[Client] booted HUD")
+	assertEqual(drained.clientLogs[1].player, "Alice", "clientLogs entry must record player.Name")
 	assertEqual(drained.clientLogs[2].level, "warning")
 	assertTrue(
 		utf8.len(drained.clientLogs[3].message) ~= nil

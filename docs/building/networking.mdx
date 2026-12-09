@@ -189,7 +189,7 @@ local RoGrid = require("@rogrid")
 
 local Checks = {}
 
-function Checks.isAlive(player: Player): boolean
+function Checks.isAlive(player: Player, _endpoint: RoGrid.Endpoint): boolean
 	local character = player.Character
 	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
 	return humanoid ~= nil and humanoid.Health > 0
@@ -199,7 +199,7 @@ local ADMIN_IDS: { [number]: boolean } = {
 	[12345678] = true,
 }
 
-function Checks.isAdmin(player: Player): (boolean, string?)
+function Checks.isAdmin(player: Player, _endpoint: RoGrid.Endpoint): (boolean, string?)
 	if ADMIN_IDS[player.UserId] then
 		return true
 	end
@@ -245,6 +245,10 @@ return Combat
 ```
 
 Checks run in order after RoGrid validates the arguments, and stop at the first `false`:
+
+:::tip[Old Luau solver and mixed `checks` lists]
+If you run `luau-lsp` with the default (old) solver and mix a 1-argument function `(player: Player) -> (boolean, string?)` with a `RoGrid.Check` value inside `{ checks = { ... } }`, the old solver may infer the array type from the first entry and report an argument-count mismatch. Give checks the `(player: Player, _endpoint: RoGrid.Endpoint)` signature (or annotate them as `RoGrid.Check`), annotate the list as `:: { RoGrid.Check }`, or enable Luau's new solver (`LuauSolverV2`).
+:::
 
 - On `RoGrid.event` and `RoGrid.unreliable`, a failed check silently drops the call.
 - On `RoGrid.request`, a failed check rejects the client's `.invoke()` with your reason string (or `"Request rejected"` if you only returned `false`).

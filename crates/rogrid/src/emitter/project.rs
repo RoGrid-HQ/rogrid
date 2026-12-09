@@ -134,12 +134,16 @@ pub fn build_rojo_project_json_value(
         }),
     );
 
-    // Optional `tree` escape hatch from `rogrid.toml`
+    // Optional `tree` escape hatch from `rogrid.toml`.
+    // Rebase `$path` entries (relative to project root in `rogrid.toml`) against the emitted
+    // project JSON location (`../` for `.rogrid/*.project.json`, `""` for ejected root project).
     if let Some(toml_tree) = &config.tree
-        && let Ok(json_tree) = serde_json::to_value(toml_tree)
-        && let Value::Object(extra_map) = json_tree
+        && let Ok(mut json_tree) = serde_json::to_value(toml_tree)
     {
-        merge_json_objects(&mut tree, extra_map);
+        rebase_tree_paths(&mut json_tree, pkg_parent_prefix);
+        if let Value::Object(extra_map) = json_tree {
+            merge_json_objects(&mut tree, extra_map);
+        }
     }
 
     json!({
@@ -181,6 +185,52 @@ pub fn emit_rojo_project_json_to(
         &rogrid_dir.join(filename),
         format!("{pretty}\n"),
     )
+}
+
+fn rebase_relative_tree_path(raw: &str, parent_prefix: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let mut trimmed = normalized.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() || trimmed == "." {
+        return if parent_prefix.is_empty() {
+            ".".to_string()
+        } else {
+            parent_prefix.trim_end_matches('/').to_string()
+        };
+    }
+    format!("{parent_prefix}{trimmed}")
+}
+
+fn rebase_tree_paths(val: &mut Value, parent_prefix: &str) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "$path" {
+                    match v {
+                        Value::String(s) => {
+                            *s = rebase_relative_tree_path(s, parent_prefix);
+                        }
+                        Value::Object(path_obj) => {
+                            if let Some(Value::String(opt)) = path_obj.get_mut("optional") {
+                                *opt = rebase_relative_tree_path(opt, parent_prefix);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    rebase_tree_paths(v, parent_prefix);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rebase_tree_paths(item, parent_prefix);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn merge_json_objects(base: &mut Map<String, Value>, extra: Map<String, Value>) {

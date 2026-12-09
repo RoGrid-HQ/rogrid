@@ -268,6 +268,18 @@ pub fn should_trigger_rebuild_with_config(
         }
     }
 
+    // Trigger rebuild if a configured non-optional `[tree]` `$path` target (or an ancestor folder
+    // of it) is created or removed so `rogrid dev` recovers automatically when missing paths appear.
+    if let Some(cfg) = config {
+        let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
+        for rel_tree in cfg.non_optional_tree_paths() {
+            let norm_target = crate::fs_util::normalize_lexical(&project_root.join(&rel_tree));
+            if norm_changed == norm_target || norm_target.starts_with(&norm_changed) {
+                return true;
+            }
+        }
+    }
+
     should_trigger_rel(&rel_buf)
 }
 
