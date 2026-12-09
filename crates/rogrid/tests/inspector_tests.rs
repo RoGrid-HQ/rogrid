@@ -696,7 +696,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     assert_eq!(st_in, 200);
 
     let url_out = Command::new(bin)
-        .args(["inspect", "url"])
+        .args(["inspect", "url", "--path"])
         .arg(root)
         .output()
         .expect("run rogrid inspect url");
@@ -709,7 +709,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     assert_eq!(url_str.trim(), server.inspector_url());
 
     let ndjson_out = Command::new(bin)
-        .args(["inspect", "events"])
+        .args(["inspect", "events", "--path"])
         .arg(root)
         .arg("--ndjson")
         .output()
@@ -724,7 +724,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     assert_eq!(parsed_ev["endpoint"], "Shop::buyItem");
 
     let logs_out = Command::new(bin)
-        .args(["inspect", "logs"])
+        .args(["inspect", "logs", "--path"])
         .arg(root)
         .output()
         .expect("run rogrid inspect logs");
@@ -758,7 +758,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     // 6. CLI returns non-zero exit when no companion server is reachable
     let empty_dir = TempDir::new().unwrap();
     let fail_out = Command::new(bin)
-        .args(["inspect", "summary"])
+        .args(["inspect", "summary", "--path"])
         .arg(empty_dir.path())
         .output()
         .expect("run rogrid inspect summary on uninitialized dir");
@@ -1485,6 +1485,227 @@ return Vault
             "response for {store_key} must explain read-only protection: {resp}"
         );
     }
+
+    server.shutdown();
+}
+
+#[test]
+fn client_logs_telemetry_and_revision_gated_stale_build() {
+    use rogrid::check_project_with_all_options;
+    use rogrid::inspector_commands::DevInspectorKeys;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/server")).unwrap();
+    fs::create_dir_all(root.join("src/client")).unwrap();
+    fs::write(root.join("rogrid.toml"), "[project]\nname = \"RevGate\"\n").unwrap();
+    fs::write(
+        root.join("src/server/Game.luau"),
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Game = {}
+Game.state = RoGrid.state({ score = 0 })
+return Game
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/client/Hud.luau"),
+        "--!strict\nprint(\"hud\")\nreturn nil\n",
+    )
+    .unwrap();
+
+    let dev_keys = DevInspectorKeys {
+        command_key: "e".repeat(64),
+        poll_key: "f".repeat(64),
+    };
+    let dev_check =
+        check_project_with_all_options(root, None, EmitMode::Dev, 1, None, Some(&dev_keys))
+            .expect("dev check ok");
+    let config = dev_check.config.clone();
+    let rev1 = dev_check.ir.revision.clone();
+    let index = Arc::new(EndpointIndex::from_ir(&dev_check.ir, &config, 1));
+    let store = Arc::new(Mutex::new(InspectorStore::new(Arc::clone(&index))));
+
+    // 1. Early synthetic `s-studio-*` Play session logs + telemetry `clientLogs` both land in real session
+    {
+        let mut s = store.lock().unwrap();
+        let early = s
+            .ingest_telemetry(
+                json!({
+                    "dm": "server",
+                    "projectName": "RevGate",
+                    "sessionId": "s-studio-early",
+                    "logs": [
+                        { "level": "output", "message": "[Server] early pre-attach line" }
+                    ]
+                }),
+                &config,
+                Some(root),
+            )
+            .expect("early synthetic ingest ok");
+        assert_eq!(early.accepted_logs, 1);
+
+        let ingest = s
+            .ingest_telemetry(
+                json!({
+                    "dm": "server",
+                    "projectName": "RevGate",
+                    "sessionId": "s-revgate-1",
+                    "buildId": 1,
+                    "revision": rev1,
+                    "logs": [
+                        { "level": "output", "message": "[Server] booted" },
+                        { "level": "warning", "message": "shared studio warning" }
+                    ],
+                    "clientLogs": [
+                        { "level": "warning", "message": "shared studio warning" },
+                        { "level": "output", "message": "Players.Alice.PlayerScripts.Client.Hud:2: [Client] hi" }
+                    ]
+                }),
+                &config,
+                Some(root),
+            )
+            .expect("ingest ok");
+        assert_eq!(
+            ingest.accepted_logs, 3,
+            "cross-DM duplicate warning between logs and clientLogs must be deduped"
+        );
+
+        let logs = s.query_logs(Some("s-revgate-1"), None, 50);
+        let arr = logs["logs"].as_array().unwrap();
+        assert!(
+            arr.iter()
+                .any(|l| l["message"] == "[Server] early pre-attach line"),
+            "early synthetic s-studio-* session log must migrate into real session: {arr:?}"
+        );
+        assert!(
+            arr.iter().any(|l| l["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("src/client/Hud.luau:2")),
+            "clientLogs must be ingested and mapped back to src/client: {arr:?}"
+        );
+        assert_eq!(
+            arr.iter()
+                .filter(|l| l["message"] == "shared studio warning")
+                .count(),
+            1,
+            "cross-DM warning duplicate must appear once: {arr:?}"
+        );
+        // Migrated synthetic `s-studio-early` pre-session must be removed (no ghost session)
+        let summary = s.query_summary(None);
+        assert_eq!(
+            summary["sessionsCount"], 1,
+            "migrated synthetic s-studio-* session must not remain as a ghost session: {summary}"
+        );
+    }
+
+    // 2. Stale build gating uses schema revision, NOT buildId increments with the same revision
+    let shared = Arc::new(Mutex::new(CompanionSharedState::new(
+        root.to_path_buf(),
+        config.clone(),
+        Some(dev_check.ir.clone()),
+    )));
+    let emitter: LogEmitter = Arc::new(|_lvl, _msg| {});
+    let mut server = CompanionServer::start_with_inspector_options(
+        0,
+        shared,
+        Arc::clone(&store),
+        Arc::new(Mutex::new(())),
+        emitter,
+        true,
+        false,
+        Some(dev_keys.clone()),
+    )
+    .unwrap();
+    let port = server.port();
+    let token = server.token().to_string();
+
+    // Advance disk buildId to 2 with the SAME schema revision rev1
+    {
+        let idx2 = Arc::new(EndpointIndex::from_ir(&dev_check.ir, &config, 2));
+        store.lock().unwrap().update_index(idx2);
+    }
+
+    // Poller reports buildId = 1, revision = rev1
+    let poll_body = json!({
+        "pollKey": dev_keys.poll_key,
+        "sessionId": "s-revgate-1",
+        "projectName": "RevGate",
+        "buildId": 1,
+        "revision": rev1,
+        "waitMs": 10
+    })
+    .to_string();
+    let (st_poll, _, _) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{poll_body}",
+            poll_body.len()
+        ),
+    );
+    assert_eq!(st_poll, 200);
+
+    // Submitting a command with an invalid store fails validation (400) rather than 409 StaleBuild,
+    // proving a same-revision buildId bump does NOT trigger 409 StaleBuild.
+    let bad_store_cmd = json!({
+        "kind": "setState",
+        "store": "Game.nonexistent",
+        "action": "patch",
+        "ops": [{ "op": "set", "path": ["score"], "value": 1 }]
+    })
+    .to_string();
+    let (st_same_rev, _, resp_same_rev) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_store_cmd}",
+            bad_store_cmd.len()
+        ),
+    );
+    assert_eq!(
+        st_same_rev, 400,
+        "same schema revision with higher buildId must NOT trigger 409 StaleBuild: {resp_same_rev}"
+    );
+
+    // Now change the schema revision on disk (rev2 != rev1) -> MUST return 409 StaleBuild
+    fs::write(
+        root.join("src/server/Game.luau"),
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Game = {}
+Game.state = RoGrid.state({ score = 0, round = 1 })
+return Game
+"#,
+    )
+    .unwrap();
+    let dev_check_v2 =
+        check_project_with_all_options(root, None, EmitMode::Dev, 3, None, Some(&dev_keys))
+            .expect("dev check v2 ok");
+    assert_ne!(dev_check_v2.ir.revision, rev1);
+    {
+        let idx3 = Arc::new(EndpointIndex::from_ir(&dev_check_v2.ir, &config, 3));
+        store.lock().unwrap().update_index(idx3);
+    }
+
+    let valid_cmd = json!({
+        "kind": "setState",
+        "store": "Game.state",
+        "action": "patch",
+        "ops": [{ "op": "set", "path": ["score"], "value": 10 }]
+    })
+    .to_string();
+    let (st_diff_rev, _, resp_diff_rev) = send_raw_http(
+        port,
+        &format!(
+            "POST /v1/inspect/command HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_cmd}",
+            valid_cmd.len()
+        ),
+    );
+    assert_eq!(
+        st_diff_rev, 409,
+        "different schema revision must return 409 StaleBuild: {resp_diff_rev}"
+    );
 
     server.shutdown();
 }

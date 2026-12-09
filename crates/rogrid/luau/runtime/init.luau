@@ -484,7 +484,9 @@ local function getMutationSourceSite(): string?
 	if RUNTIME_SOURCE == nil then
 		return nil
 	end
-	for level = 2, 10 do
+	local firstSite: string? = nil
+	local firstSrc: string? = nil
+	for level = 2, 14 do
 		local src, line = (debug :: any).info(level, "sl")
 		if src == nil then
 			break
@@ -494,13 +496,19 @@ local function getMutationSourceSite(): string?
 			and src ~= RUNTIME_SOURCE
 			and src ~= "[C]"
 			and not string.find(src, "Inspector", 1, true)
+			and not string.find(src, "RoGridBoot", 1, true)
 			and type(line) == "number"
 			and line > 0
 		then
-			return string.format("%s:%d", src, line)
+			if firstSite == nil then
+				firstSite = string.format("%s:%d", src, line)
+				firstSrc = src
+			elseif src ~= firstSrc then
+				return string.format("%s:%d -> %s", src, line, firstSite)
+			end
 		end
 	end
-	return nil
+	return firstSite
 end
 
 local function getPlayers(): any
@@ -822,6 +830,17 @@ local function safeToString(value: any): string
 		return str
 	end
 	return "<unprintable error>"
+end
+
+local function captureTraceback(err: any): string
+	local msg = safeToString(err)
+	if type(debug) == "table" and type((debug :: any).traceback) == "function" then
+		local okTb, tb = pcall((debug :: any).traceback, msg, 2)
+		if okTb and type(tb) == "string" then
+			return tb
+		end
+	end
+	return msg
 end
 
 local function sanitizeControlText(raw: string): string
@@ -5743,6 +5762,13 @@ function internal.attachInspector(inspectorModule: any, meta: { [string]: any }?
 		flushStates = internal.flushStates,
 	})
 	activeInspector = created
+	if created ~= nil and created.attachNetRoot ~= nil then
+		local rs = getReplicatedStorage()
+		local existingRoot = if rs ~= nil then rs:FindFirstChild(ROOT_FOLDER_NAME) else nil
+		if existingRoot ~= nil then
+			created.attachNetRoot(existingRoot)
+		end
+	end
 	return created
 end
 
@@ -5786,6 +5812,10 @@ function internal.initServer(
 	local clientFolder = createInstance("Folder")
 	clientFolder.Name = CLIENT_FOLDER_NAME
 	clientFolder.Parent = root
+
+	if activeInspector ~= nil and activeInspector.attachNetRoot ~= nil then
+		activeInspector.attachNetRoot(root)
+	end
 
 	if schema.server ~= nil then
 		for modulePath, endpoints in pairs(schema.server) do
@@ -8812,7 +8842,9 @@ function internal.initClient(schema: RuntimeSchema)
 		local t = getTask()
 		for _, cb in ipairs(snapshotList) do
 			t.spawn(function()
-				local ok, err = pcall(cb, nextVal, prevVal)
+				local ok, err = xpcall(function()
+					cb(nextVal, prevVal)
+				end, captureTraceback)
 				if not ok then
 					logWarn(
 						string.format(
@@ -10555,7 +10587,9 @@ local function createClientStateProxy(
 
 			-- Fire immediately once with `(currentValue, nil)`
 			local currentValue = store[key]
-			local ok, err = pcall(fn, currentValue, nil)
+			local ok, err = xpcall(function()
+				fn(currentValue, nil)
+			end, captureTraceback)
 			if not ok then
 				logWarn(
 					string.format(
@@ -10664,7 +10698,9 @@ function internal.createManagedStateProxy(
 
 		if clientHydrated and clientManagedReady[key] == true then
 			local currentValue = clientPlayerStore[key]
-			local ok, err = pcall(fn, currentValue, nil)
+			local ok, err = xpcall(function()
+				fn(currentValue, nil)
+			end, captureTraceback)
 			if not ok then
 				logWarn(
 					string.format(
@@ -10741,7 +10777,9 @@ local function getOrCreateClientMapView(
 	local function spawnCallback(label: string, fn: (...any) -> (), ...: any)
 		local args = table.pack(...)
 		getTask().spawn(function()
-			local ok, err = pcall(fn, table.unpack(args, 1, args.n))
+			local ok, err = xpcall(function()
+				fn(table.unpack(args, 1, args.n))
+			end, captureTraceback)
 			if not ok then
 				logWarn(string.format("[RoGrid] Error in map watcher for '%s': %s", label, tostring(err)))
 			end

@@ -79,9 +79,9 @@ pub fn emit_rogrid_stub(
 export type EndpointKind = "event" | "unreliable" | "request"
 
 export type Endpoint = {{
-	read module: string,
-	read name: string,
-	read kind: EndpointKind,
+	module: string,
+	name: string,
+	kind: EndpointKind,
 }}
 
 export type Check = (player: Player, endpoint: Endpoint, ...any) -> (boolean, ...string?)
@@ -97,27 +97,27 @@ export type i32 = number
 export type f32 = number
 
 export type EndpointOptions = {{
-	read checks: {{ read Check }}?,
-	read wire: WireEncoding?,
-	read batch: boolean?,
+	checks: {{ Check }}?,
+	wire: WireEncoding?,
+	batch: boolean?,
 }}
 
 export type StateHandle<T> = {{
 	--- Returns the latest frozen global state immediately.
-	read get: () -> T,
+	get: () -> T,
 	--- Replaces the global state after runtime validation.
-	read set: (nextState: T) -> (),
+	set: (nextState: T) -> (),
 	--- Mutates a cloned draft in place; must not yield or return a value.
-	read update: (mutator: (draft: T) -> ()) -> (),
+	update: (mutator: (draft: T) -> ()) -> (),
 }}
 
 export type PlayerStateHandle<T> = {{
 	--- Returns the latest frozen private state for `player`.
-	read get: (player: Player) -> T,
+	get: (player: Player) -> T,
 	--- Replaces the private state for `player` after runtime validation.
-	read set: (player: Player, nextState: T) -> (),
+	set: (player: Player, nextState: T) -> (),
 	--- Mutates a cloned draft in place; must not yield or return a value.
-	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+	update: (player: Player, mutator: (draft: T) -> ()) -> (),
 }}
 
 export type SavedStateStatus = "pending" | "attached" | "detached"
@@ -132,114 +132,114 @@ export type SavedStateAttachReason =
 
 export type SavedStateSession = {{
 	--- Returns `true` only while the underlying DataStore session can still persist writes.
-	read alive: () -> boolean,
+	alive: () -> boolean,
 	--- Releases / closes the underlying DataStore session (called at most once per session).
-	read release: () -> (),
+	release: () -> (),
 }}
 
 export type SavedStateBinding<T> = {{
 	--- Synchronously writes the validated, frozen snapshot into your DataStore object (e.g. `profile.Data.state = next`).
-	read commit: (nextState: T) -> (),
+	commit: (nextState: T) -> (),
 	--- Optional O(1) identity check (`return profile.Data.state`) to catch out-of-band mutations before overwriting.
-	read read: (() -> any)?,
+	read: (() -> any)?,
 	--- Returns `true` only while the session can persist writes (required unless `session` is provided).
-	read alive: (() -> boolean)?,
+	alive: (() -> boolean)?,
 	--- Ends the session on detach (required unless `session` is provided).
-	read release: (() -> ())?,
+	release: (() -> ())?,
 	--- Shared session object when multiple `RoGrid.savedState` stores share one DataStore profile/document.
-	read session: SavedStateSession?,
+	session: SavedStateSession?,
 }}
 
 export type SavedStateHandle<T> = {{
 	--- Returns the latest frozen saved state for `player` (throws while `"pending"`).
-	read get: (player: Player) -> T,
+	get: (player: Player) -> T,
 	--- Attaches loaded DataStore data for `player` (reconciles missing record fields, validates, freezes, commits, and syncs to client).
-	read attach: (player: Player, loadedData: any, binding: SavedStateBinding<T>) -> (boolean, SavedStateAttachReason?, string?),
+	attach: (player: Player, loadedData: any, binding: SavedStateBinding<T>) -> (boolean, SavedStateAttachReason?, string?),
 	--- Replaces the saved state for `player` (validates, checks `alive()`, runs `commit`, then replicates; throws on refusal).
-	read set: (player: Player, nextState: T) -> (),
+	set: (player: Player, nextState: T) -> (),
 	--- Mutates a cloned draft in place, validates, runs `commit`, then replicates (throws on refusal; must not yield).
-	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+	update: (player: Player, mutator: (draft: T) -> ()) -> (),
 	--- Runs `beforeDetach` hooks once without calling `release()` (wire to `OnLastSave` / `beforeClose`).
-	read finalize: (player: Player) -> (),
+	finalize: (player: Player) -> (),
 	--- Locks out further writes, runs `beforeDetach` hooks if still alive, and invokes `release()` once (idempotent, never throws).
-	read detach: (player: Player) -> (),
+	detach: (player: Player) -> (),
 	--- Registers a synchronous last-write hook that runs right before `detach` locks this player's session. Returns a cancel function.
-	read beforeDetach: (player: Player, fn: () -> ()) -> () -> (),
+	beforeDetach: (player: Player, fn: () -> ()) -> () -> (),
 	--- Returns `"pending"`, `"attached"`, or `"detached"` for `player`.
-	read status: (player: Player) -> SavedStateStatus,
+	status: (player: Player) -> SavedStateStatus,
 	--- Returns `true` only if `player` is `"attached"` and `alive()` currently returns `true`.
-	read canWrite: (player: Player) -> boolean,
+	canWrite: (player: Player) -> boolean,
 }}
 
 export type MirrorStateHandle<T> = {{
 	--- Returns the latest frozen mirrored state for `player` (throws while `"pending"`).
-	read get: (player: Player) -> T,
+	get: (player: Player) -> T,
 	--- Validates and mirrors `data` pushed from your DataStore library (e.g. Lyra `changedCallbacks`) to `player`'s client.
-	read sync: (player: Player, data: T) -> (boolean, string?),
+	sync: (player: Player, data: T) -> (boolean, string?),
 	--- Marks `player` as detached and clears their replicated state on the client (idempotent, never throws).
-	read detach: (player: Player) -> (),
+	detach: (player: Player) -> (),
 	--- Returns `"pending"`, `"attached"`, or `"detached"` for `player`.
-	read status: (player: Player) -> SavedStateStatus,
+	status: (player: Player) -> SavedStateStatus,
 }}
 
 export type PublicPlayerMapHandle<T> = {{
 	--- Returns the latest frozen row for `player`.
-	read get: (player: Player) -> T,
+	get: (player: Player) -> T,
 	--- Returns a frozen snapshot of all active player rows.
-	read all: () -> {{ [Player]: T }},
+	all: () -> {{ [Player]: T }},
 	--- Replaces the row for `player` after runtime validation.
-	read set: (player: Player, nextRow: T) -> (),
+	set: (player: Player, nextRow: T) -> (),
 	--- Mutates a cloned row draft in place; must not yield or return a value.
-	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+	update: (player: Player, mutator: (draft: T) -> ()) -> (),
 }}
 
 export type PublicKeyedMapHandle<K, T> = {{
 	--- Returns the latest frozen row for `key`, or `nil` if absent.
-	read get: (key: K) -> T?,
+	get: (key: K) -> T?,
 	--- Returns a frozen snapshot of all rows.
-	read all: () -> {{ [K]: T }},
+	all: () -> {{ [K]: T }},
 	--- Creates a row for `key` from the default row if it does not already exist.
-	read add: (key: K) -> (),
+	add: (key: K) -> (),
 	--- Creates or replaces the row for `key` after runtime validation.
-	read set: (key: K, nextRow: T) -> (),
+	set: (key: K, nextRow: T) -> (),
 	--- Mutates a cloned row draft in place (warns and no-ops if `key` is missing); must not yield or return a value.
-	read update: (key: K, mutator: (draft: T) -> ()) -> (),
+	update: (key: K, mutator: (draft: T) -> ()) -> (),
 	--- Removes the row for `key` if present.
-	read remove: (key: K) -> (),
+	remove: (key: K) -> (),
 }}
 
 export type PrivatePlayerMapHandle<T> = {{
 	--- Returns the latest frozen row for `player`.
-	read get: (player: Player) -> T,
+	get: (player: Player) -> T,
 	--- Returns a frozen snapshot of all active player rows.
-	read all: () -> {{ [Player]: T }},
+	all: () -> {{ [Player]: T }},
 	--- Replaces the row for `player` after runtime validation.
-	read set: (player: Player, nextRow: T) -> (),
+	set: (player: Player, nextRow: T) -> (),
 	--- Mutates a cloned row draft in place; must not yield or return a value.
-	read update: (player: Player, mutator: (draft: T) -> ()) -> (),
+	update: (player: Player, mutator: (draft: T) -> ()) -> (),
 	--- Replaces the list of players allowed to see `player`'s row.
-	read setViewers: (player: Player, players: {{ Player }}) -> (),
+	setViewers: (player: Player, players: {{ Player }}) -> (),
 }}
 
 export type PrivateKeyedMapHandle<K, T> = {{
 	--- Returns the latest frozen row for `key`, or `nil` if absent.
-	read get: (key: K) -> T?,
+	get: (key: K) -> T?,
 	--- Returns a frozen snapshot of all rows.
-	read all: () -> {{ [K]: T }},
+	all: () -> {{ [K]: T }},
 	--- Creates a row for `key` from the default row if it does not already exist (visible to nobody until `.setViewers()` is called).
-	read add: (key: K) -> (),
+	add: (key: K) -> (),
 	--- Creates or replaces the row for `key` after runtime validation.
-	read set: (key: K, nextRow: T) -> (),
+	set: (key: K, nextRow: T) -> (),
 	--- Mutates a cloned row draft in place (warns and no-ops if `key` is missing); must not yield or return a value.
-	read update: (key: K, mutator: (draft: T) -> ()) -> (),
+	update: (key: K, mutator: (draft: T) -> ()) -> (),
 	--- Removes the row for `key` if present.
-	read remove: (key: K) -> (),
+	remove: (key: K) -> (),
 	--- Replaces the list of players allowed to see `key`'s row.
-	read setViewers: (key: K, players: {{ Player }}) -> (),
+	setViewers: (key: K, players: {{ Player }}) -> (),
 }}
 
 export type StateConnection = {{
-	read Disconnect: (self: StateConnection) -> (),
+	Disconnect: (self: StateConnection) -> (),
 }}
 
 export type Cleanable =
@@ -247,7 +247,7 @@ export type Cleanable =
 	| RBXScriptConnection
 	| StateConnection
 	| Instance
-	| {{ read Destroy: (self: any) -> () }}
+	| {{ Destroy: (self: any) -> () }}
 	| thread
 
 export type Validator = (value: any) -> (boolean, string?)
@@ -255,71 +255,71 @@ export type Validator = (value: any) -> (boolean, string?)
 export type TupleValidator = (...any) -> (boolean, string?)
 
 export type ValidatorsApi = {{
-	read boolean: Validator,
-	read number: Validator,
-	read u8: Validator,
-	read u16: Validator,
-	read u32: Validator,
-	read i8: Validator,
-	read i16: Validator,
-	read i32: Validator,
-	read f32: Validator,
-	read string: Validator,
-	read utf8String: Validator,
-	read buffer: Validator,
-	read nilType: Validator,
-	read literal: (expected: any) -> Validator,
-	read datatype: (typeName: string) -> Validator,
-	read instance: (className: string) -> Validator,
-	read enum: (enumName: string) -> Validator,
-	read enumItem: (enumName: string, itemName: string) -> Validator,
-	read optional: (inner: Validator) -> Validator,
-	read array: (elemValidator: Validator) -> Validator,
-	read plainArray: (elemValidator: Validator) -> Validator,
-	read map: (keyValidator: Validator, valueValidator: Validator) -> Validator,
-	read plainMap: (keyValidator: Validator, valueValidator: Validator) -> Validator,
-	read record: (fields: {{ [string]: Validator }}) -> Validator,
-	read plainRecord: (fields: {{ [string]: Validator }}) -> Validator,
-	read union: (variants: {{ Validator }}) -> Validator,
-	read tuple: (validators: {{ Validator }}) -> TupleValidator,
+	boolean: Validator,
+	number: Validator,
+	u8: Validator,
+	u16: Validator,
+	u32: Validator,
+	i8: Validator,
+	i16: Validator,
+	i32: Validator,
+	f32: Validator,
+	string: Validator,
+	utf8String: Validator,
+	buffer: Validator,
+	nilType: Validator,
+	literal: (expected: any) -> Validator,
+	datatype: (typeName: string) -> Validator,
+	instance: (className: string) -> Validator,
+	enum: (enumName: string) -> Validator,
+	enumItem: (enumName: string, itemName: string) -> Validator,
+	optional: (inner: Validator) -> Validator,
+	array: (elemValidator: Validator) -> Validator,
+	plainArray: (elemValidator: Validator) -> Validator,
+	map: (keyValidator: Validator, valueValidator: Validator) -> Validator,
+	plainMap: (keyValidator: Validator, valueValidator: Validator) -> Validator,
+	record: (fields: {{ [string]: Validator }}) -> Validator,
+	plainRecord: (fields: {{ [string]: Validator }}) -> Validator,
+	union: (variants: {{ Validator }}) -> Validator,
+	tuple: (validators: {{ Validator }}) -> TupleValidator,
 }}
 
 export type WorldTag = {world_tag_type}
 
 export type RoGridApi = {{
-	read Validators: ValidatorsApi,
-	read event: <F>(handler: F, options: EndpointOptions?) -> F,
-	read unreliable: <F>(handler: F, options: EndpointOptions?) -> F,
-	read request: <F>(handler: F, options: EndpointOptions?) -> F,
+	Validators: ValidatorsApi,
+	event: <F>(handler: F, options: EndpointOptions?) -> F,
+	unreliable: <F>(handler: F, options: EndpointOptions?) -> F,
+	request: <F>(handler: F, options: EndpointOptions?) -> F,
 	--- Applies server checks to every endpoint exported by this module (src/server/ only).
-	read checks: (list: {{ read Check }}) -> (),
+	checks: (list: {{ Check }}) -> (),
 	--- Global replicated state (replicated to all players).
-	read state: <T>(initial: T) -> StateHandle<T>,
+	state: <T>(initial: T) -> StateHandle<T>,
 	--- Private per-player replicated state (replicated only to that Player).
-	read playerState: <T>(initial: T) -> PlayerStateHandle<T>,
+	playerState: <T>(initial: T) -> PlayerStateHandle<T>,
 	--- DataStore-backed per-player state where RoGrid writes through to your DataStore library (`ProfileStore`, `Lapis`, `DocumentService`, `DataKeep`, `ProfileService`, or custom).
-	read savedState: <T>(defaults: T) -> SavedStateHandle<T>,
+	savedState: <T>(defaults: T) -> SavedStateHandle<T>,
 	--- Push-only mirrored per-player state where your DataStore library (such as `Lyra`) remains the sole writer and pushes updates via `.sync()`.
-	read mirrorState: <T>(defaults: T) -> MirrorStateHandle<T>,
+	mirrorState: <T>(defaults: T) -> MirrorStateHandle<T>,
 	--- Public keyed replicated state map (replicated to all players).
-	read publicMap:
+	publicMap:
 		(<T>(keyKind: "Player", defaultRow: T) -> PublicPlayerMapHandle<T>)
 		& (<T>(keyKind: "string", defaultRow: T) -> PublicKeyedMapHandle<string, T>)
 		& (<T>(keyKind: "number", defaultRow: T) -> PublicKeyedMapHandle<number, T>),
 	--- Private keyed replicated state map (replicated only to each row's configured viewers).
-	read privateMap:
+	privateMap:
 		(<T>(keyKind: "Player", defaultRow: T) -> PrivatePlayerMapHandle<T>)
 		& (<T>(keyKind: "string", defaultRow: T) -> PrivateKeyedMapHandle<string, T>)
 		& (<T>(keyKind: "number", defaultRow: T) -> PrivateKeyedMapHandle<number, T>),
-	read tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),
+	tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),
 	--- Runs `handler` for every player already in the game and each player who joins (auto-booted in `src/server/` and `src/client/`).
-	read onPlayer: (handler: (player: Player) -> Cleanable?) -> (),
+	onPlayer: (handler: (player: Player) -> Cleanable?) -> (),
 	--- Registers a connection, Instance, Destroyable object, thread, or cleanup function to run when `player` leaves (or immediately if they already left). Returns a function that cancels the registration.
-	read onLeave: (player: Player, resource: Cleanable) -> () -> (),
+	onLeave: (player: Player, resource: Cleanable) -> () -> (),
 	--- Runs two-phase detach across all `savedState` / `mirrorState` stores for `player` (all `beforeDetach` hooks, then lock all, then each unique `release()` once).
-	read detach: (player: Player) -> (),
+	detach: (player: Player) -> (),
 	--- Synchronously flushes any queued reliable events, request replies, and dirty replicated state immediately.
-	read flush: () -> (),
+	flush: () -> (),
 }}
 
 return (nil :: any) :: RoGridApi
@@ -362,14 +362,14 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     if !m.states.is_empty() {
         writeln!(buf).unwrap();
         writeln!(buf, "export type StateConnection = {{").unwrap();
-        writeln!(buf, "\tread Disconnect: (self: StateConnection) -> (),").unwrap();
+        writeln!(buf, "\tDisconnect: (self: StateConnection) -> (),").unwrap();
         writeln!(buf, "}}").unwrap();
         for st in &m.states {
             writeln!(
                 buf,
                 "export type ReadOnly_{} = {}",
                 st.name,
-                st.value_type.to_readonly_luau_type()
+                st.value_type.to_stub_luau_type()
             )
             .unwrap();
         }
@@ -380,8 +380,8 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
         let params_str = format_param_list(&ep.params);
         match ep.kind {
             EndpointKind::Event | EndpointKind::Unreliable => {
-                writeln!(buf, "\tread {}: {{", ep.name).unwrap();
-                writeln!(buf, "\t\tread fire: ({params_str}) -> (),").unwrap();
+                writeln!(buf, "\t{}: {{", ep.name).unwrap();
+                writeln!(buf, "\t\tfire: ({params_str}) -> (),").unwrap();
                 writeln!(buf, "\t}},").unwrap();
             }
             EndpointKind::Request => {
@@ -391,23 +391,19 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 } else {
                     format!("timeout: number, {params_str}")
                 };
-                writeln!(buf, "\tread {}: {{", ep.name).unwrap();
-                writeln!(buf, "\t\tread invoke: ({params_str}) -> {ret_str},").unwrap();
-                writeln!(
-                    buf,
-                    "\t\tread invokeWithTimeout: ({with_timeout}) -> {ret_str},"
-                )
-                .unwrap();
+                writeln!(buf, "\t{}: {{", ep.name).unwrap();
+                writeln!(buf, "\t\tinvoke: ({params_str}) -> {ret_str},").unwrap();
+                writeln!(buf, "\t\tinvokeWithTimeout: ({with_timeout}) -> {ret_str},").unwrap();
                 writeln!(buf, "\t}},").unwrap();
             }
         }
     }
     for st in &m.states {
         let ro_name = format!("ReadOnly_{}", st.name);
-        writeln!(buf, "\tread {}: {{", st.name).unwrap();
+        writeln!(buf, "\t{}: {{", st.name).unwrap();
         match st.kind {
             StateKind::Global | StateKind::Player => {
-                writeln!(buf, "\t\tread get: () -> {ro_name},").unwrap();
+                writeln!(buf, "\t\tget: () -> {ro_name},").unwrap();
                 writeln!(
                     buf,
                     "\t\t--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`."
@@ -415,7 +411,7 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 .unwrap();
                 writeln!(
                     buf,
-                    "\t\tread watch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
+                    "\t\twatch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
                 )
                 .unwrap();
             }
@@ -425,13 +421,13 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                     "\t\t--- Returns `true` once the server has attached/synced this player's saved state."
                 )
                 .unwrap();
-                writeln!(buf, "\t\tread isReady: () -> boolean,").unwrap();
+                writeln!(buf, "\t\tisReady: () -> boolean,").unwrap();
                 writeln!(
                     buf,
                     "\t\t--- Waits until this store is attached/synced, then returns the latest frozen snapshot."
                 )
                 .unwrap();
-                writeln!(buf, "\t\tread get: () -> {ro_name},").unwrap();
+                writeln!(buf, "\t\tget: () -> {ro_name},").unwrap();
                 writeln!(
                     buf,
                     "\t\t--- Fires once when this store attaches (immediately if already ready), then on every future change."
@@ -439,14 +435,14 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 .unwrap();
                 writeln!(
                     buf,
-                    "\t\tread watch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
+                    "\t\twatch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
                 )
                 .unwrap();
             }
             StateKind::PublicMap | StateKind::PrivateMap => {
                 let key_ty = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
-                writeln!(buf, "\t\tread get: (key: {key_ty}) -> {ro_name}?,").unwrap();
-                writeln!(buf, "\t\tread all: () -> {{ [{key_ty}]: {ro_name} }},").unwrap();
+                writeln!(buf, "\t\tget: (key: {key_ty}) -> {ro_name}?,").unwrap();
+                writeln!(buf, "\t\tall: () -> {{ [{key_ty}]: {ro_name} }},").unwrap();
                 writeln!(
                     buf,
                     "\t\t--- Fires immediately once with `(value, nil)`, then on every change or removal for `key`."
@@ -454,7 +450,7 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 .unwrap();
                 writeln!(
                     buf,
-                    "\t\tread watch: (key: {key_ty}, fn: (value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
+                    "\t\twatch: (key: {key_ty}, fn: (value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
                 )
                 .unwrap();
                 writeln!(
@@ -464,7 +460,7 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
                 .unwrap();
                 writeln!(
                     buf,
-                    "\t\tread watchAll: (fn: (key: {key_ty}, value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
+                    "\t\twatchAll: (fn: (key: {key_ty}, value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
                 )
                 .unwrap();
             }
@@ -523,11 +519,11 @@ fn emit_client_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
             format!("players: {{ Player }}, {payload}")
         };
 
-        writeln!(buf, "\tread {}: {{", ep.name).unwrap();
-        writeln!(buf, "\t\tread fire: ({with_player}) -> (),").unwrap();
-        writeln!(buf, "\t\tread fireAll: ({payload}) -> (),").unwrap();
-        writeln!(buf, "\t\tread fireExcept: ({with_excluded}) -> (),").unwrap();
-        writeln!(buf, "\t\tread fireList: ({with_list}) -> (),").unwrap();
+        writeln!(buf, "\t{}: {{", ep.name).unwrap();
+        writeln!(buf, "\t\tfire: ({with_player}) -> (),").unwrap();
+        writeln!(buf, "\t\tfireAll: ({payload}) -> (),").unwrap();
+        writeln!(buf, "\t\tfireExcept: ({with_excluded}) -> (),").unwrap();
+        writeln!(buf, "\t\tfireList: ({with_list}) -> (),").unwrap();
         writeln!(buf, "\t}},").unwrap();
     }
     writeln!(buf, "}}\n").unwrap();

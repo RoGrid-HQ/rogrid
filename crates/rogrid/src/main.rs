@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use rogrid::add_datastore::{
     AddDatastoreOptions, AddDatastoreOutcome, DatastoreLibrary, add_datastore,
@@ -32,7 +32,7 @@ const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(
     name = "rogrid",
     version = CLI_VERSION,
-    about = "RoGrid — Next.js for Luau Roblox games"
+    about = "RoGrid - The modern strict-Luau framework for Roblox games"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -96,7 +96,7 @@ enum Command {
         #[command(subcommand)]
         action: PluginCommand,
     },
-    /// Validate types, boundaries, and emit `.rogrid/` stubs, validators, and sourcemap
+    /// Validate RoGrid endpoints, state schemas, realm boundaries, and tags; emit `.rogrid/` stubs (use `luau-lsp analyze` for general Luau type checking)
     Check {
         /// Path to the RoGrid project directory (defaults to current directory)
         #[arg(default_value = ".")]
@@ -188,12 +188,32 @@ enum PluginCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum InspectLogLevel {
+    Error,
+    #[value(alias = "warn")]
+    Warning,
+    Info,
+    Output,
+}
+
+impl InspectLogLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+            Self::Output => "output",
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum InspectCommand {
     /// Print recent network events (C->S and S->C) from the active or ended Studio session
     Events {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Filter by endpoint name (substring match, e.g. `Shop.buyItem`)
         #[arg(long)]
@@ -226,14 +246,13 @@ enum InspectCommand {
         #[arg(long)]
         ndjson: bool,
     },
-    /// Print live replicated `RoGrid.state` and `RoGrid.playerState` snapshots and recent mutations
+    /// Print live replicated state (`state`, `playerState`, `savedState`, `mirrorState`, `publicMap`, `privateMap`) snapshots and recent mutations
     State {
-        /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
-        path: PathBuf,
-        /// Filter to a specific state store (e.g. `Profile` or `Match`)
-        #[arg(long)]
+        /// Optional state store filter (e.g. `Profile.data`, `Profile`, or `Match`)
         store: Option<String>,
+        /// Path to the RoGrid project directory (defaults to current directory)
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
         /// Filter per-player state and mutations to a specific player
         #[arg(long)]
         player: Option<String>,
@@ -247,7 +266,7 @@ enum InspectCommand {
     /// Print IR-joined endpoint audit statistics (including declared-but-never-called endpoints)
     Endpoints {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Show only declared endpoints with 0 calls in the session
         #[arg(long)]
@@ -262,7 +281,7 @@ enum InspectCommand {
     /// Print a concise numeric and build-sync summary of the session
     Summary {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Target a specific session ID
         #[arg(long)]
@@ -274,11 +293,11 @@ enum InspectCommand {
     /// Print recent Studio Output logs captured during the session
     Logs {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
-        /// Filter by log level (`error`, `warning`, `info`, `output`)
-        #[arg(long)]
-        level: Option<String>,
+        /// Filter by log level
+        #[arg(long, value_enum)]
+        level: Option<InspectLogLevel>,
         /// Maximum number of log entries to return
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -292,7 +311,7 @@ enum InspectCommand {
     /// Print the tokenized browser URL for the running Inspector UI
     Url {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
     },
     /// Edit live replicated state (`state`, `playerState`, `publicMap`, `privateMap`) or `privateMap` viewers in Play Solo
@@ -790,8 +809,8 @@ fn main() -> ExitCode {
                 format_events_table,
             ),
             InspectCommand::State {
-                path,
                 store,
+                path,
                 player,
                 session,
                 json,
@@ -841,7 +860,7 @@ fn main() -> ExitCode {
                 &path,
                 "/v1/inspect/logs",
                 &[
-                    ("level", level),
+                    ("level", level.map(|lv| lv.as_str().to_string())),
                     ("limit", Some(limit.to_string())),
                     ("session", session),
                 ],

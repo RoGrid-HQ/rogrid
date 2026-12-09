@@ -479,11 +479,12 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let project_json = project_root.join(".rogrid").join("default.project.json");
     let out_dir = project_root.join(".rogrid").join("out");
 
+    let sync_kind = initial_config.sync;
     let mut sync_proc: SyncProcess = if options.no_sync {
         println!("[rogrid] Sync disabled (`--no-sync`). Watching for changes...");
         SyncProcess::none("none")
     } else {
-        let backend = create_sync_backend(initial_config.sync);
+        let backend = create_sync_backend(sync_kind);
         match backend.start_dev(&project_json, &out_dir, options.sync_port) {
             Ok((proc_handle, banner)) => {
                 println!("\n{banner}\n");
@@ -496,6 +497,8 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
             }
         }
     };
+    let mut sync_restart_times: Vec<Instant> = Vec::new();
+    let mut sync_stopped_unexpectedly = false;
 
     // 4. Install Ctrl+C shutdown handler
     let running = Arc::new(AtomicBool::new(true));
@@ -531,6 +534,50 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     );
 
     while running.load(Ordering::SeqCst) {
+        // Supervise managed child sync process (`rojo serve` / `argon serve`): reap if it exits
+        // unexpectedly and auto-restart safely (only if it survived >1s, max 3 restarts in 30s).
+        if let Some((exit_status, uptime)) = sync_proc.poll_exit() {
+            let label = sync_proc.label();
+            let now = Instant::now();
+            sync_restart_times.retain(|t| now.duration_since(*t) < Duration::from_secs(30));
+
+            if uptime >= Duration::from_secs(1) && sync_restart_times.len() < 3 {
+                eprintln!(
+                    "[rogrid] warning: `{label}` exited unexpectedly ({exit_status}); restarting..."
+                );
+                let backend = create_sync_backend(sync_kind);
+                match backend.start_dev(&project_json, &out_dir, options.sync_port) {
+                    Ok((new_proc, banner)) => {
+                        sync_proc = new_proc;
+                        sync_restart_times.push(now);
+                        if !banner.is_empty() {
+                            eprintln!("{banner}");
+                        }
+                        eprintln!(
+                            "[rogrid] Restarted `{label}` - reconnect in Studio if disconnected."
+                        );
+                    }
+                    Err(diag) => {
+                        sync_stopped_unexpectedly = true;
+                        eprintln!(
+                            "[rogrid] error: failed to restart `{label}`: {} - Studio is no longer syncing; restart `rogrid dev`.",
+                            diag.message
+                        );
+                    }
+                }
+            } else {
+                sync_stopped_unexpectedly = true;
+                let reason = if uptime < Duration::from_secs(1) {
+                    "exited immediately after startup (check for port conflict or invalid project)"
+                } else {
+                    "crashed repeatedly (3 restarts within 30s)"
+                };
+                eprintln!(
+                    "[rogrid] error: `{label}` {reason} ({exit_status}) - not restarting. Studio is no longer syncing; restart `rogrid dev`."
+                );
+            }
+        }
+
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(batch)) => {
                 let mut rebuild_project = false;
@@ -618,6 +665,12 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                         }
                     }
                     print_cycle_outcome(&outcome, &mut last_revision, false);
+                    if sync_stopped_unexpectedly {
+                        eprintln!(
+                            "[rogrid] warning: `{}` sync backend is stopped - changes are on disk only; restart `rogrid dev` to resume syncing.",
+                            sync_proc.label()
+                        );
+                    }
                 }
             }
             Ok(Err(err)) => {

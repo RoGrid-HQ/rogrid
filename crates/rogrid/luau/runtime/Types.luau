@@ -9,9 +9,9 @@ export type EndpointKind = "event" | "unreliable" | "request"
 export type EventKind = "event" | "unreliable"
 
 export type Endpoint = {
-	read module: string,
-	read name: string,
-	read kind: EndpointKind,
+	module: string,
+	name: string,
+	kind: EndpointKind,
 }
 
 export type Check = (player: any, endpoint: Endpoint, ...any) -> (boolean, ...string?)
@@ -27,15 +27,15 @@ export type i32 = number
 export type f32 = number
 
 export type EndpointOptions = {
-	read checks: { read Check }?,
-	read wire: WireEncoding?,
-	read batch: boolean?,
+	checks: { Check }?,
+	wire: WireEncoding?,
+	batch: boolean?,
 }
 
 export type ServerModuleCheckMeta = {
-	read hasModuleChecks: boolean?,
-	read moduleCheckCount: number?,
-	read endpoints: { [string]: number | boolean }?,
+	hasModuleChecks: boolean?,
+	moduleCheckCount: number?,
+	endpoints: { [string]: number | boolean }?,
 }
 
 export type EventMarker<T = (...any) -> ()> = {

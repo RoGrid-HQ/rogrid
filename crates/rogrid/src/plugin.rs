@@ -38,10 +38,21 @@ pub enum UninstallOutcome {
     NotInstalled(PathBuf),
 }
 
-/// Returns the default Roblox Studio Plugins directory on Windows and macOS.
-/// Returns `None` on Linux (or if the required environment variable is missing),
-/// where callers should pass `--path <dir>`.
+/// Environment variable overriding the default Roblox Studio Plugins directory on any platform.
+pub const PLUGINS_DIR_ENV: &str = "ROGRID_PLUGINS_DIR";
+
+/// Returns the default Roblox Studio Plugins directory:
+/// 1. `ROGRID_PLUGINS_DIR` environment variable (any platform), if set and non-empty.
+/// 2. Windows: `%LOCALAPPDATA%\Roblox\Plugins`.
+/// 3. macOS: `$HOME/Documents/Roblox/Plugins`.
+/// 4. Linux: existing Tuxblox (`~/.tuxblox/roblox/Plugins`) or Vinegar (Flatpak / native) Plugins dir.
+///
+/// Returns `None` on headless Linux environments where none of those exist.
 pub fn default_studio_plugins_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os(PLUGINS_DIR_ENV).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(override_dir));
+    }
+
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
@@ -58,8 +69,78 @@ pub fn default_studio_plugins_dir() -> Option<PathBuf> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        None
+        detect_linux_studio_plugins_dir()
     }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn detect_linux_studio_plugins_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    detect_linux_studio_plugins_dir_in(&home, std::env::var("USER").ok().as_deref())
+}
+
+pub fn detect_linux_studio_plugins_dir_in(home: &Path, username: Option<&str>) -> Option<PathBuf> {
+    // 1. Tuxblox
+    let tuxblox = home.join(".tuxblox").join("roblox").join("Plugins");
+    if tuxblox.is_dir() {
+        return Some(tuxblox);
+    }
+
+    // 2. Vinegar (Flatpak, then native XDG data dir)
+    let vinegar_roots = [
+        home.join(".var")
+            .join("app")
+            .join("org.vinegarhq.Vinegar")
+            .join("data")
+            .join("vinegar")
+            .join("prefixes")
+            .join("studio")
+            .join("drive_c")
+            .join("users"),
+        home.join(".local")
+            .join("share")
+            .join("vinegar")
+            .join("prefixes")
+            .join("studio")
+            .join("drive_c")
+            .join("users"),
+    ];
+
+    for users_dir in &vinegar_roots {
+        if let Some(user) = username.filter(|u| !u.is_empty()) {
+            let candidate = users_dir
+                .join(user)
+                .join("AppData")
+                .join("Local")
+                .join("Roblox")
+                .join("Plugins");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(users_dir) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for user_dir in dirs {
+                let candidate = user_dir
+                    .join("AppData")
+                    .join("Local")
+                    .join("Roblox")
+                    .join("Plugins");
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// Returns `true` when we are on a platform with a default Studio Plugins folder
@@ -277,7 +358,7 @@ fn resolve_target_dir(custom_dir: Option<&Path>) -> Result<PathBuf, Diagnostic> 
             codes::PLUGIN_ERROR,
             "could not determine the default Roblox Studio Plugins directory on this platform",
         )
-        .with_help("pass `--path <plugins-dir>` to specify your Roblox Studio Plugins folder")
+        .with_help("pass `--path <plugins-dir>` or set the `ROGRID_PLUGINS_DIR` environment variable to your Roblox Studio Plugins folder")
     })
 }
 

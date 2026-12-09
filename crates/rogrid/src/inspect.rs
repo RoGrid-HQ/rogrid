@@ -20,11 +20,15 @@ impl InspectClient {
     /// and verifying liveness via authenticated `GET /v1/inspect/ping`.
     pub fn connect(project_root: &Path) -> Result<Self, Diagnostic> {
         let lock = CompanionLockfile::read(project_root).ok_or_else(|| {
+            let expected = project_root.join(".rogrid").join("companion.json");
             Diagnostic::error(
-                codes::BUILD_FAILED,
-                "no active `rogrid dev` companion server found (`.rogrid/companion.json` missing)",
+                codes::INSPECT_ERROR,
+                format!(
+                    "no active `rogrid dev` companion server found (missing `{}`)",
+                    expected.display()
+                ),
             )
-            .with_help("start `rogrid dev` in this project first")
+            .with_help("start `rogrid dev` in this project first (or pass `--path <dir>`)")
         })?;
 
         let client = Self {
@@ -35,7 +39,7 @@ impl InspectClient {
 
         client.get_json("/v1/inspect/ping").map_err(|_| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!(
                     "`rogrid dev` companion server on 127.0.0.1:{} is not responding (stale `.rogrid/companion.json`)",
                     lock.port
@@ -60,7 +64,7 @@ impl InspectClient {
         let mut stream =
             TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
                 Diagnostic::error(
-                    codes::BUILD_FAILED,
+                    codes::INSPECT_ERROR,
                     format!(
                         "failed to connect to inspector server on 127.0.0.1:{}: {e}",
                         self.port
@@ -76,7 +80,7 @@ impl InspectClient {
         );
         stream.write_all(req.as_bytes()).map_err(|e| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("failed to send inspector request to `{path_and_query}`: {e}"),
             )
         })?;
@@ -84,20 +88,20 @@ impl InspectClient {
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("failed to read inspector response from `{path_and_query}`: {e}"),
             )
         })?;
 
         let raw_str = String::from_utf8(raw).map_err(|e| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("invalid UTF-8 response from inspector server: {e}"),
             )
         })?;
         let (head, body_str) = raw_str.split_once("\r\n\r\n").ok_or_else(|| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 "malformed HTTP response from inspector server",
             )
         })?;
@@ -109,7 +113,7 @@ impl InspectClient {
             .unwrap_or(0);
         if status_code != 200 {
             return Err(Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!(
                     "inspector request to `{path_and_query}` returned HTTP {status_code}: {body_str}"
                 ),
@@ -118,7 +122,7 @@ impl InspectClient {
 
         serde_json::from_str(body_str).map_err(|e| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("invalid JSON from inspector server: {e}"),
             )
         })
@@ -129,7 +133,7 @@ impl InspectClient {
         let mut stream =
             TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
                 Diagnostic::error(
-                    codes::BUILD_FAILED,
+                    codes::INSPECT_ERROR,
                     format!(
                         "failed to connect to inspector server on 127.0.0.1:{}: {e}",
                         self.port
@@ -141,7 +145,7 @@ impl InspectClient {
 
         let body_bytes = serde_json::to_vec(payload).map_err(|e| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("failed to serialize command payload: {e}"),
             )
         })?;
@@ -156,7 +160,7 @@ impl InspectClient {
             .and_then(|()| stream.write_all(&body_bytes))
             .map_err(|e| {
                 Diagnostic::error(
-                    codes::BUILD_FAILED,
+                    codes::INSPECT_ERROR,
                     format!("failed to send inspector command to `{path}`: {e}"),
                 )
             })?;
@@ -164,20 +168,20 @@ impl InspectClient {
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("failed to read inspector response from `{path}`: {e}"),
             )
         })?;
 
         let raw_str = String::from_utf8(raw).map_err(|e| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("invalid UTF-8 response from inspector server: {e}"),
             )
         })?;
         let (resp_head, body_str) = raw_str.split_once("\r\n\r\n").ok_or_else(|| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 "malformed HTTP response from inspector server",
             )
         })?;
@@ -202,13 +206,13 @@ impl InspectClient {
                 .and_then(Value::as_str)
                 .unwrap_or("command rejected by companion server");
             return Err(Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!("inspector command failed (HTTP {status}): {err_msg}"),
             ));
         }
         let Some(cmd_id) = submitted.get("id").and_then(Value::as_str) else {
             return Err(Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 "companion server did not return a command id",
             ));
         };
@@ -226,7 +230,7 @@ impl InspectClient {
             }
             if Instant::now() >= deadline {
                 return Err(Diagnostic::error(
-                    codes::BUILD_FAILED,
+                    codes::INSPECT_ERROR,
                     format!(
                         "timed out waiting for Roblox Studio to execute command `{cmd_id}` (command may still complete in Studio)"
                     ),
@@ -584,7 +588,7 @@ pub fn format_summary_human(data: &Value) -> String {
     if jbool(data, "staleBuild") {
         let _ = writeln!(
             out,
-            "  WARNING: Studio is running build #{}, latest on disk is build #{}",
+            "  WARNING: Studio is running build #{}, latest on disk is build #{} (restart Play Solo to load newer edits, or reconnect Rojo if Play already restarted)",
             ju64(data, "sessionBuildId", 0),
             ju64(data, "latestBuildId", 0)
         );
@@ -651,7 +655,7 @@ pub fn build_patch_ops(
     if let Some(val) = patch_obj {
         let Some(map) = val.as_object() else {
             return Err(Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 "patch JSON must be an object (e.g. '{\"timeLeft\": 3}'); pass `--replace` to set a non-object value",
             ));
         };
@@ -672,7 +676,7 @@ pub fn build_patch_ops(
             .collect();
         if segs.is_empty() {
             return Err(Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 "`--unset` path cannot be empty",
             ));
         }
@@ -680,7 +684,7 @@ pub fn build_patch_ops(
     }
     if ops.is_empty() {
         return Err(Diagnostic::error(
-            codes::BUILD_FAILED,
+            codes::INSPECT_ERROR,
             "provide a JSON patch object, `--unset <field>`, `--replace`, `--add`, `--remove`, or `--viewers`",
         ));
     }
@@ -697,7 +701,7 @@ pub fn extract_replayable_event(
         .unwrap_or("c2s");
     if dir != "c2s" {
         return Err(Diagnostic::error(
-            codes::BUILD_FAILED,
+            codes::INSPECT_ERROR,
             "cannot replay a server-to-client (s2c) event; only client-to-server (c2s) events can be replayed",
         ));
     }
@@ -707,7 +711,7 @@ pub fn extract_replayable_event(
         .unwrap_or(false)
     {
         return Err(Diagnostic::error(
-            codes::BUILD_FAILED,
+            codes::INSPECT_ERROR,
             "cannot replay a burst-aggregated event (only a sample is retained); pass explicit `--args` with `rogrid inspect call` instead",
         ));
     }
@@ -715,7 +719,7 @@ pub fn extract_replayable_event(
         .get("endpoint")
         .and_then(Value::as_str)
         .ok_or_else(|| {
-            Diagnostic::error(codes::BUILD_FAILED, "captured event is missing `endpoint`")
+            Diagnostic::error(codes::INSPECT_ERROR, "captured event is missing `endpoint`")
         })?
         .to_string();
     let player_sel = event.get("player").and_then(|p| {
@@ -734,7 +738,7 @@ pub fn extract_replayable_event(
     for (idx, item) in raw_args.iter().enumerate() {
         let cleaned = unbox_preview_arg(item).map_err(|reason| {
             Diagnostic::error(
-                codes::BUILD_FAILED,
+                codes::INSPECT_ERROR,
                 format!(
                     "cannot replay event: arg #{} is lossy/non-replayable ({reason}); pass explicit `--args` to override",
                     idx + 1

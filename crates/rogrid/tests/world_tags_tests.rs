@@ -184,7 +184,7 @@ end)
     );
     assert!(
         rogrid_stub
-            .contains("read tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),")
+            .contains("tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),")
     );
 
     // 3. Verify `RoGridBoot.server.luau` and `RoGridBoot.client.luau` auto-require tag modules BEFORE `main`
@@ -458,23 +458,23 @@ end)
     let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
     assert!(stub.contains("export type Cleanable ="), "stub:\n{stub}");
     assert!(
-        stub.contains("read onPlayer: (handler: (player: Player) -> Cleanable?) -> (),"),
+        stub.contains("onPlayer: (handler: (player: Player) -> Cleanable?) -> (),"),
         "stub:\n{stub}"
     );
     assert!(
-        stub.contains("read onLeave: (player: Player, resource: Cleanable) -> () -> (),"),
+        stub.contains("onLeave: (player: Player, resource: Cleanable) -> () -> (),"),
         "stub:\n{stub}"
     );
     assert!(
-        stub.contains("{ read Destroy: (self: any) -> () }"),
+        stub.contains("{ Destroy: (self: any) -> () }"),
         "stub:\n{stub}"
     );
     assert!(
-        stub.contains("read tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),"),
+        stub.contains("tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),"),
         "stub:\n{stub}"
     );
-    assert!(stub.contains("read setViewers:"), "stub:\n{stub}");
-    assert!(!stub.contains("read viewers:"), "stub:\n{stub}");
+    assert!(stub.contains("setViewers:"), "stub:\n{stub}");
+    assert!(!stub.contains("\tviewers:"), "stub:\n{stub}");
 
     // 4. Reject RoGrid.onPlayer in src/shared/
     let d_shared = TempDir::new().unwrap();

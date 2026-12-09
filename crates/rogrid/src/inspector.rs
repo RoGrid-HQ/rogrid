@@ -1345,13 +1345,39 @@ impl InspectorStore {
             }
         }
 
+        let mut mapped_client_logs = Vec::new();
+        if let Some(Value::Array(client_logs_arr)) = obj.remove("clientLogs") {
+            for item in client_logs_arr.into_iter().take(500) {
+                let Value::Object(log_obj) = item else {
+                    continue;
+                };
+                let Some(msg) = log_obj.get("message").and_then(Value::as_str) else {
+                    continue;
+                };
+                let level = log_obj
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .unwrap_or("output")
+                    .to_ascii_lowercase();
+                let capped = truncate_utf8(msg, 16 * 1024);
+                let mapped =
+                    map_studio_log_message_with_init_set(capped, config, init_set, project_root);
+                mapped_client_logs.push((level, mapped));
+            }
+        }
+
         if session_end {
             sess.ended_at = Some(now);
         }
 
-        let mut deduped_logs = Vec::with_capacity(mapped_logs.len());
+        let mut deduped_logs = Vec::with_capacity(mapped_logs.len() + mapped_client_logs.len());
         for (level, mapped) in mapped_logs {
             if self.accept_log_dedup(&dm, &level, &mapped, now) {
+                deduped_logs.push((level, mapped));
+            }
+        }
+        for (level, mapped) in mapped_client_logs {
+            if self.accept_log_dedup("client", &level, &mapped, now) {
                 deduped_logs.push((level, mapped));
             }
         }
@@ -1387,11 +1413,28 @@ impl InspectorStore {
         {
             return pos;
         }
-        // Mark any previous live session on the same DM as ended when a fresh Play session starts
+        // Mark any previous live session on the same DM as ended when a fresh Play session starts.
+        // If a real RoGridInspector session supersedes a recent synthetic `s-studio-*` pre-session
+        // (created by logs arriving before the inspector bindable attached), carry its logs forward.
+        let mut carried_pre_session_logs: Vec<InspectorLogEntry> = Vec::new();
+        let mut migrated_synthetic_ids: Vec<String> = Vec::new();
+        let pre_session_cutoff = now.saturating_sub(15_000);
         for prev in &mut self.sessions {
             if prev.ended_at.is_none() && prev.dm == dm {
                 prev.ended_at = Some(now);
+                if !session_id.starts_with("s-studio-")
+                    && prev.session_id.starts_with("s-studio-")
+                    && prev.started_at >= pre_session_cutoff
+                    && prev.events.is_empty()
+                {
+                    carried_pre_session_logs.extend(prev.logs.iter().cloned());
+                    migrated_synthetic_ids.push(prev.session_id.clone());
+                }
             }
+        }
+        if !migrated_synthetic_ids.is_empty() {
+            self.sessions
+                .retain(|s| !migrated_synthetic_ids.iter().any(|id| id == &s.session_id));
         }
         while self.sessions.len() >= MAX_RETAINED_SESSIONS {
             self.sessions.remove(0);
@@ -1403,6 +1446,9 @@ impl InspectorStore {
             revision.to_string(),
             now,
         );
+        for entry in carried_pre_session_logs {
+            new_sess.push_log(entry.level, entry.message, entry.received_at);
+        }
         // Carry over any early Client startup logs that arrived just before the Server session handshake.
         let client_cutoff = now.saturating_sub(PENDING_CLIENT_LOG_WINDOW_MS);
         while let Some(entry) = self.pending_client_logs.pop_front() {
@@ -1419,6 +1465,13 @@ impl InspectorStore {
             return self.sessions.iter().find(|s| s.session_id == id);
         }
         self.sessions.last()
+    }
+
+    /// Returns the recorded schema revision of `session_id` (if known).
+    pub fn session_revision(&self, session_id: &str) -> Option<String> {
+        self.resolve_session(Some(session_id))
+            .map(|s| s.revision.clone())
+            .filter(|r| !r.is_empty())
     }
 
     fn session_metas(&self, now_ms: u64) -> Vec<SessionSummaryMeta<'_>> {

@@ -745,7 +745,7 @@ return Net
         fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
     for ty_name in ["u8", "u16", "u32", "i8", "i16", "i32", "f32"] {
         assert!(rogrid_stub.contains(&format!("export type {ty_name} = number")));
-        assert!(rogrid_stub.contains(&format!("read {ty_name}: Validator")));
+        assert!(rogrid_stub.contains(&format!("{ty_name}: Validator")));
     }
 
     // 2. `@net/server/Net` stub preserves `RoGrid.u32` and imports `@rogrid`
@@ -902,8 +902,8 @@ return Hud
     assert!(schema.contains("batch = false"));
 
     let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
-    assert!(stub.contains("read batch: boolean?"));
-    assert!(stub.contains("read flush: () -> ()"));
+    assert!(stub.contains("batch: boolean?"));
+    assert!(stub.contains("flush: () -> ()"));
 
     let rev_auto = res.ir.revision.clone();
 

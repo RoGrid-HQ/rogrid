@@ -4,6 +4,10 @@
 -- and attached ONLY when `RunService:IsStudio()` is true. Never replicated to clients.
 
 local INSPECTOR_BINDABLE_NAME = "__RoGridInspector"
+local CLIENT_LOGS_REMOTE_NAME = "__RoGridDevClientLogs"
+local MAX_CLIENT_LOGS = 200
+local MAX_CLIENT_LOG_BATCH = 50
+local MAX_CLIENT_LOG_BYTES = 8192
 local MAX_DEPTH = 6
 local MAX_TABLE_KEYS = 100
 local MAX_STRING_BYTES = 1024
@@ -480,6 +484,9 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	local generalRing = makeRing(MAX_GENERAL_EVENTS)
 	local failureRing = makeRing(MAX_FAILURE_EVENTS)
 	local mutationRing = makeRing(MAX_MUTATIONS)
+	local clientLogRing = makeRing(MAX_CLIENT_LOGS)
+	local clientLogRemote: any = nil
+	local clientLogConn: any = nil
 
 	-- Track state dirty version so unchanged `drain()` calls skip `peekStates()` entirely.
 	local stateVersion = 1
@@ -1313,10 +1320,10 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 							result = { endpoint = epKey, outcome = "invalid", detail = errText },
 						}
 					end
-					local newCount = (decPack :: any).n - 1
+					local newCount = math.max(0, (decPack :: any).n - 2)
 					decodedArgs = table.create(newCount)
 					for i = 1, newCount do
-						decodedArgs[i] = decPack[i + 1]
+						decodedArgs[i] = decPack[i + 2]
 					end
 					argCount = newCount
 				end
@@ -1489,6 +1496,9 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		local outMutations: { any } = {}
 		ringCollectAfter(mutationRing, cursor, nil, outMutations)
 
+		local outClientLogs: { any } = {}
+		ringCollectAfter(clientLogRing, cursor, nil, outClientLogs)
+
 		local statePayload: { [string]: any }? = nil
 		if cursor == 0 or stateVersion ~= lastDrainedStateVersion then
 			statePayload = buildStateDeltaPayload(cursor == 0)
@@ -1505,6 +1515,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			dropped = droppedCount,
 			events = outEvents,
 			mutations = outMutations,
+			clientLogs = outClientLogs,
 			states = statePayload,
 		}
 	end
@@ -1545,6 +1556,70 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	instance.clock = clock
 	instance.resolveCheckLabels = resolveCheckLabels
 	instance.drain = drain
+
+	function instance.attachNetRoot(netRoot: any)
+		if netRoot == nil or not env.isStudio() then
+			return
+		end
+		if clientLogRemote ~= nil and clientLogRemote.Parent == netRoot then
+			return
+		end
+		if clientLogConn ~= nil then
+			pcall(function()
+				clientLogConn:Disconnect()
+			end)
+			clientLogConn = nil
+		end
+		if clientLogRemote ~= nil then
+			pcall(function()
+				clientLogRemote:Destroy()
+			end)
+			clientLogRemote = nil
+		end
+		local existingRemote = netRoot:FindFirstChild(CLIENT_LOGS_REMOTE_NAME)
+		if existingRemote ~= nil then
+			pcall(function()
+				existingRemote:Destroy()
+			end)
+		end
+		local okNew, rem = pcall(env.InstanceNew, "RemoteEvent")
+		if not okNew or rem == nil then
+			return
+		end
+		rem.Name = CLIENT_LOGS_REMOTE_NAME
+		rem.Parent = netRoot
+		clientLogRemote = rem
+		clientLogConn = rem.OnServerEvent:Connect(function(_player: any, batch: any)
+			if type(batch) ~= "table" then
+				return
+			end
+			local limit = math.min(#batch, MAX_CLIENT_LOG_BATCH)
+			for i = 1, limit do
+				local entry = batch[i]
+				if type(entry) == "table" and type(entry.message) == "string" then
+					local rawLevel = entry.level
+					local level = if rawLevel == "error"
+							or rawLevel == "warning"
+							or rawLevel == "info"
+							or rawLevel == "output"
+						then rawLevel
+						else "output"
+					local msg = entry.message
+					if utf8.len(msg) == nil then
+						msg = "[non-utf8 client log: " .. toHex(msg, MAX_BUFFER_PREVIEW_BYTES) .. "]"
+					elseif #msg > MAX_CLIENT_LOG_BYTES then
+						msg = (truncateValidUtf8(msg, MAX_CLIENT_LOG_BYTES))
+					end
+					nextSeq += 1
+					ringPush(clientLogRing, {
+						seq = nextSeq,
+						level = level,
+						message = msg,
+					})
+				end
+			end
+		end)
+	end
 
 	function instance.registerServerEndpoint(spec: any)
 		if type(spec) == "table" and type(spec.remoteName) == "string" then
@@ -1832,6 +1907,18 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	end
 
 	function instance.detach()
+		if clientLogConn ~= nil then
+			pcall(function()
+				clientLogConn:Disconnect()
+			end)
+			clientLogConn = nil
+		end
+		if clientLogRemote ~= nil then
+			pcall(function()
+				clientLogRemote:Destroy()
+			end)
+			clientLogRemote = nil
+		end
 		if bindable ~= nil then
 			pcall(function()
 				bindable:Destroy()
@@ -1841,6 +1928,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		ringClear(generalRing)
 		ringClear(failureRing)
 		ringClear(mutationRing)
+		ringClear(clientLogRing)
 		table.clear(rateBuckets)
 		activeBucketCount = 0
 		earliestWindowEnd = math.huge

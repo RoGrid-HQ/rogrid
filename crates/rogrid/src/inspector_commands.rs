@@ -609,6 +609,7 @@ struct CommandHubState {
     shutting_down: bool,
     active_poller_session: Option<String>,
     active_poller_build_id: u64,
+    active_poller_revision: Option<String>,
     last_poll_instant: Option<Instant>,
     active_waiters: usize,
     pending: VecDeque<QueuedCommand>,
@@ -634,6 +635,7 @@ impl CommandHub {
                 shutting_down: false,
                 active_poller_session: None,
                 active_poller_build_id: 0,
+                active_poller_revision: None,
                 last_poll_instant: None,
                 active_waiters: 0,
                 pending: VecDeque::new(),
@@ -716,12 +718,25 @@ impl CommandHub {
             )));
         }
 
-        if st.active_poller_build_id > 0
+        let poller_rev = st
+            .active_poller_revision
+            .as_deref()
+            .filter(|r| !r.is_empty());
+        let latest_rev =
+            (!index.latest_revision.is_empty()).then_some(index.latest_revision.as_str());
+        if let (Some(running_rev), Some(disk_rev)) = (poller_rev, latest_rev) {
+            if running_rev != disk_rev {
+                return Err(CommandSubmitError::StaleBuild(format!(
+                    "Studio is running schema rev `{running_rev}` (build #{}) while disk is on rev `{disk_rev}` (build #{}) - restart Play Solo before sending commands",
+                    st.active_poller_build_id, index.latest_build_id
+                )));
+            }
+        } else if st.active_poller_build_id > 0
             && index.latest_build_id > 0
             && st.active_poller_build_id < index.latest_build_id
         {
             return Err(CommandSubmitError::StaleBuild(format!(
-                "Studio is running build #{} while disk is on build #{} — restart Play Solo before sending commands",
+                "Studio is running build #{} while disk is on build #{} - restart Play Solo before sending commands",
                 st.active_poller_build_id, index.latest_build_id
             )));
         }
@@ -785,6 +800,7 @@ impl CommandHub {
         poll_key: Option<&str>,
         session_id: &str,
         build_id: u64,
+        revision: &str,
         wait_ms: u64,
     ) -> Result<Vec<Value>, &'static str> {
         if self.read_only {
@@ -797,6 +813,8 @@ impl CommandHub {
         let deadline = Instant::now() + capped_wait;
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let session_changed =
+            st.active_poller_session.as_deref() != (!session_id.is_empty()).then_some(session_id);
         st.active_poller_session = if session_id.is_empty() {
             None
         } else {
@@ -804,6 +822,11 @@ impl CommandHub {
         };
         if build_id > 0 {
             st.active_poller_build_id = build_id;
+        }
+        if !revision.is_empty() {
+            st.active_poller_revision = Some(revision.to_string());
+        } else if session_changed {
+            st.active_poller_revision = None;
         }
         st.last_poll_instant = Some(Instant::now());
         st.active_waiters += 1;

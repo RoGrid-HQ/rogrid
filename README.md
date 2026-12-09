@@ -12,9 +12,9 @@ Docs: **[rogrid.dev/docs](https://rogrid.dev/docs/)** | Agent index: **[rogrid.d
 
 - **Zero forced folders or filenames:** Organize modules freely under `src/server/`, `src/client/`, and `src/shared/`.
 - **Strict runtime validation & composable server `checks`:** Automatically validates incoming payloads (`number` rejecting `NaN`/`inf`, strict record tables rejecting extra keys, `Instance:IsA(...)`, `Enum.*`, `buffer`, `Content`, unions, optionals, arrays, and maps), supports composable server `checks`, opt-in per-call client request timeouts (`.invokeWithTimeout`), sanitized errors, and client/server schema revision checks.
-- **Built-in Live Network & State Inspector (dev-only):** Stream every `C->S` and `S->C` call, per-check rejection pipeline, `RoGrid.state` / `RoGrid.playerState` diff, and unused endpoint during `rogrid dev` to a local browser UI and structured `rogrid inspect` CLI (`--json` / `--ndjson`), with zero inspector code in `rogrid build` or `rogrid eject`.
+- **Built-in Live Network & State Inspector (dev-only):** Stream every `C->S` and `S->C` call, per-check rejection pipeline, `RoGrid.state` / `RoGrid.playerState` diff, and unused endpoint during `rogrid dev` to a local browser UI and structured `rogrid inspect` CLI (`--json` / `--ndjson`), with no inspector module, metadata, or network traffic in `rogrid build` or `rogrid eject`.
 - **In-place alias rewriting:** Only rewrites `@alias` strings inside `require("...")`, keeping your formatting and comments intact and mapping Studio stack traces back to `src/`.
-- **First-class Luau-LSP DX:** Manages a single root `.luaurc`, `read`-only `@net/*` network stubs, and a `.rogrid/sourcemap.json` mapped directly to `src/`.
+- **First-class Luau-LSP DX:** Manages a single root `.luaurc`, typed `@net/*` network stubs, and a `.rogrid/sourcemap.json` mapped directly to `src/`.
 - **Ecosystem-native with zero lock-in:** Works with **Rojo**, **Argon**, and **Native Roblox Studio Script Sync**, plus **Pesde**, **Wally**, or zero package managers, and includes `rogrid eject` as a clean exit ramp.
 
 ---
@@ -52,8 +52,8 @@ rogrid dev
 | `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion & Live Inspector server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--plugin-port`, `--no-plugin`). |
 | `rogrid inspect <cmd>` | Query live or ended Studio sessions from your terminal (`events`, `state`, `endpoints`, `summary`, `logs`, `url`) with `--json` / `--ndjson` output and filters. |
 | `rogrid plugin <cmd>` | Manage the optional Roblox Studio live companion plugin (`install`, `uninstall`, `status`, `export`). |
-| `rogrid check [path]` | Type-check endpoints, verify cross-boundary imports and filename casing, print the public endpoint audit table, and update `.rogrid/`. |
-| `rogrid build [path]` | Compile and build a release `.rbxl` place file (with zero inspector code) via your configured sync backend (`-o <path>` to override output). |
+| `rogrid check [path]` | Validate RoGrid endpoints, state schemas, realm boundaries, tags, and filename casing; print the public endpoint audit table; and update `.rogrid/`. Use `luau-lsp analyze` for general Luau type errors. |
+| `rogrid build [path]` | Compile and build a release `.rbxl` place file (with no inspector module, metadata, or network traffic) via your configured sync backend (`-o <path>` to override output). |
 | `rogrid eject [path]` | Materialize a standalone release Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency. |
 
 ---
@@ -220,7 +220,7 @@ When `rogrid dev` runs with the Studio plugin installed, it prints a local token
 
 ```sh
 rogrid inspect events --endpoint Shop.buyItem --outcome rejected
-rogrid inspect state --store profile --json
+rogrid inspect state profile --json
 rogrid inspect endpoints --unused
 rogrid inspect summary
 rogrid inspect logs --level error

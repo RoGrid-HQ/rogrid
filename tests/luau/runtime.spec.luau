@@ -4125,8 +4125,8 @@ test("Interactive Inspector exec: commandKey auth, setState (all 4 primitives), 
 						buffer.writeu8(b, 0, dmg)
 						return true, b
 					end,
-					decodeArgs = function(rawBuf: any): (boolean, any)
-						return true, buffer.readu8(rawBuf, 0)
+					decodeArgs = function(rawBuf: any): (boolean, any, any)
+						return true, nil, buffer.readu8(rawBuf, 0)
 					end,
 				},
 			},
@@ -5230,6 +5230,167 @@ test("savedState/mirrorState Mythos 5.2 audit regressions: H1 BindToClose onLeav
 	assertFalse(okBoom, "L8: throwing child validator returns false")
 	local okGood = V.plainRecord({ boom = V.number })(tSample)
 	assertTrue(okGood, "L8: activePlainSeen and activePlainDepth cleaned up after throwing child validator")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("v0.8.0 feedback fixes: buffer-wire callEndpoint args, client log bridge, watch tracebacks", function()
+	local env = createMockEnv()
+	env.isStudio = true
+	local alice = env.addPlayer("Alice")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local schema = {
+		revision = "rev-fb-1",
+		server = {
+			Shop = {
+				getStock = {
+					kind = "request" :: "request",
+					wire = "buffer" :: "buffer",
+					encodeArgs = function(tab: any, count: any): (boolean, any)
+						if tab ~= "guts" and tab ~= "boosts" then
+							return false, "expected 'guts' | 'boosts'"
+						end
+						if type(count) ~= "number" then
+							return false, "expected number"
+						end
+						local b = buffer.create(2)
+						buffer.writeu8(b, 0, if tab == "guts" then 0 else 1)
+						buffer.writeu8(b, 1, count)
+						return true, b
+					end,
+					decodeArgs = function(rawBuf: any, startOff: number): (boolean, any, any, any)
+						local tag = buffer.readu8(rawBuf, startOff)
+						local cnt = buffer.readu8(rawBuf, startOff + 1)
+						return true, nil, (if tag == 0 then "guts" else "boosts"), cnt
+					end,
+					validateReturn = Validators.string,
+				},
+			},
+		},
+		client = {},
+		state = {
+			Match = {
+				info = {
+					kind = "state" :: "state",
+					validateValue = Validators.record({ phase = Validators.string }),
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+	local insp = RoGrid._internal.attachInspector(Inspector, {
+		projectName = "FeedbackDemo",
+		buildId = 1,
+		revision = "rev-fb-1",
+		commandKey = "fb-cmd-key",
+	})
+	assertTrue(insp ~= nil, "inspector should attach in Studio")
+
+	local receivedTab: any = nil
+	local receivedCount: any = nil
+	local Shop = {
+		getStock = RoGrid.request(function(_p: any, tab: string, count: number): string
+			receivedTab = tab
+			receivedCount = count
+			return tab .. ":" .. tostring(count)
+		end),
+	}
+	local Match = {
+		info = RoGrid.state({ phase = "lobby" }),
+	}
+	RoGrid._internal.registerServerModule("Shop", Shop, schema)
+	RoGrid._internal.registerServerModule("Match", Match, schema)
+	RoGrid._internal.markServerReady()
+
+	local bf = env.ServerStorage:FindFirstChild("__RoGridInspector")
+	assertTrue(bf ~= nil, "__RoGridInspector bindable should exist")
+
+	-- 1. Issue 2: buffer-wire request invoked via Inspector callEndpoint passes arg1/arg2 cleanly (not nil!)
+	local rStock = bf:Invoke("exec", {
+		commandKey = "fb-cmd-key",
+		kind = "callEndpoint",
+		endpoint = "Shop::getStock",
+		player = { k = "player", v = "Alice" },
+		args = {
+			{ k = "str", v = "guts" },
+			{ k = "num", v = 5 },
+		},
+		argCount = 2,
+	})
+	assertTrue(rStock.ok, "callEndpoint on buffer-wire request must succeed")
+	assertEqual(rStock.result.outcome, "ok")
+	assertEqual(receivedTab, "guts", "arg1 must be 'guts', not nil from decPack[2]")
+	assertEqual(receivedCount, 5, "arg2 must be 5")
+	assertEqual(rStock.result.reply, "guts:5")
+
+	-- 2. Issue 3: Studio-only __RoGridDevClientLogs remote relays client logs into drain().clientLogs
+	local netRoot = env.ReplicatedStorage:FindFirstChild("__RoGridNet")
+	assertTrue(netRoot ~= nil, "__RoGridNet must exist")
+	local clientLogRemote = netRoot:FindFirstChild("__RoGridDevClientLogs")
+	assertTrue(clientLogRemote ~= nil, "__RoGridDevClientLogs must be attached in Studio dev mode")
+	clientLogRemote:FireServer({
+		{ level = "output", message = "[Client] booted HUD" },
+		{ level = "warning", message = "[Client] low fps" },
+		{ level = "output", message = "\255\254bad-utf8" },
+		{ level = "output", message = string.rep("\195\169", 5000) }, -- 10,000 bytes of 2-byte UTF-8 'é'
+	})
+	local drained = bf:Invoke("drain", 0)
+	assertTrue(type(drained.clientLogs) == "table" and #drained.clientLogs == 4, "drain must include all 4 clientLogs")
+	assertEqual(drained.clientLogs[1].message, "[Client] booted HUD")
+	assertEqual(drained.clientLogs[2].level, "warning")
+	assertTrue(
+		utf8.len(drained.clientLogs[3].message) ~= nil
+			and string.find(drained.clientLogs[3].message, "non-utf8", 1, true) ~= nil,
+		"non-UTF-8 client log must be sanitized to valid UTF-8"
+	)
+	assertTrue(
+		utf8.len(drained.clientLogs[4].message) ~= nil and #drained.clientLogs[4].message <= 8192,
+		"overlong multi-byte client log must truncate cleanly on UTF-8 boundary"
+	)
+
+	-- Re-attaching attachNetRoot after old remote is destroyed recreates the remote cleanly
+	clientLogRemote:Destroy()
+	local inspAnyAttach: any = insp
+	inspAnyAttach.attachNetRoot(netRoot)
+	assertTrue(
+		netRoot:FindFirstChild("__RoGridDevClientLogs") ~= nil,
+		"attachNetRoot must recreate remote if previous remote was destroyed"
+	)
+
+	-- 3. Issue 4: Client .watch callback error logs full traceback with file/line info
+	RoGrid._internal.initClient(schema)
+	local MatchNet = {
+		info = RoGrid._internal.createGlobalStateProxy("Match", "info"),
+	}
+	local conn = MatchNet.info.watch(function(_val: any)
+		error("watch-kaboom")
+	end)
+	task.wait(0.02)
+	local sawTraceback = false
+	for _, w in ipairs(env.warnings) do
+		if
+			string.find(w, "watch-kaboom", 1, true)
+			and string.find(w, "runtime.spec:", 1, true)
+			and string.find(w, "\n", 1, true)
+		then
+			sawTraceback = true
+			break
+		end
+	end
+	assertTrue(
+		sawTraceback,
+		"client .watch error warning must include traceback with script file/line; got: "
+			.. table.concat(env.warnings, " | ")
+	)
+	conn:Disconnect()
+
+	-- Detaching inspector cleans up __RoGridDevClientLogs
+	local inspAny: any = insp
+	inspAny.detach()
+	assertEqual(netRoot:FindFirstChild("__RoGridDevClientLogs"), nil, "detach must clean up __RoGridDevClientLogs")
 
 	RoGrid._internal.resetEnv()
 end)

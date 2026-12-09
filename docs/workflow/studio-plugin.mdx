@@ -27,9 +27,10 @@ rogrid plugin export dist/RoGrid.rbxm  # Export a standalone .rbxm file
 
 | Platform | Default path |
 | :--- | :--- |
+| Override (all platforms) | `ROGRID_PLUGINS_DIR` environment variable, or `--path <plugins-dir>` flag |
 | Windows | `%LOCALAPPDATA%\Roblox\Plugins\RoGrid.rbxm` |
 | macOS | `~/Documents/Roblox/Plugins/RoGrid.rbxm` |
-| Linux / custom | Pass `--path <plugins-dir>` to `install`, `uninstall`, or `status` ([`plugin/error`](/docs/reference/error-codes/#plugin-error) without `--path`) |
+| Linux | Auto-detects existing Tuxblox (`~/.tuxblox/roblox/Plugins`), Vinegar Flatpak, or Vinegar native Plugins folders; otherwise pass `--path <plugins-dir>` or set `ROGRID_PLUGINS_DIR` ([`plugin/error`](/docs/reference/error-codes/#plugin-error) if none found) |
 
 :::tip[Auto-update without restarting Studio]
 In Roblox Studio, enable **File > Studio Settings > Studio > Reload plugins on file changed**. Whenever you upgrade the `rogrid` CLI, `rogrid dev` detects an outdated `RoGrid.rbxm` and updates it in place automatically.
@@ -80,7 +81,7 @@ When a live snapshot arrives:
 
 ## Clickable Studio Output logs
 
-With **Stream Output to terminal** enabled (default: on), the plugin streams Studio Output to your terminal in both **Edit mode** and **Play Solo / Run mode**. When Play Solo starts, the plugin detects an active Edit-mode connection and continues streaming Play Solo output straight to `rogrid dev`, automatically deduplicating cross-DataModel Studio broadcasts (such as warnings or Command Bar lines) while keeping repeated prints from the same DataModel intact.
+With **Stream Output to terminal** enabled (default: on), the plugin streams Studio Output to your terminal in both **Edit mode** and **Play Solo / Run mode** (backfilling early startup lines from `LogService:GetLogHistory()` and forwarding Play Solo Client DataModel output through a dev-only `RemoteEvent` bridge so client `print`/`warn`/`error` lines appear even when Studio blocks client-side `HttpService`). Cross-DataModel Studio broadcasts (such as warnings or Command Bar lines) are automatically deduplicated while keeping repeated prints from the same DataModel intact.
 
 Before printing each line, `rogrid dev` strips ANSI escape sequences and rewrites compiled Roblox script paths back to your source files:
 

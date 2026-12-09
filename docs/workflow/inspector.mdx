@@ -6,7 +6,7 @@ slug: workflow/inspector
 
 RoGrid includes a built-in **Live Network & State Inspector** during `rogrid dev`. While you playtest in Roblox Studio, it streams every client-to-server and server-to-client call, per-check rejection pipeline, `RoGrid.state` and `RoGrid.playerState` mutation diff, and endpoint audit metric to a local browser UI and the `rogrid inspect` CLI.
 
-The Inspector is strictly **dev-only**: `rogrid build` and `rogrid eject` emit to an isolated release output directory with zero inspector code, zero metadata, and zero runtime overhead in published games.
+The Inspector is strictly **dev-only**: `rogrid build` and `rogrid eject` emit to an isolated release output directory with no inspector module, metadata, or network traffic in published games.
 
 ## Getting started
 
@@ -71,7 +71,7 @@ rogrid inspect events --player JustSammyyy --failures --ndjson
 
 # Live replicated state snapshots and recent mutation diffs
 rogrid inspect state
-rogrid inspect state --store profile --player JustSammyyy --json
+rogrid inspect state profile --player JustSammyyy --json
 
 # Declared vs. active endpoints (including dead/unused endpoints)
 rogrid inspect endpoints
