@@ -213,7 +213,7 @@ enum InspectCommand {
     /// Print recent network events (C->S and S->C) from the active or ended Studio session
     Events {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Filter by endpoint name (substring match, e.g. `Shop.buyItem`)
         #[arg(long)]
@@ -266,7 +266,7 @@ enum InspectCommand {
     /// Print IR-joined endpoint audit statistics (including declared-but-never-called endpoints)
     Endpoints {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Show only declared endpoints with 0 calls in the session
         #[arg(long)]
@@ -281,7 +281,7 @@ enum InspectCommand {
     /// Print a concise numeric and build-sync summary of the session
     Summary {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Target a specific session ID
         #[arg(long)]
@@ -293,7 +293,7 @@ enum InspectCommand {
     /// Print recent Studio Output logs captured during the session
     Logs {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Filter by log level
         #[arg(long, value_enum)]
@@ -311,7 +311,7 @@ enum InspectCommand {
     /// Print the tokenized browser URL for the running Inspector UI
     Url {
         /// Path to the RoGrid project directory (defaults to current directory)
-        #[arg(default_value = ".")]
+        #[arg(long, default_value = ".")]
         path: PathBuf,
     },
     /// Edit live replicated state (`state`, `playerState`, `publicMap`, `privateMap`) or `privateMap` viewers in Play Solo

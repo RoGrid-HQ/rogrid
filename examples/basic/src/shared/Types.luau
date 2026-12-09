@@ -3,12 +3,12 @@
 export type Rarity = "common" | "rare" | "legendary"
 
 export type Loadout = {
-	read id: number,
-	read name: string,
-	read rarity: Rarity,
-	read icon: Content?,
-	read tags: { string },
-	read stats: { [string]: number },
+	id: number,
+	name: string,
+	rarity: Rarity,
+	icon: Content?,
+	tags: { string },
+	stats: { [string]: number },
 }
 
 export type MatchState = {

@@ -84,7 +84,9 @@ fn sync_dir_incremental(
         }
     }
 
-    // 1. Copy new or changed files atomically from staging into target.
+    // 1. Walk staging first to collect exact-case expected files and directories.
+    let mut staged_dirs: Vec<PathBuf> = Vec::new();
+    let mut staged_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     for entry in WalkDir::new(staging_dir).follow_links(false) {
         let entry = entry.map_err(|e| {
             Diagnostic::error(
@@ -101,10 +103,9 @@ fn sync_dir_incremental(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let dest = target_dir.join(rel);
         if entry.file_type().is_dir() {
-            fs_util::safe_create_dir_all(project_root, &dest)?;
             expected_dirs.insert(rel.to_path_buf());
+            staged_dirs.push(rel.to_path_buf());
         } else if entry.file_type().is_file() {
             expected_files.insert(rel.to_path_buf());
             if let Some(parent) = rel.parent()
@@ -116,23 +117,13 @@ fn sync_dir_incremental(
                     expected_dirs.insert(cursor.clone());
                 }
             }
-            let new_bytes = fs::read(entry.path()).map_err(|e| {
-                Diagnostic::error(
-                    codes::BUILD_FAILED,
-                    format!(
-                        "failed to read staged file `{}`: {e}",
-                        fs_util::to_posix(entry.path())
-                    ),
-                )
-            })?;
-            let unchanged = fs::read(&dest).map(|old| old == new_bytes).unwrap_or(false);
-            if !unchanged {
-                fs_util::safe_write_file(project_root, &dest, &new_bytes)?;
-            }
+            staged_files.push((rel.to_path_buf(), entry.path().to_path_buf()));
         }
     }
 
-    // 2. Delete stale files and empty non-expected subdirectories (bottom-up).
+    // 2. Delete stale files and empty non-expected subdirectories BEFORE copying so case-only
+    //    renames on case-insensitive filesystems (Windows/macOS) and file<->dir flips replace
+    //    cleanly instead of matching unchanged bytes on the old-case entry and then deleting it.
     let mut existing_files: Vec<PathBuf> = Vec::new();
     let mut existing_dirs: Vec<PathBuf> = Vec::new();
     for entry in WalkDir::new(target_dir).follow_links(false) {
@@ -168,7 +159,54 @@ fn sync_dir_incremental(
         let _ = fs::remove_dir(&stale_dir);
     }
 
+    // 3. Create expected directories and atomically write only new or changed files.
+    for rel in staged_dirs {
+        fs_util::safe_create_dir_all(project_root, &target_dir.join(rel))?;
+    }
+    for (rel, src_path) in staged_files {
+        let dest = target_dir.join(&rel);
+        let new_bytes = fs::read(&src_path).map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!(
+                    "failed to read staged file `{}`: {e}",
+                    fs_util::to_posix(&src_path)
+                ),
+            )
+        })?;
+        let unchanged = fs::read(&dest).map(|old| old == new_bytes).unwrap_or(false);
+        if !unchanged {
+            fs_util::safe_write_file(project_root, &dest, &new_bytes)?;
+        }
+    }
+
     Ok(())
+}
+
+/// Removes leftover `.staging-*` directories older than 10 seconds (e.g. from Ctrl+C / killed runs).
+fn sweep_stale_staging_dirs(project_root: &Path, rogrid_dir: &Path) {
+    let Ok(entries) = fs::read_dir(rogrid_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".staging-") {
+            continue;
+        }
+        let path = entry.path();
+        let is_stale = fs::symlink_metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_none_or(|age| age >= std::time::Duration::from_secs(10));
+        if is_stale {
+            let _ = fs_util::safe_remove_dir_all(project_root, &path);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +270,7 @@ pub fn emit_project_with_options(
     if mode == EmitMode::Dev {
         fs_util::ensure_no_symlink_or_escape(project_root, &stubs_dir)?;
     }
+    sweep_stale_staging_dirs(project_root, &rogrid_dir);
 
     // Emit into isolated staging dirs inside `.rogrid/`, then sync incrementally into `out_dir` /
     // `stubs_dir` so Rojo / Argon / Luau-LSP never observe mapped directories disappearing mid-rebuild.

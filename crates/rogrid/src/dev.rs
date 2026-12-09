@@ -547,9 +547,12 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                 );
                 let backend = create_sync_backend(sync_kind);
                 match backend.start_dev(&project_json, &out_dir, options.sync_port) {
-                    Ok((new_proc, _banner)) => {
+                    Ok((new_proc, banner)) => {
                         sync_proc = new_proc;
                         sync_restart_times.push(now);
+                        if !banner.is_empty() {
+                            eprintln!("{banner}");
+                        }
                         eprintln!(
                             "[rogrid] Restarted `{label}` - reconnect in Studio if disconnected."
                         );

@@ -94,12 +94,12 @@ Queries the live or recently ended Roblox Studio Play session hosted by a runnin
 Prints recent network events (`C->S` and `S->C`) with validation/check outcomes, durations, and source locations.
 
 ```sh
-rogrid inspect events [path] [OPTIONS]
+rogrid inspect events [OPTIONS]
 ```
 
 | Argument / Flag | Default | Description |
 | :--- | :--- | :--- |
-| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
 | `--endpoint <NAME>` | None | Filter by endpoint name (case-insensitive substring, supports `Shop.buyItem` or `Shop::buyItem`). |
 | `--player <NAME>` | None | Filter by player name (case-insensitive substring). |
 | `--outcome <OUTCOME>` | None | Filter by outcome: `ok`, `rejected`, `invalid`, `error`, `left`, `errors`, or `failures`. |
@@ -132,12 +132,12 @@ rogrid inspect state [STORE] [OPTIONS]
 Prints the IR-joined endpoint audit table (calls, rejections, errors, peak latency, source file/line, and unused markers).
 
 ```sh
-rogrid inspect endpoints [path] [OPTIONS]
+rogrid inspect endpoints [OPTIONS]
 ```
 
 | Argument / Flag | Default | Description |
 | :--- | :--- | :--- |
-| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
 | `--unused` | `false` | Show only declared endpoints with `0` calls in the session. |
 | `--session <ID>` | Latest | Target a specific retained session ID. |
 | `--json` | `false` | Emit raw pretty-printed JSON output. |
@@ -147,12 +147,12 @@ rogrid inspect endpoints [path] [OPTIONS]
 Prints a compact numeric and build-sync summary of the session using only IR identifiers and counters.
 
 ```sh
-rogrid inspect summary [path] [OPTIONS]
+rogrid inspect summary [OPTIONS]
 ```
 
 | Argument / Flag | Default | Description |
 | :--- | :--- | :--- |
-| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
 | `--session <ID>` | Latest | Target a specific retained session ID. |
 | `--json` | `false` | Emit raw pretty-printed JSON output. |
 
@@ -161,12 +161,12 @@ rogrid inspect summary [path] [OPTIONS]
 Prints recent Studio Output logs captured during the active session (or Edit-mode Studio logs before a Play session starts), with cross-DataModel Studio broadcast duplicates automatically deduplicated.
 
 ```sh
-rogrid inspect logs [path] [OPTIONS]
+rogrid inspect logs [OPTIONS]
 ```
 
 | Argument / Flag | Default | Description |
 | :--- | :--- | :--- |
-| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
 | `--level <LEVEL>` | None | Filter by log level: `error`, `warning` (alias `warn`), `info`, or `output`. Rejects unknown values. |
 | `--limit <N>` | `50` | Maximum number of log entries to return (capped at `1000`). |
 | `--session <ID>` | Latest | Target a specific retained session ID. |
@@ -177,12 +177,12 @@ rogrid inspect logs [path] [OPTIONS]
 Prints the tokenized local browser URL (`http://127.0.0.1:<port>/inspector#t=<token>`) for the running Inspector UI.
 
 ```sh
-rogrid inspect url [path]
+rogrid inspect url [OPTIONS]
 ```
 
-| Argument | Default | Description |
+| Flag | Default | Description |
 | :--- | :--- | :--- |
-| `[path]` | `.` | Path to the RoGrid project directory. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
 
 ### `rogrid inspect set-state`
 

@@ -446,11 +446,10 @@ fn write_vscode_settings(project_root: &Path) -> Result<(), Vec<Diagnostic>> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    if !ignore_globs
-        .iter()
-        .any(|v| v.as_str() == Some(".rogrid/out/**"))
-    {
-        ignore_globs.push(json!(".rogrid/out/**"));
+    for glob in [".rogrid/out/**", ".rogrid/.staging-*/**"] {
+        if !ignore_globs.iter().any(|v| v.as_str() == Some(glob)) {
+            ignore_globs.push(json!(glob));
+        }
     }
     obj.insert(
         "luau-lsp.ignoreGlobs".to_string(),
@@ -463,6 +462,7 @@ fn write_vscode_settings(project_root: &Path) -> Result<(), Vec<Diagnostic>> {
         .cloned()
         .unwrap_or_default();
     search_exclude.insert("**/.rogrid/out".to_string(), json!(true));
+    search_exclude.insert("**/.rogrid/.staging-*".to_string(), json!(true));
     obj.insert("search.exclude".to_string(), Value::Object(search_exclude));
 
     let mut watcher_exclude = obj
@@ -471,6 +471,7 @@ fn write_vscode_settings(project_root: &Path) -> Result<(), Vec<Diagnostic>> {
         .cloned()
         .unwrap_or_default();
     watcher_exclude.insert("**/.rogrid/out/**".to_string(), json!(true));
+    watcher_exclude.insert("**/.rogrid/.staging-*/**".to_string(), json!(true));
     obj.insert(
         "files.watcherExclude".to_string(),
         Value::Object(watcher_exclude),

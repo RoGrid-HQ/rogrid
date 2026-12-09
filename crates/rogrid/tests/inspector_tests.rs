@@ -696,7 +696,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     assert_eq!(st_in, 200);
 
     let url_out = Command::new(bin)
-        .args(["inspect", "url"])
+        .args(["inspect", "url", "--path"])
         .arg(root)
         .output()
         .expect("run rogrid inspect url");
@@ -709,7 +709,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     assert_eq!(url_str.trim(), server.inspector_url());
 
     let ndjson_out = Command::new(bin)
-        .args(["inspect", "events"])
+        .args(["inspect", "events", "--path"])
         .arg(root)
         .arg("--ndjson")
         .output()
@@ -724,7 +724,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     assert_eq!(parsed_ev["endpoint"], "Shop::buyItem");
 
     let logs_out = Command::new(bin)
-        .args(["inspect", "logs"])
+        .args(["inspect", "logs", "--path"])
         .arg(root)
         .output()
         .expect("run rogrid inspect logs");
@@ -758,7 +758,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
     // 6. CLI returns non-zero exit when no companion server is reachable
     let empty_dir = TempDir::new().unwrap();
     let fail_out = Command::new(bin)
-        .args(["inspect", "summary"])
+        .args(["inspect", "summary", "--path"])
         .arg(empty_dir.path())
         .output()
         .expect("run rogrid inspect summary on uninitialized dir");
@@ -1592,6 +1592,12 @@ return Game
                 .count(),
             1,
             "cross-DM warning duplicate must appear once: {arr:?}"
+        );
+        // Migrated synthetic `s-studio-early` pre-session must be removed (no ghost session)
+        let summary = s.query_summary(None);
+        assert_eq!(
+            summary["sessionsCount"], 1,
+            "migrated synthetic s-studio-* session must not remain as a ghost session: {summary}"
         );
     }
 

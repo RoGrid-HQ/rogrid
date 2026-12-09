@@ -1558,8 +1558,23 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	instance.drain = drain
 
 	function instance.attachNetRoot(netRoot: any)
-		if netRoot == nil or clientLogRemote ~= nil or not env.isStudio() then
+		if netRoot == nil or not env.isStudio() then
 			return
+		end
+		if clientLogRemote ~= nil and clientLogRemote.Parent == netRoot then
+			return
+		end
+		if clientLogConn ~= nil then
+			pcall(function()
+				clientLogConn:Disconnect()
+			end)
+			clientLogConn = nil
+		end
+		if clientLogRemote ~= nil then
+			pcall(function()
+				clientLogRemote:Destroy()
+			end)
+			clientLogRemote = nil
 		end
 		local existingRemote = netRoot:FindFirstChild(CLIENT_LOGS_REMOTE_NAME)
 		if existingRemote ~= nil then
@@ -1590,8 +1605,10 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 						then rawLevel
 						else "output"
 					local msg = entry.message
-					if #msg > MAX_CLIENT_LOG_BYTES then
-						msg = string.sub(msg, 1, MAX_CLIENT_LOG_BYTES)
+					if utf8.len(msg) == nil then
+						msg = "[non-utf8 client log: " .. toHex(msg, MAX_BUFFER_PREVIEW_BYTES) .. "]"
+					elseif #msg > MAX_CLIENT_LOG_BYTES then
+						msg = (truncateValidUtf8(msg, MAX_CLIENT_LOG_BYTES))
 					end
 					nextSeq += 1
 					ringPush(clientLogRing, {

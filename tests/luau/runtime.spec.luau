@@ -5334,11 +5334,31 @@ test("v0.8.0 feedback fixes: buffer-wire callEndpoint args, client log bridge, w
 	clientLogRemote:FireServer({
 		{ level = "output", message = "[Client] booted HUD" },
 		{ level = "warning", message = "[Client] low fps" },
+		{ level = "output", message = "\255\254bad-utf8" },
+		{ level = "output", message = string.rep("\195\169", 5000) }, -- 10,000 bytes of 2-byte UTF-8 'é'
 	})
 	local drained = bf:Invoke("drain", 0)
-	assertTrue(type(drained.clientLogs) == "table" and #drained.clientLogs == 2, "drain must include clientLogs")
+	assertTrue(type(drained.clientLogs) == "table" and #drained.clientLogs == 4, "drain must include all 4 clientLogs")
 	assertEqual(drained.clientLogs[1].message, "[Client] booted HUD")
 	assertEqual(drained.clientLogs[2].level, "warning")
+	assertTrue(
+		utf8.len(drained.clientLogs[3].message) ~= nil
+			and string.find(drained.clientLogs[3].message, "non-utf8", 1, true) ~= nil,
+		"non-UTF-8 client log must be sanitized to valid UTF-8"
+	)
+	assertTrue(
+		utf8.len(drained.clientLogs[4].message) ~= nil and #drained.clientLogs[4].message <= 8192,
+		"overlong multi-byte client log must truncate cleanly on UTF-8 boundary"
+	)
+
+	-- Re-attaching attachNetRoot after old remote is destroyed recreates the remote cleanly
+	clientLogRemote:Destroy()
+	local inspAnyAttach: any = insp
+	inspAnyAttach.attachNetRoot(netRoot)
+	assertTrue(
+		netRoot:FindFirstChild("__RoGridDevClientLogs") ~= nil,
+		"attachNetRoot must recreate remote if previous remote was destroyed"
+	)
 
 	-- 3. Issue 4: Client .watch callback error logs full traceback with file/line info
 	RoGrid._internal.initClient(schema)

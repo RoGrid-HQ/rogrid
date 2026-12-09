@@ -517,6 +517,26 @@ fn incremental_emit_preserves_realm_dirs_skips_unchanged_and_removes_stale() {
             .is_dir(),
         "Rojo-mapped Client dir must remain intact across incremental emits"
     );
+    // Case-only rename (`Const.luau` -> `const.luau`) must leave the new-cased output intact
+    // on both case-sensitive (Linux) and case-insensitive (Windows/macOS) filesystems.
+    fs::remove_file(dir.path().join("src/shared/Const.luau")).unwrap();
+    write_file(
+        dir.path(),
+        "src/shared/const.luau",
+        "--!strict\nreturn { X = 1 }\n",
+    );
+    let third = check_project(dir.path()).expect("case-only rename incremental check ok");
+    let shared_dir = third.emitted.out_dir.join("ReplicatedStorage/Shared");
+    let shared_names: Vec<String> = fs::read_dir(&shared_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        shared_names,
+        vec!["const.luau".to_string()],
+        "case-only rename must produce exact new casing without deleting the module"
+    );
+
     // Staging directories must be cleaned up.
     for entry in fs::read_dir(dir.path().join(".rogrid")).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().to_string();

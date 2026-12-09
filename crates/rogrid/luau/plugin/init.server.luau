@@ -125,10 +125,10 @@ local function isSkippedReplicatedStorageDescendant(inst: Instance): boolean
 	return false
 end
 
-local function postJsonWithResponse(url: string, payload: any): (boolean, any)
+local function postJsonWithResponse(url: string, payload: any): (boolean, any, number?)
 	local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
 	if not encodeOk then
-		return false, nil
+		return false, nil, 400
 	end
 	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
 		Url = url,
@@ -136,17 +136,31 @@ local function postJsonWithResponse(url: string, payload: any): (boolean, any)
 		Headers = { ["Content-Type"] = "application/json" },
 		Body = encoded,
 	})
-	if not reqOk or not res.Success then
-		return false, nil
+	if not reqOk then
+		return false, nil, nil
+	end
+	if not res.Success then
+		return false, nil, res.StatusCode
 	end
 	local decOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
-	return true, if decOk then data else nil
+	return true, if decOk then data else nil, res.StatusCode
+end
+
+local function isTransientPostError(statusCode: number?): boolean
+	return statusCode == nil or statusCode >= 500
+end
+
+local function postJsonWithStatus(url: string, payload: any): (boolean, number?)
+	local ok, _data, statusCode = postJsonWithResponse(url, payload)
+	return ok, statusCode
 end
 
 local function postJson(url: string, payload: any): boolean
 	local ok = postJsonWithResponse(url, payload)
 	return ok
 end
+
+local MAX_LOG_BATCH_RETRIES = 3
 
 local activeMaxWorldNodes = MAX_WORLD_NODES
 local activeSyncedServices: { string } = SYNCED_SERVICES
@@ -214,8 +228,15 @@ local function createLogQueue()
 		if not active then
 			return
 		end
-		for _, entry in ipairs(batch) do
-			enqueueEntry(entry)
+		-- Prepend failed oldest entries back at the head in reverse order so chronological
+		-- ordering is preserved ahead of logs captured during the failed send.
+		for i = #batch, 1, -1 do
+			if count >= MAX_LOG_QUEUE then
+				break
+			end
+			head = if head <= 1 then MAX_LOG_QUEUE else head - 1
+			buf[head] = batch[i]
+			count += 1
 		end
 	end
 
@@ -367,14 +388,20 @@ if RunService:IsRunning() then
 				return
 			end
 			if logsRemote ~= nil and logsRemote:IsA("RemoteEvent") then
+				local fireRetries = 0
 				while running and logsRemote.Parent ~= nil do
 					local batch = clientQueue.takeBatch()
 					if batch ~= nil then
 						local okFire = pcall(function()
 							(logsRemote :: RemoteEvent):FireServer(batch)
 						end)
-						if not okFire then
+						if okFire then
+							fireRetries = 0
+						elseif running and fireRetries < MAX_LOG_BATCH_RETRIES then
+							fireRetries += 1
 							clientQueue.restoreBatch(batch)
+						else
+							fireRetries = 0
 						end
 					end
 					task.wait(LOG_FLUSH_INTERVAL_SECONDS)
@@ -384,11 +411,23 @@ if RunService:IsRunning() then
 			-- Fallback if running without RoGridInspector (e.g., standalone Studio place)
 			while running do
 				if pingServer(host, port) then
+					local postRetries = 0
 					while running do
 						local batch = clientQueue.takeBatch()
 						if batch ~= nil then
-							if not postJson(`{url}/v1/logs`, { dm = "client", entries = batch }) then
+							local okPost, statusCode =
+								postJsonWithStatus(`{url}/v1/logs`, { dm = "client", entries = batch })
+							if okPost then
+								postRetries = 0
+							elseif
+								running
+								and isTransientPostError(statusCode)
+								and postRetries < MAX_LOG_BATCH_RETRIES
+							then
+								postRetries += 1
 								clientQueue.restoreBatch(batch)
+							else
+								postRetries = 0
 							end
 						end
 						task.wait(LOG_FLUSH_INTERVAL_SECONDS)
@@ -408,6 +447,7 @@ if RunService:IsRunning() then
 	local lastAckSeq = 0
 	local lastSessionId: string? = nil
 	local lastProjectName: string? = nil
+	local failedLogRetries = 0
 	local lastBuildId: number? = nil
 	local lastRevision: string? = nil
 	local activePollKey: string? = nil
@@ -498,8 +538,9 @@ if RunService:IsRunning() then
 			if logs ~= nil then
 				payload.logs = logs
 			end
-			local okPost = postJson(`{url}/v1/telemetry`, payload)
+			local okPost, statusCode = postJsonWithStatus(`{url}/v1/telemetry`, payload)
 			if okPost then
+				failedLogRetries = 0
 				lastPostClock = os.clock()
 				if drained ~= nil and type(drained.latestSeq) == "number" then
 					if drained.latestSeq > lastAckSeq then
@@ -509,7 +550,12 @@ if RunService:IsRunning() then
 					end
 				end
 			elseif logs ~= nil then
-				logQueue.restoreBatch(logs)
+				if running and isTransientPostError(statusCode) and failedLogRetries < MAX_LOG_BATCH_RETRIES then
+					failedLogRetries += 1
+					logQueue.restoreBatch(logs)
+				else
+					failedLogRetries = 0
+				end
 			end
 		end
 
@@ -526,7 +572,6 @@ if RunService:IsRunning() then
 		if connected and lastSessionId ~= nil then
 			pcall(flushTelemetry, true)
 		end
-		table.clear(logQueue)
 	end)
 
 	local function executeQueuedCommand(bf: BindableFunction, pollKey: string, cmd: any)

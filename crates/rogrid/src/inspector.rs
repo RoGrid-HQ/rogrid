@@ -1417,6 +1417,7 @@ impl InspectorStore {
         // If a real RoGridInspector session supersedes a recent synthetic `s-studio-*` pre-session
         // (created by logs arriving before the inspector bindable attached), carry its logs forward.
         let mut carried_pre_session_logs: Vec<InspectorLogEntry> = Vec::new();
+        let mut migrated_synthetic_ids: Vec<String> = Vec::new();
         let pre_session_cutoff = now.saturating_sub(15_000);
         for prev in &mut self.sessions {
             if prev.ended_at.is_none() && prev.dm == dm {
@@ -1427,8 +1428,13 @@ impl InspectorStore {
                     && prev.events.is_empty()
                 {
                     carried_pre_session_logs.extend(prev.logs.iter().cloned());
+                    migrated_synthetic_ids.push(prev.session_id.clone());
                 }
             }
+        }
+        if !migrated_synthetic_ids.is_empty() {
+            self.sessions
+                .retain(|s| !migrated_synthetic_ids.iter().any(|id| id == &s.session_id));
         }
         while self.sessions.len() >= MAX_RETAINED_SESSIONS {
             self.sessions.remove(0);
