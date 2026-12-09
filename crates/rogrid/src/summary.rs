@@ -108,6 +108,11 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
         )
         .unwrap();
     }
+    writeln!(
+        out,
+        "  wire: auto-selected per endpoint (standard = native args, buffer = packed binary; https://rogrid.dev/docs/reference/config/#network)"
+    )
+    .unwrap();
 
     append_replicated_state_summary(ir, &mut out);
     append_world_tags_summary(ir, &mut out);

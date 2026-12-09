@@ -306,8 +306,9 @@ impl TypeIR {
         }
     }
 
-    /// Renders a deeply `read`-only Luau type expression for client `@net/server/*` state views.
-    pub fn to_readonly_luau_type(&self) -> String {
+    /// Renders a Luau type expression compatible with both old and new `luau-lsp` type solvers
+    /// (omits `read`/`write` property modifiers so default `luau-lsp` works without solver FFlags).
+    pub fn to_stub_luau_type(&self) -> String {
         match self {
             TypeIR::Boolean => "boolean".to_string(),
             TypeIR::Number | TypeIR::CompactNumber(_) => "number".to_string(),
@@ -325,14 +326,14 @@ impl TypeIR {
                 item_name,
             } => format!("Enum.{enum_name}.{item_name}"),
             TypeIR::Optional(inner) => match inner.as_ref() {
-                TypeIR::Union(_) => format!("({})?", inner.to_readonly_luau_type()),
-                _ => format!("{}?", inner.to_readonly_luau_type()),
+                TypeIR::Union(_) => format!("({})?", inner.to_stub_luau_type()),
+                _ => format!("{}?", inner.to_stub_luau_type()),
             },
-            TypeIR::Array(elem) => format!("{{ read {} }}", elem.to_readonly_luau_type()),
+            TypeIR::Array(elem) => format!("{{ {} }}", elem.to_stub_luau_type()),
             TypeIR::Map { key, value } => format!(
-                "{{ read [{}]: {} }}",
-                key.to_readonly_luau_type(),
-                value.to_readonly_luau_type()
+                "{{ [{}]: {} }}",
+                key.to_stub_luau_type(),
+                value.to_stub_luau_type()
             ),
             TypeIR::Record(fields) => {
                 if fields.is_empty() {
@@ -340,13 +341,13 @@ impl TypeIR {
                 }
                 let parts: Vec<String> = fields
                     .iter()
-                    .map(|f| format!("read {}: {}", f.name, f.ty.to_readonly_luau_type()))
+                    .map(|f| format!("{}: {}", f.name, f.ty.to_stub_luau_type()))
                     .collect();
                 format!("{{ {} }}", parts.join(", "))
             }
             TypeIR::Union(variants) => variants
                 .iter()
-                .map(TypeIR::to_readonly_luau_type)
+                .map(TypeIR::to_stub_luau_type)
                 .collect::<Vec<_>>()
                 .join(" | "),
         }

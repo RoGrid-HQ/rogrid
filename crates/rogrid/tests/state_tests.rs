@@ -129,24 +129,30 @@ local _ = current
     let rogrid_stub = fs::read_to_string(root.join(".rogrid/stubs/rogrid/init.luau")).unwrap();
     assert!(rogrid_stub.contains("export type StateHandle<T>"));
     assert!(rogrid_stub.contains("export type PlayerStateHandle<T>"));
-    assert!(rogrid_stub.contains("read state: <T>(initial: T) -> StateHandle<T>"));
-    assert!(rogrid_stub.contains("read playerState: <T>(initial: T) -> PlayerStateHandle<T>"));
+    assert!(rogrid_stub.contains("state: <T>(initial: T) -> StateHandle<T>"));
+    assert!(rogrid_stub.contains("playerState: <T>(initial: T) -> PlayerStateHandle<T>"));
     let parsed_rogrid = full_moon::parse_fallible(&rogrid_stub, LuaVersion::luau());
     assert!(
         parsed_rogrid.errors().is_empty(),
         "rogrid stub must parse cleanly: {:?}",
         parsed_rogrid.errors()
     );
+    // Generated stubs must not emit Luau `read ` property modifiers (old luau-lsp solver compatibility).
+    assert!(
+        !rogrid_stub.contains("\tread ") && !rogrid_stub.contains("{ read "),
+        "rogrid stub must not emit `read ` property modifiers:\n{rogrid_stub}"
+    );
 
-    // 2. `@net/server/Match` and `@net/server/Profile` stubs are deeply read-only and parse cleanly
+    // 2. `@net/server/Match` and `@net/server/Profile` stubs parse cleanly without `read ` modifiers
     let match_stub = fs::read_to_string(root.join(".rogrid/stubs/net/server/Match.luau")).unwrap();
     assert!(match_stub.contains("export type ReadOnly_state ="));
-    assert!(match_stub.contains("read phase:"));
-    assert!(match_stub.contains("read timeLeft: number"));
-    assert!(match_stub.contains("read get: () -> ReadOnly_state"));
+    assert!(match_stub.contains("phase:"));
+    assert!(match_stub.contains("timeLeft: number"));
+    assert!(match_stub.contains("get: () -> ReadOnly_state"));
     assert!(match_stub.contains(
-        "read watch: (fn: (value: ReadOnly_state, previous: ReadOnly_state?) -> ()) -> StateConnection"
+        "watch: (fn: (value: ReadOnly_state, previous: ReadOnly_state?) -> ()) -> StateConnection"
     ));
+    assert!(!match_stub.contains("read "));
     assert!(!match_stub.contains("set:"));
     assert!(!match_stub.contains("update:"));
     let parsed_match_stub = full_moon::parse_fallible(&match_stub, LuaVersion::luau());
@@ -158,7 +164,8 @@ local _ = current
 
     let profile_stub =
         fs::read_to_string(root.join(".rogrid/stubs/net/server/Profile.luau")).unwrap();
-    assert!(profile_stub.contains("read get: () -> ReadOnly_data"));
+    assert!(profile_stub.contains("get: () -> ReadOnly_data"));
+    assert!(!profile_stub.contains("read "));
     assert!(!profile_stub.contains("player: Player"));
     let parsed_profile_stub = full_moon::parse_fallible(&profile_stub, LuaVersion::luau());
     assert!(
@@ -523,21 +530,22 @@ local _ = Combat.stats.all()
     assert!(rogrid_stub.contains("export type PublicKeyedMapHandle<K, T>"));
     assert!(rogrid_stub.contains("export type PrivatePlayerMapHandle<T>"));
     assert!(rogrid_stub.contains("export type PrivateKeyedMapHandle<K, T>"));
-    assert!(rogrid_stub.contains("read publicMap:"));
-    assert!(rogrid_stub.contains("read privateMap:"));
+    assert!(rogrid_stub.contains("publicMap:"));
+    assert!(rogrid_stub.contains("privateMap:"));
 
     // 2. Client @net/server/Combat stub has key-typed get/all/watch/watchAll
     let net_stub =
         fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Combat.luau")).unwrap();
     assert!(net_stub.contains("export type ReadOnly_stats ="));
-    assert!(net_stub.contains("read get: (key: Player) -> ReadOnly_stats?,"));
-    assert!(net_stub.contains("read all: () -> { [Player]: ReadOnly_stats },"));
-    assert!(net_stub.contains("read watch: (key: Player, fn: (value: ReadOnly_stats?, previous: ReadOnly_stats?) -> ()) -> StateConnection,"));
-    assert!(net_stub.contains("read watchAll: (fn: (key: Player, value: ReadOnly_stats?, previous: ReadOnly_stats?) -> ()) -> StateConnection,"));
-    assert!(net_stub.contains("read get: (key: string) -> ReadOnly_teams?,"));
-    assert!(net_stub.contains("read get: (key: number) -> ReadOnly_secrets?,"));
-    assert!(net_stub.contains("read get: () -> ReadOnly_round,"));
-    assert!(net_stub.contains("read get: () -> ReadOnly_bag,"));
+    assert!(net_stub.contains("get: (key: Player) -> ReadOnly_stats?,"));
+    assert!(net_stub.contains("all: () -> { [Player]: ReadOnly_stats },"));
+    assert!(net_stub.contains("watch: (key: Player, fn: (value: ReadOnly_stats?, previous: ReadOnly_stats?) -> ()) -> StateConnection,"));
+    assert!(net_stub.contains("watchAll: (fn: (key: Player, value: ReadOnly_stats?, previous: ReadOnly_stats?) -> ()) -> StateConnection,"));
+    assert!(net_stub.contains("get: (key: string) -> ReadOnly_teams?,"));
+    assert!(net_stub.contains("get: (key: number) -> ReadOnly_secrets?,"));
+    assert!(net_stub.contains("get: () -> ReadOnly_round,"));
+    assert!(net_stub.contains("get: () -> ReadOnly_bag,"));
+    assert!(!net_stub.contains("read "));
 
     // 3. Runtime client proxy uses createPublicMapProxy / createPrivateMapProxy
     let net_proxy = fs::read_to_string(
@@ -849,9 +857,10 @@ return Data
     let client_stub =
         std::fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Data.luau")).unwrap();
     assert!(
-        client_stub.contains("read isReady: () -> boolean"),
+        client_stub.contains("isReady: () -> boolean"),
         "client stub must include isReady() for savedState/mirrorState:\n{client_stub}"
     );
+    assert!(!client_stub.contains("read "));
 
     // Verify revision changes when switching playerState <-> savedState
     let dir2 = TempDir::new().unwrap();

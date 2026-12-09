@@ -106,7 +106,7 @@ fn add_datastore_scaffolds_and_compiles_all_seven_libraries() {
         let client_stub =
             fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Data.luau")).unwrap();
         assert!(
-            client_stub.contains("read isReady: () -> boolean"),
+            client_stub.contains("isReady: () -> boolean"),
             "client @net/server/Data stub must expose managed state proxy for {}",
             lib.slug()
         );

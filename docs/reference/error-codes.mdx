@@ -1,6 +1,6 @@
 ---
 title: Error Codes
-description: Complete catalog of all 20 RoGrid compiler and CLI diagnostic codes with causes and fixes.
+description: Complete catalog of all 21 RoGrid compiler and CLI diagnostic codes with causes and fixes.
 slug: reference/error-codes
 ---
 
@@ -238,4 +238,15 @@ Common causes:
 - `rogrid plugin install`, `uninstall`, or `status` could not detect the default Roblox Studio Plugins directory (for example on Linux or when `LOCALAPPDATA` / `HOME` is unset).
 - Failed to serialize or open `RoGrid.rbxm`.
 
-**Fix:** Pass `--path <plugins-dir>` explicitly (or use `rogrid plugin export RoGrid.rbxm` to save a copy and install it manually).
+**Fix:** Pass `--path <plugins-dir>` explicitly (or set `ROGRID_PLUGINS_DIR`, or use `rogrid plugin export RoGrid.rbxm` to save a copy and install it manually).
+
+### `inspect/error`
+
+**Live Inspector CLI connection, request, or command error.**
+
+Common causes:
+- `.rogrid/companion.json` does not exist because `rogrid dev` is not running (or was started with `--no-plugin`).
+- The companion server is unreachable or returned an error (for example `--read-only` mode rejected a write command, no active Play Solo session is connected, or the running Studio build has a stale schema revision).
+- An invalid JSON argument, player selector, or state path was passed to `rogrid inspect set-state`, `call`, or `replay`.
+
+**Fix:** Start `rogrid dev` in the project directory (without `--no-plugin`), press Play in Roblox Studio for live write commands, and check the exact error message returned by the CLI.

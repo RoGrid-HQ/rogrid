@@ -273,8 +273,8 @@ name = "{project_name}"
         r#"--!strict
 
 export type Greeting = {
-	read message: string,
-	read serverTime: number,
+	message: string,
+	serverTime: number,
 }
 
 local Types = {}
@@ -324,10 +324,10 @@ return Banner
     write_if_missing(
         &project_root.join("src/server/main.luau"),
         r#"--!strict
-local Players = game:GetService("Players")
+local RoGrid = require("@rogrid")
 local Banner = require("@net/client/Banner")
 
-Players.PlayerAdded:Connect(function(player: Player)
+RoGrid.onPlayer(function(player: Player)
 	Banner.announce.fire(player, `Welcome to the game, {player.Name}!`)
 end)
 "#,

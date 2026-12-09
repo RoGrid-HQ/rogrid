@@ -14,8 +14,9 @@ use rogrid::companion::{
 use rogrid::dev::{BuildCycleOutcome, run_build_cycle_with_live_world};
 use rogrid::diagnostics::codes;
 use rogrid::plugin::{
-    PLUGIN_FILENAME, PLUGIN_SOURCE, PluginStatus, UninstallOutcome, export_plugin, install_plugin,
-    plugin_status, uninstall_plugin,
+    PLUGIN_FILENAME, PLUGIN_SOURCE, PluginStatus, UninstallOutcome,
+    detect_linux_studio_plugins_dir_in, export_plugin, install_plugin, plugin_status,
+    uninstall_plugin,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -461,4 +462,45 @@ fn companion_blocks_csrf_bad_host_oversized_headers_and_quadratic_logs() {
     );
 
     server.shutdown();
+}
+
+#[test]
+fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
+    // 1. Empty home -> None (preserves headless Linux behavior)
+    let empty_home = TempDir::new().unwrap();
+    assert_eq!(
+        detect_linux_studio_plugins_dir_in(empty_home.path(), Some("alice")),
+        None
+    );
+
+    // 2. Tuxblox (~/.tuxblox/roblox/Plugins)
+    let tux_home = TempDir::new().unwrap();
+    let tux_plugins = tux_home.path().join(".tuxblox/roblox/Plugins");
+    fs::create_dir_all(&tux_plugins).unwrap();
+    assert_eq!(
+        detect_linux_studio_plugins_dir_in(tux_home.path(), Some("alice")),
+        Some(tux_plugins)
+    );
+
+    // 3. Vinegar Flatpak
+    let flatpak_home = TempDir::new().unwrap();
+    let flatpak_plugins = flatpak_home.path().join(
+        ".var/app/org.vinegarhq.Vinegar/data/vinegar/prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins",
+    );
+    fs::create_dir_all(&flatpak_plugins).unwrap();
+    assert_eq!(
+        detect_linux_studio_plugins_dir_in(flatpak_home.path(), Some("alice")),
+        Some(flatpak_plugins)
+    );
+
+    // 4. Vinegar native (falls back to scanning users/ when $USER differs)
+    let native_home = TempDir::new().unwrap();
+    let native_plugins = native_home.path().join(
+        ".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox/Plugins",
+    );
+    fs::create_dir_all(&native_plugins).unwrap();
+    assert_eq!(
+        detect_linux_studio_plugins_dir_in(native_home.path(), Some("alice")),
+        Some(native_plugins)
+    );
 }

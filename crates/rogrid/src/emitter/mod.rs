@@ -5,12 +5,171 @@ pub mod runtime;
 pub mod stubs;
 pub mod validators;
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use walkdir::WalkDir;
 
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 use crate::ir::{ProjectIR, Realm};
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Guard that cleans up a temporary staging directory on drop.
+struct StagingDirGuard<'a> {
+    project_root: &'a Path,
+    dir: PathBuf,
+}
+
+impl Drop for StagingDirGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs_util::safe_remove_dir_all(self.project_root, &self.dir);
+    }
+}
+
+/// Incrementally syncs `staging_dir` into `target_dir` without deleting mapped directories or
+/// rewriting unchanged files:
+/// - Verifies no symlink/junction exists anywhere inside `target_dir`.
+/// - Atomically writes only files whose bytes changed (via `safe_write_file`).
+/// - Removes stale files and empty non-preserved subdirectories that are no longer in `staging_dir`.
+fn sync_dir_incremental(
+    project_root: &Path,
+    staging_dir: &Path,
+    target_dir: &Path,
+    preserved_rel_dirs: &[&str],
+) -> Result<(), Diagnostic> {
+    fs_util::safe_create_dir_all(project_root, target_dir)?;
+
+    // Reject symlinks/junctions anywhere inside the existing target tree before mutating anything.
+    for entry in WalkDir::new(target_dir).follow_links(false) {
+        let entry = entry.map_err(|e| {
+            Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!("failed to walk `{}`: {e}", fs_util::to_posix(target_dir)),
+            )
+        })?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+            Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!(
+                    "failed to inspect `{}`: {e}",
+                    fs_util::to_posix(entry.path())
+                ),
+            )
+        })?;
+        if fs_util::is_symlink_or_reparse(&meta) {
+            return Err(Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!(
+                    "refusing to sync across symlink/junction `{}`",
+                    fs_util::to_posix(entry.path())
+                ),
+            ));
+        }
+    }
+
+    let mut expected_files: HashSet<PathBuf> = HashSet::new();
+    let mut expected_dirs: HashSet<PathBuf> = HashSet::new();
+    for rel in preserved_rel_dirs {
+        let p = PathBuf::from(rel);
+        fs_util::safe_create_dir_all(project_root, &target_dir.join(&p))?;
+        let mut cursor = PathBuf::new();
+        for comp in p.components() {
+            cursor.push(comp);
+            expected_dirs.insert(cursor.clone());
+        }
+    }
+
+    // 1. Copy new or changed files atomically from staging into target.
+    for entry in WalkDir::new(staging_dir).follow_links(false) {
+        let entry = entry.map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!(
+                    "failed to walk staging dir `{}`: {e}",
+                    fs_util::to_posix(staging_dir)
+                ),
+            )
+        })?;
+        let Ok(rel) = entry.path().strip_prefix(staging_dir) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let dest = target_dir.join(rel);
+        if entry.file_type().is_dir() {
+            fs_util::safe_create_dir_all(project_root, &dest)?;
+            expected_dirs.insert(rel.to_path_buf());
+        } else if entry.file_type().is_file() {
+            expected_files.insert(rel.to_path_buf());
+            if let Some(parent) = rel.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let mut cursor = PathBuf::new();
+                for comp in parent.components() {
+                    cursor.push(comp);
+                    expected_dirs.insert(cursor.clone());
+                }
+            }
+            let new_bytes = fs::read(entry.path()).map_err(|e| {
+                Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!(
+                        "failed to read staged file `{}`: {e}",
+                        fs_util::to_posix(entry.path())
+                    ),
+                )
+            })?;
+            let unchanged = fs::read(&dest).map(|old| old == new_bytes).unwrap_or(false);
+            if !unchanged {
+                fs_util::safe_write_file(project_root, &dest, &new_bytes)?;
+            }
+        }
+    }
+
+    // 2. Delete stale files and empty non-expected subdirectories (bottom-up).
+    let mut existing_files: Vec<PathBuf> = Vec::new();
+    let mut existing_dirs: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(target_dir).follow_links(false) {
+        let entry = entry.map_err(|e| {
+            Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!("failed to walk `{}`: {e}", fs_util::to_posix(target_dir)),
+            )
+        })?;
+        let Ok(rel) = entry.path().strip_prefix(target_dir) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        if entry.file_type().is_file() {
+            if !expected_files.contains(rel) {
+                existing_files.push(entry.path().to_path_buf());
+            }
+        } else if entry.file_type().is_dir() && !expected_dirs.contains(rel) {
+            existing_dirs.push(entry.path().to_path_buf());
+        }
+    }
+
+    for stale_file in existing_files {
+        fs_util::safe_remove_file(project_root, &stale_file)?;
+    }
+
+    // Remove deepest stale directories first.
+    existing_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for stale_dir in existing_dirs {
+        // Only remove if now empty (non-empty dirs are ignored safely).
+        let _ = fs::remove_dir(&stale_dir);
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitMode {
@@ -33,7 +192,7 @@ pub struct EmitOutput {
 }
 
 /// Emits `.rogrid/` in `EmitMode::Dev` (compiled line-preserved output, bundled runtime,
-/// validators/schema, `read`-only stubs, auto-boot scripts, root `.luaurc`, `default.project.json`,
+/// validators/schema, typed editor stubs, auto-boot scripts, root `.luaurc`, `default.project.json`,
 /// `sourcemap.json`). Refuses symlinks and Windows junctions across all target paths.
 pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput, Diagnostic> {
     emit_project_with_mode(ir, config, EmitMode::Dev, 1)
@@ -69,36 +228,55 @@ pub fn emit_project_with_options(
 
     // Verify `.rogrid`, target out dir, and (in Dev) `.rogrid/stubs` are not symlinks/junctions.
     fs_util::ensure_no_symlink_or_escape(project_root, &rogrid_dir)?;
-    fs_util::safe_remove_dir_all(project_root, &out_dir)?;
+    fs_util::ensure_no_symlink_or_escape(project_root, &out_dir)?;
     if mode == EmitMode::Dev {
-        fs_util::safe_remove_dir_all(project_root, &stubs_dir)?;
+        fs_util::ensure_no_symlink_or_escape(project_root, &stubs_dir)?;
     }
+
+    // Emit into isolated staging dirs inside `.rogrid/`, then sync incrementally into `out_dir` /
+    // `stubs_dir` so Rojo / Argon / Luau-LSP never observe mapped directories disappearing mid-rebuild.
+    let stage_id = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stage_out = rogrid_dir.join(format!(".staging-{out_name}-{pid}-{stage_id}"));
+    let _stage_out_guard = StagingDirGuard {
+        project_root,
+        dir: stage_out.clone(),
+    };
+    let stage_stubs = rogrid_dir.join(format!(".staging-stubs-{pid}-{stage_id}"));
+    let _stage_stubs_guard = if mode == EmitMode::Dev {
+        Some(StagingDirGuard {
+            project_root,
+            dir: stage_stubs.clone(),
+        })
+    } else {
+        None
+    };
 
     fs_util::safe_create_dir_all(
         project_root,
-        &out_dir.join("ReplicatedStorage").join("Shared"),
+        &stage_out.join("ReplicatedStorage").join("Shared"),
     )?;
     fs_util::safe_create_dir_all(
         project_root,
-        &out_dir.join("ServerScriptService").join("Server"),
+        &stage_out.join("ServerScriptService").join("Server"),
     )?;
     fs_util::safe_create_dir_all(
         project_root,
-        &out_dir
+        &stage_out
             .join("StarterPlayer")
             .join("StarterPlayerScripts")
             .join("Client"),
     )?;
     if mode == EmitMode::Dev {
-        fs_util::safe_create_dir_all(project_root, &stubs_dir)?;
+        fs_util::safe_create_dir_all(project_root, &stage_stubs)?;
     }
 
     // 1. Emit compiled user modules (exact line-preserving output)
     for m in &ir.modules {
         let realm_out_base = match m.realm {
-            Realm::Shared => out_dir.join("ReplicatedStorage").join("Shared"),
-            Realm::Server => out_dir.join("ServerScriptService").join("Server"),
-            Realm::Client => out_dir
+            Realm::Shared => stage_out.join("ReplicatedStorage").join("Shared"),
+            Realm::Server => stage_out.join("ServerScriptService").join("Server"),
+            Realm::Client => stage_out
                 .join("StarterPlayer")
                 .join("StarterPlayerScripts")
                 .join("Client"),
@@ -126,24 +304,24 @@ pub fn emit_project_with_options(
     }
 
     // 2. Emit bundled runtime (Dev also emits server-only `ServerScriptService/RoGridInspector.luau`)
-    runtime::emit_runtime(&out_dir, mode).map_err(|e| {
+    runtime::emit_runtime(&stage_out, mode).map_err(|e| {
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit runtime: {e}"))
     })?;
 
     // 3. Emit generated Schema.luau with runtime validators & revision hash
-    validators::emit_schema(ir, &out_dir).map_err(|e| {
+    validators::emit_schema(ir, &stage_out).map_err(|e| {
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit schema: {e}"))
     })?;
 
-    // 4. Emit editor `read`-only stubs (Dev) & runtime Net proxies
+    // 4. Emit typed editor stubs (Dev) & runtime Net proxies
     match mode {
         EmitMode::Dev => {
-            stubs::emit_stubs_and_proxies(ir, &stubs_dir, &out_dir).map_err(|e| {
+            stubs::emit_stubs_and_proxies(ir, &stage_stubs, &stage_out).map_err(|e| {
                 Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit stubs: {e}"))
             })?;
         }
         EmitMode::Release => {
-            stubs::emit_proxies_only(ir, &out_dir).map_err(|e| {
+            stubs::emit_proxies_only(ir, &stage_out).map_err(|e| {
                 Diagnostic::error(
                     codes::BUILD_FAILED,
                     format!("failed to emit net proxies: {e}"),
@@ -155,7 +333,7 @@ pub fn emit_project_with_options(
     // 5. Emit server & client auto-boot scripts (including server-only tag metadata & dev inspector hook)
     bootstrap::emit_bootstrap_scripts(
         ir,
-        &out_dir,
+        &stage_out,
         mode,
         dev_build_id,
         if mode == EmitMode::Dev {
@@ -170,6 +348,23 @@ pub fn emit_project_with_options(
             format!("failed to emit boot scripts: {e}"),
         )
     })?;
+
+    // Sync staged trees atomically into the live target dirs without removing mapped realm dirs.
+    sync_dir_incremental(
+        project_root,
+        &stage_out,
+        &out_dir,
+        &[
+            "ReplicatedStorage/Shared",
+            "ReplicatedStorage/RoGrid",
+            "ReplicatedStorage/Net",
+            "ServerScriptService/Server",
+            "StarterPlayer/StarterPlayerScripts/Client",
+        ],
+    )?;
+    if mode == EmitMode::Dev {
+        sync_dir_incremental(project_root, &stage_stubs, &stubs_dir, &[])?;
+    }
 
     // 6. Emit project files (Release writes isolated `.rogrid/release.project.json` without clobbering dev files)
     match mode {

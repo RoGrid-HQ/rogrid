@@ -145,29 +145,30 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     // Entry main without top-level return gets trailing `return nil` without shifting earlier lines
     assert!(out_client_main.trim_end().ends_with("return nil"));
 
-    // 2. Read-only `@net/server/Lobby` stub (and private `resetAll` NOT exposed)
+    // 2. Typed `@net/server/Lobby` stub (and private `resetAll` NOT exposed)
     let lobby_stub =
         fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Lobby.luau")).unwrap();
     assert!(lobby_stub.contains("local Types = require(\"@shared/Types\")"));
-    assert!(lobby_stub.contains("read setReady: {"));
-    assert!(lobby_stub.contains("read fire: (ready: boolean) -> (),"));
-    assert!(lobby_stub.contains("read invoke: (slot: number) -> Types.Loadout,"));
+    assert!(lobby_stub.contains("setReady: {"));
+    assert!(lobby_stub.contains("fire: (ready: boolean) -> (),"));
+    assert!(lobby_stub.contains("invoke: (slot: number) -> Types.Loadout,"));
     assert!(
-        lobby_stub
-            .contains("read invokeWithTimeout: (timeout: number, slot: number) -> Types.Loadout,")
+        lobby_stub.contains("invokeWithTimeout: (timeout: number, slot: number) -> Types.Loadout,")
     );
     assert!(!lobby_stub.contains("resetAll"));
+    assert!(!lobby_stub.contains("read "));
 
-    // 3. Read-only `@net/client/ui/Notifications` stub
+    // 3. Typed `@net/client/ui/Notifications` stub
     let notif_stub = fs::read_to_string(
         dir.path()
             .join(".rogrid/stubs/net/client/ui/Notifications.luau"),
     )
     .unwrap();
-    assert!(notif_stub.contains("read fire: (player: Player, message: string) -> (),"));
-    assert!(notif_stub.contains("read fireAll: (message: string) -> (),"));
-    assert!(notif_stub.contains("read fireExcept: (excluded: Player, message: string) -> (),"));
-    assert!(notif_stub.contains("read fireList: (players: { Player }, message: string) -> (),"));
+    assert!(notif_stub.contains("fire: (player: Player, message: string) -> (),"));
+    assert!(notif_stub.contains("fireAll: (message: string) -> (),"));
+    assert!(notif_stub.contains("fireExcept: (excluded: Player, message: string) -> (),"));
+    assert!(notif_stub.contains("fireList: (players: { Player }, message: string) -> (),"));
+    assert!(!notif_stub.contains("read "));
 
     // 4. Schema.luau emits standard validators for simple endpoints and buffer codecs for complex/request endpoints
     let schema = fs::read_to_string(

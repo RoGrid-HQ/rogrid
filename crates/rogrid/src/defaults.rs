@@ -209,4 +209,40 @@ mod tests {
             "plugin/init.server.luau SYNCED_SERVICES drifted from defaults.toml"
         );
     }
+
+    #[test]
+    fn website_versions_json_matches_cargo_minor_version() {
+        let versions_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("website")
+            .join("versions.json");
+        if !versions_path.is_file() {
+            // Packaged crate verification (`cargo package`) excludes `website/`.
+            return;
+        }
+        let raw =
+            std::fs::read_to_string(&versions_path).expect("failed to read website/versions.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("website/versions.json must be valid JSON");
+        let expected = format!(
+            "v{}.{}",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR")
+        );
+        assert_eq!(
+            parsed["latest"].as_str(),
+            Some(expected.as_str()),
+            "website/versions.json `latest` drifted from Cargo.toml minor version"
+        );
+        let first_id = parsed["versions"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v["id"].as_str());
+        assert_eq!(
+            first_id,
+            Some(expected.as_str()),
+            "website/versions.json first version entry drifted from Cargo.toml minor version"
+        );
+    }
 }

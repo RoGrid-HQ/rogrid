@@ -431,3 +431,187 @@ fn studio_sync_adapter_and_semver_parsing() {
     assert_eq!(parse_semver_triple("v7.8.2-rc.1"), Some((7, 8, 2)));
     assert_eq!(parse_semver_triple("unknown"), None);
 }
+
+#[test]
+fn incremental_emit_preserves_realm_dirs_skips_unchanged_and_removes_stale() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"inc-emit\"\n",
+    );
+    write_file(
+        dir.path(),
+        "src/server/Alpha.luau",
+        "--!strict\nlocal RoGrid = require(\"@rogrid\")\nlocal Alpha = {}\nAlpha.ping = RoGrid.event(function(_p: Player) end)\nreturn Alpha\n",
+    );
+    write_file(
+        dir.path(),
+        "src/server/Beta.luau",
+        "--!strict\nlocal Beta = {}\nreturn Beta\n",
+    );
+    write_file(
+        dir.path(),
+        "src/shared/Const.luau",
+        "--!strict\nreturn { X = 1 }\n",
+    );
+
+    let first = check_project(dir.path()).expect("first check ok");
+    assert!(
+        first
+            .emitted
+            .out_dir
+            .join("ServerScriptService/Server/Alpha.luau")
+            .is_file()
+    );
+    assert!(
+        first
+            .emitted
+            .out_dir
+            .join("ServerScriptService/Server/Beta.luau")
+            .is_file()
+    );
+    let unchanged_shared = first
+        .emitted
+        .out_dir
+        .join("ReplicatedStorage/Shared/Const.luau");
+    let mtime_before = fs::metadata(&unchanged_shared).unwrap().modified().unwrap();
+
+    // Sleep briefly so a rewrite would visibly advance the mtime, then delete Beta and rebuild.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::remove_file(dir.path().join("src/server/Beta.luau")).unwrap();
+    write_file(
+        dir.path(),
+        "src/server/Alpha.luau",
+        "--!strict\nlocal RoGrid = require(\"@rogrid\")\nlocal Alpha = {}\nAlpha.ping = RoGrid.event(function(_p: Player, n: number) local _ = n end)\nreturn Alpha\n",
+    );
+
+    let second = check_project(dir.path()).expect("second incremental check ok");
+    assert!(
+        !second
+            .emitted
+            .out_dir
+            .join("ServerScriptService/Server/Beta.luau")
+            .exists(),
+        "stale deleted module must be removed on incremental emit"
+    );
+    assert!(
+        second
+            .emitted
+            .out_dir
+            .join("ServerScriptService/Server/Alpha.luau")
+            .is_file(),
+        "updated module must exist"
+    );
+    let mtime_after = fs::metadata(&unchanged_shared).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "unchanged emitted file must not be rewritten unnecessarily"
+    );
+    // Preserved realm dirs remain present even when empty (e.g. StarterPlayerScripts/Client).
+    assert!(
+        second
+            .emitted
+            .out_dir
+            .join("StarterPlayer/StarterPlayerScripts/Client")
+            .is_dir(),
+        "Rojo-mapped Client dir must remain intact across incremental emits"
+    );
+    // Staging directories must be cleaned up.
+    for entry in fs::read_dir(dir.path().join(".rogrid")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".staging-"),
+            "leftover staging dir found: {name}"
+        );
+    }
+}
+
+#[test]
+fn inspect_cli_positional_state_level_validation_init_and_wire_legend() {
+    let bin = env!("CARGO_BIN_EXE_rogrid");
+    let tmp = TempDir::new().unwrap();
+
+    // 1. `rogrid inspect logs --level all` is rejected with valid enum values
+    let bad_level = Command::new(bin)
+        .args(["inspect", "logs", "--level", "all"])
+        .output()
+        .expect("failed to execute rogrid binary");
+    assert!(
+        !bad_level.status.success(),
+        "`--level all` must exit non-zero"
+    );
+    let bad_level_stderr = String::from_utf8_lossy(&bad_level.stderr);
+    assert!(
+        bad_level_stderr.contains("error")
+            && bad_level_stderr.contains("warning")
+            && bad_level_stderr.contains("info")
+            && bad_level_stderr.contains("output"),
+        "expected valid levels in stderr:\n{bad_level_stderr}"
+    );
+
+    // 2. `rogrid inspect state Profile.data --path <dir>` accepts positional store
+    //    and reports `inspect/error` (not `build/failed`) with the exact missing path
+    let missing_companion = Command::new(bin)
+        .args([
+            "inspect",
+            "state",
+            "Profile.data",
+            "--path",
+            tmp.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to execute rogrid binary");
+    assert!(!missing_companion.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_companion.stderr);
+    assert!(
+        missing_stderr.contains("inspect/error"),
+        "expected inspect/error diagnostic code:\n{missing_stderr}"
+    );
+    assert!(
+        !missing_stderr.contains("build/failed"),
+        "must not misclassify inspect errors as build/failed:\n{missing_stderr}"
+    );
+    assert!(
+        missing_stderr.contains("companion.json"),
+        "missing companion error must include path to companion.json:\n{missing_stderr}"
+    );
+
+    // 3. `rogrid init` uses `RoGrid.onPlayer`, has no `read ` in starter Types.luau,
+    //    and `rogrid check` prints the WIRE legend with docs URL
+    let proj = tmp.path().join("demo");
+    let init_out = Command::new(bin)
+        .args(["init", proj.to_str().unwrap(), "--yes"])
+        .output()
+        .expect("failed to execute rogrid init");
+    assert!(
+        init_out.status.success(),
+        "rogrid init failed:\n{}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let server_main = fs::read_to_string(proj.join("src/server/main.luau")).unwrap();
+    assert!(
+        server_main.contains("RoGrid.onPlayer"),
+        "starter main.luau should use RoGrid.onPlayer:\n{server_main}"
+    );
+    assert!(
+        !server_main.contains("PlayerAdded"),
+        "starter main.luau should not use raw PlayerAdded:\n{server_main}"
+    );
+    let starter_types = fs::read_to_string(proj.join("src/shared/Types.luau")).unwrap();
+    assert!(
+        !starter_types.contains("read "),
+        "starter Types.luau should not emit `read ` modifiers:\n{starter_types}"
+    );
+
+    let check_out = Command::new(bin)
+        .args(["check", proj.to_str().unwrap()])
+        .output()
+        .expect("failed to execute rogrid check");
+    assert!(check_out.status.success());
+    let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert!(
+        check_stdout.contains("https://rogrid.dev/docs/reference/config/#network"),
+        "rogrid check summary should include WIRE legend docs link:\n{check_stdout}"
+    );
+}

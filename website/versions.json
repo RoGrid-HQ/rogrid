@@ -1,10 +1,10 @@
 {
-  "latest": "v0.6",
+  "latest": "v0.8",
   "prerelease": null,
   "versions": [
     {
-      "id": "v0.6",
-      "label": "v0.6 (Latest)",
+      "id": "v0.8",
+      "label": "v0.8 (Latest)",
       "path": "/docs/",
       "status": "latest"
     }

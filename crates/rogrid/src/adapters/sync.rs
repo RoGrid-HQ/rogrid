@@ -1,5 +1,6 @@
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::SyncBackendKind;
 use crate::diagnostics::{Diagnostic, codes};
@@ -10,22 +11,32 @@ use crate::ir::{ProjectIR, TypeIR};
 pub struct SyncProcess {
     label: &'static str,
     child: Option<Child>,
+    started_at: Option<Instant>,
 }
 
 impl SyncProcess {
     pub fn none(label: &'static str) -> Self {
-        Self { label, child: None }
+        Self {
+            label,
+            child: None,
+            started_at: None,
+        }
     }
 
     pub fn from_child(label: &'static str, child: Child) -> Self {
         Self {
             label,
             child: Some(child),
+            started_at: Some(Instant::now()),
         }
     }
 
     pub fn label(&self) -> &'static str {
         self.label
+    }
+
+    pub fn has_child(&self) -> bool {
+        self.child.is_some()
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -35,7 +46,25 @@ impl SyncProcess {
         matches!(child.try_wait(), Ok(None))
     }
 
+    /// Non-blocking poll that reaps the child if it exited, returning `(status, uptime)`.
+    pub fn poll_exit(&mut self) -> Option<(ExitStatus, Duration)> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let uptime = self
+                    .started_at
+                    .take()
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                self.child = None;
+                Some((status, uptime))
+            }
+            Ok(None) | Err(_) => None,
+        }
+    }
+
     pub fn stop(&mut self) {
+        self.started_at = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();

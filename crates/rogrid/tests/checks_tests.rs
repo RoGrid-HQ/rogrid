@@ -150,20 +150,19 @@ return Mod
     assert!(rogrid_stub.contains(
         "export type Check = (player: Player, endpoint: Endpoint, ...any) -> (boolean, ...string?)"
     ));
-    assert!(rogrid_stub.contains("read Validators: ValidatorsApi,"));
+    assert!(rogrid_stub.contains("Validators: ValidatorsApi,"));
     assert!(rogrid_stub.contains("export type EndpointOptions = {"));
     assert!(!rogrid_stub.contains("maxInFlight"));
     assert!(!rogrid_stub.contains("timeout"));
-    assert!(rogrid_stub.contains("read checks: { read Check }?,"));
-    assert!(rogrid_stub.contains("read checks: (list: { read Check }) -> (),"));
+    assert!(rogrid_stub.contains("checks: { Check }?,"));
+    assert!(rogrid_stub.contains("checks: (list: { Check }) -> (),"));
 
     // Generated request stub exposes both `.invoke(...)` and `.invokeWithTimeout(timeout: number, ...)`
     let combat_stub =
         fs::read_to_string(root.join(".rogrid/stubs/net/server/Combat.luau")).unwrap();
-    assert!(combat_stub.contains("read invoke: (itemId: string) -> boolean,"));
+    assert!(combat_stub.contains("invoke: (itemId: string) -> boolean,"));
     assert!(
-        combat_stub
-            .contains("read invokeWithTimeout: (timeout: number, itemId: string) -> boolean,")
+        combat_stub.contains("invokeWithTimeout: (timeout: number, itemId: string) -> boolean,")
     );
 
     // 2. Server bootstrapper emits SERVER_CHECKS with exact inline counts and passes it to initServer

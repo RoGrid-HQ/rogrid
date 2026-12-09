@@ -113,18 +113,18 @@ rogrid inspect events [path] [OPTIONS]
 
 ### `rogrid inspect state`
 
-Prints live replicated `RoGrid.state` and `RoGrid.playerState` snapshots along with recent mutation diffs.
+Prints live replicated `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, and `RoGrid.privateMap` snapshots along with recent mutation diffs.
 
 ```sh
-rogrid inspect state [path] [OPTIONS]
+rogrid inspect state [STORE] [OPTIONS]
 ```
 
 | Argument / Flag | Default | Description |
 | :--- | :--- | :--- |
-| `[path]` | `.` | Path to the RoGrid project directory. |
-| `--store <NAME>` | None | Filter to a specific state store (for example `Profile` or `Match.state`). |
+| `[STORE]` | None | Filter to a specific state store (for example `Profile` or `Match.state`). |
 | `--player <NAME>` | None | Filter per-player snapshots and mutations to a specific player. |
 | `--session <ID>` | Latest | Target a specific retained session ID. |
+| `--path <DIR>` | `.` | Path to the RoGrid project directory. |
 | `--json` | `false` | Emit raw pretty-printed JSON output. |
 
 ### `rogrid inspect endpoints`
@@ -167,7 +167,7 @@ rogrid inspect logs [path] [OPTIONS]
 | Argument / Flag | Default | Description |
 | :--- | :--- | :--- |
 | `[path]` | `.` | Path to the RoGrid project directory. |
-| `--level <LEVEL>` | None | Filter by log level: `error`, `warning`, `info`, or `output`. |
+| `--level <LEVEL>` | None | Filter by log level: `error`, `warning` (alias `warn`), `info`, or `output`. Rejects unknown values. |
 | `--limit <N>` | `50` | Maximum number of log entries to return (capped at `1000`). |
 | `--session <ID>` | Latest | Target a specific retained session ID. |
 | `--json` | `false` | Emit raw pretty-printed JSON output. |
@@ -257,7 +257,7 @@ rogrid plugin install [--path <DIR>]
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--path <DIR>` | Platform Plugins folder | Custom Plugins directory (required on Linux or non-standard setups). |
+| `--path <DIR>` | Platform Plugins folder (or `ROGRID_PLUGINS_DIR`) | Custom Plugins directory. On Linux, existing Tuxblox and Vinegar directories are auto-detected. |
 
 ### `rogrid plugin uninstall`
 
@@ -297,7 +297,9 @@ rogrid plugin export <OUT>
 
 ## `rogrid check`
 
-Validates `rogrid.toml`, parses all Luau modules, checks types, cross-realm boundaries, and filename casing, emits `.rogrid/` and root `.luaurc`, runs post-emit package typegen (such as `wally-package-types`), and prints the public audit table (endpoints, schema revision hash, replicated states, and world tags).
+Validates `rogrid.toml` and RoGrid contracts (endpoints, state schemas, cross-realm boundaries, world tags, and filename casing), emits `.rogrid/` and root `.luaurc`, runs post-emit package typegen (such as `wally-package-types`), and prints the public audit table (endpoints, schema revision hash, replicated states, and world tags).
+
+`rogrid check` validates RoGrid declarations rather than general Luau expressions; run `luau-lsp analyze` for full Luau type checking across your project.
 
 ```sh
 rogrid check [path]

@@ -29,7 +29,7 @@ export function getDocsBase(): string {
 export function getDocsVersion(): string {
   const env = process.env.DOCS_VERSION?.trim();
   if (env) return env;
-  return readVersionsManifest().latest || 'v0.6';
+  return readVersionsManifest().latest || 'v0.8';
 }
 
 export function docEntrySlug(id: string): string {

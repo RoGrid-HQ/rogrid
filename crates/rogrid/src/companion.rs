@@ -1415,7 +1415,29 @@ fn handle_connection(
             }
             let _lp_guard = LongPollGuard(active_long_polls);
 
-            match command_hub.poll_commands(poll_key, session_id, build_id, wait_ms) {
+            let req_revision = payload
+                .get("revision")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let resolved_revision: String = if !req_revision.is_empty() {
+                req_revision.to_string()
+            } else if !session_id.is_empty() {
+                inspector
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.session_revision(session_id))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            match command_hub.poll_commands(
+                poll_key,
+                session_id,
+                build_id,
+                &resolved_revision,
+                wait_ms,
+            ) {
                 Ok(commands) => {
                     write_json_response(
                         &mut stream,

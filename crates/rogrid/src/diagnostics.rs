@@ -31,10 +31,11 @@ pub mod codes {
     pub const TYPE_UNRESOLVED: &str = "type/unresolved";
     pub const STATE_INVALID_TYPE: &str = "state/invalid-type";
 
-    // Build, world place, and Studio plugin
+    // Build, world place, Studio plugin, and Inspector CLI
     pub const BUILD_FAILED: &str = "build/failed";
     pub const WORLD_INVALID_PLACE: &str = "world/invalid-place";
     pub const PLUGIN_ERROR: &str = "plugin/error";
+    pub const INSPECT_ERROR: &str = "inspect/error";
 
     pub const ALL: &[&str] = &[
         CONFIG_INVALID,
@@ -57,6 +58,7 @@ pub mod codes {
         BUILD_FAILED,
         WORLD_INVALID_PLACE,
         PLUGIN_ERROR,
+        INSPECT_ERROR,
     ];
 }
 

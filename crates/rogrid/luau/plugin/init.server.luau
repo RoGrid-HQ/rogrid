@@ -6,6 +6,7 @@
 local CollectionService = game:GetService("CollectionService")
 local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local ServerStorage = game:GetService("ServerStorage")
 local TweenService = game:GetService("TweenService")
@@ -20,6 +21,7 @@ local LOG_FLUSH_INTERVAL_SECONDS = 0.10
 local TELEMETRY_FLUSH_INTERVAL_SECONDS = 0.25
 local TELEMETRY_HEARTBEAT_SECONDS = 5
 local INSPECTOR_BINDABLE_NAME = "__RoGridInspector"
+local CLIENT_LOGS_REMOTE_NAME = "__RoGridDevClientLogs"
 local MAX_LOG_QUEUE = 200
 local MAX_LOG_BATCH = 50
 local SYNC_TICK_SECONDS = 1
@@ -187,20 +189,33 @@ local function createLogQueue()
 	local messageConn: RBXScriptConnection? = nil
 	local active = false
 
-	local function push(message: string, messageType: Enum.MessageType)
-		if not active then
-			return
-		end
+	local function enqueueEntry(entry: LogEntryPayload)
 		if count >= MAX_LOG_QUEUE then
-			buf[head] = { message = message, level = mapMessageType(messageType) }
+			buf[head] = entry
 			head = if head >= MAX_LOG_QUEUE then 1 else head + 1
 		else
 			local tail = head + count
 			if tail > MAX_LOG_QUEUE then
 				tail -= MAX_LOG_QUEUE
 			end
-			buf[tail] = { message = message, level = mapMessageType(messageType) }
+			buf[tail] = entry
 			count += 1
+		end
+	end
+
+	local function push(message: string, messageType: Enum.MessageType)
+		if not active then
+			return
+		end
+		enqueueEntry({ message = message, level = mapMessageType(messageType) })
+	end
+
+	local function restoreBatch(batch: { LogEntryPayload })
+		if not active then
+			return
+		end
+		for _, entry in ipairs(batch) do
+			enqueueEntry(entry)
 		end
 	end
 
@@ -222,11 +237,25 @@ local function createLogQueue()
 		return batch
 	end
 
-	local function connect()
+	local function connect(seedHistory: boolean?)
 		if active then
 			return
 		end
 		active = true
+		if seedHistory == true then
+			local okHist, history = pcall(LogService.GetLogHistory, LogService)
+			if okHist and type(history) == "table" then
+				local startIdx = math.max(1, #history - MAX_LOG_QUEUE + 1)
+				for i = startIdx, #history do
+					local item = history[i]
+					if type(item) == "table" and type(item.message) == "string" then
+						local msgType = item.messageType
+						local lvl = if msgType ~= nil then mapMessageType(msgType) else "output"
+						enqueueEntry({ message = item.message, level = lvl })
+					end
+				end
+			end
+		end
 		messageConn = LogService.MessageOut:Connect(push)
 	end
 
@@ -241,7 +270,12 @@ local function createLogQueue()
 		count = 0
 	end
 
-	return { connect = connect, disconnect = disconnect, takeBatch = takeBatch }
+	return {
+		connect = connect,
+		disconnect = disconnect,
+		takeBatch = takeBatch,
+		restoreBatch = restoreBatch,
+	}
 end
 
 local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boolean, dm: string)
@@ -315,23 +349,49 @@ if RunService:IsRunning() then
 	local running = true
 
 	if not isServerDm then
-		-- Client DataModel: buffer client output immediately so startup print()s are never lost
-		-- while pingServer() runs, then flush once connected.
-		local streamer = createLogStreamer(function()
-			return url
-		end, function()
-			return running
-		end, "client")
-		streamer.capture()
+		-- Client DataModel: Roblox Studio blocks HttpService:RequestAsync from client contexts,
+		-- so buffer client LogService history + MessageOut immediately and forward batches to the
+		-- dev-only Server RoGridInspector RemoteEvent (`__RoGridNet.__RoGridDevClientLogs`).
+		local clientQueue = createLogQueue()
+		clientQueue.connect(true)
 		plugin.Unloading:Connect(function()
 			running = false
-			streamer.stop()
+			clientQueue.disconnect()
 		end)
 		task.spawn(function()
+			local netRoot = ReplicatedStorage:WaitForChild("__RoGridNet", 15)
+			local logsRemote: Instance? = if netRoot ~= nil
+				then netRoot:WaitForChild(CLIENT_LOGS_REMOTE_NAME, 15)
+				else nil
+			if not running then
+				return
+			end
+			if logsRemote ~= nil and logsRemote:IsA("RemoteEvent") then
+				while running and logsRemote.Parent ~= nil do
+					local batch = clientQueue.takeBatch()
+					if batch ~= nil then
+						local okFire = pcall(function()
+							(logsRemote :: RemoteEvent):FireServer(batch)
+						end)
+						if not okFire then
+							clientQueue.restoreBatch(batch)
+						end
+					end
+					task.wait(LOG_FLUSH_INTERVAL_SECONDS)
+				end
+				return
+			end
+			-- Fallback if running without RoGridInspector (e.g., standalone Studio place)
 			while running do
 				if pingServer(host, port) then
-					if running then
-						streamer.start()
+					while running do
+						local batch = clientQueue.takeBatch()
+						if batch ~= nil then
+							if not postJson(`{url}/v1/logs`, { dm = "client", entries = batch }) then
+								clientQueue.restoreBatch(batch)
+							end
+						end
+						task.wait(LOG_FLUSH_INTERVAL_SECONDS)
 					end
 					return
 				end
@@ -368,7 +428,7 @@ if RunService:IsRunning() then
 	end)
 
 	if streamLogs then
-		logQueue.connect()
+		logQueue.connect(true)
 	end
 
 	local function flushTelemetry(sessionEnd: boolean)
@@ -411,6 +471,7 @@ if RunService:IsRunning() then
 		local logs = logQueue.takeBatch()
 		local hasEvents = drained ~= nil and type(drained.events) == "table" and #drained.events > 0
 		local hasMutations = drained ~= nil and type(drained.mutations) == "table" and #drained.mutations > 0
+		local hasClientLogs = drained ~= nil and type(drained.clientLogs) == "table" and #drained.clientLogs > 0
 		local hasStates = drained ~= nil and drained.states ~= nil
 		local hasLogs = logs ~= nil and #logs > 0
 
@@ -418,7 +479,7 @@ if RunService:IsRunning() then
 		local needsHeartbeat = lastSessionId ~= nil
 			and (lastPostClock == 0 or (nowClock - lastPostClock) >= TELEMETRY_HEARTBEAT_SECONDS)
 
-		if hasEvents or hasMutations or hasStates or hasLogs or sessionEnd or needsHeartbeat or (drained ~= nil and lastAckSeq == 0) then
+		if hasEvents or hasMutations or hasClientLogs or hasStates or hasLogs or sessionEnd or needsHeartbeat or (drained ~= nil and lastAckSeq == 0) then
 			local payload: { [string]: any } = {
 				dm = "server",
 				sessionId = if drained ~= nil then drained.sessionId else lastSessionId,
@@ -431,6 +492,7 @@ if RunService:IsRunning() then
 				payload.dropped = drained.dropped
 				payload.events = drained.events
 				payload.mutations = drained.mutations
+				payload.clientLogs = drained.clientLogs
 				payload.states = drained.states
 			end
 			if logs ~= nil then
@@ -446,6 +508,8 @@ if RunService:IsRunning() then
 						lastAckSeq = 0.5 -- mark initial empty session handshake acknowledged
 					end
 				end
+			elseif logs ~= nil then
+				logQueue.restoreBatch(logs)
 			end
 		end
 
@@ -528,6 +592,7 @@ if RunService:IsRunning() then
 					sessionId = lastSessionId or "",
 					projectName = lastProjectName or "",
 					buildId = lastBuildId or 0,
+					revision = lastRevision or "",
 					waitMs = 2500,
 				})
 				if not running then
@@ -572,6 +637,9 @@ if RunService:IsRunning() then
 					end
 					if type(pingRes.buildId) == "number" then
 						lastBuildId = pingRes.buildId
+					end
+					if type(pingRes.revision) == "string" then
+						lastRevision = pingRes.revision
 					end
 					if type(pingRes.pollKey) == "string" and pingRes.pollKey ~= "" then
 						activePollKey = pingRes.pollKey
