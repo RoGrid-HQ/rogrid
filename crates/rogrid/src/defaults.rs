@@ -144,6 +144,12 @@ mod tests {
             "UNRELIABLE_SEND_WARN_BYTES",
             &d.network.unreliable_warn_bytes.to_string(),
         );
+        assert_luau_const(
+            assets::RUNTIME_BATCH,
+            "Batch.luau",
+            "BATCH_ZERO_SIZE_BUDGET",
+            &d.network.max_zero_size_budget.to_string(),
+        );
 
         // 3. Luau runtime Inspector.luau constants stay strictly in sync
         assert_luau_const(

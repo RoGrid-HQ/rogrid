@@ -249,18 +249,6 @@ end
 
 local Validators = {}
 
-local safeValidators: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
-
-local function markSafe<T>(fn: T): T
-	safeValidators[fn] = true
-	return fn
-end
-
---- Returns true if `fn` is a built-in validator guaranteed never to throw on untrusted input.
-function Validators._isSafe(fn: any): boolean
-	return safeValidators[fn] == true
-end
-
 --- Internal test hook invoked only via `RoGrid._internal.setEnv` / `resetEnv`.
 function Validators._setTypeof(fn: ((value: any) -> string)?)
 	customTypeof = fn
@@ -273,7 +261,6 @@ function Validators.boolean(v: any): (boolean, string?)
 	end
 	return true, nil
 end
-markSafe(Validators.boolean)
 
 function Validators.number(v: any): (boolean, string?)
 	if type(v) == "number" and v * 0 == 0 then
@@ -287,12 +274,11 @@ function Validators.number(v: any): (boolean, string?)
 	end
 	return false, "expected finite number, got infinity"
 end
-markSafe(Validators.number)
 
 local MAX_F32 = 3.4028234663852886e38
 
 local function makeUnsignedValidator(name: string, mask: number, maxVal: number): Validator
-	return markSafe(function(v: any): (boolean, string?)
+	return function(v: any): (boolean, string?)
 		if type(v) == "number" and bit32.band(v, mask) == v then
 			return true, nil
 		end
@@ -300,11 +286,11 @@ local function makeUnsignedValidator(name: string, mask: number, maxVal: number)
 			return false, "expected finite " .. name .. ", got " .. formatPreview(v)
 		end
 		return false, "expected " .. name .. " integer in [0, " .. maxVal .. "], got " .. formatPreview(v)
-	end)
+	end
 end
 
 local function makeSignedValidator(name: string, offset: number, mask: number, minVal: number, maxVal: number): Validator
-	return markSafe(function(v: any): (boolean, string?)
+	return function(v: any): (boolean, string?)
 		if type(v) == "number" then
 			local shifted = v + offset
 			if bit32.band(shifted, mask) == shifted then
@@ -315,7 +301,7 @@ local function makeSignedValidator(name: string, offset: number, mask: number, m
 			return false, "expected finite " .. name .. ", got " .. formatPreview(v)
 		end
 		return false, "expected " .. name .. " integer in [" .. minVal .. ", " .. maxVal .. "], got " .. formatPreview(v)
-	end)
+	end
 end
 
 Validators.u8 = makeUnsignedValidator("u8", 255, 255)
@@ -334,7 +320,6 @@ function Validators.f32(v: any): (boolean, string?)
 	end
 	return false, "f32 value out of range: " .. formatPreview(v)
 end
-markSafe(Validators.f32)
 
 function Validators.string(v: any): (boolean, string?)
 	if type(v) ~= "string" then
@@ -342,7 +327,6 @@ function Validators.string(v: any): (boolean, string?)
 	end
 	return true, nil
 end
-markSafe(Validators.string)
 
 function Validators.utf8String(v: any): (boolean, string?)
 	if type(v) ~= "string" then
@@ -353,7 +337,6 @@ function Validators.utf8String(v: any): (boolean, string?)
 	end
 	return true, nil
 end
-markSafe(Validators.utf8String)
 
 function Validators.buffer(v: any): (boolean, string?)
 	if type(v) ~= "buffer" then
@@ -361,7 +344,6 @@ function Validators.buffer(v: any): (boolean, string?)
 	end
 	return true, nil
 end
-markSafe(Validators.buffer)
 
 function Validators.nilType(v: any): (boolean, string?)
 	if v ~= nil then
@@ -369,106 +351,26 @@ function Validators.nilType(v: any): (boolean, string?)
 	end
 	return true, nil
 end
-markSafe(Validators.nilType)
 
 function Validators.literal(expected: string | number | boolean): Validator
 	local expectedType = type(expected)
 	local expectedPreview = formatPreview(expected)
-	return markSafe(function(v: any): (boolean, string?)
+	return function(v: any): (boolean, string?)
 		if type(v) ~= expectedType or v ~= expected then
 			return false, "expected literal " .. expectedPreview .. ", got " .. formatPreview(v)
 		end
 		return true, nil
-	end)
+	end
 end
 
-local vec3Validator: Validator = markSafe(function(v: any): (boolean, string?)
-	local actual = activeTypeof(v)
-	if actual ~= "Vector3" then
-		return false, "expected Vector3, got " .. actual
-	end
-	if customTypeof == nil or type(v) ~= "table" then
-		if (v.X + v.Y + v.Z) * 0 ~= 0 then
-			return false, "Vector3 contains non-finite component"
-		end
-		return true, nil
-	end
-	local okFinite, finiteOk, finiteErr = pcall(checkFiniteDatatype, "Vector3", v)
-	if not okFinite then
-		return false, "Vector3 validation failed"
-	end
-	if not finiteOk then
-		return false, finiteErr
-	end
-	return true, nil
-end)
-
-local vec2Validator: Validator = markSafe(function(v: any): (boolean, string?)
-	local actual = activeTypeof(v)
-	if actual ~= "Vector2" then
-		return false, "expected Vector2, got " .. actual
-	end
-	if customTypeof == nil or type(v) ~= "table" then
-		if (v.X + v.Y) * 0 ~= 0 then
-			return false, "Vector2 contains non-finite component"
-		end
-		return true, nil
-	end
-	local okFinite, finiteOk, finiteErr = pcall(checkFiniteDatatype, "Vector2", v)
-	if not okFinite then
-		return false, "Vector2 validation failed"
-	end
-	if not finiteOk then
-		return false, finiteErr
-	end
-	return true, nil
-end)
-
-local color3Validator: Validator = markSafe(function(v: any): (boolean, string?)
-	local actual = activeTypeof(v)
-	if actual ~= "Color3" then
-		return false, "expected Color3, got " .. actual
-	end
-	if customTypeof == nil or type(v) ~= "table" then
-		if (v.R + v.G + v.B) * 0 ~= 0 then
-			return false, "Color3 contains non-finite component"
-		end
-		return true, nil
-	end
-	local okFinite, finiteOk, finiteErr = pcall(checkFiniteDatatype, "Color3", v)
-	if not okFinite then
-		return false, "Color3 validation failed"
-	end
-	if not finiteOk then
-		return false, finiteErr
-	end
-	return true, nil
-end)
-
-local cframeValidator: Validator = markSafe(function(v: any): (boolean, string?)
-	local actual = activeTypeof(v)
-	if actual ~= "CFrame" then
-		return false, "expected CFrame, got " .. actual
-	end
-	if not checkFiniteCFrame(v) then
-		return false, "CFrame contains non-finite component"
-	end
-	return true, nil
-end)
-
-local cachedDatatypeValidators: { [string]: Validator } = {
-	Vector3 = vec3Validator,
-	Vector2 = vec2Validator,
-	Color3 = color3Validator,
-	CFrame = cframeValidator,
-}
+local cachedDatatypeValidators: { [string]: Validator } = {}
 
 function Validators.datatype(typeName: string): Validator
-	local specialized = cachedDatatypeValidators[typeName]
-	if specialized ~= nil then
-		return specialized
+	local cached = cachedDatatypeValidators[typeName]
+	if cached ~= nil then
+		return cached
 	end
-	local fn = markSafe(function(v: any): (boolean, string?)
+	local fn = function(v: any): (boolean, string?)
 		local actual = activeTypeof(v)
 		if actual ~= typeName then
 			return false, "expected " .. typeName .. ", got " .. actual
@@ -481,13 +383,23 @@ function Validators.datatype(typeName: string): Validator
 			return false, finiteErr
 		end
 		return true, nil
-	end)
+	end
 	cachedDatatypeValidators[typeName] = fn
 	return fn
 end
 
+local cachedInstanceValidators: { [string]: Validator } = {}
+
+local function callIsA(v: any, className: string): any
+	return (v :: any):IsA(className)
+end
+
 function Validators.instance(className: string): Validator
-	return function(v: any): (boolean, string?)
+	local cached = cachedInstanceValidators[className]
+	if cached ~= nil then
+		return cached
+	end
+	local fn = function(v: any): (boolean, string?)
 		local actualType = getTypeName(v)
 		local isMockInstance = customTypeof ~= nil
 			and type(v) == "table"
@@ -495,14 +407,14 @@ function Validators.instance(className: string): Validator
 		if actualType ~= "Instance" and not isMockInstance then
 			return false, "expected Instance<" .. className .. ">, got " .. actualType
 		end
-		local ok, isA = pcall(function()
-			return (v :: any):IsA(className)
-		end)
+		local ok, isA = pcall(callIsA, v, className)
 		if not ok or isA ~= true then
 			return false, "expected Instance<" .. className .. ">"
 		end
 		return true, nil
 	end
+	cachedInstanceValidators[className] = fn
+	return fn
 end
 
 local function matchesEnumType(v: any, enumType: any, enumName: string): boolean
@@ -788,167 +700,24 @@ end
 
 function Validators.tuple(validators: { Validator }): TupleValidator
 	local expectedCount = #validators
-	local allSafe = true
-	for i = 1, expectedCount do
-		if not safeValidators[validators[i]] then
-			allSafe = false
-			break
+	return function(...: any): (boolean, string?)
+		local argCount = select("#", ...)
+		if argCount > expectedCount then
+			for i = expectedCount + 1, argCount do
+				if select(i, ...) ~= nil then
+					return false, "unexpected extra argument at position " .. tostring(i)
+				end
+			end
 		end
+		for i = 1, expectedCount do
+			local val = if i <= argCount then (select(i, ...)) else nil
+			local ok, err = validators[i](val)
+			if not ok then
+				return false, "argument #" .. tostring(i) .. ": " .. (err or "invalid")
+			end
+		end
+		return true, nil
 	end
-
-	local fn: TupleValidator
-	if expectedCount == 0 then
-		fn = function(...: any): (boolean, string?)
-			local argCount = select("#", ...)
-			if argCount > 0 then
-				for i = 1, argCount do
-					if select(i, ...) ~= nil then
-						return false, "unexpected extra argument at position " .. tostring(i)
-					end
-				end
-			end
-			return true, nil
-		end
-	elseif expectedCount == 1 then
-		local v1 = validators[1]
-		if v1 == Validators.boolean then
-			fn = function(a1: any, ...: any): (boolean, string?)
-				local extra = select("#", ...)
-				if extra > 0 then
-					for i = 1, extra do
-						if select(i, ...) ~= nil then
-							return false, "unexpected extra argument at position " .. tostring(i + 1)
-						end
-					end
-				end
-				if type(a1) ~= "boolean" then
-					return false, "argument #1: expected boolean, got " .. type(a1)
-				end
-				return true, nil
-			end
-		elseif v1 == vec3Validator then
-			fn = function(a1: any, ...: any): (boolean, string?)
-				local extra = select("#", ...)
-				if extra > 0 then
-					for i = 1, extra do
-						if select(i, ...) ~= nil then
-							return false, "unexpected extra argument at position " .. tostring(i + 1)
-						end
-					end
-				end
-				local actual = activeTypeof(a1)
-				if actual ~= "Vector3" then
-					return false, "argument #1: expected Vector3, got " .. actual
-				end
-				if customTypeof == nil or type(a1) ~= "table" then
-					if (a1.X + a1.Y + a1.Z) * 0 ~= 0 then
-						return false, "argument #1: Vector3 contains non-finite component"
-					end
-					return true, nil
-				end
-				local okFinite, finiteOk, finiteErr = pcall(checkFiniteDatatype, "Vector3", a1)
-				if not okFinite then
-					return false, "argument #1: Vector3 validation failed"
-				end
-				if not finiteOk then
-					return false, "argument #1: " .. (finiteErr or "invalid")
-				end
-				return true, nil
-			end
-		elseif v1 == Validators.string then
-			fn = function(a1: any, ...: any): (boolean, string?)
-				local extra = select("#", ...)
-				if extra > 0 then
-					for i = 1, extra do
-						if select(i, ...) ~= nil then
-							return false, "unexpected extra argument at position " .. tostring(i + 1)
-						end
-					end
-				end
-				if type(a1) ~= "string" then
-					return false, "argument #1: expected string, got " .. type(a1)
-				end
-				return true, nil
-			end
-		elseif v1 == Validators.number then
-			fn = function(a1: any, ...: any): (boolean, string?)
-				local extra = select("#", ...)
-				if extra > 0 then
-					for i = 1, extra do
-						if select(i, ...) ~= nil then
-							return false, "unexpected extra argument at position " .. tostring(i + 1)
-						end
-					end
-				end
-				if type(a1) == "number" and a1 * 0 == 0 then
-					return true, nil
-				end
-				local _, err = Validators.number(a1)
-				return false, "argument #1: " .. (err or "invalid")
-			end
-		else
-			fn = function(a1: any, ...: any): (boolean, string?)
-				local extra = select("#", ...)
-				if extra > 0 then
-					for i = 1, extra do
-						if select(i, ...) ~= nil then
-							return false, "unexpected extra argument at position " .. tostring(i + 1)
-						end
-					end
-				end
-				local ok, err = v1(a1)
-				if not ok then
-					return false, "argument #1: " .. (err or "invalid")
-				end
-				return true, nil
-			end
-		end
-	elseif expectedCount == 2 then
-		local v1, v2 = validators[1], validators[2]
-		fn = function(a1: any, a2: any, ...: any): (boolean, string?)
-			local extra = select("#", ...)
-			if extra > 0 then
-				for i = 1, extra do
-					if select(i, ...) ~= nil then
-						return false, "unexpected extra argument at position " .. tostring(i + 2)
-					end
-				end
-			end
-			local ok1, err1 = v1(a1)
-			if not ok1 then
-				return false, "argument #1: " .. (err1 or "invalid")
-			end
-			local ok2, err2 = v2(a2)
-			if not ok2 then
-				return false, "argument #2: " .. (err2 or "invalid")
-			end
-			return true, nil
-		end
-	else
-		fn = function(...: any): (boolean, string?)
-			local argCount = select("#", ...)
-			if argCount > expectedCount then
-				for i = expectedCount + 1, argCount do
-					if select(i, ...) ~= nil then
-						return false, "unexpected extra argument at position " .. tostring(i)
-					end
-				end
-			end
-			for i = 1, expectedCount do
-				local val = if i <= argCount then (select(i, ...)) else nil
-				local ok, err = validators[i](val)
-				if not ok then
-					return false, "argument #" .. tostring(i) .. ": " .. (err or "invalid")
-				end
-			end
-			return true, nil
-		end
-	end
-
-	if allSafe then
-		markSafe(fn)
-	end
-	return fn
 end
 
 return table.freeze(Validators)

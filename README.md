@@ -236,7 +236,7 @@ See the complete runnable reference project in [examples/basic](examples/basic/R
 
 ## Benchmarks
 
-RoGrid's default `wire = "auto"` and `batch = "auto"` settings pick native Roblox arguments for tiny single-value payloads (zero allocation, zero wrapper overhead), switch to compile-time generated binary `buffer` codecs for structs, arrays, `CFrame`s, and multi-argument calls, and coalesce reliable bursts into one `Heartbeat` packet with RLE headers and O(1) `FireAllClients` broadcasts.
+RoGrid's default `wire = "auto"` and `batch = "auto"` settings pick native Roblox arguments for tiny unbatched payloads (such as unreliable `Vector3`), switch to compile-time generated binary `buffer` codecs for structs, arrays, `CFrame`s, and multi-argument calls, and coalesce reliable traffic into one `Heartbeat` packet with RLE headers and O(1) `FireAllClients` broadcasts.
 
 The chart and table below run actual unmodified generated Luau code from RoGrid, Blink, and Zap through the same mock `RemoteEvent` bridge under Lune (`--!optimize 2`), using interleaved rounds and reporting the median to neutralize background jitter.
 

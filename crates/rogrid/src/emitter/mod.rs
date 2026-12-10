@@ -440,15 +440,7 @@ fn emit_runtime(out_dir: &Path, mode: EmitMode) -> anyhow::Result<()> {
     fs::create_dir_all(&rogrid_dir)
         .with_context(|| format!("failed to create {}", rogrid_dir.display()))?;
 
-    let files = [
-        ("init.luau", assets::RUNTIME_INIT),
-        ("Validators.luau", assets::RUNTIME_VALIDATORS),
-        ("Types.luau", assets::RUNTIME_TYPES),
-        ("State.luau", assets::RUNTIME_STATE),
-        ("Codec.luau", assets::RUNTIME_CODEC),
-    ];
-
-    for (name, embedded) in files {
+    for &(name, embedded) in assets::REPLICATED_RUNTIME_FILES {
         let content = assets::runtime_source(name, embedded);
         fs::write(rogrid_dir.join(name), content.as_ref())?;
     }

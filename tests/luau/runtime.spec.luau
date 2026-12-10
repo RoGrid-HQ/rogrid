@@ -2758,29 +2758,31 @@ test("Server checks: fail-closed boot validation catches nil check typos", funct
 end)
 
 test("Server checks hardening: --!optimize 2 caller source, unreliable yield cancellation, rate-limited check warns, throwing __tostring, and post-leave drops", function()
-	-- H1: Compile the real runtime at optimizationLevel = 2 and verify RoGrid.checks + RoGrid.event resolve caller source
-	local runtimeSrc = fs.readFile("crates/rogrid/luau/runtime/init.luau")
-	local typesMod = require("../../crates/rogrid/luau/runtime/Types")
-	local validatorsMod = require("../../crates/rogrid/luau/runtime/Validators")
-	local codecMod = require("../../crates/rogrid/luau/runtime/Codec")
-	local stateMod = require("../../crates/rogrid/luau/runtime/State")
-	local bytecode = luau.compile(runtimeSrc, { optimizationLevel = 2, debugLevel = 1 })
-	local o2Env = setmetatable({
-		require = function(path: string): any
-			if path == "@self/Types" then
-				return typesMod
-			elseif path == "@self/Validators" then
-				return validatorsMod
-			elseif path == "@self/Codec" then
-				return codecMod
-			elseif path == "@self/State" then
-				return stateMod
-			end
-			error("unexpected require in O2 test: " .. tostring(path))
-		end,
-	}, { __index = _G })
-	local loadedChunk = luau.load(bytecode, { debugName = "RoGridRuntimeO2", environment = o2Env })
-	local RoGridO2: any = loadedChunk()
+	-- H1: Compile the real runtime tree at optimizationLevel = 2 and verify RoGrid.checks + RoGrid.event resolve caller source
+	local runtimeDir = "crates/rogrid/luau/runtime"
+	local o2ModuleCache: { [string]: any } = {}
+	local function loadRuntimeO2(moduleName: string): any
+		local cached = o2ModuleCache[moduleName]
+		if cached ~= nil then
+			return cached
+		end
+		local src = fs.readFile(runtimeDir .. "/" .. moduleName .. ".luau")
+		local bc = luau.compile(src, { optimizationLevel = 2, debugLevel = 1 })
+		local modEnv = setmetatable({
+			require = function(path: string): any
+				local child = string.match(path, "^@self/([%w_]+)$") or string.match(path, "^%./([%w_]+)$")
+				if child ~= nil then
+					return loadRuntimeO2(child)
+				end
+				error("unexpected require in O2 test: " .. tostring(path))
+			end,
+		}, { __index = _G })
+		local chunk = luau.load(bc, { debugName = "RoGridRuntimeO2/" .. moduleName, environment = modEnv })
+		local result = chunk()
+		o2ModuleCache[moduleName] = result
+		return result
+	end
+	local RoGridO2: any = loadRuntimeO2("init")
 
 	local o2MockEnv = createMockEnv()
 	local o2Alice = o2MockEnv.addPlayer("Alice")
@@ -2798,6 +2800,14 @@ test("Server checks hardening: --!optimize 2 caller source, unreliable yield can
 			},
 		},
 		client = {},
+		state = {
+			Admin = {
+				status = {
+					kind = "state" :: "state",
+					validateValue = Validators.record({ level = Validators.number }),
+				},
+			},
+		},
 	}
 	RoGridO2._internal.initServer(o2Schema, nil, {
 		Admin = { hasModuleChecks = true, moduleCheckCount = 1 },
@@ -2811,6 +2821,7 @@ test("Server checks hardening: --!optimize 2 caller source, unreliable yield can
 	})
 	local o2Handled = 0
 	local AdminO2 = {
+		status = RoGridO2.state({ level = 1 }),
 		kick = RoGridO2.event(function(_p: any)
 			o2Handled += 1
 		end),
@@ -2822,6 +2833,15 @@ test("Server checks hardening: --!optimize 2 caller source, unreliable yield can
 	RoGridO2._internal.registerServerModule("Admin", AdminO2, o2Schema)
 	RoGridO2._internal.markServerReady()
 	RoGridO2._internal.initClient(o2Schema)
+	-- Verify O2 error caller attribution blames this test call site, not an internal runtime helper
+	local okBadState, errBadState = pcall(function()
+		AdminO2.status.set({ level = "bad" :: any })
+	end)
+	assertFalse(okBadState, "O2 state.set invalid value must throw")
+	assertTrue(
+		type(errBadState) == "string" and string.find(errBadState, "runtime.spec", 1, true) ~= nil,
+		"O2 state.set error must attribute caller file (runtime.spec), got: " .. tostring(errBadState)
+	)
 	RoGridO2._internal.createServerEventProxy("Admin", "kick", "event").fire()
 	task.wait()
 	assertEqual(o2Checked, 1, "O2 module check must run")
@@ -3232,7 +3252,7 @@ test("Inspector: S->C tracing, mid-burst errors, encoder edge cases, global stat
 	for _ = 1, 8 do
 		tickProxy.fire("ok")
 	end
-	-- Now inside active burst window (runBurstFastPath):
+	-- Now inside active burst window:
 	tickProxy.fire(12345 :: any) -- invalid arg mid-burst!
 	throwNow = true
 	tickProxy.fire("trigger-err") -- handler error mid-burst!
@@ -3496,6 +3516,13 @@ test("State: structural sharing in applyPatch preserves untouched frozen subtree
 	assertEqual(applied2.a.x, 42)
 	assertEqual(applied2.b, prev.b, "untouched subtree b remains shared after key removal")
 	assertTrue(table.isfrozen(applied2) and table.isfrozen(applied2.a))
+
+	-- Shallow-frozen parent wrapping a mutable child table must still get recursively deep-frozen
+	local mutableChild = { "sword" }
+	local shallowFrozen = table.freeze({ weapons = mutableChild })
+	State.deepFreeze(shallowFrozen)
+	assertTrue(table.isfrozen(shallowFrozen), "shallow-frozen outer remains frozen")
+	assertTrue(table.isfrozen(mutableChild), "mutable child inside shallow-frozen parent must be frozen")
 end)
 
 --------------------------------------------------------------------------------
@@ -5394,6 +5421,24 @@ test("v0.8.0 feedback fixes: buffer-wire callEndpoint args, client log bridge, w
 	assertEqual(netRoot:FindFirstChild("__RoGridDevClientLogs"), nil, "detach must clean up __RoGridDevClientLogs")
 
 	RoGrid._internal.resetEnv()
+end)
+
+test("All runtime Luau modules compile cleanly at optimizationLevel = 2 and debugLevel = 2", function()
+	local runtimeDir = "crates/rogrid/luau/runtime"
+	local entries = fs.readDir(runtimeDir)
+	local compiledCount = 0
+	for _, entry in ipairs(entries) do
+		if string.sub(entry, -5) == ".luau" then
+			local src = fs.readFile(runtimeDir .. "/" .. entry)
+			local ok, err = pcall(luau.compile, src, { optimizationLevel = 2, debugLevel = 2 })
+			assertTrue(
+				ok,
+				string.format("failed to compile %s at O2/D2 (check 200-local register ceiling): %s", entry, tostring(err))
+			)
+			compiledCount += 1
+		end
+	end
+	assertTrue(compiledCount >= 15, "expected at least 15 runtime .luau files, compiled " .. tostring(compiledCount))
 end)
 
 --------------------------------------------------------------------------------

@@ -393,6 +393,31 @@ test("Codec: request & reply envelope round-trip and malformed header rejection"
 	buffer.writeu8(rBadStatus, 1, 99)
 	local rValid = Codec.readReplyHeader(rBadStatus)
 	expect(rValid == false, "invalid reply status byte must fail")
+
+	-- Standalone error reply edge cases: empty reason, truncated body, and trailing bytes
+	local emptyErrReply = Codec.encodeReplyErr(7, "")
+	local vEmpty, idEmpty, okEmpty, _, msgEmpty = Codec.readReplyHeader(emptyErrReply)
+	expect(vEmpty == true and okEmpty == false, "empty error reply must decode cleanly")
+	expectEq(idEmpty, 7, "empty error reply reqId")
+	expectEq(msgEmpty, "", "empty error reply preserves empty string reason")
+
+	-- Construct truncated & trailing replies directly from encodeReplyErr so header framing matches
+	local fullErr = Codec.encodeReplyErr(9, "abcdef")
+	local truncBuf = buffer.create(buffer.len(fullErr) - 2)
+	buffer.copy(truncBuf, 0, fullErr, 0, buffer.len(truncBuf))
+	local vTrunc, idTrunc, okTrunc, _, msgTrunc = Codec.readReplyHeader(truncBuf)
+	expect(vTrunc == true and okTrunc == false, "truncated standalone error reply must still reject caller instead of hanging")
+	expectEq(idTrunc, 9, "truncated standalone error reply reqId")
+	expectEq(msgTrunc, "Internal server error", "truncated standalone error reply falls back to Internal server error")
+	local vTruncAt = Codec.readReplyHeaderAt(truncBuf, 0, buffer.len(truncBuf))
+	expect(vTruncAt == false, "batched readReplyHeaderAt rejects truncated error reply")
+
+	local trailBuf = buffer.create(buffer.len(fullErr) + 2)
+	buffer.copy(trailBuf, 0, fullErr, 0, buffer.len(fullErr))
+	local vTrail, idTrail, okTrail, _, msgTrail = Codec.readReplyHeader(trailBuf)
+	expect(vTrail == true and okTrail == false, "standalone error reply with trailing bytes rejects cleanly")
+	expectEq(idTrail, 9, "trailing-bytes standalone error reply reqId")
+	expectEq(msgTrail, "Internal server error", "trailing-bytes standalone error reply falls back to Internal server error")
 end)
 
 test("Codec: CFrame 4-mode lossless encoding (identity, all 24 axis-aligned, arbitrary orthonormal, skewed)", function()
@@ -2021,7 +2046,7 @@ return Profile
 	RoGrid._internal.resetEnv()
 end)
 
-test("Adaptive Reliable Frame-Batcher: N=1 native fast path, RLE bursts, O(1) fireAll, embedded state, causal FIFO, auto-split, anti-DoS, and batch=false/flush()", function()
+test("Reliable Frame-Batcher: unified binary batching, RLE bursts, O(1) fireAll, embedded state, causal FIFO, auto-split, anti-DoS, and batch=false/flush()", function()
 	local batchDir = TMP_DIR .. "/batch_lab"
 	removeDirRecursive(batchDir)
 	writeText(
@@ -2179,29 +2204,28 @@ return Feed
 	local damageProxy = RoGrid._internal.createClientEventProxy("Feed", "damage", "event", BatchSchema.client.Feed.damage)
 	local kickProxy = RoGrid._internal.createClientEventProxy("Feed", "kickNotice", "event", BatchSchema.client.Feed.kickNotice)
 
-	-- 1. N=1 standard reliable event -> native fast path on dedicated RemoteEvent (0 buffer alloc, 0 __RoGridReliable traffic!)
+	-- 1. N=1 standard reliable event -> unified __RoGridReliable binary batch path (no dedicated RemoteEvent!)
+	expectEq(setReadyRemote, nil, "batched standard event must not allocate a dedicated RemoteEvent")
 	local relC2SBefore = reliableRemote._c2sCount
-	local stdC2SBefore = setReadyRemote._c2sCount
 	setReadyProxy.fire(true)
 	expectEq(#readyLog, 0, "queued until Heartbeat")
 	env.Heartbeat:_fire()
 	expectEq(#readyLog, 1, "N=1 setReady delivered")
 	expectEq(readyLog[1], true, "N=1 setReady value")
-	expectEq(setReadyRemote._c2sCount, stdC2SBefore + 1, "N=1 standard event used native RemoteEvent")
-	expectEq(reliableRemote._c2sCount, relC2SBefore, "N=1 standard event did NOT touch __RoGridReliable")
-	expectEq(setReadyRemote._lastServerArgs[1], true, "N=1 sent raw boolean true")
+	expectEq(reliableRemote._c2sCount, relC2SBefore + 1, "N=1 standard event used __RoGridReliable")
+	local singleBuf = reliableRemote._lastServerArgs[1]
+	expectEq(buffer.len(singleBuf), 2, "N=1 boolean batch buffer must be exact 2 bytes (1 tag + 1 payload)")
+	expectEq(buffer.readu8(singleBuf, 0), BatchSchema.server.Game.setReady.batchId, "single tag matches batchId")
 
-	-- 2. N=20 same-endpoint burst -> promotes to __RoGridReliable with RLE ([epId|0x80][20][20x1B] = exact 22 bytes!)
+	-- 2. N=20 same-endpoint burst -> __RoGridReliable with RLE ([epId|0x80][20][20x1B] = exact 22 bytes!)
 	table.clear(readyLog)
 	relC2SBefore = reliableRemote._c2sCount
-	stdC2SBefore = setReadyRemote._c2sCount
 	for i = 1, 20 do
 		setReadyProxy.fire(i % 2 == 1)
 	end
 	env.Heartbeat:_fire()
 	expectEq(#readyLog, 20, "all 20 batched setReady delivered")
 	expectEq(reliableRemote._c2sCount, relC2SBefore + 1, "20 fires coalesced into 1 FireServer")
-	expectEq(setReadyRemote._c2sCount, stdC2SBefore, "promoted burst skipped native RemoteEvent")
 	local burstBuf = reliableRemote._lastServerArgs[1]
 	expectEq(buffer.len(burstBuf), 22, "20x boolean RLE buffer must be exact 22 bytes (1 tag + 1 count + 20 payload)")
 	expectEq(buffer.readu8(burstBuf, 0), BatchSchema.server.Game.setReady.batchId + 128, "RLE tag set")
@@ -2298,6 +2322,42 @@ return Feed
 	local warnsBefore2 = #env.warnings
 	reliableRemote.OnServerEvent:_fire(alice, forgedState)
 	expect(#env.warnings > warnsBefore2, "forged client state tag 0x00 rejected with warning")
+
+	-- 10. Regression test for 4-arg Codec.grow: alternating S->C .fire() calls crossing exact 256 B and 512 B boundaries!
+	--     Each banner("ab") is 4 B (1B tag + 1B len + 2B str) and each damage(...) is 6 B (1B tag + 5B payload).
+	--     After 25 pairs (250 B) + 1 damage (6 B) = exact 256 B, the next banner triggers Codec.grow in writeBatchTagSingle.
+	table.clear(feedOrder)
+	table.clear(dmgLog)
+	for i = 1, 25 do
+		bannerProxy.fire(alice, "ab")
+		damageProxy.fire(alice, i, i, false)
+	end
+	-- Hit exact 256 B capacity, then continue crossing 512 B as well (70+ fires total in one frame)
+	damageProxy.fire(alice, 26, 26, false)
+	for i = 27, 65 do
+		bannerProxy.fire(alice, "ab")
+		damageProxy.fire(alice, i, i, false)
+	end
+	env.Heartbeat:_fire()
+	expectEq(#feedOrder, 25 + 39, "all 64 alternating banner fires delivered across 256B/512B buffer growth")
+	expectEq(#dmgLog, 65, "all 65 alternating damage fires delivered across 256B/512B buffer growth")
+	expectEq(dmgLog[26], 26 * 1000 + 26, "exact 256B boundary damage payload intact")
+	expectEq(dmgLog[65], 65 * 1000 + 65, "post-512B boundary damage payload intact")
+
+	-- 11. Regression test for fireList/fireExcept pre-encoded boundary overflow (sliceLen == maxPacketBytes -> tag + slice > maxPacketBytes):
+	--     Must throw cleanly instead of silently dropping and reporting success.
+	local okOverflowList, errOverflowList = pcall(bannerProxy.fireList, { alice }, string.rep("X", 2045))
+	expect(okOverflowList == false, "fireList at exact maxPacketBytes (tag + slice > limit) must throw")
+	expect(
+		type(errOverflowList) == "string" and string.find(errOverflowList, "max packet size", 1, true) ~= nil,
+		"fireList overflow error mentions max packet size, got: " .. tostring(errOverflowList)
+	)
+	local okOverflowExcept, errOverflowExcept = pcall(bannerProxy.fireExcept, bob, string.rep("X", 2045))
+	expect(okOverflowExcept == false, "fireExcept at exact maxPacketBytes (tag + slice > limit) must throw")
+	expect(
+		type(errOverflowExcept) == "string" and string.find(errOverflowExcept, "max packet size", 1, true) ~= nil,
+		"fireExcept overflow error mentions max packet size, got: " .. tostring(errOverflowExcept)
+	)
 
 	RoGrid._internal.resetEnv()
 end)
