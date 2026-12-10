@@ -249,16 +249,16 @@ The chart and table below run actual unmodified generated Luau code from RoGrid,
 <!-- BENCHMARKS:START -->
 | Scenario | `auto` mode | Raw (B) | RoGrid (B) | Blink (B) | Zap (B) | RoGrid CPU | Blink CPU | Zap CPU |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `S1` setReady(boolean) | `standard` | **2 B** | **2 B** | 6 B | 6 B | **0.27 us** | 0.92 us | 0.94 us |
-| `S2` aim(Vector3) | `standard` | **13 B** | **13 B** | 17 B | 16 B | **0.47 us** | 2.01 us | 1.77 us |
-| `S3` moveTick(5 args) | `buffer` | 39 B | **31 B** | 35 B | 33 B | **2.43 us** | 3.04 us | 3.11 us |
-| `S4` syncCFrames(20 CFrames) | `buffer` | 1182 B | **485 B** | 488 B | 487 B | **11.99 us** | 56.47 us | 86.03 us |
-| `S5` snapshot(20 entities) | `buffer` | 1342 B | **384 B** | 388 B | 387 B | **25.08 us** | 31.05 us | 38.70 us |
-| `S6` getLoadout(req + reply) | `buffer` | 161 B | **68 B** | 81 B | 79 B | **7.55 us** | 9.44 us | 8.73 us |
-| `S7` hitBurst(20x reliable) | `buffer` | 400 B | **104 B** | 124 B | 124 B | **11.52 us** | 11.90 us | 14.13 us |
-| `S8` damageBroadcast(20x all, 20p) | `buffer` | 400 B | **104 B** | 124 B | 124 B | **11.79 us** | 139.34 us | 162.95 us |
+| `S1` setReady(boolean) | `standard` | **2 B** | 4 B | 6 B | 6 B | **0.71 us** | 0.91 us | 0.91 us |
+| `S2` aim(Vector3) | `standard` | **13 B** | **13 B** | 17 B | 16 B | **0.69 us** | 1.76 us | 1.63 us |
+| `S3` moveTick(5 args) | `buffer` | 39 B | **31 B** | 35 B | 33 B | **2.15 us** | 2.90 us | 2.96 us |
+| `S4` syncCFrames(20 CFrames) | `buffer` | 1182 B | **485 B** | 488 B | 487 B | **11.97 us** | 48.72 us | 73.21 us |
+| `S5` snapshot(20 entities) | `buffer` | 1342 B | **384 B** | 388 B | 387 B | **23.95 us** | 30.23 us | 36.53 us |
+| `S6` getLoadout(req + reply) | `buffer` | 161 B | **68 B** | 81 B | 79 B | **7.71 us** | 8.16 us | 8.10 us |
+| `S7` hitBurst(20x reliable) | `buffer` | 400 B | **104 B** | 124 B | 124 B | 13.18 us | **10.99 us** | 12.99 us |
+| `S8` damageBroadcast(20x all, 20p) | `buffer` | 400 B | **104 B** | 124 B | 124 B | **13.46 us** | 152.02 us | 169.05 us |
 
-*Measured 2026-12-07 on AMD Ryzen 7 9800X3D 8-Core Processor (windows/x86_64) with Lune 0.10.5 (`--!optimize 2`), RoGrid v0.7.0, Blink 0.18.9, and Zap 0.6.29. CPU timings are the median of 9 interleaved rounds (lower is better; bold marks the lowest value per row).*
+*Measured 2026-12-10 on 12th Gen Intel(R) Core(TM) i9-12900HK (linux/x86_64) with Lune 0.10.5 (`--!optimize 2`), RoGrid v0.8.3, Blink 0.18.9, and Zap 0.6.29. CPU timings are the median of 9 interleaved rounds (lower is better; bold marks the lowest value per row).*
 <!-- BENCHMARKS:END -->
 
 See the [Benchmarks docs](https://rogrid.dev/docs/reference/benchmarks/) for full methodology, CPU breakdowns, and [benchmarks/README.md](benchmarks/README.md) to reproduce or refresh these numbers locally with `lune run benchmarks/update_docs.luau`.
