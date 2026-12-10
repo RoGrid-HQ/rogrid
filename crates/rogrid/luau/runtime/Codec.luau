@@ -7,6 +7,8 @@
 -- lossless Roblox datatype codecs (including Cayley-Gibbs + smallest-three CFrame),
 -- and injectable constructors for Lune tests.
 
+local State = require("./State")
+
 local MAX_RELIABLE_BYTES = 65536
 local MAX_BATCH_MESSAGES = 256
 local MAX_UNRELIABLE_BYTES = 1024
@@ -360,25 +362,7 @@ function Codec.readLenAt(buf: buffer, off: number, len: number): (boolean, numbe
 	end
 end
 
-function Codec.readU32CompactAt(buf: buffer, off: number, len: number): (boolean, number, number)
-	if off >= len then
-		return false, 0, off
-	end
-	local first = bufReadU8(buf, off)
-	if first < 254 then
-		return true, first, off + 1
-	elseif first == 254 then
-		if off + 3 > len then
-			return false, 0, off
-		end
-		return true, bufReadU16(buf, off + 1), off + 3
-	else
-		if off + 5 > len then
-			return false, 0, off
-		end
-		return true, bufReadU32(buf, off + 1), off + 5
-	end
-end
+Codec.readU32CompactAt = Codec.readLenAt
 
 -- Compact u32 prefix (used for requestId and Enum.Value):
 --   < 254 -> 1 byte (u8)
@@ -404,15 +388,7 @@ function Codec.writeU32Compact(buf: buffer, off: number, n: number, maxBytes: nu
 	return buf, off + 5
 end
 
-function Codec.readU32Compact(buf: buffer, off: number): (number, number)
-	local first = buffer.readu8(buf, off)
-	if first < 254 then
-		return first, off + 1
-	elseif first == 254 then
-		return buffer.readu16(buf, off + 1), off + 3
-	end
-	return buffer.readu32(buf, off + 1), off + 5
-end
+Codec.readU32Compact = Codec.readLen
 
 -- Request envelope helpers:
 --   C->S: [requestId: u32Compact][argsPayload...]
@@ -513,41 +489,6 @@ function Codec.encodeReplyOk(requestId: number, retBuf: buffer?, maxBytes: numbe
 	return out
 end
 
-function Codec.encodeReplyErr(requestId: number, reason: string, maxBytes: number?): buffer
-	local limit = maxBytes or MAX_RELIABLE_BYTES
-	local reasonLen = #reason
-	if reasonLen > 512 then
-		reason = string.sub(reason, 1, 512)
-		reasonLen = 512
-	end
-	local idLen = if requestId >= 1 and requestId <= 125 then 1 elseif requestId < 65536 then 3 else 5
-	local lenPrefixSize = if reasonLen < 254 then 1 else 3
-	local out = bufCreate(idLen + 1 + lenPrefixSize + reasonLen)
-	if idLen == 1 then
-		bufWriteU8(out, 0, requestId)
-	elseif idLen == 3 then
-		bufWriteU8(out, 0, 254)
-		bufWriteU16(out, 1, requestId)
-	else
-		bufWriteU8(out, 0, 255)
-		bufWriteU32(out, 1, requestId)
-	end
-	bufWriteU8(out, idLen, 0)
-	local nextOff = idLen + 1
-	if reasonLen < 254 then
-		bufWriteU8(out, nextOff, reasonLen)
-		nextOff += 1
-	else
-		bufWriteU8(out, nextOff, 254)
-		bufWriteU16(out, nextOff + 1, reasonLen)
-		nextOff += 3
-	end
-	if reasonLen > 0 then
-		bufWriteStr(out, nextOff, reason, reasonLen)
-	end
-	return out
-end
-
 function Codec.writeReplyErrAt(
 	buf: buffer,
 	off: number,
@@ -594,10 +535,21 @@ function Codec.writeReplyErrAt(
 	return buf, cur
 end
 
-function Codec.readReplyHeaderAt(
+function Codec.encodeReplyErr(requestId: number, reason: string, _maxBytes: number?): buffer
+	local reasonLen = math.min(#reason, 512)
+	local idLen = if requestId >= 1 and requestId <= 125 then 1 elseif requestId < 65536 then 3 else 5
+	local lenHeader = if reasonLen < 254 then 1 else 3
+	local total = idLen + 1 + lenHeader + reasonLen
+	local out = bufCreate(total)
+	Codec.writeReplyErrAt(out, 0, requestId, reason, total)
+	return out
+end
+
+local function readReplyHeaderCore(
 	rawBuf: buffer,
 	startOff: number,
-	totalLen: number
+	totalLen: number,
+	isStandalone: boolean
 ): (boolean, number, boolean, number, string?)
 	if startOff >= totalLen then
 		return false, 0, false, startOff, nil
@@ -640,31 +592,32 @@ function Codec.readReplyHeaderAt(
 		return true, reqId, true, off + 1, nil
 	elseif statusByte == 0 then
 		local lenOff = off + 1
-		if lenOff >= totalLen then
-			return false, 0, false, startOff, nil
-		end
-		local b0 = bufReadU8(rawBuf, lenOff)
-		local errLen: number
-		local strOff: number
-		if b0 < 254 then
-			errLen = b0
-			strOff = lenOff + 1
-		elseif b0 == 254 then
-			if lenOff + 3 > totalLen then
-				return false, 0, false, startOff, nil
+		local okLen, errLen, strOff = Codec.readLenAt(rawBuf, lenOff, totalLen)
+		if not okLen or errLen > 512 then
+			if isStandalone then
+				return true, reqId, false, totalLen, "Internal server error"
 			end
-			errLen = bufReadU16(rawBuf, lenOff + 1)
-			strOff = lenOff + 3
-		else
 			return false, 0, false, startOff, nil
 		end
-		if errLen > 512 or strOff + errLen > totalLen then
+		local endOff = strOff + errLen
+		if endOff > totalLen or (isStandalone and endOff ~= totalLen) then
+			if isStandalone then
+				return true, reqId, false, totalLen, "Internal server error"
+			end
 			return false, 0, false, startOff, nil
 		end
-		local reason = if errLen > 0 then bufReadStr(rawBuf, strOff, errLen) else "Internal server error"
-		return true, reqId, false, strOff + errLen, reason
+		local reason = if errLen > 0 then bufReadStr(rawBuf, strOff, errLen) else ""
+		return true, reqId, false, endOff, reason
 	end
 	return false, 0, false, startOff, nil
+end
+
+function Codec.readReplyHeaderAt(
+	rawBuf: buffer,
+	startOff: number,
+	totalLen: number
+): (boolean, number, boolean, number, string?)
+	return readReplyHeaderCore(rawBuf, startOff, totalLen, false)
 end
 
 function Codec.readReplyHeader(rawBuf: any, maxBytes: number?): (boolean, number, boolean, number, string?)
@@ -676,74 +629,7 @@ function Codec.readReplyHeader(rawBuf: any, maxBytes: number?): (boolean, number
 	if totalLen < 1 or totalLen > limit then
 		return false, 0, false, 0, nil
 	end
-	local first = bufReadU8(rawBuf, 0)
-	-- Fast path: 1-byte folded OK reply header for requestId 1..125 (0x81..0xFD)
-	if first >= 129 and first <= 253 then
-		return true, first - 128, true, 1, nil
-	end
-	local reqId: number
-	local off: number
-	if first >= 1 and first <= 125 then
-		reqId = first
-		off = 1
-	elseif first == 254 then
-		if totalLen < 4 then
-			return false, 0, false, 0, nil
-		end
-		reqId = bufReadU16(rawBuf, 1)
-		if reqId < 1 then
-			return false, 0, false, 0, nil
-		end
-		off = 3
-	elseif first == 255 then
-		if totalLen < 6 then
-			return false, 0, false, 0, nil
-		end
-		reqId = bufReadU32(rawBuf, 1)
-		if reqId < 1 then
-			return false, 0, false, 0, nil
-		end
-		off = 5
-	else
-		return false, 0, false, 0, nil
-	end
-	if off >= totalLen then
-		return false, 0, false, 0, nil
-	end
-	local statusByte = bufReadU8(rawBuf, off)
-	if statusByte == 1 then
-		return true, reqId, true, off + 1, nil
-	elseif statusByte == 0 then
-		local lenOff = off + 1
-		if lenOff >= totalLen then
-			return true, reqId, false, totalLen, "Internal server error"
-		end
-		local b0 = bufReadU8(rawBuf, lenOff)
-		local errLen: number
-		local strOff: number
-		if b0 < 254 then
-			errLen = b0
-			strOff = lenOff + 1
-		elseif b0 == 254 then
-			if lenOff + 3 > totalLen then
-				return true, reqId, false, totalLen, "Internal server error"
-			end
-			errLen = bufReadU16(rawBuf, lenOff + 1)
-			strOff = lenOff + 3
-		else
-			if lenOff + 5 > totalLen then
-				return true, reqId, false, totalLen, "Internal server error"
-			end
-			errLen = bufReadU32(rawBuf, lenOff + 1)
-			strOff = lenOff + 5
-		end
-		if strOff + errLen ~= totalLen then
-			return true, reqId, false, totalLen, "Internal server error"
-		end
-		local msg = if errLen > 0 then bufReadStr(rawBuf, strOff, errLen) else ""
-		return true, reqId, false, totalLen, msg
-	end
-	return false, reqId, false, 0, nil
+	return readReplyHeaderCore(rawBuf, 0, totalLen, true)
 end
 
 -- Primitive & Roblox datatype codecs
@@ -1432,53 +1318,14 @@ function Codec.readCFrameArray(buf: buffer, off: number, len: number): ({ any },
 	error("invalid CFrame array mode", 0)
 end
 
---- Zero-pcall, zero-scratch-copy packet encoder for top-level single `Array<CFrame>` endpoints.
+--- Packet encoder for top-level single `Array<CFrame>` endpoints.
 function Codec.encodeCFrameArrayPacket(arr: any, maxBytes: number): (boolean, any, { any }?, number)
-	if type(arr) ~= "table" then
-		return false, "expected array table", nil, 0
-	end
-	local count = #arr
-	local seen = 0
-	for _ in arr do
-		seen += 1
-	end
-	if seen ~= count then
-		return false, "expected contiguous array", nil, 0
-	end
-	if count == 0 then
-		local out = bufCreate(1)
-		bufWriteU8(out, 0, 0)
-		return true, out, nil, 0
-	end
-	local hdrLen = if count < 254 then 1 elseif count < 65536 then 3 else 5
-	local mode2Bytes = hdrLen + 1 + count * 24
-	if mode2Bytes <= maxBytes then
-		local out = bufCreate(mode2Bytes)
-		if count < 254 then
-			bufWriteU8(out, 0, count)
-		elseif count < 65536 then
-			bufWriteU8(out, 0, 254)
-			bufWriteU16(out, 1, count)
-		else
-			bufWriteU8(out, 0, 255)
-			bufWriteU32(out, 1, count)
-		end
-		bufWriteU8(out, hdrLen, 2)
-		local okFast, _, hardErr = tryWriteCFrameMode2Fast(out, hdrLen + 1, arr, count)
-		if okFast then
-			return true, out, nil, 0
-		end
-		if hardErr ~= nil then
-			return false, hardErr, nil, 0
-		end
-	end
 	return Codec.encodeDynamic(maxBytes, false, function(buf, off)
-		buf, off = Codec.writeLen(buf, off, count, maxBytes)
-		return writeCFrameArrayFallback(buf, off, arr, count, maxBytes)
+		return Codec.writeCFrameArray(buf, off, arr, maxBytes)
 	end)
 end
 
---- Zero-pcall exact-bounds packet decoder for top-level single `Array<CFrame>` endpoints.
+--- Exact-bounds packet decoder for top-level single `Array<CFrame>` endpoints.
 function Codec.decodeCFrameArrayPacket(rawBuf: any, startOff: number, maxBytes: number): (boolean, any, any?)
 	if type(rawBuf) ~= "buffer" then
 		return false, "expected buffer payload", nil
@@ -1487,97 +1334,14 @@ function Codec.decodeCFrameArrayPacket(rawBuf: any, startOff: number, maxBytes: 
 	if len > maxBytes or startOff >= len then
 		return false, "invalid payload length", nil
 	end
-	local off = startOff
-	local b0 = bufReadU8(rawBuf, off)
-	local count: number
-	if b0 < 254 then
-		count = b0
-		off += 1
-	elseif b0 == 254 then
-		if off + 3 > len then
-			return false, "truncated array length", nil
-		end
-		count = bufReadU16(rawBuf, off + 1)
-		off += 3
-	else
-		if off + 5 > len then
-			return false, "truncated array length", nil
-		end
-		count = bufReadU32(rawBuf, off + 1)
-		off += 5
+	local ok, arrOrErr, endOff = pcall(Codec.readCFrameArray, rawBuf, startOff, len)
+	if not ok then
+		return false, tostring(arrOrErr), nil
 	end
-	if count == 0 then
-		if off ~= len then
-			return false, "trailing bytes in payload", nil
-		end
-		return true, nil, {}
+	if endOff ~= len then
+		return false, "trailing bytes in payload", nil
 	end
-	if off >= len then
-		return false, "truncated CFrame array mode", nil
-	end
-	local arrMode = bufReadU8(rawBuf, off)
-	off += 1
-	if arrMode == 2 then
-		if (len - off) ~= count * 24 then
-			return false, "invalid CFrame array length", nil
-		end
-		local arr = table.create(count)
-		local cfNew = activeCFrameNew
-		for i = 1, count do
-			local px = bufReadF32(rawBuf, off)
-			local py = bufReadF32(rawBuf, off + 4)
-			local pz = bufReadF32(rawBuf, off + 8)
-			local gx = bufReadF32(rawBuf, off + 12)
-			local gy = bufReadF32(rawBuf, off + 16)
-			local gz = bufReadF32(rawBuf, off + 20)
-			if (px + py + pz + gx + gy + gz) * 0 ~= 0 then
-				return false, "non-finite CFrame", nil
-			end
-			local inv = 1 / mathSqrt(1 + gx * gx + gy * gy + gz * gz)
-			arr[i] = cfNew(px, py, pz, gx * inv, gy * inv, gz * inv, inv)
-			off += 24
-		end
-		return true, nil, arr
-	elseif arrMode == 0 then
-		if (len - off) ~= count * 12 then
-			return false, "invalid CFrame array length", nil
-		end
-		local arr = table.create(count)
-		local cfNew = activeCFrameNew
-		for i = 1, count do
-			local px = bufReadF32(rawBuf, off)
-			local py = bufReadF32(rawBuf, off + 4)
-			local pz = bufReadF32(rawBuf, off + 8)
-			if (px + py + pz) * 0 ~= 0 then
-				return false, "non-finite CFrame position", nil
-			end
-			arr[i] = cfNew(px, py, pz)
-			off += 12
-		end
-		return true, nil, arr
-	elseif arrMode == 255 then
-		local ok, arrOrErr = pcall(function()
-			if count * 13 > len - off then
-				error("array exceeds remaining bytes", 0)
-			end
-			local arr = table.create(count)
-			local cur = off
-			for i = 1, count do
-				local cf, noff = Codec.readCFrame(rawBuf, cur)
-				arr[i] = cf
-				cur = noff
-			end
-			if cur ~= len then
-				error("trailing bytes in payload", 0)
-			end
-			return arr
-		end)
-		if not ok then
-			return false, tostring(arrOrErr), nil
-		end
-		return true, nil, arrOrErr
-	end
-	return false, "invalid CFrame array mode", nil
+	return true, nil, arrOrErr
 end
 
 function Codec.writeDateTime(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
@@ -1760,21 +1524,8 @@ function Codec.readEnum(buf: buffer, off: number, enumObj: any, enumName: string
 	return item, nextOff
 end
 
-function Codec.deepFreeze(value: any): any
-	if type(value) ~= "table" or getmetatable(value) ~= nil then
-		return value
-	end
-	if table.isfrozen(value) then
-		return value
-	end
-	for _, v in value do
-		if type(v) == "table" and getmetatable(v) == nil and not table.isfrozen(v) then
-			Codec.deepFreeze(v)
-		end
-	end
-	table.freeze(value)
-	return value
-end
+Codec.deepFreeze = State.deepFreeze
+Codec.deepEqual = State.deepEqual
 
 function Codec.buffersEqual(a: any, b: any): boolean
 	if a == b then
@@ -1787,39 +1538,6 @@ function Codec.buffersEqual(a: any, b: any): boolean
 		return false
 	end
 	return buffer.tostring(a) == buffer.tostring(b)
-end
-
-function Codec.deepEqual(a: any, b: any): boolean
-	if a == b then
-		return true
-	end
-	local ta = type(a)
-	if ta ~= type(b) then
-		return false
-	end
-	if ta == "number" and a ~= a and b ~= b then
-		return true
-	end
-	if ta == "buffer" then
-		if bufEnsureLen(a) ~= bufEnsureLen(b) then
-			return false
-		end
-		return buffer.tostring(a) == buffer.tostring(b)
-	end
-	if ta ~= "table" or getmetatable(a) ~= nil or getmetatable(b) ~= nil then
-		return false
-	end
-	for k, av in a do
-		if not Codec.deepEqual(av, b[k]) then
-			return false
-		end
-	end
-	for k in b do
-		if a[k] == nil then
-			return false
-		end
-	end
-	return true
 end
 
 return table.freeze(Codec)

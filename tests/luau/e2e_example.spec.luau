@@ -148,11 +148,25 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 
 	local rogridMod = repStorage:FindFirstChild("RoGrid")
 	expect(rogridMod ~= nil and rogridMod.ClassName == "ModuleScript", "missing ReplicatedStorage.RoGrid ModuleScript")
-	expect(rogridMod:FindFirstChild("Validators") ~= nil, "missing RoGrid.Validators")
-	expect(rogridMod:FindFirstChild("Codec") ~= nil, "missing RoGrid.Codec")
-	expect(rogridMod:FindFirstChild("Types") ~= nil, "missing RoGrid.Types")
-	expect(rogridMod:FindFirstChild("State") ~= nil, "missing RoGrid.State")
-	expect(rogridMod:FindFirstChild("Schema") ~= nil, "missing RoGrid.Schema")
+	for _, childName in ipairs({
+		"Types",
+		"State",
+		"Validators",
+		"Codec",
+		"Env",
+		"Lifecycle",
+		"StateWire",
+		"ServerState",
+		"SavedState",
+		"Maps",
+		"Batch",
+		"Server",
+		"Client",
+		"Schema",
+	}) do
+		expect(rogridMod:FindFirstChild(childName) ~= nil, "missing RoGrid." .. childName)
+	end
+	expect(rogridMod:FindFirstChild("Inspector") == nil, "Inspector must never be emitted under ReplicatedStorage.RoGrid")
 
 	local sharedFolder = repStorage:FindFirstChild("Shared")
 	expect(sharedFolder ~= nil and sharedFolder:FindFirstChild("Types") ~= nil, "missing ReplicatedStorage.Shared.Types")

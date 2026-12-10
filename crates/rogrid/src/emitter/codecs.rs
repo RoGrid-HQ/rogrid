@@ -3836,7 +3836,7 @@ impl CodecEmitter {
                 .unwrap();
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
             } else if is_single_cframe_array {
-                // Ultra-fast dedicated Array<CFrame> packet codec (zero pcall, zero scratch copy, uniform mode!)
+                // Dedicated Array<CFrame> packet codec (uniform mode)
                 self.used_cframe_array = true;
                 writeln!(ep_buf, "\t\t\t\tencodeArgs = function(a1: any, ...: any)").unwrap();
                 writeln!(
@@ -4837,7 +4837,7 @@ impl CodecEmitter {
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off + {fixed_n}, maxB) end"
+                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off, {fixed_n}, maxB) end"
                 )
                 .unwrap();
                 let mut delta = 0usize;
@@ -5173,7 +5173,7 @@ impl CodecEmitter {
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off + {fixed_n}, maxB) end"
+                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off, {fixed_n}, maxB) end"
                 )
                 .unwrap();
                 self.emit_inline_write_at(

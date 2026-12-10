@@ -6,8 +6,36 @@ pub const RUNTIME_VALIDATORS: &str = include_str!("../luau/runtime/Validators.lu
 pub const RUNTIME_TYPES: &str = include_str!("../luau/runtime/Types.luau");
 pub const RUNTIME_STATE: &str = include_str!("../luau/runtime/State.luau");
 pub const RUNTIME_CODEC: &str = include_str!("../luau/runtime/Codec.luau");
+pub const RUNTIME_ENV: &str = include_str!("../luau/runtime/Env.luau");
+pub const RUNTIME_LIFECYCLE: &str = include_str!("../luau/runtime/Lifecycle.luau");
+pub const RUNTIME_STATE_WIRE: &str = include_str!("../luau/runtime/StateWire.luau");
+pub const RUNTIME_SERVER_STATE: &str = include_str!("../luau/runtime/ServerState.luau");
+pub const RUNTIME_SAVED_STATE: &str = include_str!("../luau/runtime/SavedState.luau");
+pub const RUNTIME_MAPS: &str = include_str!("../luau/runtime/Maps.luau");
+pub const RUNTIME_BATCH: &str = include_str!("../luau/runtime/Batch.luau");
+pub const RUNTIME_SERVER: &str = include_str!("../luau/runtime/Server.luau");
+pub const RUNTIME_CLIENT: &str = include_str!("../luau/runtime/Client.luau");
 pub const RUNTIME_INSPECTOR: &str = include_str!("../luau/runtime/Inspector.luau");
 pub const PLUGIN_SOURCE: &str = include_str!("../luau/plugin/init.server.luau");
+
+/// All runtime modules emitted under `ReplicatedStorage/RoGrid/`.
+/// Dev-only `Inspector.luau` must NEVER appear in this list.
+pub const REPLICATED_RUNTIME_FILES: &[(&str, &str)] = &[
+    ("init.luau", RUNTIME_INIT),
+    ("Types.luau", RUNTIME_TYPES),
+    ("State.luau", RUNTIME_STATE),
+    ("Validators.luau", RUNTIME_VALIDATORS),
+    ("Codec.luau", RUNTIME_CODEC),
+    ("Env.luau", RUNTIME_ENV),
+    ("Lifecycle.luau", RUNTIME_LIFECYCLE),
+    ("StateWire.luau", RUNTIME_STATE_WIRE),
+    ("ServerState.luau", RUNTIME_SERVER_STATE),
+    ("SavedState.luau", RUNTIME_SAVED_STATE),
+    ("Maps.luau", RUNTIME_MAPS),
+    ("Batch.luau", RUNTIME_BATCH),
+    ("Server.luau", RUNTIME_SERVER),
+    ("Client.luau", RUNTIME_CLIENT),
+];
 pub const INSPECTOR_HTML: &str = include_str!("../web/inspector/index.html");
 pub const INSPECTOR_CSS: &str = include_str!("../web/inspector/app.css");
 pub const INSPECTOR_JS: &str = include_str!("../web/inspector/app.js");
@@ -52,17 +80,21 @@ mod tests {
 
     #[test]
     fn bundled_luau_sources_parse_cleanly() {
-        let files = [
-            ("luau/runtime/init.luau", RUNTIME_INIT),
-            ("luau/runtime/Validators.luau", RUNTIME_VALIDATORS),
-            ("luau/runtime/Types.luau", RUNTIME_TYPES),
-            ("luau/runtime/State.luau", RUNTIME_STATE),
-            ("luau/runtime/Codec.luau", RUNTIME_CODEC),
+        for (name, source) in REPLICATED_RUNTIME_FILES {
+            assert_ne!(
+                *name, "Inspector.luau",
+                "Inspector.luau must never be in REPLICATED_RUNTIME_FILES"
+            );
+            full_moon::parse(source).unwrap_or_else(|errs| {
+                panic!("Luau syntax error in luau/runtime/{name}: {errs:?}")
+            });
+        }
+
+        let extra = [
             ("luau/runtime/Inspector.luau", RUNTIME_INSPECTOR),
             ("luau/plugin/init.server.luau", PLUGIN_SOURCE),
         ];
-
-        for (label, source) in files {
+        for (label, source) in extra {
             full_moon::parse(source)
                 .unwrap_or_else(|errs| panic!("Luau syntax error in {label}: {errs:?}"));
         }

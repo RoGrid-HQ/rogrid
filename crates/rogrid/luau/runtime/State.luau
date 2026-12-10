@@ -90,6 +90,9 @@ function State.deepEqual(a: any, b: any): boolean
 		return true
 	end
 	if type(a) == "buffer" then
+		if buffer.len(a) ~= buffer.len(b) then
+			return false
+		end
 		return buffer.tostring(a) == buffer.tostring(b)
 	end
 	if not isPlainTable(a) or not isPlainTable(b) then

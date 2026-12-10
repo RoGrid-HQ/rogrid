@@ -1288,17 +1288,24 @@ return Hud
     assert_eq!(args, vec![json!("Sword"), json!(1)]);
 
     // 5. Audit regressions:
-    //    - M3: Release init.luau has zero `devInjectors` code
-    let rel_init = fs::read_to_string(
-        rel_check
-            .emitted
-            .out_dir
-            .join("ReplicatedStorage/RoGrid/init.luau"),
-    )
-    .unwrap();
+    //    - M3: Release ReplicatedStorage/RoGrid/*.luau files have zero `devInjectors` code
+    let rel_rogrid_dir = rel_check.emitted.out_dir.join("ReplicatedStorage/RoGrid");
+    let mut checked_runtime_files = 0usize;
+    for entry in fs::read_dir(&rel_rogrid_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("luau") {
+            checked_runtime_files += 1;
+            let content = fs::read_to_string(&path).unwrap();
+            assert!(
+                !content.contains("devInjectors"),
+                "release {} must not contain devInjectors",
+                path.display()
+            );
+        }
+    }
     assert!(
-        !rel_init.contains("devInjectors"),
-        "release init.luau must not contain devInjectors"
+        checked_runtime_files >= rogrid::assets::REPLICATED_RUNTIME_FILES.len(),
+        "expected all replicated runtime files in release output"
     );
 
     //    - M6: explicit `value: null` on optional field succeeds; `__truncated` table rejected;

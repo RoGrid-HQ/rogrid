@@ -1553,7 +1553,6 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	end
 
 	instance.sessionId = sessionId
-	instance.clock = clock
 	instance.resolveCheckLabels = resolveCheckLabels
 	instance.drain = drain
 
@@ -1647,57 +1646,6 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 
 	function instance.leaveHandler()
 		handlerContextByThread[coroutine.running()] = nil
-	end
-
-	function instance.isBurstAggregating(remoteName: string, outcome: string): boolean
-		local bucket = rateBuckets[remoteName .. "|" .. outcome]
-		if bucket == nil or bucket.discreteSent < RATE_DISCRETE_LIMIT or bucket.sample == nil then
-			return false
-		end
-		return (clock() - bucket.windowStart) < RATE_WINDOW_SECONDS
-	end
-
-	function instance.recordBurstOk(
-		remoteName: string,
-		kind: "event" | "unreliable" | "request",
-		startedAt: number?,
-		exactBytes: number?,
-		...: any
-	): boolean
-		local bucket = rateBuckets[remoteName .. "|ok"]
-		if bucket == nil or bucket.discreteSent < RATE_DISCRETE_LIMIT or bucket.sample == nil then
-			return false
-		end
-		local now = clock()
-		if (now - bucket.windowStart) >= RATE_WINDOW_SECONDS then
-			return false
-		end
-		bucket.aggCount += 1
-		if startedAt ~= nil then
-			local dur = math.max(0, (now - startedAt) * 1000)
-			bucket.sumMs += dur
-			if dur > bucket.maxMs then
-				bucket.maxMs = dur
-			end
-		end
-		if kind == "unreliable" then
-			local approxBytes = 0
-			if exactBytes ~= nil then
-				approxBytes = exactBytes
-			else
-				local n = select("#", ...)
-				for i = 1, n do
-					approxBytes += estimateValueBytes((select(i, ...)), 0)
-				end
-			end
-			if approxBytes > bucket.maxBytes then
-				bucket.maxBytes = approxBytes
-			end
-			if approxBytes >= UNRELIABLE_SIZE_WARN_BYTES then
-				bucket.sizeWarn = true
-			end
-		end
-		return true
 	end
 
 	function instance.beginTrace(
