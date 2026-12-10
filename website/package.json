@@ -6,7 +6,6 @@
   "scripts": {
     "dev": "astro dev",
     "build": "node scripts/build.mjs",
-    "build:astro": "astro build",
     "preview": "astro preview",
     "check": "astro check && tsc --noEmit -p tsconfig.worker.json",
     "test:worker": "node --test worker/router.test.mjs",

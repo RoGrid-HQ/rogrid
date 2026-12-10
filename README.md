@@ -241,9 +241,9 @@ RoGrid's default `wire = "auto"` and `batch = "auto"` settings pick native Roblo
 The chart and table below run actual unmodified generated Luau code from RoGrid, Blink, and Zap through the same mock `RemoteEvent` bridge under Lune (`--!optimize 2`), using interleaved rounds and reporting the median to neutralize background jitter.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/reference/benchmarks-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/reference/benchmarks-light.svg" />
-  <img alt="RoGrid vs Blink vs Zap Benchmarks" src="docs/reference/benchmarks-dark.svg" width="100%" />
+  <source media="(prefers-color-scheme: dark)" srcset="website/src/content/docs/reference/benchmarks-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="website/src/content/docs/reference/benchmarks-light.svg" />
+  <img alt="RoGrid vs Blink vs Zap Benchmarks" src="website/src/content/docs/reference/benchmarks-dark.svg" width="100%" />
 </picture>
 
 <!-- BENCHMARKS:START -->

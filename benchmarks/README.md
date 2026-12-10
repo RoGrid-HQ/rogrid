@@ -1,9 +1,9 @@
 # RoGrid Networking Benchmarks
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../docs/reference/benchmarks-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="../docs/reference/benchmarks-light.svg" />
-  <img alt="RoGrid vs Blink vs Zap Benchmarks" src="../docs/reference/benchmarks-dark.svg" width="100%" />
+  <source media="(prefers-color-scheme: dark)" srcset="../website/src/content/docs/reference/benchmarks-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../website/src/content/docs/reference/benchmarks-light.svg" />
+  <img alt="RoGrid vs Blink vs Zap Benchmarks" src="../website/src/content/docs/reference/benchmarks-dark.svg" width="100%" />
 </picture>
 
 Reproducible end-to-end wire-size and CPU benchmarks running **actual unmodified generated Luau code** from:
@@ -30,7 +30,7 @@ lune run benchmarks/run.luau --json
 lune run benchmarks/run.luau --rounds 11
 ```
 
-To refresh the published benchmark sections in `README.md` and `docs/reference/benchmarks.mdx` from a single run (e.g., before cutting a release):
+To refresh the published benchmark sections in `README.md` and `website/src/content/docs/reference/benchmarks.mdx` from a single run (e.g., before cutting a release):
 
 ```bash
 lune run benchmarks/update_docs.luau

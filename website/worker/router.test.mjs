@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveRoute } from './router.ts';
+import { buildDynamicManifest, resolveRoute } from './router.ts';
 
 const manifest = {
   latest: 'v0.7',
@@ -97,5 +97,36 @@ test('blocks path traversal attempts', () => {
   });
   assert.deepEqual(resolveRoute('/media/%2e%2e/secret', '*/*', manifest), {
     kind: 'bad_request',
+  });
+});
+
+test('buildDynamicManifest discovers archived versions and next from R2 pointers', () => {
+  const m = buildDynamicManifest('v0.10', [
+    'pointers/v0.8',
+    'pointers/v0.10',
+    'pointers/v0.11',
+    'pointers/v0.9',
+    'pointers/next',
+    'pointers/ignored',
+  ]);
+  assert.deepEqual(m, {
+    latest: 'v0.10',
+    prerelease: { id: 'next', label: 'next', path: '/docs/next/' },
+    versions: [
+      { id: 'v0.10', label: 'v0.10 (Latest)', path: '/docs/', status: 'latest' },
+      { id: 'v0.9', label: 'v0.9', path: '/docs/v0.9/', status: 'legacy' },
+      { id: 'v0.8', label: 'v0.8', path: '/docs/v0.8/', status: 'legacy' },
+    ],
+  });
+});
+
+test('buildDynamicManifest hides next when pointers/next is absent', () => {
+  const m = buildDynamicManifest('v0.8', ['pointers/v0.8']);
+  assert.deepEqual(m, {
+    latest: 'v0.8',
+    prerelease: null,
+    versions: [
+      { id: 'v0.8', label: 'v0.8 (Latest)', path: '/docs/', status: 'latest' },
+    ],
   });
 });

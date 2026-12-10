@@ -41,14 +41,6 @@ struct ParsedFile {
     has_top_level_return: bool,
 }
 
-/// Parses, type-checks, boundary-checks, and line-preservingly rewrites an entire RoGrid project.
-pub fn parse_project(
-    project_root: &Path,
-    config: &RoGridConfig,
-) -> Result<ProjectIR, Vec<Diagnostic>> {
-    parse_project_with_wire_override(project_root, config, None)
-}
-
 /// Parses a project with an optional CLI-level `WireEncoding` force override (used by `rogrid eject --wire`).
 pub fn parse_project_with_wire_override(
     project_root: &Path,
@@ -359,8 +351,14 @@ pub fn parse_project_with_wire_override(
                 && ep.kind != EndpointKind::Unreliable
                 && ep.options.batch != Some(false)
             {
-                let codable = ep.params.iter().all(|p| is_buffer_codable_type(&p.ty))
-                    && ep.return_type.as_ref().is_none_or(is_buffer_codable_type);
+                let codable = ep
+                    .params
+                    .iter()
+                    .all(|p| !crate::emitter::codecs::has_unsupported_buffer_key(&p.ty))
+                    && ep
+                        .return_type
+                        .as_ref()
+                        .is_none_or(|t| !crate::emitter::codecs::has_unsupported_buffer_key(t));
                 if codable {
                     ep.batched = true;
                 } else if ep.options.batch == Some(true) {
@@ -417,22 +415,6 @@ pub fn parse_project_with_wire_override(
         revision,
         world: world_data,
     })
-}
-
-fn is_buffer_codable_type(ty: &TypeIR) -> bool {
-    match ty {
-        TypeIR::Optional(inner) | TypeIR::Array(inner) => is_buffer_codable_type(inner),
-        TypeIR::Map { key, value } => {
-            !matches!(
-                key.as_ref(),
-                TypeIR::Record(_) | TypeIR::Array(_) | TypeIR::Map { .. }
-            ) && is_buffer_codable_type(key)
-                && is_buffer_codable_type(value)
-        }
-        TypeIR::Record(fields) => fields.iter().all(|f| is_buffer_codable_type(&f.ty)),
-        TypeIR::Union(variants) => variants.iter().all(is_buffer_codable_type),
-        _ => true,
-    }
 }
 
 fn validate_buffer_wire_type(

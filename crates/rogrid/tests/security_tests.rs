@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 
 use full_moon::LuaVersion;
 use rogrid::check_project;
@@ -7,59 +6,13 @@ use rogrid::config::RoGridConfig;
 use rogrid::dev::{
     BuildCycleOutcome, CLIENT_ERROR_OVERLAY_REL, SERVER_ERROR_OVERLAY_REL, run_build_cycle,
 };
-use rogrid::diagnostics::{Diagnostic, codes};
+use rogrid::diagnostics::codes;
 use rogrid::emitter::validators::{luau_string_literal, render_validator_expr};
 use rogrid::ir::TypeIR;
 use tempfile::TempDir;
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
-
-fn expect_error_code<'a>(diags: &'a [Diagnostic], code: &str) -> &'a Diagnostic {
-    diags
-        .iter()
-        .find(|d| d.code == code)
-        .unwrap_or_else(|| panic!("expected diagnostic `{code}`, got: {diags:#?}"))
-}
-
-fn create_dir_link(link: &Path, target: &Path) {
-    #[cfg(windows)]
-    {
-        let output = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
-            .output()
-            .expect("failed to run mklink /J");
-        assert!(
-            output.status.success(),
-            "mklink /J failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).expect("failed to create directory symlink");
-    }
-}
-
-fn remove_dir_link(link: &Path) {
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_dir(link);
-    }
-    #[cfg(unix)]
-    {
-        let _ = fs::remove_file(link);
-    }
-}
+mod common;
+use common::{create_dir_link, expect_error_code, remove_dir_link, write_file};
 
 #[test]
 fn rejects_symlink_or_junction_output_dir() {

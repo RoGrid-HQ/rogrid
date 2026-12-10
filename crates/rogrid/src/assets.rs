@@ -46,18 +46,6 @@ pub fn plugin_source() -> Cow<'static, str> {
     load_asset("plugin/init.server.luau", PLUGIN_SOURCE)
 }
 
-pub fn inspector_html() -> Cow<'static, str> {
-    Cow::Borrowed(INSPECTOR_HTML)
-}
-
-pub fn inspector_css() -> Cow<'static, str> {
-    Cow::Borrowed(INSPECTOR_CSS)
-}
-
-pub fn inspector_js() -> Cow<'static, str> {
-    Cow::Borrowed(INSPECTOR_JS)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

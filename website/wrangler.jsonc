@@ -6,10 +6,12 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    // Keep root static files and latest /docs/_astro & /docs/pagefind assets free
-    // (0 Worker invocations), while routing /docs/next/*, /docs/v*/* (including their
-    // CSS/JS/md/txt), HTML doc pages (for Accept: text/markdown), and /media/* to the Worker.
+    // Keep static root files (except dynamic /versions.json) and latest /docs/_astro &
+    // /docs/pagefind assets free (0 Worker invocations), while routing /versions.json,
+    // /docs/next/*, /docs/v*/*, HTML doc pages (for Accept: text/markdown), and /media/*
+    // to the Worker.
     "run_worker_first": [
+      "/versions.json",
       "/docs",
       "/docs/*",
       "!/docs/_astro/*",

@@ -29,13 +29,12 @@ cargo rg <args>                # run any CLI subcommand using your local source
 - `crates/rogrid/luau/plugin/` — Roblox Studio Companion plugin (single source of truth)
 - `tests/luau/` — Lune runtime and end-to-end tests
 - `examples/basic/` — Minimal example project verified in CI
-- `docs/` — Documentation Markdown/MDX pages
-- `website/` — Astro Starlight documentation site
+- `website/` — Astro Starlight documentation site (pages live in `website/src/content/docs/`)
 - `xtask/` — Workspace commands (`cargo dev`, `cargo ci`, `update-roblox-api`)
 
 ## Editing Documentation
 
-Documentation pages live under `docs/`. To preview edits locally (requires Node.js 24+ and pnpm):
+Documentation pages live under `website/src/content/docs/`. To preview edits locally (requires Node.js 24+ and pnpm):
 
 ```sh
 pnpm --dir website install

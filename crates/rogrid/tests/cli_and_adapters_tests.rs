@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 
 use rogrid::adapters::{create_sync_backend, parse_semver_triple};
@@ -14,13 +13,8 @@ use rogrid::init::{InitOptions, init_project};
 use rogrid::{build_project, check_project};
 use tempfile::TempDir;
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
+mod common;
+use common::write_file;
 
 #[test]
 fn init_scaffolds_project_vscode_settings_stubs_and_builds_rbxl() {

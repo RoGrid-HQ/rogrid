@@ -120,10 +120,6 @@ impl StateKind {
     pub fn is_managed(self) -> bool {
         matches!(self, StateKind::SavedPlayer | StateKind::MirrorPlayer)
     }
-
-    pub fn is_global_scope(self) -> bool {
-        matches!(self, StateKind::Global | StateKind::PublicMap)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -482,43 +478,6 @@ fn default_max_batch_messages() -> usize {
 }
 
 impl ProjectIR {
-    pub fn compute_revision(modules: &[ModuleIR]) -> String {
-        Self::compute_revision_v2(
-            modules,
-            DEFAULT_MAX_PACKET_BYTES,
-            false,
-            false,
-            DEFAULT_MAX_BATCH_MESSAGES,
-        )
-    }
-
-    pub fn compute_revision_with_max_packet_bytes(
-        modules: &[ModuleIR],
-        max_packet_bytes: usize,
-    ) -> String {
-        Self::compute_revision_v2(
-            modules,
-            max_packet_bytes,
-            false,
-            false,
-            DEFAULT_MAX_BATCH_MESSAGES,
-        )
-    }
-
-    pub fn compute_revision_full(
-        modules: &[ModuleIR],
-        max_packet_bytes: usize,
-        binary_state_wire: bool,
-    ) -> String {
-        Self::compute_revision_v2(
-            modules,
-            max_packet_bytes,
-            binary_state_wire,
-            false,
-            DEFAULT_MAX_BATCH_MESSAGES,
-        )
-    }
-
     pub fn compute_revision_v2(
         modules: &[ModuleIR],
         max_packet_bytes: usize,

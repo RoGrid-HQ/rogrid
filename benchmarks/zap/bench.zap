@@ -1,4 +1,4 @@
--- Equivalent Zap IDL schema for RoGrid's 6 benchmark scenarios.
+-- Equivalent Zap IDL schema for RoGrid's 8 benchmark scenarios.
 -- Compile with `zap benchmarks/zap/bench.zap` (tested against Zap 0.6+).
 
 opt server_output = "out/server.luau"

@@ -45,15 +45,7 @@ pub struct BuildResult {
 /// Runs `rogrid check`: loads `rogrid.toml`, parses & validates all modules/types/boundaries,
 /// and emits `.rogrid/` in `EmitMode::Dev` (runtime, validators, stubs, default.project.json, sourcemap.json, root `.luaurc`).
 pub fn check_project(project_root: &Path) -> Result<CheckResult, Vec<Diagnostic>> {
-    check_project_with_live_world(project_root, None)
-}
-
-/// Runs `rogrid check` in `EmitMode::Dev`, optionally merging a live Studio world snapshot.
-pub fn check_project_with_live_world(
-    project_root: &Path,
-    live_world: Option<&crate::world::WorldData>,
-) -> Result<CheckResult, Vec<Diagnostic>> {
-    check_project_with_options(project_root, live_world, EmitMode::Dev, 1)
+    check_project_with_options(project_root, None, EmitMode::Dev, 1)
 }
 
 /// Runs project parsing/validation and emits artifacts in the requested `EmitMode` (`Dev` or `Release`).

@@ -548,26 +548,6 @@ function Codec.encodeReplyErr(requestId: number, reason: string, maxBytes: numbe
 	return out
 end
 
-function Codec.writeReplyOkHeader(buf: buffer, off: number, requestId: number, maxBytes: number): (buffer, number)
-	if requestId >= 1 and requestId <= 125 then
-		buf = Codec.ensure(buf, off, 1, maxBytes)
-		bufWriteU8(buf, off, 128 + requestId)
-		return buf, off + 1
-	elseif requestId < 65536 then
-		buf = Codec.ensure(buf, off, 4, maxBytes)
-		bufWriteU8(buf, off, 254)
-		bufWriteU16(buf, off + 1, requestId)
-		bufWriteU8(buf, off + 3, 1)
-		return buf, off + 4
-	else
-		buf = Codec.ensure(buf, off, 6, maxBytes)
-		bufWriteU8(buf, off, 255)
-		bufWriteU32(buf, off + 1, requestId)
-		bufWriteU8(buf, off + 5, 1)
-		return buf, off + 6
-	end
-end
-
 function Codec.writeReplyErrAt(
 	buf: buffer,
 	off: number,
@@ -767,42 +747,6 @@ function Codec.readReplyHeader(rawBuf: any, maxBytes: number?): (boolean, number
 end
 
 -- Primitive & Roblox datatype codecs
-
-function Codec.writeBool(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
-	if type(v) ~= "boolean" then
-		error("expected boolean", 0)
-	end
-	buf = Codec.ensure(buf, off, 1, maxBytes)
-	buffer.writeu8(buf, off, if v then 1 else 0)
-	return buf, off + 1
-end
-
-function Codec.readBool(buf: buffer, off: number): (boolean, number)
-	local b = buffer.readu8(buf, off)
-	if b == 0 then
-		return false, off + 1
-	elseif b == 1 then
-		return true, off + 1
-	end
-	error("invalid boolean byte", 0)
-end
-
-function Codec.writeF64(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
-	if not isFinite(v) then
-		error("expected finite number", 0)
-	end
-	buf = Codec.ensure(buf, off, 8, maxBytes)
-	buffer.writef64(buf, off, v)
-	return buf, off + 8
-end
-
-function Codec.readF64(buf: buffer, off: number): (number, number)
-	local v = buffer.readf64(buf, off)
-	if not isFinite(v) then
-		error("non-finite number", 0)
-	end
-	return v, off + 8
-end
 
 function Codec.writeString(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
 	if type(v) ~= "string" then

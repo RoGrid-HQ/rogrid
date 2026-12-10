@@ -35,10 +35,6 @@ impl SyncProcess {
         self.label
     }
 
-    pub fn has_child(&self) -> bool {
-        self.child.is_some()
-    }
-
     pub fn is_running(&mut self) -> bool {
         let Some(child) = self.child.as_mut() else {
             return false;

@@ -13,7 +13,6 @@ on:
       - next
       - 'release/v*'
     paths:
-      - 'docs/**'
       - 'website/**'
       - '.github/workflows/docs-deploy.yml'
   workflow_dispatch:
@@ -105,14 +104,22 @@ jobs:
         if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
         run: pnpm install --frozen-lockfile
 
-      - name: Deploy latest (/docs/) to Cloudflare Workers
+      - name: Deploy latest (/docs/) to Cloudflare Workers & archive minor snapshot
         if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'latest'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           pnpm build
           pnpm deploy
+          MINOR_VERSION="$(node -e "import('./scripts/docs-version.mjs').then(m => console.log(m.readCargoMinorVersion()))")"
+          DOCS_BASE="/docs/${MINOR_VERSION}" DOCS_VERSION="${MINOR_VERSION}" DOCS_NOINDEX="true" pnpm build
+          DOCS_VERSION="${MINOR_VERSION}" node scripts/publish-snapshot.mjs
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            node scripts/publish-snapshot.mjs --delete-pointer next
+          fi
 
       - name: Publish unreleased/pre-release snapshot (/docs/next/) to R2
         if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'next'
@@ -122,8 +129,17 @@ jobs:
           DOCS_BASE: /docs/next
           DOCS_VERSION: next
           DOCS_NOINDEX: 'true'
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           pnpm build
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "branch" ]; then
+            git fetch --tags --quiet || true
+            if git tag --points-at HEAD 'v*' | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::notice::Skipping /docs/next/ publish because HEAD is already tagged as a stable release."
+              exit 0
+            fi
+          fi
           node scripts/publish-snapshot.mjs
 
       - name: Publish archived release snapshot (/docs/vX.Y/) to R2

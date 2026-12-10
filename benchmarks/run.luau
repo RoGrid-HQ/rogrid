@@ -128,10 +128,7 @@ end
 
 -- 2. Shared mock Roblox DataModel harness (works for RoGrid, Blink, AND Zap!)
 local function createMockWorld()
-	local lastC2SBytes = 0
-	local lastS2CBytes = 0
 	local totalC2SBytes = 0
-	local totalS2CBytes = 0
 	local totalLocalS2CBytes = 0
 
 	local function makeSignal()
@@ -212,25 +209,17 @@ local function createMockWorld()
 			inst.OnServerEvent = makeSignal()
 			inst.OnClientEvent = makeSignal()
 			function inst:FireServer(...: any)
-				local b = measureFireArgsWireBytes(...)
-				lastC2SBytes = b
-				totalC2SBytes += b
+				totalC2SBytes += measureFireArgsWireBytes(...)
 				inst.OnServerEvent:_fire(localPlayer, ...)
 			end
 			function inst:FireClient(player: any, ...: any)
-				local b = measureFireArgsWireBytes(...)
-				lastS2CBytes = b
-				totalS2CBytes += b
 				if player == localPlayer then
-					totalLocalS2CBytes += b
+					totalLocalS2CBytes += measureFireArgsWireBytes(...)
 					inst.OnClientEvent:_fire(...)
 				end
 			end
 			function inst:FireAllClients(...: any)
-				local b = measureFireArgsWireBytes(...)
-				lastS2CBytes = b
-				totalS2CBytes += b
-				totalLocalS2CBytes += b
+				totalLocalS2CBytes += measureFireArgsWireBytes(...)
 				inst.OnClientEvent:_fire(...)
 			end
 		end
@@ -382,23 +371,11 @@ local function createMockWorld()
 		localPlayer = localPlayer,
 		loadModule = loadModule,
 		resetBytes = function()
-			lastC2SBytes = 0
-			lastS2CBytes = 0
 			totalC2SBytes = 0
-			totalS2CBytes = 0
 			totalLocalS2CBytes = 0
-		end,
-		getLastC2SBytes = function()
-			return lastC2SBytes
-		end,
-		getLastS2CBytes = function()
-			return lastS2CBytes
 		end,
 		getTotalC2SBytes = function()
 			return totalC2SBytes
-		end,
-		getTotalS2CBytes = function()
-			return totalS2CBytes
 		end,
 		getTotalLocalS2CBytes = function()
 			return totalLocalS2CBytes

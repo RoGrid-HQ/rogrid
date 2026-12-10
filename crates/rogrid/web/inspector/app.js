@@ -1673,119 +1673,99 @@
       renderState();
     }
 
+    function buildSelectControl(items, selectedCheck, onCommit) {
+      const sel = el("select", "inline-select");
+      if (isNilVal) {
+        const nilOpt = el("option", "", "(nil)");
+        nilOpt.value = "__nil__";
+        nilOpt.selected = true;
+        sel.appendChild(nilOpt);
+      }
+      items.forEach(function (item) {
+        const o = el("option", "", item.label);
+        o.value = item.value;
+        if (!isNilVal && selectedCheck(item)) o.selected = true;
+        sel.appendChild(o);
+      });
+      sel.addEventListener("change", function () {
+        if (sel.value === "__nil__") {
+          closeEditor();
+          return;
+        }
+        onCommit(sel.value);
+      });
+      sel.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") closeEditor();
+      });
+      sel.addEventListener("blur", closeEditor);
+      return sel;
+    }
+
+    function buildTextControl(type, initialStr, onSave, configure) {
+      const inp = el("input", "inline-input");
+      inp.type = type;
+      if (configure) configure(inp);
+      inp.value = initialStr;
+      function save() {
+        if (inp.value === initialStr) {
+          closeEditor();
+          return;
+        }
+        onSave(inp.value);
+      }
+      inp.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") save();
+        else if (e.key === "Escape") closeEditor();
+      });
+      inp.addEventListener("blur", save);
+      return inp;
+    }
+
     if (sc.kind === "union" && Array.isArray(sc.options)) {
-      control = el("select", "inline-select");
-      if (isNilVal) {
-        const nilOpt = el("option", "", "(nil)");
-        nilOpt.value = "__nil__";
-        nilOpt.selected = true;
-        control.appendChild(nilOpt);
-      }
-      sc.options.forEach(function (opt) {
-        const o = el("option", "", String(opt));
-        o.value = JSON.stringify(opt);
-        if (!isNilVal && currentVal === opt) o.selected = true;
-        control.appendChild(o);
-      });
-      control.addEventListener("change", function () {
-        if (control.value === "__nil__") {
-          closeEditor();
-          return;
-        }
-        commitVal(JSON.parse(control.value));
-      });
-      control.addEventListener("keydown", function (e) {
-        if (e.key === "Escape") closeEditor();
-      });
-      control.addEventListener("blur", closeEditor);
+      control = buildSelectControl(
+        sc.options.map(function (opt) { return { label: String(opt), value: JSON.stringify(opt), raw: opt }; }),
+        function (item) { return currentVal === item.raw; },
+        function (val) { commitVal(JSON.parse(val)); }
+      );
     } else if (sc.kind === "boolean" || typeof currentVal === "boolean") {
-      control = el("select", "inline-select");
-      if (isNilVal) {
-        const nilOpt = el("option", "", "(nil)");
-        nilOpt.value = "__nil__";
-        nilOpt.selected = true;
-        control.appendChild(nilOpt);
-      }
-      ["false", "true"].forEach(function (b) {
-        const o = el("option", "", b);
-        o.value = b;
-        if (!isNilVal && String(Boolean(currentVal)) === b) o.selected = true;
-        control.appendChild(o);
-      });
-      control.addEventListener("change", function () {
-        if (control.value === "__nil__") {
-          closeEditor();
-          return;
-        }
-        commitVal(control.value === "true");
-      });
-      control.addEventListener("keydown", function (e) {
-        if (e.key === "Escape") closeEditor();
-      });
-      control.addEventListener("blur", closeEditor);
+      control = buildSelectControl(
+        ["false", "true"].map(function (b) { return { label: b, value: b }; }),
+        function (item) { return String(Boolean(currentVal)) === item.value; },
+        function (val) { commitVal(val === "true"); }
+      );
     } else if (sc.kind === "number" || typeof currentVal === "number") {
-      control = el("input", "inline-input");
-      control.type = "number";
-      control.step = sc.int ? "1" : "any";
-      const initialStr = isNilVal ? "" : String(currentVal);
-      control.value = initialStr;
-      function saveNum() {
-        if (control.value === initialStr) {
-          closeEditor();
-          return;
-        }
-        const n = Number(control.value);
-        if (control.value.trim() !== "" && Number.isFinite(n)) commitVal(n);
-        else closeEditor();
-      }
-      control.addEventListener("keydown", function (e) {
-        if (e.key === "Enter") saveNum();
-        else if (e.key === "Escape") closeEditor();
-      });
-      control.addEventListener("blur", saveNum);
+      control = buildTextControl(
+        "number",
+        isNilVal ? "" : String(currentVal),
+        function (raw) {
+          const n = Number(raw);
+          if (raw.trim() !== "" && Number.isFinite(n)) commitVal(n);
+          else closeEditor();
+        },
+        function (inp) { inp.step = sc.int ? "1" : "any"; }
+      );
     } else if (sc.kind === "string" || sc.kind === "enum" || sc.kind === "player" || typeof currentVal === "string") {
-      control = el("input", "inline-input");
-      control.type = "text";
       const initialStr = isNilVal ? "" : (typeof currentVal === "object" && currentVal.v ? String(currentVal.v) : String(currentVal));
-      control.value = initialStr;
-      function saveStr() {
-        if (control.value === initialStr) {
+      control = buildTextControl("text", initialStr, function (raw) {
+        if (isNilVal && raw === "") {
           closeEditor();
           return;
         }
-        if (isNilVal && control.value === "") {
-          closeEditor();
-          return;
-        }
-        commitVal(control.value);
-      }
-      control.addEventListener("keydown", function (e) {
-        if (e.key === "Enter") saveStr();
-        else if (e.key === "Escape") closeEditor();
+        commitVal(raw);
       });
-      control.addEventListener("blur", saveStr);
     } else {
-      control = el("input", "inline-input");
-      control.type = "text";
-      control.placeholder = "JSON value";
-      const initialStr = isNilVal ? "" : JSON.stringify(unboxPreviewForJson(currentVal));
-      control.value = initialStr;
-      function saveJson() {
-        if (control.value === initialStr) {
-          closeEditor();
-          return;
-        }
-        try {
-          commitVal(JSON.parse(control.value));
-        } catch (_) {
-          closeEditor();
-        }
-      }
-      control.addEventListener("keydown", function (e) {
-        if (e.key === "Enter") saveJson();
-        else if (e.key === "Escape") closeEditor();
-      });
-      control.addEventListener("blur", saveJson);
+      control = buildTextControl(
+        "text",
+        isNilVal ? "" : JSON.stringify(unboxPreviewForJson(currentVal)),
+        function (raw) {
+          try {
+            commitVal(JSON.parse(raw));
+          } catch (_) {
+            closeEditor();
+          }
+        },
+        function (inp) { inp.placeholder = "JSON value"; }
+      );
     }
 
     wrap.appendChild(control);

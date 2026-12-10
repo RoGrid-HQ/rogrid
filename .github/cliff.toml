@@ -1,0 +1,55 @@
+# git-cliff configuration for automated GitHub Release notes.
+# Used by `.github/workflows/release.yml` on `v*` tag pushes.
+
+[changelog]
+header = ""
+body = """
+{%- set breaking_commits = commits | filter(attribute="breaking", value=true) -%}
+{%- if breaking_commits | length > 0 %}
+### Breaking Changes
+{% for commit in breaking_commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | upper_first }}
+{%- endfor %}
+{% endif -%}
+{%- for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message | upper_first }}
+{%- endfor %}
+{% endfor -%}
+{%- if previous.version and version %}
+
+**Full Changelog:** https://github.com/RoGrid-HQ/rogrid/compare/{{ previous.version }}...{{ version }}
+{%- endif %}
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+split_commits = false
+protect_breaking_commits = true
+filter_commits = true
+tag_pattern = "v[0-9].*"
+topo_order = false
+sort_commits = "newest"
+
+commit_preprocessors = [
+  # Link GitHub PR numbers like (#38)
+  { pattern = '\(#([0-9]+)\)', replace = "([#${1}](https://github.com/RoGrid-HQ/rogrid/pull/${1}))" },
+]
+
+commit_parsers = [
+  { message = "^chore(\\(release\\))?:\\s*release\\b", skip = true },
+  { message = "^chore\\(deps", skip = true },
+  { message = "^Merge ", skip = true },
+  { message = "^feat", group = "<!-- 0 -->Features" },
+  { message = "^perf", group = "<!-- 1 -->Performance" },
+  { message = "^fix", group = "<!-- 2 -->Bug Fixes" },
+  { message = "^refactor", group = "<!-- 3 -->Refactoring" },
+  { message = "^docs", group = "<!-- 4 -->Documentation" },
+  { message = "^(chore|ci|build|test|style)", group = "<!-- 5 -->Maintenance" },
+  { body = ".*security", group = "<!-- 2 -->Bug Fixes" },
+  { message = ".*", group = "<!-- 6 -->Other Changes" },
+]

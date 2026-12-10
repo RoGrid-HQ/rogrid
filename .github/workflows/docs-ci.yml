@@ -4,13 +4,13 @@ on:
   push:
     branches: [main, next, 'release/v*']
     paths:
-      - 'docs/**'
+      - 'Cargo.toml'
       - 'website/**'
       - 'README.md'
       - '.github/workflows/docs-*.yml'
   pull_request:
     paths:
-      - 'docs/**'
+      - 'Cargo.toml'
       - 'website/**'
       - 'README.md'
       - '.github/workflows/docs-*.yml'
@@ -56,7 +56,7 @@ jobs:
       - name: Check docs for em/en dashes
         working-directory: .
         run: |
-          if grep -rnP '\x{2013}|\x{2014}' docs website/src README.md; then
+          if grep -rnP '\x{2013}|\x{2014}' website/src README.md; then
             echo "::error::Em/en dashes found in docs. Use commas, colons, parentheses, or hyphens instead."
             exit 1
           fi
@@ -71,8 +71,6 @@ jobs:
         run: pnpm build
 
       - name: Build versioned snapshot (and validate base-path links)
-        env:
-          DOCS_BASE: /docs/v0.8
-          DOCS_VERSION: v0.8
-          DOCS_NOINDEX: 'true'
-        run: pnpm build
+        run: |
+          MINOR_VERSION="$(node -e "import('./scripts/docs-version.mjs').then(m => console.log(m.readCargoMinorVersion()))")"
+          DOCS_BASE="/docs/${MINOR_VERSION}" DOCS_VERSION="${MINOR_VERSION}" DOCS_NOINDEX="true" pnpm build

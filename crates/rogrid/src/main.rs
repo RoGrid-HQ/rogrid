@@ -978,44 +978,34 @@ fn main() -> ExitCode {
     }
 }
 
-fn resolve_env_u64(cli: Option<u64>, var: &str, default: u64) -> Result<u64, String> {
-    if let Some(v) = cli {
-        return Ok(v);
+fn resolve_optional_env<T: std::str::FromStr>(
+    cli: Option<T>,
+    var: &str,
+    expected: &str,
+) -> Result<Option<T>, String> {
+    if cli.is_some() {
+        return Ok(cli);
     }
     match std::env::var(var) {
         Ok(raw) if !raw.trim().is_empty() => raw
             .trim()
-            .parse::<u64>()
-            .map_err(|_| format!("invalid `{var}` value `{raw}` (expected positive integer)")),
-        _ => Ok(default),
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| format!("invalid `{var}` value `{raw}` (expected {expected})")),
+        _ => Ok(None),
     }
+}
+
+fn resolve_env_u64(cli: Option<u64>, var: &str, default: u64) -> Result<u64, String> {
+    Ok(resolve_optional_env(cli, var, "positive integer")?.unwrap_or(default))
 }
 
 fn resolve_env_u16(cli: Option<u16>, var: &str, default: u16) -> Result<u16, String> {
-    if let Some(v) = cli {
-        return Ok(v);
-    }
-    match std::env::var(var) {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| format!("invalid `{var}` value `{raw}` (expected port 1..=65535)")),
-        _ => Ok(default),
-    }
+    Ok(resolve_optional_env(cli, var, "port 1..=65535")?.unwrap_or(default))
 }
 
 fn resolve_optional_env_u16(cli: Option<u16>, var: &str) -> Result<Option<u16>, String> {
-    if let Some(v) = cli {
-        return Ok(Some(v));
-    }
-    match std::env::var(var) {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .trim()
-            .parse::<u16>()
-            .map(Some)
-            .map_err(|_| format!("invalid `{var}` value `{raw}` (expected port 1..=65535)")),
-        _ => Ok(None),
-    }
+    resolve_optional_env(cli, var, "port 1..=65535")
 }
 
 fn run_inspect_query(

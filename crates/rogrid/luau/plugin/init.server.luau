@@ -318,11 +318,6 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 		flushing = false
 	end
 
-	-- Begin buffering LogService output immediately (before HTTP connectivity is ready).
-	local function capture()
-		logQueue.connect()
-	end
-
 	local function start()
 		if running then
 			return
@@ -348,7 +343,7 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 		logQueue.disconnect()
 	end
 
-	return { capture = capture, start = start, stop = stop }
+	return { start = start, stop = stop }
 end
 
 -- Play Solo / Run mode:

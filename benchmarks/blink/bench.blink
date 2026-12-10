@@ -1,4 +1,4 @@
--- Equivalent Blink IDL schema for RoGrid's 6 benchmark scenarios.
+-- Equivalent Blink IDL schema for RoGrid's 8 benchmark scenarios.
 -- Compile with `blink benchmarks/blink/bench.blink --yes` (pinned via benchmarks/rokit.toml).
 -- Field widths match RoGrid's `RoGrid.u16`/`u32`/`f32` and Zap's schema 1-to-1.
 

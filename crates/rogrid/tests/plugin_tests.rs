@@ -1,7 +1,6 @@
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,47 +20,8 @@ use rogrid::plugin::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
-
-fn create_dir_link(link: &Path, target: &Path) {
-    #[cfg(windows)]
-    {
-        let output = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
-            .output()
-            .expect("failed to run mklink /J");
-        assert!(
-            output.status.success(),
-            "mklink /J failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).expect("failed to create directory symlink");
-    }
-}
-
-fn remove_dir_link(link: &Path) {
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_dir(link);
-    }
-    #[cfg(unix)]
-    {
-        let _ = fs::remove_file(link);
-    }
-}
+mod common;
+use common::{create_dir_link, remove_dir_link, write_file};
 
 fn send_http(port: u16, method: &str, path: &str, body: Option<&[u8]>) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to companion server");
