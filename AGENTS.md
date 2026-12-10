@@ -36,4 +36,4 @@ See `CONTRIBUTING.md` for full setup and `cargo dev` workflow.
 - **Inspector web UI CSP:** `crates/rogrid/web/inspector/app.js` runs under Trusted Types / strict CSP; use DOM APIs (`createElement` / `textContent`), not `innerHTML`.
 - **Docs:** Avoid em dashes and en dashes in `README.md` and `website/`. When adding a doc page, wire it into `website/astro.config.mjs` (the `llms.txt` endpoints discover pages automatically via `getCollection('docs')`).
 - **Commits:** Use Conventional Commits (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `chore:`, and `feat!:` / `fix!:` for breaking changes) with concise, user-facing summaries; GitHub Release notes are auto-generated from them via `git-cliff` (`.github/cliff.toml`).
-- **PRs and releases:** Do not open PRs, bump versions, or tag releases unless asked.
+- **PRs and releases:** Do not open PRs, bump versions, or tag releases unless asked. Follow `.github/pull_request_template.md`, use Conventional Commits for PR titles, and keep PR descriptions strictly public-facing.
