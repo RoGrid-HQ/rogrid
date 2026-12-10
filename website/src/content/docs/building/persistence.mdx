@@ -120,9 +120,10 @@ local binding = RoGridLapis.bind(Data.profile, collection, {
 			})
 		end
 	end,
-	-- Optional: runs inside Lapis's single doc:beforeClose hook before RoGrid finalizes
+	-- Optional: runs inside Lapis's single doc:beforeClose hook (use doc:write here;
+	-- use Data.profile.beforeDetach for RoGrid state.update mutations)
 	beforeClose = function(_player, _doc)
-		-- Last-chance document edits before close
+		-- Last-chance direct doc:write edits before close
 	end,
 })
 
@@ -161,7 +162,7 @@ return playerData
 By default, `@rogrid/lyra` registers `BindToClose -> store:closeAsync()` and skips `unloadAsync` once shutdown starts. Pass `{ bindToClose = false }` as the 4th argument if you manage `store:closeAsync()` yourself.
 
 :::note[Server shutdown and `RoGrid.onLeave` writes]
-During server shutdown, Roblox invokes `game:BindToClose` callbacks concurrently. If your DataStore library closes a session before a `RoGrid.onLeave` handler runs, final writes inside `onLeave` may arrive after the session is already locked. Put critical shutdown/final-save mutations inside `savedState.beforeDetach` (or `beforeClose` for Lapis) so they run before the final save commits.
+During server shutdown, Roblox invokes `game:BindToClose` callbacks concurrently. If your DataStore library closes a session before a `RoGrid.onLeave` handler runs, final writes inside `onLeave` may arrive after the session is already locked. Put critical shutdown/final-save state mutations inside `savedState.beforeDetach` (or use `doc:write` inside Lapis's `beforeClose` option for direct document edits) so they run before the final save commits.
 :::
 
 </TabItem>
