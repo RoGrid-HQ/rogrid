@@ -1,64 +1,78 @@
 ---
 title: Installation & Editor Setup
-description: Install the RoGrid CLI with Rokit or Cargo and set up luau-lsp autocomplete in VS Code, Cursor, Neovim, Zed, or Helix.
+description: Install the RoGrid CLI with Rokit or Cargo, pick a Studio sync tool, and set up luau-lsp in VS Code, Cursor, Neovim, Zed, or Helix.
 slug: getting-started/installation
 ---
 
-To get started with RoGrid, install the `rogrid` CLI, make sure you have a way to sync scripts into Roblox Studio, and connect `luau-lsp` in your editor so you get full autocomplete.
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+To get started, install the `rogrid` CLI, pick how you want to sync into Roblox Studio, and connect `luau-lsp` in your editor for full autocomplete.
 
 ## 1. Install the RoGrid CLI
 
-Pick whichever tool manager you already use.
+<Tabs syncKey="cli-install">
+<TabItem label="Rokit (recommended)">
 
-### Rokit (recommended)
-
-[Rokit](https://github.com/rojo-rbx/rokit) pins Roblox tool versions per project in `rokit.toml`:
+[Rokit](https://github.com/rojo-rbx/rokit) pins tool versions per project in `rokit.toml`:
 
 ```sh
 rokit add RoGrid-HQ/rogrid
 ```
 
-### Cargo (recommended)
+</TabItem>
+<TabItem label="Cargo">
 
-If you have Rust installed (Rust 1.85+ / edition 2024), install from [crates.io](https://crates.io/crates/rogrid):
+Requires Rust 1.85+ (edition 2024). Installs from [crates.io](https://crates.io/crates/rogrid):
 
 ```sh
 cargo install rogrid
 ```
 
-Check that the CLI is on your `PATH`:
+</TabItem>
+</Tabs>
+
+Confirm `rogrid` is on your `PATH`:
 
 ```sh
 rogrid --version
 ```
 
-## 2. Pick a Roblox Studio sync tool
+## 2. Pick a Studio sync tool
 
-RoGrid compiles your game into `.rogrid/out/` and generates `.rogrid/default.project.json`. Choose one of three ways to get those scripts into Roblox Studio:
+RoGrid compiles your scripts into `.rogrid/out/` and generates `.rogrid/default.project.json`. Choose how you want to load them into Roblox Studio:
 
-| Sync tool | `rogrid.toml` setting | What you need |
-| :--- | :--- | :--- |
-| Rojo (default) | `sync = "rojo"` | `rojo` CLI on `PATH` and the Rojo Studio plugin. Use Rojo 7.7.1+ if your remotes pass Roblox `Content` values. |
-| Argon | `sync = "argon"` | `argon` CLI on `PATH` and the Argon Studio plugin with Two-Way Sync turned OFF. |
-| Studio Script Sync | `sync = "studio"` | Built into Roblox Studio. No CLI or plugin required. |
+<Tabs syncKey="sync-tool">
+<TabItem label="Rojo">
 
-If you are using Rokit with Rojo:
+Set `sync = "rojo"` in `rogrid.toml` (the default). Install Rojo with Rokit (7.7.1+ recommended if your remotes pass Roblox `Content` values) and install the Rojo Studio plugin:
 
 ```sh
 rokit add rojo-rbx/rojo
 ```
 
-For full sync and package manager instructions (including Pesde and Wally), see [Sync Tools & Packages](/docs/workflow/sync-and-packages/).
+</TabItem>
+<TabItem label="Argon">
 
-## 3. Set up `luau-lsp` in your editor
+Set `sync = "argon"` in `rogrid.toml`. Install the Argon CLI and Studio plugin, and keep **Two-Way Sync turned OFF** in the Argon plugin so it never writes generated files back into `src/`.
 
-RoGrid generates a root `.luaurc` and a sourcemap at `.rogrid/sourcemap.json`. Pointing `luau-lsp` at that sourcemap gives you full autocomplete for `@server/*`, `@client/*`, `@shared/*`, `@net/*`, `@rogrid`, and installed packages.
+</TabItem>
+<TabItem label="Studio Script Sync">
 
-### VS Code, Cursor, and Windsurf
+Set `sync = "studio"` in `rogrid.toml`. Uses Roblox Studio's built-in Script Sync with no external CLI or plugin required.
 
-Install the [Luau Language Server](https://marketplace.visualstudio.com/items?itemName=JohnnyMorganz.luau-lsp) extension.
+</TabItem>
+</Tabs>
 
-When you run `rogrid init`, RoGrid writes `.vscode/settings.json` for you (merging with any settings you already have):
+See [Sync Tools & Packages](/docs/workflow/sync-and-packages/) for Pesde, Wally, and extra `[tree]` assets.
+
+## 3. Connect `luau-lsp` in your editor
+
+RoGrid writes a root `.luaurc` and `.rogrid/sourcemap.json` automatically. Point `luau-lsp` at that sourcemap so autocomplete works for `@server/*`, `@client/*`, `@shared/*`, `@net/*`, `@rogrid/*`, and installed packages.
+
+<Tabs syncKey="editor">
+<TabItem label="VS Code / Cursor">
+
+Install the [Luau Language Server](https://marketplace.visualstudio.com/items?itemName=JohnnyMorganz.luau-lsp) extension. `rogrid init` writes `.vscode/settings.json` for you automatically:
 
 ```json title=".vscode/settings.json"
 {
@@ -75,13 +89,10 @@ When you run `rogrid init`, RoGrid writes `.vscode/settings.json` for you (mergi
 }
 ```
 
-Turning `luau-lsp.sourcemap.autogenerate` off stops `luau-lsp` from running `rojo sourcemap` and overwriting RoGrid's sourcemap. Ignoring `.rogrid/out/**` keeps your editor from showing duplicate files or stale warnings from compiled output.
+</TabItem>
+<TabItem label="Neovim">
 
-### Neovim
-
-If you use `luau-lsp.nvim` or `nvim-lspconfig`, pass the same sourcemap and ignore settings:
-
-```lua
+```lua title="luau-lsp.nvim"
 require("luau-lsp").setup({
   sourcemap = {
     enabled = true,
@@ -98,11 +109,10 @@ require("luau-lsp").setup({
 })
 ```
 
-### Zed
+</TabItem>
+<TabItem label="Zed">
 
-Add this to your Zed `settings.json`:
-
-```json
+```json title="settings.json"
 {
   "lsp": {
     "luau-lsp": {
@@ -121,11 +131,10 @@ Add this to your Zed `settings.json`:
 }
 ```
 
-### Helix
+</TabItem>
+<TabItem label="Helix">
 
-Add this to your Helix `languages.toml`:
-
-```toml
+```toml title="languages.toml"
 [language-server.luau-lsp.config.luau-lsp]
 ignoreGlobs = [".rogrid/out/**"]
 
@@ -135,12 +144,17 @@ autogenerate = false
 sourcemapFile = ".rogrid/sourcemap.json"
 ```
 
-## 4. Optional: Install the Roblox Studio Plugin
+</TabItem>
+</Tabs>
 
-If you want live `Workspace` autocomplete, live `CollectionService` tag autocomplete without saving `.rbxl` files, and clickable Studio Output logs in your terminal, install the optional companion plugin:
+Turning `autogenerate` off prevents `luau-lsp` from overwriting RoGrid's sourcemap, and ignoring `.rogrid/out/**` hides duplicate compiled files from search and diagnostics.
+
+## 4. Optional: Install the Studio Companion Plugin
+
+For live `Workspace` autocomplete, live `CollectionService` tags, clickable stack traces in your terminal, and Play Solo telemetry in the [Live Inspector](/docs/workflow/inspector/):
 
 ```sh
 rogrid plugin install
 ```
 
-See [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for setup details and Linux `--path` usage.
+See [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for details and Linux `--path` usage.

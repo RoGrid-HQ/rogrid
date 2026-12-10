@@ -1,11 +1,11 @@
 ---
 title: Introduction
-description: The modern strict-Luau framework for Roblox games with typed networking, automatic runtime validation, server checks, synced state, world tags, and a built-in Live Inspector.
+description: The modern strict-Luau framework for Roblox games with typed networking, automatic input validation, synced state, UI and DataStore adapters, and a Live Inspector.
 ---
 
-**RoGrid is the modern strict-Luau framework for building Roblox games faster, safer, and with far less boilerplate.**
+**RoGrid is a strict-Luau framework for building Roblox games faster, safer, and with far less boilerplate.**
 
-If you are starting a new Roblox project (or helping a developer build one), RoGrid removes the tedious glue code that slows down external-editor Roblox development. Instead of hand-wiring `RemoteEvent` folders, maintaining `default.project.json`, duplicating types across client and server, writing repetitive `typeof` exploit guards, and debugging blind with `print()` statements, you write clean strict Luau and let RoGrid handle the networking, validation, state sync, and live inspection automatically.
+Instead of wiring up `RemoteEvent` folders by hand, maintaining `default.project.json`, duplicating types between client and server, or writing repetitive `typeof` checks on every handler, you write normal Luau modules and let RoGrid compile the networking, validation, and state sync automatically.
 
 ```luau title="src/server/Shop.luau"
 --!strict
@@ -37,20 +37,18 @@ if ok and bought then
 end
 ```
 
-No `RemoteEvent` objects to create. No manual `typeof(itemId) ~= "string"` checks. No `default.project.json` to maintain. And if a client script accidentally imports `@server/Shop`, RoGrid stops the build immediately with [`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm) so server code can never leak to clients.
+No `RemoteEvent` objects to create. No manual `typeof(itemId) ~= "string"` guards. And if client code ever tries to import `@server/Shop`, RoGrid stops the build immediately so server logic can never leak to clients.
 
 ## Why build with RoGrid?
 
-- **Ship gameplay in minutes, not plumbing:** Define events, requests, synced state, and world behaviors directly inside your Luau modules. RoGrid generates remotes, startup order, `.luaurc` aliases, and `@net/*` editor stubs automatically as you save.
-- **Secure by default:** Every Luau type on a network boundary compiles into a strict runtime validator on the server. Spoofed types, `NaN` or `inf` numbers, sparse arrays, and extra table keys are rejected before your handler runs, and composable server `checks` keep authorization clean and readable.
-- **Debug live in your browser or terminal:** With the built-in [Live Inspector](/docs/workflow/inspector/), `rogrid dev` streams every `C->S` and `S->C` call, per-check rejection pipeline, replicated state diff, and unused endpoint to a local web UI and the structured `rogrid inspect` CLI (`--json` / `--ndjson`), making debugging effortless for both developers and AI coding agents. All inspector code is stripped completely from `rogrid build` and `rogrid eject`.
-- **Built for real Roblox Studio workflows:** Add the optional [Studio Companion plugin](/docs/workflow/studio-plugin/) for live `Workspace` autocomplete, live `CollectionService` tags, clickable Studio Output logs in your terminal, and Play Solo telemetry.
-- **Works with the ecosystem you already use:** Pair RoGrid with Rojo, Argon, or Roblox Studio's built-in Script Sync, alongside Pesde, Wally, or zero package managers.
-- **Own your code with zero lock-in:** Run [`rogrid eject`](/docs/workflow/ejecting/) at any time to export a clean, standalone Rojo project with no dependency on the `rogrid` CLI.
+- **Write gameplay, not plumbing:** Declare events, requests, synced state, and world tags right inside your Luau modules. RoGrid wires up remotes, startup order, and editor autocomplete as you save.
+- **Safe by default:** Every Luau type on a network boundary becomes a strict runtime check on the server, and composable [server checks](/docs/building/server-checks/) keep cooldowns and permissions clean.
+- **Built-in UI & DataStore adapters:** Import `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`, `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` directly with zero extra boilerplate and zero bloat for unused modules.
+- **Debug live in your browser:** `rogrid dev` includes a local [Live Inspector](/docs/workflow/inspector/) to watch live network traffic, check rejections, and state diffs during Play Solo, then strips it completely from release builds.
+- **Works with your existing stack:** Use Rojo, Argon, or Roblox Studio Script Sync alongside Pesde, Wally, or no package manager at all.
+- **Zero lock-in:** Run [`rogrid eject`](/docs/workflow/ejecting/) at any time to export a clean, standalone Rojo project with no RoGrid CLI dependency.
 
-## Everything you need in one API
-
-RoGrid gives you focused building blocks on `require("@rogrid")`:
+## Core building blocks
 
 | API | What it does | Example |
 | :--- | :--- | :--- |
@@ -58,23 +56,23 @@ RoGrid gives you focused building blocks on `require("@rogrid")`:
 | `RoGrid.unreliable` | High-frequency, droppable updates | Aim vectors, footstep VFX, camera tilt |
 | `RoGrid.request` | Client asks the server for a typed answer | Buy an item, claim a daily reward |
 | `RoGrid.state` | Live game state synced from server to every player | Match phase, round timer, current map |
-| `RoGrid.playerState` | Live session state synced strictly to one player | Coins, inventory, player settings |
-| `RoGrid.publicMap` | Keyed state synced to every player (`"Player"`, `"string"`, `"number"`) | Player kills and teams, team scores, plots, bosses |
-| `RoGrid.privateMap` | Keyed state synced only to chosen viewer players | Team plans, spectator views, shared plot secrets |
+| `RoGrid.playerState` | Live session state synced strictly to one player | Energy, quest progress, local settings |
+| `RoGrid.savedState` / `mirrorState` | DataStore-backed per-player state with write-through replication | Coins, inventory, player profiles |
+| `RoGrid.publicMap` / `privateMap` | Keyed collections synced to everyone or selected viewers | Leaderboard stats, team plans, bosses |
 | `RoGrid.tag` | Typed lifecycle scripts for `CollectionService`-tagged objects | Coins, doors, jump pads, hazards |
 
 ## Performance
 
-RoGrid's compiler picks native Roblox primitives for tiny single-value calls, generates binary `buffer` codecs with compact `RoGrid.u8` to `f32` types and bitpacking for larger payloads, and batches reliable bursts automatically with RLE headers and O(1) `FireAllClients` broadcasts:
+RoGrid automatically picks the fastest wire format for each endpoint: native Roblox primitives for tiny unbatched calls, compact binary `buffer` codecs for structured payloads, and frame batching for bursts:
 
 ![RoGrid vs Blink vs Zap Benchmarks](./reference/benchmarks-dark.svg)
 ![RoGrid vs Blink vs Zap Benchmarks](./reference/benchmarks-light.svg)
 
-See [Benchmarks](/docs/reference/benchmarks/) for exact tables, methodology, and local reproduction steps.
+See [Benchmarks](/docs/reference/benchmarks/) for exact tables and how to run them yourself.
 
 ## Start building
 
-- [Installation & Editor Setup](/docs/getting-started/installation/) to install `rogrid` and enable full `luau-lsp` autocomplete.
-- [Quickstart](/docs/getting-started/quickstart/) to spin up a new project and run it in Roblox Studio in under 5 minutes.
-- [Client-Server Networking](/docs/building/networking/) to send events, requests, and unreliable updates between client and server.
-- [Live Inspector](/docs/workflow/inspector/) to inspect live Studio traffic, check rejections, and state diffs in your browser or terminal.
+- [Installation & Editor Setup](/docs/getting-started/installation/) to install `rogrid` and enable `luau-lsp` autocomplete.
+- [Quickstart](/docs/getting-started/quickstart/) to create a project and run it in Roblox Studio in under 5 minutes.
+- [Client-Server Networking](/docs/building/networking/) to wire up events, requests, and unreliable updates.
+- [DataStores & Saved State](/docs/building/persistence/) to connect ProfileStore, Lapis, or Lyra in a few lines.

@@ -1,10 +1,12 @@
 ---
 title: Sync Tools & Packages
-description: Use RoGrid with Rojo, Argon, or Native Studio Script Sync, add Pesde or Wally packages, and customize Rojo [tree] overrides.
+description: Use RoGrid with Rojo, Argon, or Native Studio Script Sync, add Pesde or Wally packages, and include extra assets with [tree].
 slug: workflow/sync-and-packages
 ---
 
-RoGrid compiles your Luau code independently of how you sync into Roblox Studio or install packages. Pick your sync tool and package manager in `rogrid.toml`, and RoGrid wires `.luaurc`, `.rogrid/default.project.json`, and `.rogrid/sourcemap.json` for you.
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+RoGrid works with whichever Studio sync tool and package manager you prefer. Set both in `rogrid.toml`:
 
 ```toml title="rogrid.toml"
 sync = "rojo"            # "rojo" | "argon" | "studio"
@@ -16,86 +18,84 @@ name = "my-game"
 
 ## Sync tools
 
-### Rojo (`sync = "rojo"`)
+<Tabs syncKey="sync-tool">
+<TabItem label="Rojo">
 
-Rojo is the default sync backend and supports both live Studio sync and `.rbxl` builds.
-
-- `rogrid dev` starts `rojo serve .rogrid/default.project.json` and stops it cleanly on Ctrl+C.
-- `rogrid build` runs `rojo build .rogrid/default.project.json -o <output>`.
-- If any endpoint uses the Roblox `Content` DataType and your `rojo` CLI is older than `7.7.1`, RoGrid prints a notice recommending Rojo 7.7.1+.
-
-Install Rojo with Rokit:
+Rojo is the default (`sync = "rojo"`) and supports both live Studio sync and `.rbxl` builds.
 
 ```sh
 rokit add rojo-rbx/rojo
 ```
 
-### Argon (`sync = "argon"`)
+- `rogrid dev` starts `rojo serve .rogrid/default.project.json` and stops it cleanly on Ctrl+C.
+- `rogrid build` builds `.rbxl` via `rojo build`.
+- Use Rojo `7.7.1+` if any remote passes Roblox `Content` values.
 
-Argon works in one-way sync mode using `.rogrid/default.project.json`.
+</TabItem>
+<TabItem label="Argon">
 
-- `rogrid dev` starts `argon serve .rogrid/default.project.json`.
-- `rogrid build` runs `argon build .rogrid/default.project.json -o <output>`.
-
-:::caution[Turn Argon Two-Way Sync OFF]
-Keep Two-Way Sync disabled in the Argon Studio plugin. `.rogrid/out/` is generated build output, so any changes written back from Studio into `.rogrid/out/` will be overwritten on the next compile.
-:::
-
-Install Argon with Rokit:
+Set `sync = "argon"` to use Argon in one-way sync mode:
 
 ```sh
 rokit add DervexHero/Argon
 ```
 
-### Native Roblox Studio Script Sync (`sync = "studio"`)
+- `rogrid dev` runs `argon serve .rogrid/default.project.json` and `rogrid build` runs `argon build`.
 
-Use Roblox Studio's built-in Script Sync if you do not want to install Rojo or Argon.
+:::caution[Keep Argon Two-Way Sync OFF]
+Turn Two-Way Sync off in the Argon Studio plugin. `.rogrid/out/` is generated output and gets overwritten on every compile.
+:::
 
-- `rogrid dev` creates `.rogrid/out/ReplicatedStorage`, `.rogrid/out/ServerScriptService`, and `.rogrid/out/StarterPlayer/StarterPlayerScripts`, then prints the exact directories to link in Studio Explorer (**Right-click service > Script Sync > Sync with Directory...**).
-- `rogrid build` returns [`build/failed`](/docs/reference/error-codes/#build-failed) in Studio mode because there is no external `.rbxl` builder. Save your place directly from Studio, or switch to `sync = "rojo"` when you want CLI `.rbxl` builds.
+</TabItem>
+<TabItem label="Studio Script Sync">
+
+Set `sync = "studio"` to use Roblox Studio's built-in Script Sync with zero extra tools.
+
+- `rogrid dev` prints the exact `.rogrid/out/` folders (`ReplicatedStorage`, `ServerScriptService`, `StarterPlayer/StarterPlayerScripts`) to link via **Right-click service > Script Sync > Sync with Directory...**.
+- Save your place directly from Studio (or switch to `sync = "rojo"` if you need CLI `.rbxl` builds).
+
+</TabItem>
+</Tabs>
 
 ## Package managers
 
-| Setting | Default `@packages/*` folder | Default `@serverpackages/*` folder | Automatic typegen |
-| :--- | :--- | :--- | :--- |
-| `none` | `Packages` (if folder exists) | `ServerPackages` (if folder exists) | None |
-| `pesde` | `roblox_packages` (falls back to `luau_packages`) | `roblox_server_packages` | Hint if `pesde.toml` exists without packages folder |
-| `wally` | `Packages` | `ServerPackages` | Runs `wally-package-types` if found on `PATH` |
+Import shared packages via `@packages/<Name>` (anywhere) and server-only packages via `@serverpackages/<Name>` (server only - client imports fail at compile time).
 
-You can customize either folder under `[paths]` (`packages = "..."`, `server_packages = "..."`) in [`rogrid.toml`](/docs/reference/config/#paths).
-
-### Pesde (`package_manager = "pesde"`)
+<Tabs syncKey="pkg-manager">
+<TabItem label="Pesde">
 
 1. Set `package_manager = "pesde"` in `rogrid.toml`.
 2. Run `pesde install`.
-3. Import shared packages via `@packages/<Name>` (mapped to `ReplicatedStorage/Packages`) and server-only packages via `@serverpackages/<Name>` (mapped to `ServerStorage/ServerPackages`).
+3. RoGrid maps `roblox_packages` (or `luau_packages`) to `@packages/*` and `roblox_server_packages` to `@serverpackages/*`.
 
-If `paths.packages` is unset and `roblox_packages/` does not exist, RoGrid automatically falls back to `luau_packages/` when present.
-
-### Wally (`package_manager = "wally"`)
+</TabItem>
+<TabItem label="Wally">
 
 1. Set `package_manager = "wally"` in `rogrid.toml`.
 2. Run `wally install`.
-3. Install `wally-package-types` (optional, recommended for `luau-lsp` types):
+3. Install `wally-package-types` (recommended for `luau-lsp` types):
 
 ```sh
 rokit add JohnnyMorganz/wally-package-types
 ```
 
-After every `rogrid check` and `rogrid dev` build, RoGrid runs `wally-package-types --sourcemap .rogrid/sourcemap.json <dir>` on `Packages` and `ServerPackages` when present. If `wally-package-types` is not installed, RoGrid prints a hint and continues.
+RoGrid automatically runs `wally-package-types` after every `rogrid check` and `rogrid dev` build when installed.
 
-### Keeping server packages off the client
+</TabItem>
+<TabItem label="None">
 
-`@packages/*` can be imported from `src/server/`, `src/client/`, and `src/shared/`. `@serverpackages/*` is server-only: importing `@serverpackages/*` from client or shared code fails at compile time with [`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm).
+Leave `package_manager = "none"` if you drop modules directly into `Packages/` or `ServerPackages/` (or use no external packages). RoGrid still wires `@packages/*` and `@serverpackages/*` whenever those folders exist.
 
-## Adding extra folders and assets (`[tree]`)
+</TabItem>
+</Tabs>
 
-If you want to include extra folders, models, audio assets, or service properties in `.rogrid/default.project.json` (and in `rogrid eject` output), add a `[tree]` section to `rogrid.toml`:
+You can override either folder under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths).
+
+## Including extra folders & assets (`[tree]`)
+
+Need extra models, audio folders, or service properties in `.rogrid/default.project.json` (and `rogrid eject`)? Add a `[tree]` section in `rogrid.toml`:
 
 ```toml title="rogrid.toml"
-[project]
-name = "my-game"
-
 [tree.ReplicatedStorage.Assets]
 "$path" = "assets/shared"
 
@@ -107,10 +107,4 @@ name = "my-game"
 "$properties" = { ClockTime = 14 }
 ```
 
-Every `$path` inside `[tree]` (string or `{ optional = "..." }`) must stay inside the project root with no `..`, absolute paths, or symlinks ([`config/invalid`](/docs/reference/error-codes/#config-invalid) / [`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path)). Inside `$path` objects, only the `optional` key is allowed.
-
-:::note[How Rojo resolves `[tree]` `$path` values]
-Rojo resolves `$path` relative to the project JSON file. `.rogrid/default.project.json` sits inside `.rogrid/`, while `rogrid eject` writes `default.project.json` at the project root. RoGrid validates `[tree]` `$path` strings relative to your project root and merges `[tree]` into the generated JSON verbatim.
-:::
-
-For editor `luau-lsp` configuration (VS Code, Cursor, Neovim, Zed, Helix), see [Installation & Editor Setup](/docs/getting-started/installation/).
+Paths are written relative to your project root (RoGrid rebases them for `.rogrid/default.project.json` and keeps them root-relative on `rogrid eject`).
