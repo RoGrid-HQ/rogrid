@@ -75,6 +75,12 @@ pub fn run_ci(root: &Path) -> Result<()> {
             false,
         ),
         (
+            "Luau submodules & non-yielding client state tests (Lune)",
+            "lune",
+            &["run", "tests/luau/submodules.spec.luau"],
+            false,
+        ),
+        (
             "Check examples/basic with local binary",
             "cargo",
             &[

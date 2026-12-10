@@ -39,10 +39,10 @@ Both `src/client/ui/ShopUI.luau` and `src/client/ui/ShopUI/init.luau` import as 
 
 You do not need to manually wire up boot scripts or worry about whether remotes exist before a client fires them. RoGrid generates boot scripts that start your game in a predictable order:
 
-- **On the server:** Creates all remotes and state channels -> registers server handlers and state -> loads modules with `RoGrid.tag(...)` -> runs `src/server/main.luau` (if present).
-- **On the client:** Waits for the server to finish booting and downloads initial synced state -> registers client handlers -> loads modules with `RoGrid.tag(...)` -> runs `src/client/main.luau` (if present).
+- **On the server:** Creates all remotes and state channels -> registers server handlers and state -> loads modules with `RoGrid.tag(...)`, `RoGrid.onPlayer(...)`, or bundled DataStore submodules (`@rogrid/profilestore`, `@rogrid/lapis`, `@rogrid/lyra`) -> runs `src/server/main.luau` (if present).
+- **On the client:** Waits for the server to finish booting and downloads initial synced state -> registers client handlers -> loads modules with `RoGrid.tag(...)` or `RoGrid.onPlayer(...)` -> runs `src/client/main.luau` (if present).
 
-Neither `main.luau` nor tag-only modules need a trailing `return` statement.
+Neither `main.luau` nor auto-booted tag/lifecycle/DataStore modules need a trailing `return` statement.
 
 ## Import aliases
 
@@ -51,6 +51,7 @@ Instead of long `script.Parent.Parent` chains, import modules using RoGrid's `@`
 | Alias | Where you can use it | What it imports |
 | :--- | :--- | :--- |
 | `@rogrid` | Server, Client, Shared | The RoGrid API (`event`, `request`, `state`, `tag`, etc.) |
+| `@rogrid/<name>` | Client (UI) or Server (DataStore) | Bundled, tree-shaken submodules (`react`, `fusion`, `vide`, `profilestore`, `lapis`, `lyra`) |
 | `@shared/<Path>` | Server, Client, Shared | Modules in `src/shared/` |
 | `@server/<Path>` | Server only | Modules in `src/server/` (direct calls, no network) |
 | `@client/<Path>` | Client only | Modules in `src/client/` (direct calls, no network) |

@@ -638,53 +638,80 @@ local function createClientStateProxy(
 	local key = Env.makeRemoteName(modulePath, stateName)
 	local watchKey = scope .. ":" .. key
 	local store = if scope == "player" then StateWire.clientPlayerStore else StateWire.clientGlobalStore
+	local proxy: any = {}
 
-	return table.freeze({
-		get = function(): any
-			StateWire.waitForClientHydration()
-			return store[key]
-		end,
-		watch = function(fn: (value: any, previous: any?) -> ()): StateConnection
-			assert(type(fn) == "function", "RoGrid: state.watch expects a callback function")
-			StateWire.waitForClientHydration()
+	function proxy.isReady(maybeSelf: any): boolean
+		if maybeSelf == proxy then
+			error(string.format("RoGrid: use %s.isReady() with a dot (.), not a colon (:)", key), 2)
+		end
+		return StateWire.isClientHydrated()
+	end
 
-			local list = StateWire.clientWatchers[watchKey]
-			if list == nil then
-				list = {}
-				StateWire.clientWatchers[watchKey] = list
-			end
-			table.insert(list, fn)
+	function proxy.peek(maybeSelf: any): any
+		if maybeSelf == proxy then
+			error(string.format("RoGrid: use %s.peek() with a dot (.), not a colon (:)", key), 2)
+		end
+		if not StateWire.isClientHydrated() then
+			return nil
+		end
+		return store[key]
+	end
 
-			local currentValue = store[key]
-			local ok, err = xpcall(fn, Env.captureTraceback, currentValue, nil)
-			if not ok then
-				Env.logWarn(
-					string.format(
-						"[RoGrid] Error in initial state watcher for '%s': %s",
-						watchKey,
-						tostring(err)
-					)
+	function proxy.get(): any
+		StateWire.waitForClientHydration()
+		return store[key]
+	end
+
+	function proxy.watch(fn: (value: any, previous: any?) -> ()): StateConnection
+		assert(type(fn) == "function", "RoGrid: state.watch expects a callback function")
+		StateWire.waitForClientHydration()
+
+		local list = StateWire.clientWatchers[watchKey]
+		if list == nil then
+			list = {}
+			StateWire.clientWatchers[watchKey] = list
+		end
+		table.insert(list, fn)
+
+		local currentValue = store[key]
+		local ok, err = xpcall(fn, Env.captureTraceback, currentValue, nil)
+		if not ok then
+			Env.logWarn(
+				string.format(
+					"[RoGrid] Error in initial state watcher for '%s': %s",
+					watchKey,
+					tostring(err)
 				)
-			end
+			)
+		end
 
-			local disconnected = false
-			return table.freeze({
-				Disconnect = function(_self: any)
-					if disconnected then
-						return
+		local disconnected = false
+		return table.freeze({
+			Disconnect = function(_self: any)
+				if disconnected then
+					return
+				end
+				disconnected = true
+				local currentList = StateWire.clientWatchers[watchKey]
+				if currentList ~= nil then
+					local idx = table.find(currentList, fn)
+					if idx ~= nil then
+						table.remove(currentList, idx)
 					end
-					disconnected = true
-					local currentList = StateWire.clientWatchers[watchKey]
-					if currentList ~= nil then
-						local idx = table.find(currentList, fn)
-						if idx ~= nil then
-							table.remove(currentList, idx)
-						end
-					end
-				end,
-			})
-		end,
-	})
+				end
+			end,
+		})
+	end
+
+	function proxy.subscribe(fn: (value: any, ready: boolean) -> ()): StateConnection
+		if (fn :: any) == proxy then
+			error(string.format("RoGrid: use %s.subscribe(fn) with a dot (.), not a colon (:)", key), 2)
+		end
+		assert(type(fn) == "function", "RoGrid: state.subscribe expects a callback function")
+		return StateWire.addSubscriber(watchKey, fn)
+	end
+
+	return table.freeze(proxy) :: ClientStateProxy<any>
 end
 
 function Client.createGlobalStateProxy(modulePath: string, stateName: string): ClientStateProxy<any>
@@ -703,8 +730,21 @@ function Client.createManagedStateProxy(
 	local watchKey = "player:" .. key
 	local proxy: any = {}
 
-	function proxy.isReady(): boolean
+	function proxy.isReady(maybeSelf: any): boolean
+		if maybeSelf == proxy then
+			error(string.format("RoGrid: use %s.isReady() with a dot (.), not a colon (:)", key), 2)
+		end
 		return StateWire.isClientHydrated() and StateWire.clientManagedReady[key] == true
+	end
+
+	function proxy.peek(maybeSelf: any): any
+		if maybeSelf == proxy then
+			error(string.format("RoGrid: use %s.peek() with a dot (.), not a colon (:)", key), 2)
+		end
+		if not (StateWire.isClientHydrated() and StateWire.clientManagedReady[key] == true) then
+			return nil
+		end
+		return StateWire.clientPlayerStore[key]
 	end
 
 	function proxy.get(): any
@@ -755,6 +795,14 @@ function Client.createManagedStateProxy(
 				end
 			end,
 		})
+	end
+
+	function proxy.subscribe(fn: (value: any, ready: boolean) -> ()): StateConnection
+		if (fn :: any) == proxy then
+			error(string.format("RoGrid: use %s.subscribe(fn) with a dot (.), not a colon (:)", key), 2)
+		end
+		assert(type(fn) == "function", "RoGrid: state.subscribe expects a callback function")
+		return StateWire.addSubscriber(watchKey, fn)
 	end
 
 	return table.freeze(proxy) :: ClientManagedStateProxy<any>

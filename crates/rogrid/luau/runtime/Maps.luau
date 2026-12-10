@@ -926,6 +926,21 @@ local function runMapWatcher(label: string, fn: (...any) -> (), ...: any)
 	end
 end
 
+type MapSubscriberEntry = {
+	fn: (value: any, ready: boolean) -> (),
+	active: boolean,
+}
+
+local function runMapSubscriber(entry: MapSubscriberEntry, label: string, val: any, ready: boolean)
+	if not entry.active then
+		return
+	end
+	local ok, err = xpcall(entry.fn, Env.captureTraceback, val, ready)
+	if not ok then
+		Env.logWarn(string.format("[RoGrid] Error in map subscriber for '%s': %s", label, tostring(err)))
+	end
+end
+
 local function getOrCreateClientMapView(
 	scope: "global" | "player",
 	key: string,
@@ -943,10 +958,26 @@ local function getOrCreateClientMapView(
 	local pendingByWireKey: { [string]: any } = {}
 	local keyWatchers: { [any]: { (value: any, previous: any?) -> () } } = {}
 	local allWatchers: { (key: any, value: any, previous: any?) -> () } = {}
+	local keySubscribers: { [any]: { MapSubscriberEntry } } = {}
+	local allSubscribers: { MapSubscriberEntry } = {}
 	local cachedAll: { [any]: any }? = nil
 	local lastRaw: { [string]: any } = {}
 	local synced = false
+	local hydrationNotified = StateWire.isClientHydrated()
 	local addedConn: any = nil
+
+	local function getAllFrozen(): { [any]: any }
+		if cachedAll ~= nil then
+			return cachedAll
+		end
+		local copy: { [any]: any } = {}
+		for k, v in pairs(rows) do
+			copy[k] = v
+		end
+		table.freeze(copy)
+		cachedAll = copy
+		return copy
+	end
 
 	local function fireNotifications(
 		changes: { { key: any, nextVal: any, prevVal: any } }
@@ -964,6 +995,24 @@ local function getOrCreateClientMapView(
 				local snap = table.clone(allWatchers)
 				for _, cb in ipairs(snap) do
 					t.spawn(runMapWatcher, watchKey, cb, ch.key, ch.nextVal, ch.prevVal)
+				end
+			end
+			local ksList = keySubscribers[ch.key]
+			if ksList ~= nil then
+				local snap = table.clone(ksList)
+				for _, entry in ipairs(snap) do
+					if entry.active then
+						t.spawn(runMapSubscriber, entry, watchKey, ch.nextVal, true)
+					end
+				end
+			end
+		end
+		if #changes > 0 and #allSubscribers > 0 then
+			local snapAll = getAllFrozen()
+			local snap = table.clone(allSubscribers)
+			for _, entry in ipairs(snap) do
+				if entry.active then
+					t.spawn(runMapSubscriber, entry, watchKey, snapAll, true)
 				end
 			end
 		end
@@ -1059,10 +1108,12 @@ local function getOrCreateClientMapView(
 		end
 	end
 
-	local function ensureSynced()
-		StateWire.waitForClientHydration()
+	local function syncIfHydrated(): boolean
 		if synced then
-			return
+			return true
+		end
+		if not StateWire.isClientHydrated() then
+			return false
 		end
 		synced = true
 		local rawAny = store[key]
@@ -1105,31 +1156,70 @@ local function getOrCreateClientMapView(
 				end)
 			end
 		end
+		return true
 	end
 
-	local function getAllFrozen(): { [any]: any }
-		if cachedAll ~= nil then
-			return cachedAll
+	local function ensureSynced()
+		StateWire.waitForClientHydration()
+		syncIfHydrated()
+	end
+
+	local function onInitialHydration()
+		if hydrationNotified then
+			return
 		end
-		local copy: { [any]: any } = {}
-		for k, v in pairs(rows) do
-			copy[k] = v
+		if not syncIfHydrated() then
+			return
 		end
-		table.freeze(copy)
-		cachedAll = copy
-		return copy
+		hydrationNotified = true
+		local t = Env.getTask()
+		if #allSubscribers > 0 then
+			local snapAll = getAllFrozen()
+			local snap = table.clone(allSubscribers)
+			for _, entry in ipairs(snap) do
+				if entry.active then
+					t.spawn(runMapSubscriber, entry, watchKey, snapAll, true)
+				end
+			end
+		end
+		local keyBatches: { { key: any, entries: { MapSubscriberEntry } } } = {}
+		for extKey, kList in pairs(keySubscribers) do
+			table.insert(keyBatches, { key = extKey, entries = table.clone(kList) })
+		end
+		for _, batch in ipairs(keyBatches) do
+			local currentVal = rows[batch.key]
+			for _, entry in ipairs(batch.entries) do
+				if entry.active then
+					t.spawn(runMapSubscriber, entry, watchKey, currentVal, true)
+				end
+			end
+		end
 	end
 
 	local view = {
 		rows = rows,
 		keyWatchers = keyWatchers,
 		allWatchers = allWatchers,
+		keySubscribers = keySubscribers,
+		allSubscribers = allSubscribers,
+		syncIfHydrated = syncIfHydrated,
 		ensureSynced = ensureSynced,
+		onInitialHydration = onInitialHydration,
 		getAllFrozen = getAllFrozen,
 		onWireUpdate = onWireUpdate,
 		cleanup = function()
 			Env.disconnect(addedConn)
 			addedConn = nil
+			for _, entry in ipairs(allSubscribers) do
+				entry.active = false
+			end
+			table.clear(allSubscribers)
+			for _, kList in pairs(keySubscribers) do
+				for _, entry in ipairs(kList) do
+					entry.active = false
+				end
+			end
+			table.clear(keySubscribers)
 		end,
 	}
 	StateWire.clientMapViews[watchKey] = view
@@ -1145,6 +1235,38 @@ function Maps.createClientMapProxy(
 	local key = Env.makeRemoteName(modulePath, stateName)
 	local watchKey = scope .. ":" .. key
 	local proxy: any = {}
+
+	function proxy.isReady(maybeSelf: any): boolean
+		if maybeSelf == proxy then
+			error(string.format("RoGrid: use %s.isReady() with a dot (.), not a colon (:)", key), 2)
+		end
+		return StateWire.isClientHydrated()
+	end
+
+	function proxy.peek(k: any): any
+		local _, normKey, keyErr = encodeMapKey(keyKind, k, proxy, key, "peek")
+		if keyErr ~= nil then
+			error(keyErr, 2)
+		end
+		if not StateWire.isClientHydrated() then
+			return nil
+		end
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.syncIfHydrated()
+		return view.rows[normKey]
+	end
+
+	function proxy.peekAll(maybeSelf: any): { [any]: any }?
+		if maybeSelf == proxy then
+			error(string.format("RoGrid: use %s.peekAll() with a dot (.), not a colon (:)", key), 2)
+		end
+		if not StateWire.isClientHydrated() then
+			return nil
+		end
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.syncIfHydrated()
+		return view.getAllFrozen()
+	end
 
 	function proxy.get(k: any): any
 		local _, normKey, keyErr = encodeMapKey(keyKind, k, proxy, key, "get")
@@ -1254,6 +1376,77 @@ function Maps.createClientMapProxy(
 				local idx = table.find(view.allWatchers, fn)
 				if idx ~= nil then
 					table.remove(view.allWatchers, idx)
+				end
+			end,
+		})
+	end
+
+	function proxy.subscribe(fn: (all: any, ready: boolean) -> ()): StateConnection
+		if (fn :: any) == proxy then
+			error(
+				string.format("RoGrid: use %s.subscribe(fn) with a dot (.), not a colon (:)", key),
+				2
+			)
+		end
+		assert(type(fn) == "function", "RoGrid: map.subscribe expects a callback function")
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.syncIfHydrated()
+
+		local entry: MapSubscriberEntry = {
+			fn = fn,
+			active = true,
+		}
+		table.insert(view.allSubscribers, entry)
+
+		return table.freeze({
+			Disconnect = function(_self: any)
+				if not entry.active then
+					return
+				end
+				entry.active = false
+				local idx = table.find(view.allSubscribers, entry)
+				if idx ~= nil then
+					table.remove(view.allSubscribers, idx)
+				end
+			end,
+		})
+	end
+
+	function proxy.subscribeKey(k: any, fn: (value: any, ready: boolean) -> ()): StateConnection
+		local _, normKey, keyErr = encodeMapKey(keyKind, k, proxy, key, "subscribeKey")
+		if keyErr ~= nil then
+			error(keyErr, 2)
+		end
+		assert(type(fn) == "function", "RoGrid: map.subscribeKey expects a callback function")
+		local view = getOrCreateClientMapView(scope, key, keyKind)
+		view.syncIfHydrated()
+
+		local list = view.keySubscribers[normKey]
+		if list == nil then
+			list = {}
+			view.keySubscribers[normKey] = list
+		end
+		local entry: MapSubscriberEntry = {
+			fn = fn,
+			active = true,
+		}
+		table.insert(list, entry)
+
+		return table.freeze({
+			Disconnect = function(_self: any)
+				if not entry.active then
+					return
+				end
+				entry.active = false
+				local currentList = view.keySubscribers[normKey]
+				if currentList ~= nil then
+					local idx = table.find(currentList, entry)
+					if idx ~= nil then
+						table.remove(currentList, idx)
+					end
+					if #currentList == 0 then
+						view.keySubscribers[normKey] = nil
+					end
 				end
 			end,
 		})

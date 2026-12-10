@@ -29,6 +29,7 @@ Without `--force`, `rogrid eject` refuses to overwrite an existing `ejected/` fo
 1. **`ejected/`**: A full copy of your compiled Luau output, including:
    - Your server, client, and shared scripts with native `@game/...` and relative `require` paths.
    - The bundled RoGrid runtime under `ReplicatedStorage/RoGrid/` (`init.luau` plus its sibling runtime modules) and generated `Schema.luau`.
+   - Only the `@rogrid/*` submodules your project actually imports: client UI adapters (`react`, `fusion`, `vide`) under `ReplicatedStorage/RoGrid/Modules/` and server DataStore adapters (`profilestore`, `lapis`, `lyra`) under `ServerScriptService/RoGridModules/`.
    - The generated remote proxies under `ReplicatedStorage/Net/{Server,Client}/`.
    - `RoGridBoot.server.luau` and `RoGridBoot.client.luau`.
 2. **`default.project.json`**: A standalone Rojo project file pointing at `ejected/`, your configured package folders (`Packages`/`ServerPackages` or `roblox_packages`/`roblox_server_packages`), and any `[tree]` overrides from `rogrid.toml`.
@@ -53,12 +54,14 @@ ejected/
       StateWire.luau
       Types.luau
       Validators.luau
+      Modules/           # Only if you import @rogrid/react, @rogrid/fusion, or @rogrid/vide
     Shared/
     Net/
       Server/
       Client/
   ServerScriptService/
     RoGridBoot.server.luau
+    RoGridModules/       # Only if you import @rogrid/profilestore, @rogrid/lapis, or @rogrid/lyra
     Server/
   StarterPlayer/
     StarterPlayerScripts/

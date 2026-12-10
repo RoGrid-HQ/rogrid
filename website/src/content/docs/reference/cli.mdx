@@ -4,7 +4,7 @@ description: Reference for every rogrid subcommand, argument, flag, default valu
 slug: reference/cli
 ---
 
-The `rogrid` binary provides eight top-level subcommands: `init`, `add`, `dev`, `inspect`, `plugin`, `check`, `build`, and `eject`.
+The `rogrid` binary provides seven top-level subcommands: `init`, `dev`, `inspect`, `plugin`, `check`, `build`, and `eject`.
 
 Global flags:
 
@@ -32,25 +32,6 @@ Notes:
 - Refuses to run if `rogrid.toml` already exists in `[dir]` ([`config/invalid`](/docs/reference/error-codes/#config-invalid)).
 - Merges `.gitignore` and `.vscode/settings.json` instead of overwriting existing entries.
 - Never overwrites existing starter files under `src/`.
-
-## `rogrid add datastore`
-
-Generates a user-owned, auto-loaded `src/server/DataStore.luau` (and starter `src/server/Data.luau` if absent) wired cleanly to `RoGrid.savedState` or `RoGrid.mirrorState`. See [DataStores & Saved State](/docs/building/persistence/) for full details.
-
-```sh
-rogrid add datastore <library> [path] [OPTIONS]
-```
-
-| Argument / Flag | Default | Description |
-| :--- | :--- | :--- |
-| `<library>` | Required | One of `profilestore`, `profileservice`, `lapis`, `documentservice`, `datakeep`, `lyra`, or `raw`. |
-| `[path]` | `.` | Path to the RoGrid project directory. |
-| `--module <NAME>` | `Data` *(or stamped module)* | Server module holding `DEFAULTS`, `CONFIG`, and your `savedState`/`mirrorState`. |
-| `--state <FIELD>` | `profile` *(or stamped field)* | Exported state field name on `<module>`. |
-| `--out <NAME>` | `DataStore` | Generated server lifecycle module name under `paths.server`. |
-| `--diff` | `false` | Show a unified diff against the latest RoGrid template without modifying files. |
-| `--update` | `false` | Upgrade an unmodified stamped `DataStore.luau` to the latest template version. |
-| `-f`, `--force` | `false` | Overwrite a customized `DataStore.luau` or switch libraries (saved DataStore data is not migrated automatically). |
 
 ## `rogrid dev`
 

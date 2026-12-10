@@ -442,8 +442,24 @@ pub struct ModuleIR {
     /// Whether this module declares top-level `RoGrid.onPlayer(...)` lifecycle hooks.
     #[serde(default)]
     pub has_player_hooks: bool,
+    /// Bundled `@rogrid/<name>` submodules imported by this module (canonical lowercase names).
+    #[serde(default)]
+    pub rogrid_submodules: Vec<String>,
     /// Shared module imports referenced in endpoint type annotations: local var name -> `@shared/...`.
     pub type_imports: BTreeMap<String, String>,
+}
+
+impl ModuleIR {
+    /// Returns true if this module must be auto-required by `RoGridBoot.{server,client}`:
+    /// declares `RoGrid.tag(...)`, `RoGrid.onPlayer(...)`, or imports an `auto_boot` `@rogrid/*` submodule.
+    pub fn is_auto_booted(&self) -> bool {
+        !self.tags.is_empty()
+            || self.has_player_hooks
+            || self
+                .rogrid_submodules
+                .iter()
+                .any(|name| crate::assets::find_submodule(name).is_some_and(|sub| sub.auto_boot))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -701,14 +717,14 @@ impl ProjectIR {
     pub fn server_auto_boot_modules(&self) -> Vec<&ModuleIR> {
         self.modules
             .iter()
-            .filter(|m| m.realm == Realm::Server && (!m.tags.is_empty() || m.has_player_hooks))
+            .filter(|m| m.realm == Realm::Server && m.is_auto_booted())
             .collect()
     }
 
     pub fn client_auto_boot_modules(&self) -> Vec<&ModuleIR> {
         self.modules
             .iter()
-            .filter(|m| m.realm == Realm::Client && (!m.tags.is_empty() || m.has_player_hooks))
+            .filter(|m| m.realm == Realm::Client && m.is_auto_booted())
             .collect()
     }
 

@@ -595,7 +595,9 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                                     if is_luau {
                                         if rel.starts_with("plugin") {
                                             update_plugin = true;
-                                        } else if rel.starts_with("runtime") {
+                                        } else if rel.starts_with("runtime")
+                                            || rel.starts_with("modules")
+                                        {
                                             rebuild_project = true;
                                         }
                                     }

@@ -38,16 +38,19 @@ Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageM
   sourcemap.json                     # Sourcemap pointing at src/ and stubs/ (NOT out/)
   stubs/
     rogrid/init.luau                 # Typed RoGridApi + WorldTag union
+    rogrid/<submodule>.luau          # Always-emitted @rogrid/* submodule stubs
     net/server/<Module>.luau         # Client-facing read-only network stubs
     net/client/<Module>.luau         # Server-facing read-only network stubs
   out/
     ReplicatedStorage/
-      RoGrid/                        # Bundled runtime (init, Validators, Types, State) + Schema.luau
+      RoGrid/                        # Bundled runtime modules + Schema.luau
+        Modules/                     # Tree-shaken client @rogrid/* submodules (only if imported)
       Shared/                        # Compiled src/shared/
       Net/Server/                    # Runtime client->server proxies
       Net/Client/                    # Runtime server->client proxies
     ServerScriptService/
       RoGridBoot.server.luau         # Server bootstrapper + SERVER_TAGS and SERVER_CHECKS metadata
+      RoGridModules/                 # Tree-shaken server @rogrid/* submodules (only if imported)
       Server/                        # Compiled src/server/
     StarterPlayer/StarterPlayerScripts/
       RoGridBoot.client.luau         # Client bootstrapper
@@ -56,6 +59,8 @@ Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageM
 
 Alias rewriting targets in `.rogrid/out/`:
 - `@rogrid` -> `@game/ReplicatedStorage/RoGrid`
+- `@rogrid/<client-submodule>` -> `@game/ReplicatedStorage/RoGrid/Modules/<name>`
+- `@rogrid/<server-submodule>` -> `@game/ServerScriptService/RoGridModules/<name>`
 - `@shared/<Path>` -> `@game/ReplicatedStorage/Shared/<Path>`
 - `@server/<Path>` -> `@game/ServerScriptService/Server/<Path>`
 - `@client/<Path>` -> Relative path inside `Client/` (`./...`, `../...`, or `@self/...`) so modules always resolve inside `Players.<Name>.PlayerScripts`

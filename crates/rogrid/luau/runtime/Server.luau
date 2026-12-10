@@ -586,6 +586,7 @@ function Server.initServer(
 	end)
 
 	local function onBindToClose()
+		Env.setClosing(true)
 		local seenPlayers: { [any]: boolean } = {}
 		local playersToDetach: { any } = {}
 		local okList, list = pcall(function()

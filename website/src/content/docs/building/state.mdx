@@ -149,7 +149,7 @@ return TeamPlans
 
 ### Reading and watching maps on the client
 
-Import the server module via `@net/server/*`. Both `publicMap` and `privateMap` expose the same four read-only methods on the client:
+Import the server module via `@net/server/*`. Both `publicMap` and `privateMap` expose `.get()`, `.all()`, `.watch()`, and `.watchAll()` (plus non-yielding `.isReady()`, `.peek()`, `.peekAll()`, `.subscribe()`, and `.subscribeKey()` for [UI framework bindings](/docs/building/ui-bindings/)):
 
 ```luau title="src/client/Leaderboard.luau"
 local Players = game:GetService("Players")
@@ -215,7 +215,7 @@ Always call state methods with dot syntax (`.`), not colon syntax (`:`).
 
 ## Reading and watching on the client
 
-On the client, import the server module through `@net/server/*`. You get a read-only view with `.get()` and `.watch(fn)`. Clients cannot call `.set()` or `.update()`, and `playerState` does not take a `Player` argument on the client because each client only sees its own slice.
+On the client, import the server module through `@net/server/*`. You get a read-only view with `.get()` and `.watch(fn)`, plus non-yielding `.isReady()`, `.peek()`, and `.subscribe(fn)` for UI components (see [UI Framework Bindings](/docs/building/ui-bindings/)). Clients cannot call `.set()` or `.update()`, and `playerState` does not take a `Player` argument on the client because each client only sees its own slice.
 
 ```luau title="src/client/HudUI.luau"
 --!strict
