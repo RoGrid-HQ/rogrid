@@ -604,17 +604,6 @@ local function warnUnreliableSize(remoteName: string, buf: buffer?)
 	end
 end
 
-local function fireServerPacked(remote: any, buf: buffer?, refs: { any }?, refCount: number?)
-	local rc = if type(refCount) == "number" then refCount else 0
-	if buf == nil then
-		remote:FireServer()
-	elseif rc == 0 or refs == nil then
-		remote:FireServer(buf)
-	else
-		remote:FireServer(buf, table.unpack(refs, 1, rc))
-	end
-end
-
 local function fireClientPacked(remote: any, player: any, buf: buffer?, refs: { any }?, refCount: number?)
 	local rc = if type(refCount) == "number" then refCount else 0
 	if buf == nil then
@@ -623,17 +612,6 @@ local function fireClientPacked(remote: any, player: any, buf: buffer?, refs: { 
 		remote:FireClient(player, buf)
 	else
 		remote:FireClient(player, buf, table.unpack(refs, 1, rc))
-	end
-end
-
-local function fireAllClientsPacked(remote: any, buf: buffer?, refs: { any }?, refCount: number?)
-	local rc = if type(refCount) == "number" then refCount else 0
-	if buf == nil then
-		remote:FireAllClients()
-	elseif rc == 0 or refs == nil then
-		remote:FireAllClients(buf)
-	else
-		remote:FireAllClients(buf, table.unpack(refs, 1, rc))
 	end
 end
 
@@ -3257,6 +3235,161 @@ local function detachSessionStores(player: any, sessionToken: any, skipFinalize:
 	return matched
 end
 
+local function attachManagedWireMethods(handle: any, entries: { [any]: any })
+	function handle._getManagedSnapshotForPlayer(player: any): (boolean, any)
+		local entry = entries[player]
+		if entry == nil or entry.status == "detached" then
+			return false, nil
+		end
+		entry.lastSent = entry.current
+		entry.wireOp = nil
+		return true, entry.current
+	end
+
+	function handle._getSnapshotForPlayer(player: any): any
+		local hasVal, val = handle._getManagedSnapshotForPlayer(player)
+		return if hasVal then val else nil
+	end
+
+	function handle._peekAll(): { { player: any, value: any, status: string? } }
+		local list: { { player: any, value: any, status: string? } } = {}
+		for player, entry in pairs(entries) do
+			if entry.current ~= nil and entry.status ~= "detached" then
+				table.insert(list, { player = player, value = entry.current, status = "attached" })
+			end
+		end
+		return list
+	end
+
+	function handle._collectTrackedPlayers(seen: { [any]: boolean }, out: { any })
+		for player, entry in pairs(entries) do
+			if entry.status ~= "detached" and not seen[player] then
+				seen[player] = true
+				table.insert(out, player)
+			end
+		end
+	end
+
+	function handle._collectDirtyPatches(
+		key: string,
+		hydrated: { [any]: boolean },
+		outBatches: { [any]: { any } }
+	)
+		for player, entry in pairs(entries) do
+			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				local op = entry.wireOp
+				entry.wireOp = nil
+				if op == "detach" then
+					entry.lastSent = nil
+					local batch = outBatches[player]
+					if batch == nil then
+						batch = {}
+						outBatches[player] = batch
+					end
+					table.insert(batch, {
+						scope = "player",
+						key = key,
+						managedOp = "detach",
+					})
+				elseif op == "attach" then
+					entry.lastSent = entry.current
+					local batch = outBatches[player]
+					if batch == nil then
+						batch = {}
+						outBatches[player] = batch
+					end
+					table.insert(batch, {
+						scope = "player",
+						key = key,
+						managedOp = "attach",
+						replace = true,
+						value = State.deepClone(entry.current),
+					})
+				elseif op == "delta" then
+					local patch = if entry.lastSent == nil
+						then { replace = true, value = State.deepClone(entry.current) }
+						else State.computePatch(entry.lastSent, entry.current)
+					entry.lastSent = entry.current
+					if patch ~= nil then
+						local batch = outBatches[player]
+						if batch == nil then
+							batch = {}
+							outBatches[player] = batch
+						end
+						table.insert(batch, {
+							scope = "player",
+							key = key,
+							managedOp = "delta",
+							replace = patch.replace,
+							value = patch.value,
+							set = patch.set,
+							remove = patch.remove,
+						})
+					end
+				end
+			end
+		end
+	end
+
+	function handle._collectDirtyPlayers(
+		hydrated: { [any]: boolean },
+		outSet: { [any]: boolean }
+	)
+		for player, entry in pairs(entries) do
+			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
+				outSet[player] = true
+			end
+		end
+	end
+
+	function handle._consumeManagedForPlayer(player: any): (("attach" | "delta" | "detach")?, any, any)
+		local entry = entries[player]
+		if entry == nil or entry.wireOp == nil then
+			return nil, nil, nil
+		end
+		local op = entry.wireOp
+		entry.wireOp = nil
+		if op == "detach" then
+			local prev = entry.lastSent
+			entry.lastSent = nil
+			return "detach", prev, nil
+		elseif op == "attach" then
+			entry.lastSent = entry.current
+			return "attach", nil, entry.current
+		else
+			local prev = entry.lastSent
+			entry.lastSent = entry.current
+			return "delta", prev, entry.current
+		end
+	end
+
+	function handle._restoreManagedOpForPlayer(
+		player: any,
+		op: "attach" | "delta" | "detach",
+		prevLastSent: any
+	)
+		local entry = entries[player]
+		if entry == nil then
+			return
+		end
+		if op == "attach" then
+			entry.lastSent = nil
+			entry.wireOp = "attach"
+		elseif op == "detach" then
+			entry.lastSent = prevLastSent
+			entry.wireOp = "detach"
+		elseif op == "delta" and entry.wireOp ~= "attach" and entry.wireOp ~= "detach" then
+			entry.lastSent = prevLastSent
+			entry.wireOp = "delta"
+		end
+	end
+
+	function handle._consumePairForPlayer(player: any): (boolean, any, any)
+		local op, prev, cur = handle._consumeManagedForPlayer(player)
+		return op ~= nil, prev, cur
+	end
+end
+
 function RoGrid.savedState<T>(defaults: T): SavedStateHandle<T>
 	assert(
 		type(defaults) ~= "function",
@@ -4005,158 +4138,7 @@ function RoGrid.savedState<T>(defaults: T): SavedStateHandle<T>
 		end
 	end
 
-	function handle._getManagedSnapshotForPlayer(player: any): (boolean, any)
-		local entry = entries[player]
-		if entry == nil or entry.status == "detached" then
-			return false, nil
-		end
-		entry.lastSent = entry.current
-		entry.wireOp = nil
-		return true, entry.current
-	end
-
-	function handle._getSnapshotForPlayer(player: any): any
-		local hasVal, val = handle._getManagedSnapshotForPlayer(player)
-		return if hasVal then val else nil
-	end
-
-	function handle._peekAll(): { { player: any, value: any, status: string? } }
-		local list: { { player: any, value: any, status: string? } } = {}
-		for player, entry in pairs(entries) do
-			if entry.current ~= nil and entry.status ~= "detached" then
-				table.insert(list, { player = player, value = entry.current, status = "attached" })
-			end
-		end
-		return list
-	end
-
-	function handle._collectTrackedPlayers(seen: { [any]: boolean }, out: { any })
-		for player, entry in pairs(entries) do
-			if entry.status ~= "detached" and not seen[player] then
-				seen[player] = true
-				table.insert(out, player)
-			end
-		end
-	end
-
-	function handle._collectDirtyPatches(
-		key: string,
-		hydrated: { [any]: boolean },
-		outBatches: { [any]: { any } }
-	)
-		for player, entry in pairs(entries) do
-			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
-				local op = entry.wireOp
-				entry.wireOp = nil
-				if op == "detach" then
-					entry.lastSent = nil
-					local batch = outBatches[player]
-					if batch == nil then
-						batch = {}
-						outBatches[player] = batch
-					end
-					table.insert(batch, {
-						scope = "player",
-						key = key,
-						managedOp = "detach",
-					})
-				elseif op == "attach" then
-					entry.lastSent = entry.current
-					local batch = outBatches[player]
-					if batch == nil then
-						batch = {}
-						outBatches[player] = batch
-					end
-					table.insert(batch, {
-						scope = "player",
-						key = key,
-						managedOp = "attach",
-						replace = true,
-						value = State.deepClone(entry.current),
-					})
-				elseif op == "delta" then
-					local patch = if entry.lastSent == nil
-						then { replace = true, value = State.deepClone(entry.current) }
-						else State.computePatch(entry.lastSent, entry.current)
-					entry.lastSent = entry.current
-					if patch ~= nil then
-						local batch = outBatches[player]
-						if batch == nil then
-							batch = {}
-							outBatches[player] = batch
-						end
-						table.insert(batch, {
-							scope = "player",
-							key = key,
-							managedOp = "delta",
-							replace = patch.replace,
-							value = patch.value,
-							set = patch.set,
-							remove = patch.remove,
-						})
-					end
-				end
-			end
-		end
-	end
-
-	function handle._collectDirtyPlayers(
-		hydrated: { [any]: boolean },
-		outSet: { [any]: boolean }
-	)
-		for player, entry in pairs(entries) do
-			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
-				outSet[player] = true
-			end
-		end
-	end
-
-	function handle._consumeManagedForPlayer(player: any): (("attach" | "delta" | "detach")?, any, any)
-		local entry = entries[player]
-		if entry == nil or entry.wireOp == nil then
-			return nil, nil, nil
-		end
-		local op = entry.wireOp
-		entry.wireOp = nil
-		if op == "detach" then
-			local prev = entry.lastSent
-			entry.lastSent = nil
-			return "detach", prev, nil
-		elseif op == "attach" then
-			entry.lastSent = entry.current
-			return "attach", nil, entry.current
-		else
-			local prev = entry.lastSent
-			entry.lastSent = entry.current
-			return "delta", prev, entry.current
-		end
-	end
-
-	function handle._restoreManagedOpForPlayer(
-		player: any,
-		op: "attach" | "delta" | "detach",
-		prevLastSent: any
-	)
-		local entry = entries[player]
-		if entry == nil then
-			return
-		end
-		if op == "attach" then
-			entry.lastSent = nil
-			entry.wireOp = "attach"
-		elseif op == "detach" then
-			entry.lastSent = prevLastSent
-			entry.wireOp = "detach"
-		elseif op == "delta" and entry.wireOp ~= "attach" and entry.wireOp ~= "detach" then
-			entry.lastSent = prevLastSent
-			entry.wireOp = "delta"
-		end
-	end
-
-	function handle._consumePairForPlayer(player: any): (boolean, any, any)
-		local op, prev, cur = handle._consumeManagedForPlayer(player)
-		return op ~= nil, prev, cur
-	end
+	attachManagedWireMethods(handle, entries)
 
 	function handle._dropPlayer(player: any)
 		entries[player] = nil
@@ -4378,158 +4360,7 @@ function RoGrid.mirrorState<T>(defaults: T): MirrorStateHandle<T>
 		end
 	end
 
-	function handle._getManagedSnapshotForPlayer(player: any): (boolean, any)
-		local entry = entries[player]
-		if entry == nil or entry.status == "detached" then
-			return false, nil
-		end
-		entry.lastSent = entry.current
-		entry.wireOp = nil
-		return true, entry.current
-	end
-
-	function handle._getSnapshotForPlayer(player: any): any
-		local hasVal, val = handle._getManagedSnapshotForPlayer(player)
-		return if hasVal then val else nil
-	end
-
-	function handle._peekAll(): { { player: any, value: any, status: string? } }
-		local list: { { player: any, value: any, status: string? } } = {}
-		for player, entry in pairs(entries) do
-			if entry.current ~= nil and entry.status ~= "detached" then
-				table.insert(list, { player = player, value = entry.current, status = "attached" })
-			end
-		end
-		return list
-	end
-
-	function handle._collectTrackedPlayers(seen: { [any]: boolean }, out: { any })
-		for player, entry in pairs(entries) do
-			if entry.status ~= "detached" and not seen[player] then
-				seen[player] = true
-				table.insert(out, player)
-			end
-		end
-	end
-
-	function handle._collectDirtyPatches(
-		key: string,
-		hydrated: { [any]: boolean },
-		outBatches: { [any]: { any } }
-	)
-		for player, entry in pairs(entries) do
-			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
-				local op = entry.wireOp
-				entry.wireOp = nil
-				if op == "detach" then
-					entry.lastSent = nil
-					local batch = outBatches[player]
-					if batch == nil then
-						batch = {}
-						outBatches[player] = batch
-					end
-					table.insert(batch, {
-						scope = "player",
-						key = key,
-						managedOp = "detach",
-					})
-				elseif op == "attach" then
-					entry.lastSent = entry.current
-					local batch = outBatches[player]
-					if batch == nil then
-						batch = {}
-						outBatches[player] = batch
-					end
-					table.insert(batch, {
-						scope = "player",
-						key = key,
-						managedOp = "attach",
-						replace = true,
-						value = State.deepClone(entry.current),
-					})
-				elseif op == "delta" then
-					local patch = if entry.lastSent == nil
-						then { replace = true, value = State.deepClone(entry.current) }
-						else State.computePatch(entry.lastSent, entry.current)
-					entry.lastSent = entry.current
-					if patch ~= nil then
-						local batch = outBatches[player]
-						if batch == nil then
-							batch = {}
-							outBatches[player] = batch
-						end
-						table.insert(batch, {
-							scope = "player",
-							key = key,
-							managedOp = "delta",
-							replace = patch.replace,
-							value = patch.value,
-							set = patch.set,
-							remove = patch.remove,
-						})
-					end
-				end
-			end
-		end
-	end
-
-	function handle._collectDirtyPlayers(
-		hydrated: { [any]: boolean },
-		outSet: { [any]: boolean }
-	)
-		for player, entry in pairs(entries) do
-			if entry.wireOp ~= nil and hydrated[player] and playerLifecycle[player] ~= "leaving" then
-				outSet[player] = true
-			end
-		end
-	end
-
-	function handle._consumeManagedForPlayer(player: any): (("attach" | "delta" | "detach")?, any, any)
-		local entry = entries[player]
-		if entry == nil or entry.wireOp == nil then
-			return nil, nil, nil
-		end
-		local op = entry.wireOp
-		entry.wireOp = nil
-		if op == "detach" then
-			local prev = entry.lastSent
-			entry.lastSent = nil
-			return "detach", prev, nil
-		elseif op == "attach" then
-			entry.lastSent = entry.current
-			return "attach", nil, entry.current
-		else
-			local prev = entry.lastSent
-			entry.lastSent = entry.current
-			return "delta", prev, entry.current
-		end
-	end
-
-	function handle._restoreManagedOpForPlayer(
-		player: any,
-		op: "attach" | "delta" | "detach",
-		prevLastSent: any
-	)
-		local entry = entries[player]
-		if entry == nil then
-			return
-		end
-		if op == "attach" then
-			entry.lastSent = nil
-			entry.wireOp = "attach"
-		elseif op == "detach" then
-			entry.lastSent = prevLastSent
-			entry.wireOp = "detach"
-		elseif op == "delta" and entry.wireOp ~= "attach" and entry.wireOp ~= "detach" then
-			entry.lastSent = prevLastSent
-			entry.wireOp = "delta"
-		end
-	end
-
-	function handle._consumePairForPlayer(player: any): (boolean, any, any)
-		local op, prev, cur = handle._consumeManagedForPlayer(player)
-		return op ~= nil, prev, cur
-	end
+	attachManagedWireMethods(handle, entries)
 
 	function handle._dropPlayer(player: any)
 		entries[player] = nil
@@ -5772,10 +5603,6 @@ function internal.attachInspector(inspectorModule: any, meta: { [string]: any }?
 	return created
 end
 
-function internal.getInspector(): any
-	return activeInspector
-end
-
 function internal.initServer(
 	schema: RuntimeSchema,
 	serverTags: { [string]: string }?,
@@ -6380,137 +6207,61 @@ function internal.registerServerModule(
 		return
 	end
 
-	-- Bind replicated global states for this module
-	if moduleGlobalStates ~= nil then
-		for stateName, stSchema in pairs(moduleGlobalStates) do
-			local handle = moduleTable[stateName]
-			assert(
-				type(handle) == "table"
-					and handle.__rogrid_state == true
-					and handle.kind == "state",
-				string.format(
-					"RoGrid server state '%s::%s' is missing or not a valid RoGrid.state handle",
-					modulePath,
-					stateName
-				)
-			)
-			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+	-- Bind replicated states for this module
+	local function bindStateGroup(
+		group: { [string]: StateSchema }?,
+		expectedKind: string,
+		checkKeyKind: boolean,
+		passReconcileShape: boolean
+	)
+		if group == nil then
+			return
 		end
-	end
-
-	-- Bind replicated per-player states for this module
-	if modulePlayerStates ~= nil then
-		for stateName, stSchema in pairs(modulePlayerStates) do
+		for stateName, stSchema in pairs(group) do
 			local handle = moduleTable[stateName]
 			assert(
 				type(handle) == "table"
 					and handle.__rogrid_state == true
-					and handle.kind == "playerState",
+					and handle.kind == expectedKind,
 				string.format(
-					"RoGrid server playerState '%s::%s' is missing or not a valid RoGrid.playerState handle",
-					modulePath,
-					stateName
-				)
-			)
-			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
-		end
-	end
-
-	-- Bind replicated DataStore-backed saved per-player states for this module
-	if moduleSavedStates ~= nil then
-		for stateName, stSchema in pairs(moduleSavedStates) do
-			local handle = moduleTable[stateName]
-			assert(
-				type(handle) == "table"
-					and handle.__rogrid_state == true
-					and handle.kind == "savedState",
-				string.format(
-					"RoGrid server savedState '%s::%s' is missing or not a valid RoGrid.savedState handle",
-					modulePath,
-					stateName
-				)
-			)
-			handle._bind(
-				makeRemoteName(modulePath, stateName),
-				stSchema.validateValue,
-				stSchema.reconcileShape
-			)
-		end
-	end
-
-	-- Bind replicated DataStore-mirrored per-player states for this module
-	if moduleMirrorStates ~= nil then
-		for stateName, stSchema in pairs(moduleMirrorStates) do
-			local handle = moduleTable[stateName]
-			assert(
-				type(handle) == "table"
-					and handle.__rogrid_state == true
-					and handle.kind == "mirrorState",
-				string.format(
-					"RoGrid server mirrorState '%s::%s' is missing or not a valid RoGrid.mirrorState handle",
-					modulePath,
-					stateName
-				)
-			)
-			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
-		end
-	end
-
-	-- Bind replicated public maps for this module
-	if modulePublicMaps ~= nil then
-		for stateName, stSchema in pairs(modulePublicMaps) do
-			local handle = moduleTable[stateName]
-			assert(
-				type(handle) == "table"
-					and handle.__rogrid_state == true
-					and handle.kind == "publicMap",
-				string.format(
-					"RoGrid server publicMap '%s::%s' is missing or not a valid RoGrid.publicMap handle",
-					modulePath,
-					stateName
-				)
-			)
-			assert(
-				stSchema.keyKind == nil or handle.keyKind == stSchema.keyKind,
-				string.format(
-					"RoGrid server publicMap '%s::%s' keyKind mismatch: schema expects '%s', got '%s'",
+					"RoGrid server %s '%s::%s' is missing or not a valid RoGrid.%s handle",
+					expectedKind,
 					modulePath,
 					stateName,
-					tostring(stSchema.keyKind),
-					tostring(handle.keyKind)
+					expectedKind
 				)
 			)
-			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+			if checkKeyKind then
+				assert(
+					stSchema.keyKind == nil or handle.keyKind == stSchema.keyKind,
+					string.format(
+						"RoGrid server %s '%s::%s' keyKind mismatch: schema expects '%s', got '%s'",
+						expectedKind,
+						modulePath,
+						stateName,
+						tostring(stSchema.keyKind),
+						tostring(handle.keyKind)
+					)
+				)
+			end
+			if passReconcileShape then
+				handle._bind(
+					makeRemoteName(modulePath, stateName),
+					stSchema.validateValue,
+					stSchema.reconcileShape
+				)
+			else
+				handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
+			end
 		end
 	end
 
-	-- Bind replicated private maps for this module
-	if modulePrivateMaps ~= nil then
-		for stateName, stSchema in pairs(modulePrivateMaps) do
-			local handle = moduleTable[stateName]
-			assert(
-				type(handle) == "table"
-					and handle.__rogrid_state == true
-					and handle.kind == "privateMap",
-				string.format(
-					"RoGrid server privateMap '%s::%s' is missing or not a valid RoGrid.privateMap handle",
-					modulePath,
-					stateName
-				)
-			)
-			assert(
-				stSchema.keyKind == nil or handle.keyKind == stSchema.keyKind,
-				string.format(
-					"RoGrid server privateMap '%s::%s' keyKind mismatch: schema expects '%s', got '%s'",
-					modulePath,
-					stateName,
-					tostring(stSchema.keyKind),
-					tostring(handle.keyKind)
-				)
-			)
-			handle._bind(makeRemoteName(modulePath, stateName), stSchema.validateValue)
-		end
-	end
+	bindStateGroup(moduleGlobalStates, "state", false, false)
+	bindStateGroup(modulePlayerStates, "playerState", false, false)
+	bindStateGroup(moduleSavedStates, "savedState", false, true)
+	bindStateGroup(moduleMirrorStates, "mirrorState", false, false)
+	bindStateGroup(modulePublicMaps, "publicMap", true, false)
+	bindStateGroup(modulePrivateMaps, "privateMap", true, false)
 
 	if moduleEndpoints == nil then
 		return

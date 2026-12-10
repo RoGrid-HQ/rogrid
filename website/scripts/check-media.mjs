@@ -1,7 +1,7 @@
 import { readdirSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 
-const docsDir = resolve(import.meta.dirname, '..', '..', 'docs');
+const docsDir = resolve(import.meta.dirname, '..', 'src', 'content', 'docs');
 const MAX_IMAGE_BYTES = 250 * 1024;
 const FORBIDDEN_MEDIA_EXTS = new Set(['.gif', '.mp4', '.mov', '.webm', '.avi', '.mkv']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.avif', '.svg']);
@@ -20,7 +20,7 @@ function walk(dir) {
 
     if (FORBIDDEN_MEDIA_EXTS.has(ext)) {
       errors.push(
-        `docs/${rel}: video/GIF files must not be committed to git — upload to Cloudflare R2 (/media/...) instead.`,
+        `website/src/content/docs/${rel}: video/GIF files must not be committed to git — upload to Cloudflare R2 (/media/...) instead.`,
       );
       continue;
     }
@@ -30,7 +30,7 @@ function walk(dir) {
       if (size > MAX_IMAGE_BYTES) {
         const kb = (size / 1024).toFixed(1);
         errors.push(
-          `docs/${rel}: image is ${kb} KB (limit: 250 KB). Convert to compressed .webp or host in Cloudflare R2.`,
+          `website/src/content/docs/${rel}: image is ${kb} KB (limit: 250 KB). Convert to compressed .webp or host in Cloudflare R2.`,
         );
       }
     }

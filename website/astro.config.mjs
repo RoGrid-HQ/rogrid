@@ -1,21 +1,16 @@
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
+import { readCargoMinorVersion } from './scripts/docs-version.mjs';
 
-const websiteAnchor = resolve(import.meta.dirname, './package.json');
-const requireFromWebsite = createRequire(websiteAnchor);
+const requireFromWebsite = createRequire(resolve(import.meta.dirname, './package.json'));
 const requireFromStarlight = createRequire(
   requireFromWebsite.resolve('@astrojs/starlight/components'),
 );
 const satteriExternalUrl = pathToFileURL(requireFromStarlight.resolve('satteri')).href;
-
-const versionsManifest = JSON.parse(
-  readFileSync(resolve(import.meta.dirname, './versions.json'), 'utf8'),
-);
 
 function normalizeBase(raw) {
   const trimmed = (raw || '/docs').trim().replace(/\/+$/, '');
@@ -23,7 +18,8 @@ function normalizeBase(raw) {
 }
 
 const docsBase = normalizeBase(process.env.DOCS_BASE);
-const docsVersion = (process.env.DOCS_VERSION || versionsManifest.latest || 'v0.6').trim();
+const docsVersion = (process.env.DOCS_VERSION || readCargoMinorVersion()).trim();
+process.env.DOCS_VERSION = docsVersion;
 const docsNoIndex = process.env.DOCS_NOINDEX === 'true';
 const outDir = `./dist${docsBase}`;
 
@@ -111,18 +107,11 @@ export default defineConfig({
   vite: {
     plugins: [
       {
-        name: 'rogrid-resolve-docs-starlight-components',
+        name: 'rogrid-externalize-satteri',
         enforce: 'pre',
-        resolveId(source, importer) {
+        resolveId(source) {
           if (source === 'satteri') {
             return { id: satteriExternalUrl, external: true };
-          }
-          if (
-            source === '@astrojs/starlight/components' &&
-            importer &&
-            !importer.startsWith(import.meta.dirname)
-          ) {
-            return this.resolve(source, websiteAnchor, { skipSelf: true });
           }
         },
       },
@@ -143,9 +132,6 @@ export default defineConfig({
       ],
       head,
       customCss: ['./src/styles/custom.css'],
-      markdown: {
-        processedDirs: ['../docs'],
-      },
       components: {
         SiteTitle: './src/components/SiteTitleWithVersion.astro',
         Banner: './src/components/VersionBanner.astro',

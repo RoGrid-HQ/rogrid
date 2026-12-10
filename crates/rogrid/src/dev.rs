@@ -8,9 +8,7 @@ use anyhow::{Context, Result};
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{DebouncedEventBatch, new_debouncer};
 
-use crate::adapters::{
-    PackageSyncReport, SyncProcess, create_package_manager, create_sync_backend,
-};
+use crate::adapters::{PackageSyncReport, SyncProcess, create_sync_backend};
 use crate::assets;
 use crate::companion::{
     CompanionServer, CompanionSharedState, DEFAULT_COMPANION_PORT, default_log_emitter,
@@ -176,16 +174,7 @@ pub fn run_build_cycle_with_live_world(
     project_root: &Path,
     live_world: Option<&WorldData>,
 ) -> BuildCycleOutcome {
-    run_build_cycle_with_build_id(project_root, live_world, 1)
-}
-
-/// Executes one Dev build cycle with a monotonic `dev_build_id` stamped into `RoGridBoot.server.luau`.
-pub fn run_build_cycle_with_build_id(
-    project_root: &Path,
-    live_world: Option<&WorldData>,
-    dev_build_id: u64,
-) -> BuildCycleOutcome {
-    run_build_cycle_with_keys(project_root, live_world, dev_build_id, None)
+    run_build_cycle_with_keys(project_root, live_world, 1, None)
 }
 
 pub fn run_build_cycle_with_keys(
@@ -205,9 +194,7 @@ pub fn run_build_cycle_with_keys(
     ) {
         Ok(check) => {
             clear_studio_error_overlay(project_root);
-            let pm = create_package_manager(check.config.package_manager);
-            let pkg_report =
-                pm.post_emit_typegen(project_root, &check.emitted.sourcemap_json, &check.config);
+            let pkg_report = check.package_report.clone();
             let duration_ms = start.elapsed().as_millis();
             BuildCycleOutcome::Ok {
                 check: Box::new(check),

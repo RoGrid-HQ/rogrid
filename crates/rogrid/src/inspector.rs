@@ -14,7 +14,6 @@ use crate::fs_util;
 use crate::inspector_commands::type_ir_to_ui_schema;
 use crate::ir::{MapKeyKind, ProjectIR, Realm, TypeIR};
 
-pub const COMPANION_LOCKFILE_REL: &str = ".rogrid/companion.json";
 const MAX_RETAINED_SESSIONS: usize = 16;
 const MAX_GENERAL_EVENTS: usize = 20_000;
 const MAX_GENERAL_BYTES: usize = 32 * 1024 * 1024;
@@ -1117,12 +1116,6 @@ impl InspectorStore {
             dm,
             player,
         });
-    }
-
-    /// Appends standalone Studio logs (from `/v1/logs` endpoint) to the active live session or
-    /// standalone Edit-mode log buffer, deduplicating cross-DM Studio broadcasts.
-    pub fn record_standalone_logs(&mut self, mapped_logs: &[(String, String)]) {
-        self.record_standalone_logs_with_dm(mapped_logs, None);
     }
 
     /// Appends standalone Studio logs tagged with their DataModel (`"edit"`, `"client"`, etc.)

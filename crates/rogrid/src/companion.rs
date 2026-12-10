@@ -231,7 +231,7 @@ impl CompanionServer {
                             if !running_thread.load(Ordering::SeqCst) {
                                 break;
                             }
-                            if try_acquire_worker(&active_workers) {
+                            if try_acquire_bounded(&active_workers, MAX_CONCURRENT_CONNECTIONS) {
                                 let shared_ref = Arc::clone(&shared);
                                 let inspector_ref = Arc::clone(&inspector_thread);
                                 let hub_ref = Arc::clone(&hub_thread);
@@ -342,12 +342,6 @@ impl Drop for CompanionServer {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-/// Validates and converts an incoming Studio live world payload into `WorldData`,
-/// enforcing the `MAX_WORLD_DEPTH` (64) and default node limits.
-pub fn parse_live_world(payload: LiveWorldPayload) -> Result<WorldData, String> {
-    parse_live_world_with_limit(payload, MAX_WORLD_NODES)
 }
 
 /// Validates and converts an incoming Studio live world payload into `WorldData`
@@ -526,22 +520,6 @@ fn match_roblox_prefix(s: &str, idx: usize) -> Option<(Realm, usize, bool)> {
         }
     }
     None
-}
-
-fn try_acquire_worker(active: &AtomicUsize) -> bool {
-    let mut current = active.load(Ordering::Acquire);
-    while current < MAX_CONCURRENT_CONNECTIONS {
-        match active.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(next) => current = next,
-        }
-    }
-    false
 }
 
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -1638,12 +1616,11 @@ fn handle_connection(
                 write_method_not_allowed(&mut stream);
                 return;
             }
-            let html = assets::inspector_html();
             write_asset_response(
                 &mut stream,
                 "text/html; charset=utf-8",
                 "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'\r\n",
-                html.as_ref(),
+                assets::INSPECTOR_HTML,
             );
         }
 
@@ -1652,8 +1629,12 @@ fn handle_connection(
                 write_method_not_allowed(&mut stream);
                 return;
             }
-            let css = assets::inspector_css();
-            write_asset_response(&mut stream, "text/css; charset=utf-8", "", css.as_ref());
+            write_asset_response(
+                &mut stream,
+                "text/css; charset=utf-8",
+                "",
+                assets::INSPECTOR_CSS,
+            );
         }
 
         "/inspector/app.js" => {
@@ -1661,12 +1642,11 @@ fn handle_connection(
                 write_method_not_allowed(&mut stream);
                 return;
             }
-            let js = assets::inspector_js();
             write_asset_response(
                 &mut stream,
                 "application/javascript; charset=utf-8",
                 "",
-                js.as_ref(),
+                assets::INSPECTOR_JS,
             );
         }
 

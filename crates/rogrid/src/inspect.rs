@@ -59,7 +59,13 @@ impl InspectClient {
         self.port
     }
 
-    pub fn get_json(&self, path_and_query: &str) -> Result<Value, Diagnostic> {
+    fn send_http(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: Option<&[u8]>,
+        read_timeout_secs: u64,
+    ) -> Result<(u16, String), Diagnostic> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         let mut stream =
             TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
@@ -71,14 +77,28 @@ impl InspectClient {
                     ),
                 )
             })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(read_timeout_secs)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        let req = format!(
-            "GET {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-            self.port, self.token
-        );
-        stream.write_all(req.as_bytes()).map_err(|e| {
+        let head = match body {
+            Some(bytes) => format!(
+                "{method} {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                self.port,
+                self.token,
+                bytes.len()
+            ),
+            None => format!(
+                "{method} {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                self.port, self.token
+            ),
+        };
+        let write_res = match body {
+            Some(bytes) => stream
+                .write_all(head.as_bytes())
+                .and_then(|()| stream.write_all(bytes)),
+            None => stream.write_all(head.as_bytes()),
+        };
+        write_res.map_err(|e| {
             Diagnostic::error(
                 codes::INSPECT_ERROR,
                 format!("failed to send inspector request to `{path_and_query}`: {e}"),
@@ -90,86 +110,6 @@ impl InspectClient {
             Diagnostic::error(
                 codes::INSPECT_ERROR,
                 format!("failed to read inspector response from `{path_and_query}`: {e}"),
-            )
-        })?;
-
-        let raw_str = String::from_utf8(raw).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("invalid UTF-8 response from inspector server: {e}"),
-            )
-        })?;
-        let (head, body_str) = raw_str.split_once("\r\n\r\n").ok_or_else(|| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                "malformed HTTP response from inspector server",
-            )
-        })?;
-        let status_code = head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse::<u16>().ok())
-            .unwrap_or(0);
-        if status_code != 200 {
-            return Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!(
-                    "inspector request to `{path_and_query}` returned HTTP {status_code}: {body_str}"
-                ),
-            ));
-        }
-
-        serde_json::from_str(body_str).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("invalid JSON from inspector server: {e}"),
-            )
-        })
-    }
-
-    pub fn post_json(&self, path: &str, payload: &Value) -> Result<(u16, Value), Diagnostic> {
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let mut stream =
-            TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
-                Diagnostic::error(
-                    codes::INSPECT_ERROR,
-                    format!(
-                        "failed to connect to inspector server on 127.0.0.1:{}: {e}",
-                        self.port
-                    ),
-                )
-            })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-        let body_bytes = serde_json::to_vec(payload).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("failed to serialize command payload: {e}"),
-            )
-        })?;
-        let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.port,
-            self.token,
-            body_bytes.len()
-        );
-        stream
-            .write_all(head.as_bytes())
-            .and_then(|()| stream.write_all(&body_bytes))
-            .map_err(|e| {
-                Diagnostic::error(
-                    codes::INSPECT_ERROR,
-                    format!("failed to send inspector command to `{path}`: {e}"),
-                )
-            })?;
-
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("failed to read inspector response from `{path}`: {e}"),
             )
         })?;
 
@@ -191,7 +131,37 @@ impl InspectClient {
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
             .unwrap_or(0);
-        let parsed: Value = serde_json::from_str(body_str)
+        Ok((status_code, body_str.to_string()))
+    }
+
+    pub fn get_json(&self, path_and_query: &str) -> Result<Value, Diagnostic> {
+        let (status_code, body_str) = self.send_http("GET", path_and_query, None, 5)?;
+        if status_code != 200 {
+            return Err(Diagnostic::error(
+                codes::INSPECT_ERROR,
+                format!(
+                    "inspector request to `{path_and_query}` returned HTTP {status_code}: {body_str}"
+                ),
+            ));
+        }
+
+        serde_json::from_str(&body_str).map_err(|e| {
+            Diagnostic::error(
+                codes::INSPECT_ERROR,
+                format!("invalid JSON from inspector server: {e}"),
+            )
+        })
+    }
+
+    pub fn post_json(&self, path: &str, payload: &Value) -> Result<(u16, Value), Diagnostic> {
+        let body_bytes = serde_json::to_vec(payload).map_err(|e| {
+            Diagnostic::error(
+                codes::INSPECT_ERROR,
+                format!("failed to serialize command payload: {e}"),
+            )
+        })?;
+        let (status_code, body_str) = self.send_http("POST", path, Some(&body_bytes), 6)?;
+        let parsed: Value = serde_json::from_str(&body_str)
             .unwrap_or_else(|_| json!({ "ok": false, "error": body_str.trim() }));
         Ok((status_code, parsed))
     }

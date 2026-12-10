@@ -9,13 +9,8 @@ use rogrid::ir::EndpointWire;
 use rogrid::summary::format_endpoint_summary;
 use tempfile::tempdir;
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let full = root.join(rel);
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(full, content).unwrap();
-}
+mod common;
+use common::write_file;
 
 fn scaffold_rich_project(root: &Path, extra_toml: &str) {
     write_file(

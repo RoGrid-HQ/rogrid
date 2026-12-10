@@ -1,24 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-export interface VersionEntry {
-  id: string;
-  label: string;
-  path: string;
-  status: 'latest' | 'legacy' | 'prerelease';
-}
-
-export interface VersionsManifest {
-  latest: string;
-  prerelease: { id: string; label: string; path: string } | null;
-  versions: VersionEntry[];
-}
-
 export const SITE_URL = 'https://rogrid.dev';
 
-export function readVersionsManifest(): VersionsManifest {
-  const manifestPath = resolve(process.cwd(), 'versions.json');
-  return JSON.parse(readFileSync(manifestPath, 'utf8')) as VersionsManifest;
+function readCargoMinorVersion(): string {
+  const cargoPath = resolve(process.cwd(), '..', 'Cargo.toml');
+  const raw = readFileSync(cargoPath, 'utf8');
+  const section = raw.split(/\[workspace\.package\]/)[1] || raw;
+  const match = section.match(/^\s*version\s*=\s*"(\d+)\.(\d+)\.\d+[^"]*"/m);
+  if (!match) {
+    throw new Error(`Could not find [workspace.package] version in ${cargoPath}`);
+  }
+  return `v${match[1]}.${match[2]}`;
 }
 
 export function getDocsBase(): string {
@@ -29,7 +22,7 @@ export function getDocsBase(): string {
 export function getDocsVersion(): string {
   const env = process.env.DOCS_VERSION?.trim();
   if (env) return env;
-  return readVersionsManifest().latest || 'v0.8';
+  return readCargoMinorVersion();
 }
 
 export function docEntrySlug(id: string): string {

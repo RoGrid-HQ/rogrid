@@ -18,6 +18,57 @@ export type RouteDecision =
 
 const SNAPSHOT_VERSION_RE = /^\/docs\/(next|v\d+\.\d+)(\/.*)?$/;
 const ASSET_EXT_RE = /\.[a-z0-9]+$/i;
+const MINOR_VERSION_RE = /^v(\d+)\.(\d+)$/;
+const POINTER_MINOR_RE = /^pointers\/v(\d+)\.(\d+)$/;
+
+export function buildDynamicManifest(latest: string, pointerKeys: string[]): VersionsManifest {
+  const latestMatch = MINOR_VERSION_RE.exec(latest);
+  const latestMajor = latestMatch ? Number(latestMatch[1]) : null;
+  const latestMinor = latestMatch ? Number(latestMatch[2]) : null;
+
+  let hasNext = false;
+  const legacy: Array<{ id: string; major: number; minor: number }> = [];
+  const seen = new Set<string>();
+
+  for (const key of pointerKeys) {
+    if (key === 'pointers/next') {
+      hasNext = true;
+      continue;
+    }
+    const match = POINTER_MINOR_RE.exec(key);
+    if (!match) continue;
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    const id = `v${major}.${minor}`;
+    if (id === latest || seen.has(id)) continue;
+    // Never mark a version newer than `latest` (e.g. a pre-release branch snapshot) as legacy.
+    if (
+      latestMajor !== null &&
+      latestMinor !== null &&
+      (major > latestMajor || (major === latestMajor && minor >= latestMinor))
+    ) {
+      continue;
+    }
+    seen.add(id);
+    legacy.push({ id, major, minor });
+  }
+
+  legacy.sort((a, b) => (b.major - a.major) || (b.minor - a.minor));
+
+  return {
+    latest,
+    prerelease: hasNext ? { id: 'next', label: 'next', path: '/docs/next/' } : null,
+    versions: [
+      { id: latest, label: `${latest} (Latest)`, path: '/docs/', status: 'latest' },
+      ...legacy.map((v) => ({
+        id: v.id,
+        label: v.id,
+        path: `/docs/${v.id}/`,
+        status: 'legacy' as const,
+      })),
+    ],
+  };
+}
 
 export function wantsMarkdownResponse(acceptHeader: string | null): boolean {
   if (!acceptHeader) return false;

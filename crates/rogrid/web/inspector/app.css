@@ -717,7 +717,7 @@ button {
   gap: 14px;
 }
 
-.section-label, .rail-group-title {
+.section-label {
   font-size: 10.5px;
   font-weight: 600;
   text-transform: uppercase;
@@ -1151,10 +1151,6 @@ button {
   font-family: var(--font-mono);
 }
 
-.rail-group-title {
-  padding: 0 8px 4px;
-}
-
 .rail-item {
   color: var(--text-secondary);
   font-family: var(--font-mono);
@@ -1168,21 +1164,6 @@ button {
 
 .rail-item.active {
   font-weight: 600;
-}
-
-.rail-sub {
-  padding-left: 22px;
-  font-family: var(--font-sans);
-  font-size: 12px;
-}
-
-.hydrated-dot {
-  font-size: 10px;
-  font-family: var(--font-mono);
-  color: var(--green);
-  background: var(--green-tint);
-  padding: 1px 6px;
-  border-radius: 999px;
 }
 
 .rail-footer {

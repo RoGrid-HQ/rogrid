@@ -1,18 +1,12 @@
 use std::fs;
-use std::path::Path;
 
 use rogrid::check_project;
-use rogrid::diagnostics::{Diagnostic, codes};
+use rogrid::diagnostics::codes;
 use rogrid::ir::{EndpointKind, Realm};
 use tempfile::TempDir;
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
+mod common;
+use common::{expect_error_code, write_file};
 
 fn create_minimal_project() -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -106,13 +100,6 @@ local _ = Notifications
 "#,
     );
     dir
-}
-
-fn expect_error_code<'a>(diags: &'a [Diagnostic], code: &str) -> &'a Diagnostic {
-    diags
-        .iter()
-        .find(|d| d.code == code)
-        .unwrap_or_else(|| panic!("expected diagnostic `{code}`, got: {diags:#?}"))
 }
 
 #[test]

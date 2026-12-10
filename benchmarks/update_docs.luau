@@ -2,7 +2,7 @@
 -- Single-source-of-truth benchmark documentation updater.
 -- Runs `benchmarks/run.luau --json` and updates the marked benchmark blocks in:
 --   - README.md
---   - docs/reference/benchmarks.mdx
+--   - website/src/content/docs/reference/benchmarks.mdx
 --
 -- Usage:
 --   lune run benchmarks/update_docs.luau
@@ -518,11 +518,11 @@ local function renderChartSvg(themeName: string): string
 	return table.concat(out, "\n") .. "\n"
 end
 
-fs.writeFile("docs/reference/benchmarks-dark.svg", renderChartSvg("dark"))
-print("Updated docs/reference/benchmarks-dark.svg")
-fs.writeFile("docs/reference/benchmarks-light.svg", renderChartSvg("light"))
-print("Updated docs/reference/benchmarks-light.svg")
+fs.writeFile("website/src/content/docs/reference/benchmarks-dark.svg", renderChartSvg("dark"))
+print("Updated website/src/content/docs/reference/benchmarks-dark.svg")
+fs.writeFile("website/src/content/docs/reference/benchmarks-light.svg", renderChartSvg("light"))
+print("Updated website/src/content/docs/reference/benchmarks-light.svg")
 
 updateMarkedSection("README.md", MD_START_MARKER, MD_END_MARKER, renderReadmeBlock())
-updateMarkedSection("docs/reference/benchmarks.mdx", MDX_START_MARKER, MDX_END_MARKER, renderDocsBlock())
+updateMarkedSection("website/src/content/docs/reference/benchmarks.mdx", MDX_START_MARKER, MDX_END_MARKER, renderDocsBlock())
 print("Done. Run `cd website && pnpm build` to verify docs.")

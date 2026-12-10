@@ -3,25 +3,41 @@ import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, relative, resolve } from 'node:path';
 
+const bucket = process.env.R2_SNAPSHOT_BUCKET || 'rogrid-docs-snapshots';
+const rootDir = resolve(import.meta.dirname, '..');
+const wranglerBin = resolve(rootDir, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+
+const deleteIdx = process.argv.indexOf('--delete-pointer');
+if (deleteIdx !== -1) {
+  const target = process.argv[deleteIdx + 1]?.trim();
+  if (!target || !/^(next|v\d+\.\d+)$/.test(target)) {
+    console.error(`Invalid pointer target "${target || ''}" for --delete-pointer.`);
+    process.exit(1);
+  }
+  execFileSync(
+    process.execPath,
+    [wranglerBin, 'r2', 'object', 'delete', `${bucket}/pointers/${target}`, '--remote'],
+    { cwd: rootDir, stdio: 'inherit' },
+  );
+  console.log(`Cleared pointer pointers/${target}.`);
+  process.exit(0);
+}
+
 const version = process.env.DOCS_VERSION?.trim();
 const sha = (process.env.GITHUB_SHA || 'manual').slice(0, 12);
-const bucket = process.env.R2_SNAPSHOT_BUCKET || 'rogrid-docs-snapshots';
 
 if (!version || !/^(next|v\d+\.\d+)$/.test(version)) {
   console.error(
-    `Invalid DOCS_VERSION "${version || ''}". Expected "next" or "v<major>.<minor>" (e.g. v0.6).`,
+    `Invalid DOCS_VERSION "${version || ''}". Expected "next" or "v<major>.<minor>" (e.g. v0.8).`,
   );
   process.exit(1);
 }
 
-const rootDir = resolve(import.meta.dirname, '..');
 const sourceDir = resolve(rootDir, 'dist', 'docs', version);
 if (!existsSync(sourceDir)) {
   console.error(`Built snapshot directory not found: ${sourceDir}`);
   process.exit(1);
 }
-
-const wranglerBin = resolve(rootDir, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',

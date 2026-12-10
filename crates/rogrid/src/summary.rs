@@ -7,9 +7,54 @@ fn clean_cell(raw: &str) -> String {
     sanitize_terminal_text(raw).replace(['\n', '\t'], " ")
 }
 
+fn write_table<const N: usize>(out: &mut String, headers: [&str; N], rows: &[[String; N]]) {
+    let mut widths = [0usize; N];
+    for i in 0..N {
+        widths[i] = rows
+            .iter()
+            .map(|r| r[i].len())
+            .max()
+            .unwrap_or(0)
+            .max(headers[i].len());
+    }
+
+    let write_row = |out: &mut String, cols: &[&str; N]| {
+        out.push_str("  ");
+        for (i, col) in cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            if i + 1 == N {
+                out.push_str(col);
+            } else {
+                let w = widths[i];
+                let _ = write!(out, "{col:<w$}");
+            }
+        }
+        out.push('\n');
+    };
+
+    write_row(out, &headers);
+    let dividers: [String; N] = std::array::from_fn(|i| {
+        let len = if i + 1 == N {
+            headers[i].len()
+        } else {
+            widths[i]
+        };
+        "-".repeat(len)
+    });
+    let divider_refs: [&str; N] = std::array::from_fn(|i| dividers[i].as_str());
+    write_row(out, &divider_refs);
+
+    for row in rows {
+        let refs: [&str; N] = std::array::from_fn(|i| row[i].as_str());
+        write_row(out, &refs);
+    }
+}
+
 /// Formats the public endpoint table printed on every `rogrid check` / `rogrid build`.
 pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
-    let mut rows: Vec<(String, String, String, String, String)> = Vec::new();
+    let mut rows: Vec<[String; 5]> = Vec::new();
 
     for m in &ir.modules {
         let direction = match m.realm {
@@ -36,13 +81,13 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
             if !tags.is_empty() {
                 sig.push_str(&format!(" [{}]", tags.join(", ")));
             }
-            rows.push((
+            rows.push([
                 direction.to_string(),
                 ep.kind.as_str().to_string(),
                 ep.wire.as_str().to_string(),
                 clean_cell(&format!("{}.{}", m.module_path, ep.name)),
                 clean_cell(&sig),
-            ));
+            ]);
         }
     }
 
@@ -62,52 +107,11 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
         return out;
     }
 
-    let w_dir = rows
-        .iter()
-        .map(|r| r.0.len())
-        .max()
-        .unwrap_or(9)
-        .max("DIRECTION".len());
-    let w_kind = rows
-        .iter()
-        .map(|r| r.1.len())
-        .max()
-        .unwrap_or(4)
-        .max("KIND".len());
-    let w_wire = rows
-        .iter()
-        .map(|r| r.2.len())
-        .max()
-        .unwrap_or(4)
-        .max("WIRE".len());
-    let w_ep = rows
-        .iter()
-        .map(|r| r.3.len())
-        .max()
-        .unwrap_or(8)
-        .max("ENDPOINT".len());
-
-    writeln!(
-        out,
-        "  {:<w_dir$}  {:<w_kind$}  {:<w_wire$}  {:<w_ep$}  SIGNATURE",
-        "DIRECTION", "KIND", "WIRE", "ENDPOINT"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "  {:-<w_dir$}  {:-<w_kind$}  {:-<w_wire$}  {:-<w_ep$}  ---------",
-        "", "", "", ""
-    )
-    .unwrap();
-
-    for (dir, kind, wire, ep, sig) in rows {
-        writeln!(
-            out,
-            "  {:<w_dir$}  {:<w_kind$}  {:<w_wire$}  {:<w_ep$}  {}",
-            dir, kind, wire, ep, sig
-        )
-        .unwrap();
-    }
+    write_table(
+        &mut out,
+        ["DIRECTION", "KIND", "WIRE", "ENDPOINT", "SIGNATURE"],
+        &rows,
+    );
     writeln!(
         out,
         "  wire: auto-selected per endpoint (standard = native args, buffer = packed binary; https://rogrid.dev/docs/reference/config/#network)"
@@ -120,7 +124,7 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
 }
 
 fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
-    let mut state_rows: Vec<(String, String, String, String)> = Vec::new();
+    let mut state_rows: Vec<[String; 4]> = Vec::new();
     for m in ir.server_state_modules() {
         for st in &m.states {
             let scope = match st.kind {
@@ -137,12 +141,12 @@ fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
                     st.key_kind.map(|k| k.as_str()).unwrap_or("string")
                 ),
             };
-            state_rows.push((
+            state_rows.push([
                 scope,
                 st.kind.as_str().to_string(),
                 clean_cell(&format!("{}.{}", m.module_path, st.name)),
                 clean_cell(&st.display_type),
-            ));
+            ]);
         }
     }
 
@@ -151,60 +155,22 @@ fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
     }
 
     writeln!(out, "\nReplicated State ({})", state_rows.len()).unwrap();
-    let w_scope = state_rows
-        .iter()
-        .map(|r| r.0.len())
-        .max()
-        .unwrap_or(5)
-        .max("SCOPE".len());
-    let w_kind = state_rows
-        .iter()
-        .map(|r| r.1.len())
-        .max()
-        .unwrap_or(4)
-        .max("KIND".len());
-    let w_name = state_rows
-        .iter()
-        .map(|r| r.2.len())
-        .max()
-        .unwrap_or(5)
-        .max("STATE".len());
-
-    writeln!(
-        out,
-        "  {:<w_scope$}  {:<w_kind$}  {:<w_name$}  TYPE",
-        "SCOPE", "KIND", "STATE"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "  {:-<w_scope$}  {:-<w_kind$}  {:-<w_name$}  ----",
-        "", "", ""
-    )
-    .unwrap();
-    for (scope, kind, name, ty) in state_rows {
-        writeln!(
-            out,
-            "  {:<w_scope$}  {:<w_kind$}  {:<w_name$}  {}",
-            scope, kind, name, ty
-        )
-        .unwrap();
-    }
+    write_table(out, ["SCOPE", "KIND", "STATE", "TYPE"], &state_rows);
 }
 
 fn append_world_tags_summary(ir: &ProjectIR, out: &mut String) {
-    let mut tag_rows: Vec<(String, String, String, String)> = Vec::new();
+    let mut tag_rows: Vec<[String; 4]> = Vec::new();
     for m in &ir.modules {
         if m.realm == Realm::Shared {
             continue;
         }
         for tb in &m.tags {
-            tag_rows.push((
+            tag_rows.push([
                 m.realm.as_str().to_string(),
                 clean_cell(&tb.tag),
                 clean_cell(tb.expected_class.as_deref().unwrap_or("Instance")),
                 clean_cell(&m.module_path),
-            ));
+            ]);
         }
     }
 
@@ -213,43 +179,5 @@ fn append_world_tags_summary(ir: &ProjectIR, out: &mut String) {
     }
 
     writeln!(out, "\nWorld Tags ({})", tag_rows.len()).unwrap();
-    let w_realm = tag_rows
-        .iter()
-        .map(|r| r.0.len())
-        .max()
-        .unwrap_or(5)
-        .max("REALM".len());
-    let w_tag = tag_rows
-        .iter()
-        .map(|r| r.1.len())
-        .max()
-        .unwrap_or(3)
-        .max("TAG".len());
-    let w_cls = tag_rows
-        .iter()
-        .map(|r| r.2.len())
-        .max()
-        .unwrap_or(5)
-        .max("CLASS".len());
-
-    writeln!(
-        out,
-        "  {:<w_realm$}  {:<w_tag$}  {:<w_cls$}  MODULE",
-        "REALM", "TAG", "CLASS"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "  {:-<w_realm$}  {:-<w_tag$}  {:-<w_cls$}  ------",
-        "", "", ""
-    )
-    .unwrap();
-    for (realm, tag, cls, module_path) in tag_rows {
-        writeln!(
-            out,
-            "  {:<w_realm$}  {:<w_tag$}  {:<w_cls$}  {}",
-            realm, tag, cls, module_path
-        )
-        .unwrap();
-    }
+    write_table(out, ["REALM", "TAG", "CLASS", "MODULE"], &tag_rows);
 }

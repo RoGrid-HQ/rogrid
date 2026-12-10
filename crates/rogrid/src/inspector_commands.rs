@@ -971,67 +971,51 @@ fn store_result_locked(st: &mut CommandHubState, rec: StoredCommandResult) {
     }
 }
 
-fn lookup_state<'a>(
-    index: &'a EndpointIndex,
+fn lookup_declared<'a, T>(
+    map: &'a BTreeMap<String, T>,
     raw: &str,
-) -> Result<&'a DeclaredStateInfo, CommandSubmitError> {
+    field: &str,
+    noun: &str,
+    key_of: impl Fn(&T) -> &str,
+) -> Result<&'a T, CommandSubmitError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CommandSubmitError::BadRequest(
-            "missing `store` name".to_string(),
-        ));
+        return Err(CommandSubmitError::BadRequest(format!(
+            "missing `{field}` name"
+        )));
     }
     let normalized = trimmed.replace('.', "::");
-    if let Some(st) = index
-        .states
-        .get(trimmed)
-        .or_else(|| index.states.get(&normalized))
-    {
-        return Ok(st);
+    if let Some(entry) = map.get(trimmed).or_else(|| map.get(&normalized)) {
+        return Ok(entry);
     }
     // Case-insensitive fallback if unambiguous
-    let matches: Vec<&DeclaredStateInfo> = index
-        .states
+    let matches: Vec<&T> = map
         .values()
-        .filter(|s| s.key.eq_ignore_ascii_case(trimmed) || s.key.eq_ignore_ascii_case(&normalized))
+        .filter(|v| {
+            let k = key_of(v);
+            k.eq_ignore_ascii_case(trimmed) || k.eq_ignore_ascii_case(&normalized)
+        })
         .collect();
     if matches.len() == 1 {
         return Ok(matches[0]);
     }
     Err(CommandSubmitError::BadRequest(format!(
-        "unknown state store `{trimmed}`"
+        "unknown {noun} `{trimmed}`"
     )))
+}
+
+fn lookup_state<'a>(
+    index: &'a EndpointIndex,
+    raw: &str,
+) -> Result<&'a DeclaredStateInfo, CommandSubmitError> {
+    lookup_declared(&index.states, raw, "store", "state store", |s| &s.key)
 }
 
 fn lookup_endpoint<'a>(
     index: &'a EndpointIndex,
     raw: &str,
 ) -> Result<&'a DeclaredEndpointInfo, CommandSubmitError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(CommandSubmitError::BadRequest(
-            "missing `endpoint` name".to_string(),
-        ));
-    }
-    let normalized = trimmed.replace('.', "::");
-    if let Some(ep) = index
-        .endpoints
-        .get(trimmed)
-        .or_else(|| index.endpoints.get(&normalized))
-    {
-        return Ok(ep);
-    }
-    let matches: Vec<&DeclaredEndpointInfo> = index
-        .endpoints
-        .values()
-        .filter(|e| e.key.eq_ignore_ascii_case(trimmed) || e.key.eq_ignore_ascii_case(&normalized))
-        .collect();
-    if matches.len() == 1 {
-        return Ok(matches[0]);
-    }
-    Err(CommandSubmitError::BadRequest(format!(
-        "unknown endpoint `{trimmed}`"
-    )))
+    lookup_declared(&index.endpoints, raw, "endpoint", "endpoint", |e| &e.key)
 }
 
 fn compile_map_key_for_kind(key_val: &Value, key_kind: MapKeyKind) -> Result<Value, String> {

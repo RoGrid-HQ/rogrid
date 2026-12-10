@@ -1,5 +1,4 @@
 use std::fs::{self, File};
-use std::path::Path;
 
 use rbx_dom_weak::types::{Tags, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
@@ -10,13 +9,8 @@ use rogrid::summary::format_endpoint_summary;
 use serde_json::Value;
 use tempfile::TempDir;
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
+mod common;
+use common::write_file;
 
 fn build_sample_world_dom() -> WeakDom {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));

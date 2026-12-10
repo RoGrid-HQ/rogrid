@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 
 use tempfile::TempDir;
 
@@ -10,13 +9,8 @@ use rogrid::add_datastore::{
 use rogrid::check_project;
 use rogrid::eject::{EjectOptions, eject_project};
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let p = root.join(rel);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(p, content).unwrap();
-}
+mod common;
+use common::write_file;
 
 fn new_project(name: &str) -> TempDir {
     let dir = TempDir::new().unwrap();

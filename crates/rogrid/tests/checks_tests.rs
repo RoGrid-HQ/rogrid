@@ -1,25 +1,12 @@
 use std::fs;
-use std::path::Path;
 
 use rogrid::check_project;
-use rogrid::diagnostics::{Diagnostic, codes};
+use rogrid::diagnostics::codes;
 use rogrid::summary::format_endpoint_summary;
 use tempfile::TempDir;
 
-fn write_file(root: &Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
-}
-
-fn expect_error_code<'a>(diags: &'a [Diagnostic], code: &str) -> &'a Diagnostic {
-    diags
-        .iter()
-        .find(|d| d.code == code)
-        .unwrap_or_else(|| panic!("expected diagnostic `{code}`, got: {diags:#?}"))
-}
+mod common;
+use common::{expect_error_code, write_file};
 
 #[test]
 fn compiles_endpoint_and_module_checks_isolates_boot_metadata_and_keeps_revision_stable() {

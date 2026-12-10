@@ -372,250 +372,106 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     }
     writeln!(body, "\t}},").unwrap();
 
-    // Emit global replicated state schemas
-    writeln!(body, "\tstate = {{").unwrap();
-    for m in ir.server_state_modules() {
-        let globals: Vec<_> = m
-            .states
-            .iter()
-            .filter(|s| s.kind == StateKind::Global)
-            .collect();
-        if globals.is_empty() {
-            continue;
-        }
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
-        for st in globals {
-            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
-            writeln!(body, "\t\t\t\tkind = \"state\",").unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tvalidateValue = {},",
-                render_validator_expr(&st.value_type)
-            )
-            .unwrap();
-            if binary_state {
-                let state_id = global_state_ids[&(m.module_path.clone(), st.name.clone())];
-                let state_key = format!("{}::{}", m.module_path, st.name);
-                codec_emitter.as_mut().unwrap().render_state_codecs(
-                    &mut body,
-                    state_id,
-                    &state_key,
-                    &st.value_type,
-                );
-            }
-            writeln!(body, "\t\t\t}},").unwrap();
-        }
-        writeln!(body, "\t\t}},").unwrap();
-    }
-    writeln!(body, "\t}},").unwrap();
+    // Emit all 6 replicated state schema tables
+    let state_sections: &[(&str, StateKind, bool, bool, bool, bool)] = &[
+        // (table_name, kind, is_managed, is_datastore, emit_reconcile_shape, uses_global_ids)
+        ("state", StateKind::Global, false, false, false, true),
+        ("playerState", StateKind::Player, false, false, false, false),
+        (
+            "savedState",
+            StateKind::SavedPlayer,
+            true,
+            true,
+            true,
+            false,
+        ),
+        (
+            "mirrorState",
+            StateKind::MirrorPlayer,
+            true,
+            true,
+            false,
+            false,
+        ),
+        ("publicMap", StateKind::PublicMap, false, false, false, true),
+        (
+            "privateMap",
+            StateKind::PrivateMap,
+            false,
+            false,
+            false,
+            false,
+        ),
+    ];
 
-    // Emit private per-player replicated state schemas
-    writeln!(body, "\tplayerState = {{").unwrap();
-    for m in ir.server_state_modules() {
-        let player_states: Vec<_> = m
-            .states
-            .iter()
-            .filter(|s| s.kind == StateKind::Player)
-            .collect();
-        if player_states.is_empty() {
-            continue;
-        }
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
-        for st in player_states {
-            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
-            writeln!(body, "\t\t\t\tkind = \"playerState\",").unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tvalidateValue = {},",
-                render_validator_expr(&st.value_type)
-            )
-            .unwrap();
-            if binary_state {
-                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
-                let state_key = format!("{}::{}", m.module_path, st.name);
-                codec_emitter.as_mut().unwrap().render_state_codecs(
-                    &mut body,
-                    state_id,
-                    &state_key,
-                    &st.value_type,
-                );
+    for &(table_name, kind, is_managed, is_datastore, emit_reconcile, uses_global_ids) in
+        state_sections
+    {
+        writeln!(body, "\t{table_name} = {{").unwrap();
+        for m in ir.server_state_modules() {
+            let matching: Vec<_> = m.states.iter().filter(|s| s.kind == kind).collect();
+            if matching.is_empty() {
+                continue;
             }
-            writeln!(body, "\t\t\t}},").unwrap();
-        }
-        writeln!(body, "\t\t}},").unwrap();
-    }
-    writeln!(body, "\t}},").unwrap();
-
-    // Emit saved per-player replicated state schemas (`RoGrid.savedState`)
-    writeln!(body, "\tsavedState = {{").unwrap();
-    for m in ir.server_state_modules() {
-        let saved_states: Vec<_> = m
-            .states
-            .iter()
-            .filter(|s| s.kind == StateKind::SavedPlayer)
-            .collect();
-        if saved_states.is_empty() {
-            continue;
-        }
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
-        for st in saved_states {
-            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
-            writeln!(body, "\t\t\t\tkind = \"savedState\",").unwrap();
-            writeln!(body, "\t\t\t\tmanaged = true,").unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tvalidateValue = {},",
-                render_datastore_validator_expr(&st.value_type)
-            )
-            .unwrap();
-            if let Some(shape_expr) = render_reconcile_shape_expr(&st.value_type) {
-                writeln!(body, "\t\t\t\treconcileShape = {shape_expr},").unwrap();
-            }
-            if binary_state {
-                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
-                let state_key = format!("{}::{}", m.module_path, st.name);
-                codec_emitter.as_mut().unwrap().render_state_codecs(
-                    &mut body,
-                    state_id,
-                    &state_key,
-                    &st.value_type,
-                );
-            }
-            writeln!(body, "\t\t\t}},").unwrap();
-        }
-        writeln!(body, "\t\t}},").unwrap();
-    }
-    writeln!(body, "\t}},").unwrap();
-
-    // Emit mirrored per-player replicated state schemas (`RoGrid.mirrorState`)
-    writeln!(body, "\tmirrorState = {{").unwrap();
-    for m in ir.server_state_modules() {
-        let mirror_states: Vec<_> = m
-            .states
-            .iter()
-            .filter(|s| s.kind == StateKind::MirrorPlayer)
-            .collect();
-        if mirror_states.is_empty() {
-            continue;
-        }
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
-        for st in mirror_states {
-            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
-            writeln!(body, "\t\t\t\tkind = \"mirrorState\",").unwrap();
-            writeln!(body, "\t\t\t\tmanaged = true,").unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tvalidateValue = {},",
-                render_datastore_validator_expr(&st.value_type)
-            )
-            .unwrap();
-            if binary_state {
-                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
-                let state_key = format!("{}::{}", m.module_path, st.name);
-                codec_emitter.as_mut().unwrap().render_state_codecs(
-                    &mut body,
-                    state_id,
-                    &state_key,
-                    &st.value_type,
-                );
-            }
-            writeln!(body, "\t\t\t}},").unwrap();
-        }
-        writeln!(body, "\t\t}},").unwrap();
-    }
-    writeln!(body, "\t}},").unwrap();
-
-    // Emit public keyed map state schemas (wire representation is `{ [string]: Row }`)
-    writeln!(body, "\tpublicMap = {{").unwrap();
-    for m in ir.server_state_modules() {
-        let public_maps: Vec<_> = m
-            .states
-            .iter()
-            .filter(|s| s.kind == StateKind::PublicMap)
-            .collect();
-        if public_maps.is_empty() {
-            continue;
-        }
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
-        for st in public_maps {
-            let key_kind_str = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
-            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
-            writeln!(body, "\t\t\t\tkind = \"publicMap\",").unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tkeyKind = {},",
-                luau_string_literal(key_kind_str)
-            )
-            .unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tvalidateValue = {},",
-                render_validator_expr(&st.value_type)
-            )
-            .unwrap();
-            if binary_state {
-                let state_id = global_state_ids[&(m.module_path.clone(), st.name.clone())];
-                let state_key = format!("{}::{}", m.module_path, st.name);
-                let wire_ty = TypeIR::Map {
-                    key: Box::new(TypeIR::String),
-                    value: Box::new(st.value_type.clone()),
+            writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+            for st in matching {
+                writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
+                writeln!(body, "\t\t\t\tkind = \"{table_name}\",").unwrap();
+                if is_managed {
+                    writeln!(body, "\t\t\t\tmanaged = true,").unwrap();
+                }
+                if kind.is_map() {
+                    let key_kind_str = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
+                    writeln!(
+                        body,
+                        "\t\t\t\tkeyKind = {},",
+                        luau_string_literal(key_kind_str)
+                    )
+                    .unwrap();
+                }
+                let validator_expr = if is_datastore {
+                    render_datastore_validator_expr(&st.value_type)
+                } else {
+                    render_validator_expr(&st.value_type)
                 };
-                codec_emitter
-                    .as_mut()
-                    .unwrap()
-                    .render_state_codecs(&mut body, state_id, &state_key, &wire_ty);
+                writeln!(body, "\t\t\t\tvalidateValue = {validator_expr},").unwrap();
+                if emit_reconcile
+                    && let Some(shape_expr) = render_reconcile_shape_expr(&st.value_type)
+                {
+                    writeln!(body, "\t\t\t\treconcileShape = {shape_expr},").unwrap();
+                }
+                if binary_state {
+                    let id_map = if uses_global_ids {
+                        &global_state_ids
+                    } else {
+                        &player_state_ids
+                    };
+                    let state_id = id_map[&(m.module_path.clone(), st.name.clone())];
+                    let state_key = format!("{}::{}", m.module_path, st.name);
+                    if kind.is_map() {
+                        let wire_ty = TypeIR::Map {
+                            key: Box::new(TypeIR::String),
+                            value: Box::new(st.value_type.clone()),
+                        };
+                        codec_emitter
+                            .as_mut()
+                            .unwrap()
+                            .render_state_codecs(&mut body, state_id, &state_key, &wire_ty);
+                    } else {
+                        codec_emitter.as_mut().unwrap().render_state_codecs(
+                            &mut body,
+                            state_id,
+                            &state_key,
+                            &st.value_type,
+                        );
+                    }
+                }
+                writeln!(body, "\t\t\t}},").unwrap();
             }
-            writeln!(body, "\t\t\t}},").unwrap();
+            writeln!(body, "\t\t}},").unwrap();
         }
-        writeln!(body, "\t\t}},").unwrap();
+        writeln!(body, "\t}},").unwrap();
     }
-    writeln!(body, "\t}},").unwrap();
-
-    // Emit private keyed map state schemas (per-player filtered `{ [string]: Row }`)
-    writeln!(body, "\tprivateMap = {{").unwrap();
-    for m in ir.server_state_modules() {
-        let private_maps: Vec<_> = m
-            .states
-            .iter()
-            .filter(|s| s.kind == StateKind::PrivateMap)
-            .collect();
-        if private_maps.is_empty() {
-            continue;
-        }
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
-        for st in private_maps {
-            let key_kind_str = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
-            writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
-            writeln!(body, "\t\t\t\tkind = \"privateMap\",").unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tkeyKind = {},",
-                luau_string_literal(key_kind_str)
-            )
-            .unwrap();
-            writeln!(
-                body,
-                "\t\t\t\tvalidateValue = {},",
-                render_validator_expr(&st.value_type)
-            )
-            .unwrap();
-            if binary_state {
-                let state_id = player_state_ids[&(m.module_path.clone(), st.name.clone())];
-                let state_key = format!("{}::{}", m.module_path, st.name);
-                let wire_ty = TypeIR::Map {
-                    key: Box::new(TypeIR::String),
-                    value: Box::new(st.value_type.clone()),
-                };
-                codec_emitter
-                    .as_mut()
-                    .unwrap()
-                    .render_state_codecs(&mut body, state_id, &state_key, &wire_ty);
-            }
-            writeln!(body, "\t\t\t}},").unwrap();
-        }
-        writeln!(body, "\t\t}},").unwrap();
-    }
-    writeln!(body, "\t}},").unwrap();
 
     // Emit client tag -> expectedClassName guards (serverTags stay server-only in RoGridBoot.server.luau)
     let client_tags = collect_unique_tag_classes(&ir.client_tag_modules());

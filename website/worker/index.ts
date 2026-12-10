@@ -1,5 +1,6 @@
 import {
   type VersionsManifest,
+  buildDynamicManifest,
   resolveRoute,
 } from './router';
 
@@ -29,28 +30,75 @@ const MIME_BY_EXT: Record<string, string> = {
   webm: 'video/webm',
 };
 
-const FALLBACK_MANIFEST: VersionsManifest = {
-  latest: 'v0.6',
-  prerelease: null,
-  versions: [{ id: 'v0.6', label: 'v0.6 (Latest)', path: '/docs/', status: 'latest' }],
-};
-
 function guessContentType(key: string): string {
   const dot = key.lastIndexOf('.');
   if (dot === -1) return 'application/octet-stream';
   return MIME_BY_EXT[key.slice(dot + 1).toLowerCase()] || 'application/octet-stream';
 }
 
-async function loadManifest(env: Env, origin: string): Promise<VersionsManifest> {
+async function listPointerKeys(bucket: R2Bucket | undefined): Promise<string[]> {
+  if (!bucket) return [];
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  try {
+    do {
+      const listed = await bucket.list({ prefix: 'pointers/', cursor });
+      for (const obj of listed.objects) {
+        keys.push(obj.key);
+      }
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
+  } catch {
+    return [];
+  }
+  return keys;
+}
+
+async function loadLatestVersion(env: Env, origin: string): Promise<string> {
   try {
     const res = await env.ASSETS.fetch(new Request(`${origin}/versions.json`));
     if (res.ok) {
-      return (await res.json()) as VersionsManifest;
+      const base = (await res.json()) as Partial<VersionsManifest>;
+      if (typeof base.latest === 'string' && base.latest.length > 0) {
+        return base.latest;
+      }
     }
   } catch {
-    // Fall back to default manifest.
+    // Fall through with empty string if static versions.json is unavailable.
   }
-  return FALLBACK_MANIFEST;
+  return '';
+}
+
+async function serveVersionsManifest(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  origin: string,
+): Promise<Response> {
+  const cache = await caches.open('rogrid-versions');
+  const cacheKey = new Request(`${origin}/versions.json`, { method: 'GET' });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    return request.method === 'HEAD'
+      ? new Response(null, { status: cached.status, headers: cached.headers })
+      : cached;
+  }
+
+  const latest = await loadLatestVersion(env, origin);
+  if (!latest) {
+    return new Response('Version manifest unavailable.', { status: 503 });
+  }
+
+  const pointerKeys = await listPointerKeys(env.DOCS_SNAPSHOTS);
+  const manifest = buildDynamicManifest(latest, pointerKeys);
+  const body = `${JSON.stringify(manifest, null, 2)}\n`;
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
+  };
+  const response = new Response(body, { headers });
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return request.method === 'HEAD' ? new Response(null, { status: 200, headers }) : response;
 }
 
 function withVaryAccept(response: Response): Response {
@@ -160,14 +208,22 @@ async function serveMedia(bucket: R2Bucket | undefined, key: string): Promise<Re
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method Not Allowed', { status: 405 });
     }
 
     const url = new URL(request.url);
-    const manifest = await loadManifest(env, url.origin);
-    const decision = resolveRoute(url.pathname, request.headers.get('Accept'), manifest);
+    if (url.pathname === '/versions.json') {
+      return serveVersionsManifest(request, env, ctx, url.origin);
+    }
+
+    const latest = await loadLatestVersion(env, url.origin);
+    const decision = resolveRoute(url.pathname, request.headers.get('Accept'), {
+      latest,
+      prerelease: null,
+      versions: [],
+    });
 
     switch (decision.kind) {
       case 'bad_request':
