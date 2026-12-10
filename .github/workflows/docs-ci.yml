@@ -67,6 +67,9 @@ jobs:
       - name: Test Worker router
         run: pnpm test:worker
 
+      - name: Test snapshot publish script
+        run: pnpm test:scripts
+
       - name: Build latest docs (and validate internal links)
         run: pnpm build
 

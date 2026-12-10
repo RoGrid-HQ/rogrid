@@ -9,6 +9,7 @@
     "preview": "astro preview",
     "check": "astro check && tsc --noEmit -p tsconfig.worker.json",
     "test:worker": "node --test worker/router.test.mjs",
+    "test:scripts": "node --test scripts/publish-snapshot.test.mjs",
     "check:media": "node scripts/check-media.mjs",
     "deploy": "wrangler deploy"
   },
