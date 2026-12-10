@@ -4,104 +4,66 @@ description: Inspect live Roblox Studio network traffic, server checks, replicat
 slug: workflow/inspector
 ---
 
-RoGrid includes a built-in **Live Network & State Inspector** during `rogrid dev`. While you playtest in Roblox Studio, it streams every client-to-server and server-to-client call, per-check rejection pipeline, `RoGrid.state` and `RoGrid.playerState` mutation diff, and endpoint audit metric to a local browser UI and the `rogrid inspect` CLI.
+When something does not fire in Play Solo, you should not have to litter your scripts with `print()` calls. `rogrid dev` includes a local **Live Inspector** that shows every network call, server check result, and state change in real time.
 
-The Inspector is strictly **dev-only**: `rogrid build` and `rogrid eject` emit to an isolated release output directory with no inspector module, metadata, or network traffic in published games.
+:::tip[Strictly dev-only]
+The Inspector runs only during `rogrid dev` on `127.0.0.1`. `rogrid build` and `rogrid eject` strip every trace of it, so nothing ships in published games.
+:::
 
-## Getting started
+## Quick setup
 
-1. Install the [Roblox Studio Companion Plugin](/docs/workflow/studio-plugin/) (one time):
+1. Install the [Studio Companion Plugin](/docs/workflow/studio-plugin/) once:
 
 ```sh
 rogrid plugin install
 ```
 
-2. Start `rogrid dev` in your project:
-
-```sh
-rogrid dev
-```
-
-`rogrid dev` prints a tokenized local URL when the companion server binds:
+2. Run `rogrid dev` and open the Inspector URL it prints:
 
 ```text
-[rogrid] Studio companion listening on http://127.0.0.1:34873
 [rogrid] Inspector UI -> http://127.0.0.1:34873/inspector#t=<session-token>
 ```
 
-3. Press **Play** in Roblox Studio. Events, state snapshots, and mutation diffs begin streaming immediately. You can also print the live URL at any time with `rogrid inspect url`.
+3. Press **Play** in Roblox Studio. Traffic, state snapshots, and diffs stream live immediately (and stay inspectable as an **Ended** session after you press Stop).
 
-:::tip[Inspect after stopping Play]
-When you stop Play Solo, the companion server marks the session as **Ended** and retains up to 16 recent sessions in memory so you can still inspect crash traces, rejections, and final state values after a playtest ends. If Studio closes unexpectedly mid-play, a 20-second heartbeat timeout automatically marks the session as **Ended** as well.
-:::
+## What you can inspect in the browser UI
 
-## Browser UI
+### Network tab
+- **Every `C->S` and `S->C` call:** Search by endpoint, player, error, or decoded payload with `/`, and filter by `All`, `Requests`, `Events`, or `Errors`.
+- **Check pipeline breakdown:** Click any call to see why it passed or failed (`Types -> isAlive -> cooldown -> hasGold`) with per-check timings and rejection reasons.
+- **Burst folding & size warnings:** High-frequency ticks fold cleanly (`x48 batched`) while errors stay pinned, and `RoGrid.unreliable` payloads near Roblox's ~900-byte drop limit are highlighted.
+- **Replay & test exploits:** Click **Replay** on any client-to-server call to tweak arguments and re-run it against live Play Solo (toggle `--raw` on standard endpoints to test malformed inputs).
 
-Open the URL printed by `rogrid dev` to launch the local Inspector UI. It has three views:
+### State tab
+- **Browse every store:** Inspect `state`, `playerState`, `savedState`, `mirrorState`, `publicMap`, and `privateMap` snapshots per player or key.
+- **Edit live during Play Solo:** Click any editable field to tweak values live, add/remove map rows, or change `privateMap` viewers (validated and synced to clients immediately; `savedState`/`mirrorState` stay read-only to protect saved profiles).
+- **Mutation timeline:** See every `old -> new` diff with the exact `src/...luau:line` and endpoint that triggered it.
 
-### Network
+### Endpoints tab
+- **Live audit & invoke:** Compare declared endpoints against live counts, error totals, peak latency, and `[Unused]` badges. Click any `C->S` endpoint to invoke it directly in Play Solo.
 
-- **Live stream of every arrival:** Traces `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, and server-to-client sends (`C->S` and `S->C`), with `/` search across endpoints, players, errors, and decoded payloads, plus `All`, `Requests`, `Events`, and `Errors` filters.
-- **Checks pipeline:** Selecting any incoming call shows the full validation and `checks` chain (`Types -> isAlive -> rateLimit -> hasGold`) with per-check timings, pass/reject badges, and the exact rejection reason or validation error.
-- **Bounded Roblox previews:** Safely renders `Vector3`, `CFrame`, `Instance`, `EnumItem`, `buffer`, `NaN`/`inf`, cycles, and invalid UTF-8 without crashing serialization.
-- **Unreliable payload size warnings:** Highlights `RoGrid.unreliable` payloads at or above ~800 bytes so you catch traffic approaching Roblox's ~900-byte silent drop limit.
-- **Rate-based burst aggregation:** High-frequency endpoints (such as 60Hz aim or movement ticks) keep the first 4 calls discrete per 250ms window and fold remaining calls into a single aggregated row (`x48 batched`) with count, max duration, and worst-case byte warning. Failures are always pinned in a separate protected ring so burst traffic never evicts them.
-- **Replay & invoke (`C->S`):** Select any captured client-to-server event and click **Replay** to edit its arguments or player and re-run it through the server validation, `checks`, and handler pipeline (with reply captured right in the drawer). On `wire = "standard"` endpoints, toggle `--raw` to intentionally send malformed payloads and verify your validators and `checks` reject exploits.
-- **Stale build indicator:** If you edit and recompile `src/` while Studio is still running an older Play Solo build, the top bar flags `Build #old -> #new` so you never debug stale code by mistake.
+## Inspecting from the terminal (`rogrid inspect`)
 
-### State
-
-- **Scalable store browser:** Filter stores by name, collapse groups (`state`, `playerState`, `publicMap`, `privateMap`), and pick among players or map rows without cluttering the sidebar.
-- **Live inline & JSON editing:** Click any editable field in Tree view (or switch to JSON view) to edit values live in Play Solo, add/remove rows on `string`/`number` maps, and toggle `privateMap` viewers. Every edit is validated through the compiled runtime validator, replicated immediately to clients as a real delta, and tagged `via Inspector` in the mutation timeline.
-- **Mutation timeline:** Tracks every `.set()`, `.update()`, and Inspector diff (`old -> new`), the `src/...luau:line` call site that wrote it, and which endpoint triggered the write (`via Shop.buyItem` or `via Inspector`). No-op writes that leave all fields unchanged produce no diff and are intentionally skipped from the timeline.
-
-### Endpoints
-
-- **IR-joined audit table & live invoke:** Joins live session counters against every endpoint declared in your compiled project, showing call counts, rejection/error totals, peak latency, source file and line, and `[Unused]` badges. Click any `C->S` row to invoke it directly in Play Solo (even if it has never fired yet).
-
-## Terminal & AI agent CLI (`rogrid inspect`)
-
-Every view in the browser UI is also available from the command line through `rogrid inspect`. This makes it fast to inspect live Studio sessions from your terminal or let an AI coding agent verify a gameplay flow directly:
+Every Inspector view is also available from the CLI:
 
 ```sh
-# Recent network events (human table, JSON, or one event per line)
+# Recent events (table, --json, or --ndjson)
 rogrid inspect events
 rogrid inspect events --endpoint Shop.buyItem --outcome rejected
-rogrid inspect events --player JustSammyyy --failures --ndjson
+rogrid inspect events --player Alice --failures
 
-# Live replicated state snapshots and recent mutation diffs
+# Live state snapshots & diffs
 rogrid inspect state
-rogrid inspect state profile --player JustSammyyy --json
+rogrid inspect state profile --player Alice
 
-# Declared vs. active endpoints (including dead/unused endpoints)
-rogrid inspect endpoints
+# Declared vs. active endpoints and Studio Output logs
 rogrid inspect endpoints --unused
-
-# Compact numeric summary (prompt-injection safe: IR identifiers and counters only)
-rogrid inspect summary --json
-
-# Recent Studio Output logs (Play Solo session or pre-session Edit-mode logs)
 rogrid inspect logs --level error
 
-# Edit live replicated state or privateMap viewers in Play Solo
+# Edit live state or invoke / replay an endpoint in Play Solo
 rogrid inspect set-state Match.state '{"timeLeft": 3}'
-rogrid inspect set-state Profile.data --player Alice '{"coins": 500}'
-rogrid inspect set-state Roles.secret --key Alice --viewers "Alice,Bob"
-
-# Invoke or replay a C->S endpoint as a live player
 rogrid inspect call Shop.buyItem --player Alice --args '["IronSword", 1]'
-rogrid inspect call Shop.buyItem --player Alice --args '[999, "bad"]' --raw
 rogrid inspect replay 14
-
-# Print the tokenized browser URL
-rogrid inspect url
 ```
 
-See [CLI Commands](/docs/reference/cli/#rogrid-inspect) for the full list of subcommands and flags.
-
-## Dev-only isolation and security
-
-- **Zero code in production builds:** `rogrid build` and `rogrid eject` emit in release mode to `.rogrid/release-out/` and never include `RoGridInspector.luau`, `SERVER_INSPECTOR_META`, command keys, or `attachInspector` calls. They also never overwrite an active `rogrid dev` workspace in `.rogrid/out/`.
-- **Studio-only and server-only:** In dev builds, `RoGridInspector.luau` is placed under `ServerScriptService/` (never `ReplicatedStorage/`) and attached only when `RunService:IsStudio()` is true. The drain/command bridge (`ServerStorage.__RoGridInspector`) is never replicated to clients.
-- **Keyed Studio command bridge & hard `--read-only` mode:** Each `rogrid dev` run stamps two random 256-bit keys (`commandKey` and `pollKey`) into dev-only `SERVER_INSPECTOR_META` so only the matching local `rogrid dev` process can drive Play Solo. Every injected write or endpoint call is echoed to the `rogrid dev` terminal, and starting `rogrid dev --read-only` disables all UI and CLI write commands for the lifetime of that dev server.
-- **Authenticated localhost server:** The companion server binds strictly to `127.0.0.1`, generates a fresh 256-bit OS-random bearer token per `rogrid dev` run (stored in `.rogrid/companion.json` with `0600` permissions on Unix and removed on shutdown), rejects cross-origin browser requests (`Origin`, `Sec-Fetch-Site`, non-loopback `Host`), serves the UI with strict CSP and Trusted Types, and isolates multi-place Studio windows by `projectName`.
+Start `rogrid dev --read-only` if you want to disable all Inspector write/invoke actions for a session. See [CLI Commands](/docs/reference/cli/#rogrid-inspect) for every flag, or [How RoGrid Works](/docs/reference/how-rogrid-works/) for security & telemetry internals.

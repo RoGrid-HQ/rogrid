@@ -2,6 +2,7 @@ import type { APIRoute, GetStaticPaths } from 'astro';
 import { getCollection } from 'astro:content';
 import {
   SITE_URL,
+  cleanMdxForMarkdown,
   docEntryHtmlPath,
   docEntryMdSlug,
   getDocsBase,
@@ -31,7 +32,7 @@ export const GET: APIRoute = ({ props }) => {
     '',
     `Version: ${version} | URL: ${pageUrl}`,
     '',
-    rewriteDocsBaseLinks((entry.body || '').trim(), base),
+    rewriteDocsBaseLinks(cleanMdxForMarkdown(entry.body || ''), base),
     '',
   );
 

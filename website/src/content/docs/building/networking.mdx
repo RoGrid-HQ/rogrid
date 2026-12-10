@@ -4,22 +4,22 @@ description: Send typed events from client to server, push updates from server t
 slug: building/networking
 ---
 
-Suppose a player clicks a button to swing their sword, buys a potion from a shop, and receives a kill-feed banner from the server. Instead of setting up `RemoteEvent` and `RemoteFunction` objects by hand, you write typed handlers in `src/server/` or `src/client/` and call them through `@net/*`.
+Instead of creating `RemoteEvent` and `RemoteFunction` folders by hand, define typed handlers in `src/server/` or `src/client/` and call them through `@net/*`.
 
-## Which one do I use?
+## Choosing the right primitive
 
-| What you want to do | Familiar Roblox API | RoGrid API | Where you define it |
+| What you need | Roblox equivalent | RoGrid API | Defined in |
 | :--- | :--- | :--- | :--- |
-| Client tells server something happened | `RemoteEvent:FireServer(...)` | `RoGrid.event` | `src/server/` |
-| Server tells one or more clients something | `FireClient` / `FireAllClients` | `RoGrid.event` | `src/client/` |
-| Client asks server for a result and waits | `RemoteFunction:InvokeServer(...)` | `RoGrid.request` | `src/server/` only |
-| Frequent, droppable updates (either direction) | `UnreliableRemoteEvent` | `RoGrid.unreliable` | `src/server/` or `src/client/` |
+| Client tells server something happened | `RemoteEvent:FireServer` | `RoGrid.event` | `src/server/` |
+| Server tells one or more clients | `FireClient` / `FireAllClients` | `RoGrid.event` | `src/client/` |
+| Client asks server for a typed result | `RemoteFunction:InvokeServer` | `RoGrid.request` | `src/server/` only |
+| Frequent, droppable updates (either way) | `UnreliableRemoteEvent` | `RoGrid.unreliable` | `src/server/` or `src/client/` |
 
-If you want to keep data synced automatically (like a round timer or a player's coin count), use [Game & Player State](/docs/building/state/) instead of firing events manually.
+Need values to stay synced automatically (round timer, coins, leaderboards)? Use [Game & Player State](/docs/building/state/) instead of firing events manually.
 
 ## Client to server (`RoGrid.event`)
 
-Define the handler in `src/server/`. Every server handler takes `player: Player` as its first parameter, followed by your typed arguments:
+Write the handler in `src/server/`. Every server handler takes `player: Player` first, followed by your typed arguments:
 
 ```luau title="src/server/Combat.luau"
 --!strict
@@ -28,18 +28,18 @@ local RoGrid = require("@rogrid")
 local Combat = {}
 
 Combat.swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
-	-- `targetPosition` is already verified to be a finite Vector3
+	-- targetPosition is already verified to be a finite Vector3
 	print(`{player.Name} swung toward {targetPosition}`)
 end)
 
--- Plain functions stay server-only and are not callable by clients
+-- Plain functions stay server-only and are never exposed to clients
 function Combat.resetCooldowns()
 end
 
 return Combat
 ```
 
-On the client, import `@net/server/Combat` and call `.fire(...)`. Notice that you do **not** pass `player`; Roblox supplies it automatically on the server:
+On the client, import `@net/server/Combat` and call `.fire(...)` (Roblox supplies `player` automatically on the server):
 
 ```luau title="src/client/CombatInput.luau"
 --!strict
@@ -50,7 +50,7 @@ Combat.swingSword.fire(Vector3.new(12, 4, -8))
 
 ## Server to client (`RoGrid.event`)
 
-To send messages from the server to clients, define the handler in `src/client/` without a `player: Player` parameter:
+Define the handler in `src/client/` without a `player` parameter:
 
 ```luau title="src/client/ui/KillFeed.luau"
 --!strict
@@ -65,45 +65,23 @@ end)
 return KillFeed
 ```
 
-On the server, import `@net/client/ui/KillFeed`. Every client event gives you four ways to send:
+On the server, import `@net/client/ui/KillFeed` and pick who receives it:
 
 ```luau title="src/server/RoundManager.luau"
 --!strict
 local KillFeed = require("@net/client/ui/KillFeed")
 
--- Send to one player (like FireClient)
-KillFeed.showMessage.fire(winner, "You won the round!", true)
-
--- Send to everyone (like FireAllClients)
-KillFeed.showMessage.fireAll("New round starting!", false)
-
--- Send to everyone except one player
-KillFeed.showMessage.fireExcept(winner, `{winner.Name} won the round!`, false)
-
--- Send to a specific list of players (like one team)
-KillFeed.showMessage.fireList(redTeamPlayers, "Your flag was captured!", true)
+KillFeed.showMessage.fire(winner, "You won the round!", true)            -- one player
+KillFeed.showMessage.fireAll("New round starting!", false)               -- everyone
+KillFeed.showMessage.fireExcept(winner, `{winner.Name} won!`, false)     -- everyone else
+KillFeed.showMessage.fireList(redTeamPlayers, "Flag captured!", true)    -- specific list
 ```
 
-| Method | Signature | Who receives it |
-| :--- | :--- | :--- |
-| `.fire` | `(player: Player, ...args) -> ()` | One player |
-| `.fireAll` | `(...args) -> ()` | All connected players |
-| `.fireExcept` | `(excluded: Player, ...args) -> ()` | Everyone except `excluded` |
-| `.fireList` | `(players: { Player }, ...args) -> ()` | Each player in the list |
-
-When you update [Game & Player State](/docs/building/state/) and then fire a reliable `RoGrid.event`, the state update always arrives on the client before the event runs.
-
-### Automatic frame batching and `RoGrid.flush()`
-
-By default (`batch = "auto"` in [`rogrid.toml`](/docs/reference/config/#network)), RoGrid batches reliable `RoGrid.event` and `RoGrid.request` traffic per `Heartbeat` frame onto a shared `__RoGridReliable` transport with run-length encoding for repeated calls and an O(1) `FireAllClients` broadcast stream for `.fireAll(...)`.
-
-- **Flush immediately:** Call `RoGrid.flush()` at any time on the server or client to dispatch all queued reliable events, request replies, and replicated state deltas synchronously without waiting for `Heartbeat`.
-- **Opt out per endpoint:** Pass `{ batch = false }` on any reliable `RoGrid.event` or `RoGrid.request` (for example, an urgent disconnect notice) to send it immediately on its own dedicated `RemoteEvent`.
-- **Disable globally:** Set `batch = "off"` under `[network]` in `rogrid.toml`.
+When you update [Game & Player State](/docs/building/state/) and then fire a reliable event, RoGrid always delivers the state update before the event runs.
 
 ## Asking the server for an answer (`RoGrid.request`)
 
-Use `RoGrid.request` when the client needs a return value back from the server, like buying an item or fetching a loadout. Always annotate the return type:
+Use `RoGrid.request` when the client needs a typed return value back (such as buying an item or fetching a loadout). Always annotate the return type:
 
 ```luau title="src/server/Shop.luau"
 --!strict
@@ -114,16 +92,13 @@ local Shop = {}
 
 Shop.buyItem = RoGrid.request(function(player: Player, itemId: string): Types.PurchaseResult
 	local ok, reason = tryBuy(player, itemId)
-	return {
-		ok = ok,
-		reason = reason,
-	}
+	return { ok = ok, reason = reason }
 end)
 
 return Shop
 ```
 
-On the client, call `.invoke(...)` (or `.invokeWithTimeout(seconds, ...)` when you want a per-call timeout). Wrap calls in `pcall` so your UI handles rejected checks, server errors, or timeouts cleanly:
+On the client, call `.invoke(...)` or `.invokeWithTimeout(seconds, ...)` inside `pcall` so your UI handles rejected checks, errors, or timeouts cleanly:
 
 ```luau title="src/client/ShopUI.luau"
 --!strict
@@ -139,20 +114,17 @@ else
 end
 ```
 
-### Client timeouts (`invoke` vs `invokeWithTimeout`)
+- `.invoke(...args)` waits with no forced framework timeout, so slow DataStore or matchmaking calls never get cut off.
+- `.invokeWithTimeout(seconds, ...args)` rejects with `"RoGrid request timed out"` if the server does not answer in time.
+- If your server handler throws, RoGrid logs the real error on the server and returns `"Internal server error"` to the client.
 
-- `.invoke(...args)` waits for the server reply with no forced framework timeout, so slow DataStore or matchmaking calls are never cut off mid-flight.
-- `.invokeWithTimeout(timeoutSeconds, ...args)` fails with `"RoGrid request timed out"` if the server does not reply within `timeoutSeconds` (a positive finite number) and cleans up the pending client entry automatically.
-
-If your server handler throws an error, RoGrid logs the real error on the server and returns `"Internal server error"` to the client so server internals are never exposed. Just like reliable events, any replicated state changes made inside a `RoGrid.request` arrive on the client before `.invoke()` returns.
-
-:::note[`RoGrid.request` is client-to-server only]
-You can only define `RoGrid.request` in `src/server/`. Defining it in `src/client/` is rejected with [`api/disallowed-realm`](/docs/reference/error-codes/#api-disallowed-realm) because asking a client for a reply (`InvokeClient`) can freeze a server thread forever if that player lags out or leaves. If the server needs a response from a client, send a server-to-client `RoGrid.event` and have the client reply through a client-to-server `RoGrid.event`.
+:::note[Client-to-server only]
+`RoGrid.request` can only be defined in `src/server/`. Asking a client for a reply (`InvokeClient`) can freeze a server thread if a player lags out or leaves. If the server needs a response from a client, send a server-to-client `RoGrid.event` and have the client reply with a client-to-server `RoGrid.event`.
 :::
 
-## Frequent updates (`RoGrid.unreliable`)
+## High-frequency updates (`RoGrid.unreliable`)
 
-For data sent many times per second where dropping an occasional packet is fine (aim vectors, head look direction, particle hints), use `RoGrid.unreliable`. It works in both directions with the same `.fire` methods as `RoGrid.event`:
+For rapid, droppable updates like aim vectors or VFX hints, use `RoGrid.unreliable`. It works in both directions with the same `.fire` methods as `RoGrid.event`:
 
 ```luau title="src/server/LookTracker.luau"
 --!strict
@@ -161,7 +133,7 @@ local RoGrid = require("@rogrid")
 local LookTracker = {}
 
 LookTracker.updateAim = RoGrid.unreliable(function(player: Player, direction: Vector3)
-	-- Broadcast to other players or update character tilt
+	-- Update character head tilt or relay to nearby players
 end)
 
 return LookTracker
@@ -174,124 +146,17 @@ local LookTracker = require("@net/server/LookTracker")
 LookTracker.updateAim.fire(camera.CFrame.LookVector)
 ```
 
-Unreliable events are faster for high-frequency data, but packets can arrive out of order or be dropped, and they do not flush replicated state updates ahead of them.
+Unreliable packets can drop or arrive out of order, and they do not flush replicated state ahead of them.
 
-## Server checks
+## Immediate flush & bypassing batching
 
-Validating argument types stops bad payloads, but gameplay rules still depend on game state: is the player alive, are they an admin, or are they clicking too fast? Instead of repeating the same `if` checks at the top of every server handler, you can attach reusable check functions with `{ checks = { ... } }`.
+By default, RoGrid batches reliable events per `Heartbeat` frame to cut bandwidth and CPU overhead. Two escape hatches are built in:
 
-A check is a plain Luau function that receives `(player, endpoint, ...args)` and returns `true` to allow the call, or `false` (and an optional reason string) to block it:
+- **Flush right now:** Call `RoGrid.flush()` on server or client to send all queued events, replies, and state diffs synchronously without waiting for `Heartbeat`.
+- **Bypass batching on one endpoint:** Pass `{ batch = false }` on any reliable `RoGrid.event` or `RoGrid.request` (for example an urgent kick notice) to send it immediately.
 
-```luau title="src/server/Checks.luau"
---!strict
-local Players = game:GetService("Players")
-local RoGrid = require("@rogrid")
+## Next steps
 
-local Checks = {}
-
-function Checks.isAlive(player: Player, _endpoint: RoGrid.Endpoint): boolean
-	local character = player.Character
-	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
-	return humanoid ~= nil and humanoid.Health > 0
-end
-
-local ADMIN_IDS: { [number]: boolean } = {
-	[12345678] = true,
-}
-
-function Checks.isAdmin(player: Player, _endpoint: RoGrid.Endpoint): (boolean, string?)
-	if ADMIN_IDS[player.UserId] then
-		return true
-	end
-	return false, "AdminOnly"
-end
-
-function Checks.cooldown(seconds: number): RoGrid.Check
-	local lastUsed: { [Player]: number } = {}
-	Players.PlayerRemoving:Connect(function(player)
-		lastUsed[player] = nil
-	end)
-
-	return function(player: Player): (boolean, string?)
-		local now = os.clock()
-		local prev = lastUsed[player]
-		if prev ~= nil and (now - prev) < seconds then
-			return false, "Cooldown"
-		end
-		lastUsed[player] = now
-		return true
-	end
-end
-
-return Checks
-```
-
-Pass `{ checks = { ... } }` as the options table on any server `RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request`:
-
-```luau title="src/server/Combat.luau"
---!strict
-local RoGrid = require("@rogrid")
-local Checks = require("@server/Checks")
-
-local Combat = {}
-
-Combat.swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
-	print(`{player.Name} swung toward {targetPosition}`)
-end, {
-	checks = { Checks.isAlive, Checks.cooldown(0.4) },
-})
-
-return Combat
-```
-
-Checks run in order after RoGrid validates the arguments, and stop at the first `false`:
-
-:::tip[Old Luau solver and mixed `checks` lists]
-If you run `luau-lsp` with the default (old) solver and mix a 1-argument function `(player: Player) -> (boolean, string?)` with a `RoGrid.Check` value inside `{ checks = { ... } }`, the old solver may infer the array type from the first entry and report an argument-count mismatch. Give checks the `(player: Player, _endpoint: RoGrid.Endpoint)` signature (or annotate them as `RoGrid.Check`), annotate the list as `:: { RoGrid.Check }`, or enable Luau's new solver (`LuauSolverV2`).
-:::
-
-- On `RoGrid.event` and `RoGrid.unreliable`, a failed check silently drops the call.
-- On `RoGrid.request`, a failed check rejects the client's `.invoke()` with your reason string (or `"Request rejected"` if you only returned `false`).
-- If a check throws an error or forgets to return a boolean, RoGrid logs a warning on the server and blocks the call (returning `"Internal server error"` to `RoGrid.request` callers).
-
-### Protecting a whole module (`RoGrid.checks`)
-
-When every endpoint in a file shares the same requirement (like an admin panel or a match-only system), call `RoGrid.checks({ ... })` once at the top level of that server module:
-
-```luau title="src/server/Admin.luau"
---!strict
-local RoGrid = require("@rogrid")
-local Checks = require("@server/Checks")
-
-RoGrid.checks({ Checks.isAdmin })
-
-local Admin = {}
-
-Admin.kickPlayer = RoGrid.event(function(player: Player, targetName: string)
-	-- Only runs if Checks.isAdmin returned true
-end)
-
-Admin.grantGold = RoGrid.request(function(player: Player, amount: number): boolean
-	return true
-end, {
-	-- Runs after Checks.isAdmin
-	checks = { Checks.cooldown(2) },
-})
-
-return Admin
-```
-
-Module checks always run before any per-endpoint `checks`.
-
-When you write a check list inline (`{ Checks.isAlive, Checks.isAdmin }`) or in an immutable local variable in the same file, RoGrid verifies the exact check count at server boot so a typo that evaluates to `nil` fails loudly on startup. If you pass a list imported from another module (such as `checks = Checks.standard`), RoGrid still verifies the list is non-empty and contains only functions, though a trailing `nil` in that external table cannot be counted statically.
-
-:::note[Yielding inside checks]
-Checks on `RoGrid.event` and `RoGrid.request` may yield (for example to call `GetRankInGroup` or check a game pass). If the player leaves while a check is yielding, RoGrid cancels the call and never runs your handler. Because yielding checks run asynchronously, concurrent `RoGrid.event` calls from the same player can finish out of order if an earlier check yields longer, and a check that passed before a yield can go stale while a later check yields. Put cheap synchronous checks (or cache group/game pass results on join) ahead of slow async checks, and place stateful checks like cooldowns last if any earlier check yields. Checks on `RoGrid.unreliable` must stay synchronous; if an unreliable check yields, RoGrid cancels the check, logs a warning, and drops the packet.
-:::
-
-## Handy tips
-
-- **Define handlers at the top level of your module:** Put `RoGrid.event`, `RoGrid.unreliable`, and `RoGrid.request` on the table you `return` at the bottom of the file, with the handler written inline (`function(...) ... end`) and every parameter typed.
-- **Calling a handler from the same side:** Inside `src/server/`, you can import `@server/Combat` and call `Combat.swingSword(player, pos)` directly like a normal function. Direct same-side calls run locally without crossing the network or running argument validators or server checks.
-
-For the underlying remote layout, request correlation, schema revision checks, and rate-limit details, see [How RoGrid Works](/docs/reference/how-rogrid-works/).
+- [Server Checks & Guards](/docs/building/server-checks/) to attach reusable cooldown, alive, and admin checks to endpoints or whole modules.
+- [Validating Client Input](/docs/building/validation/) to see every Luau and Roblox type RoGrid checks automatically.
+- [How RoGrid Works](/docs/reference/how-rogrid-works/) for wire codecs, frame batching, and remote layout internals.

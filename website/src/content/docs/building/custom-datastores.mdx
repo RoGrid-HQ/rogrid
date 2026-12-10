@@ -1,0 +1,339 @@
+---
+title: Custom DataStore Adapters
+description: Manual savedState recipes for ProfileService, DocumentService, DataKeep, raw DataStoreService, multi-slice profiles, and the full savedState / mirrorState server API reference.
+slug: building/custom-datastores
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+If your game uses a DataStore library outside the three bundled submodules ([ProfileStore, Lapis, and Lyra](/docs/building/persistence/)), or splits one profile into multiple `RoGrid.savedState` slices, wire directly into `savedState.attach()` and `mirrorState.sync()`.
+
+## Recipes for other DataStore libraries
+
+<Tabs syncKey="datastore-manual">
+<TabItem label="ProfileService">
+
+```luau title="src/server/DataStore.luau"
+--!strict
+local Players = game:GetService("Players")
+local ProfileService = require("@serverpackages/ProfileService")
+local RoGrid = require("@rogrid")
+local Data = require("@server/Data")
+
+local Store = ProfileService.GetProfileStore("PlayerData_v1", Data.DEFAULTS)
+
+RoGrid.onPlayer(function(player: Player)
+	local okLoad, profile = pcall(function()
+		return Store:LoadProfileAsync(`Player_{player.UserId}`)
+	end)
+	if not okLoad or profile == nil then
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
+		return
+	end
+
+	profile:AddUserId(player.UserId)
+	profile:Reconcile()
+
+	local attached = false
+	profile:ListenToRelease(function()
+		Data.profile.detach(player)
+		if attached and player.Parent == Players then
+			player:Kick("Your data session ended. Please rejoin.")
+		end
+	end)
+
+	local ok, reason = Data.profile.attach(player, profile.Data, {
+		commit = function(nextData) profile.Data = nextData end,
+		read = function() return profile.Data end,
+		alive = function() return profile:IsActive() end,
+		release = function() profile:Release() end,
+	})
+	if not ok then
+		if reason ~= "player_left" and reason ~= "detached" then
+			profile:Release()
+		end
+		if reason ~= "player_left" and player.Parent == Players then
+			player:Kick("Failed to attach your saved data. Please rejoin.")
+		end
+		return
+	end
+	attached = true
+end)
+```
+
+</TabItem>
+<TabItem label="DocumentService">
+
+```luau title="src/server/DataStore.luau"
+--!strict
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+local DocumentService = require("@serverpackages/DocumentService")
+local RoGrid = require("@rogrid")
+local Data = require("@server/Data")
+
+local Store = DocumentService.DocumentStore.new({
+	dataStore = DataStoreService:GetDataStore("PlayerData_v1"),
+	check = function(value: any)
+		return type(value) == "table", "expected table"
+	end,
+	default = Data.DEFAULTS,
+	migrations = {},
+	lockSessions = true,
+})
+
+RoGrid.onPlayer(function(player: Player)
+	local doc = Store:GetDocument(`Player_{player.UserId}`)
+	local okOpen, openResult = pcall(function()
+		return doc:Open()
+	end)
+	if not okOpen or not openResult or not openResult.success then
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
+		return
+	end
+
+	local closed = false
+	local disconnectHook = doc:HookBefore("Close", function()
+		pcall(Data.profile.finalize, player)
+	end)
+
+	local function closeDoc()
+		if closed then
+			return
+		end
+		closed = true
+		if doc:IsOpen() then
+			pcall(function() doc:Close() end)
+		end
+		disconnectHook()
+	end
+
+	local ok, reason = Data.profile.attach(player, doc:GetCache(), {
+		commit = function(nextData) doc:SetCache(nextData) end,
+		read = function() return doc:GetCache() end,
+		alive = function() return not closed and doc:IsOpen() end,
+		release = closeDoc,
+	})
+	if not ok then
+		if reason ~= "player_left" and reason ~= "detached" then
+			closeDoc()
+		end
+		if reason ~= "player_left" and player.Parent == Players then
+			player:Kick("Failed to attach your saved data. Please rejoin.")
+		end
+	end
+end)
+```
+
+</TabItem>
+<TabItem label="DataKeep">
+
+```luau title="src/server/DataStore.luau"
+--!strict
+local Players = game:GetService("Players")
+local DataKeep = require("@serverpackages/DataKeep")
+local RoGrid = require("@rogrid")
+local Data = require("@server/Data")
+
+local StorePromise = DataKeep.GetStore("PlayerData_v1", Data.DEFAULTS)
+
+RoGrid.onPlayer(function(player: Player)
+	local okStore, Store = StorePromise:await()
+	if not okStore or Store == nil then
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
+		return
+	end
+
+	local okLoad, keep = Store:LoadKeep(`Player_{player.UserId}`):await()
+	if not okLoad or keep == nil then
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
+		return
+	end
+
+	keep:AddUserId(player.UserId)
+	keep:Reconcile()
+
+	local active = true
+	local attached = false
+	local function onSessionLost()
+		if not active then
+			return
+		end
+		active = false
+		Data.profile.detach(player)
+		if keep:IsActive() then
+			pcall(function() keep:Release() end)
+		end
+		if attached and player.Parent == Players then
+			player:Kick("Your data session ended. Please rejoin.")
+		end
+	end
+	keep.Overwritten:Connect(onSessionLost)
+	keep.Released:Connect(onSessionLost)
+
+	local ok, reason = Data.profile.attach(player, keep.Data, {
+		commit = function(nextData) keep.Data = nextData end,
+		read = function() return keep.Data end,
+		alive = function() return active and keep:IsActive() end,
+		release = function()
+			if active then
+				active = false
+				pcall(function() keep:Release() end)
+			end
+		end,
+	})
+	if not ok then
+		active = false
+		if reason ~= "player_left" and reason ~= "detached" then
+			pcall(function() keep:Release() end)
+		end
+		if reason ~= "player_left" and player.Parent == Players then
+			player:Kick("Failed to attach your saved data. Please rejoin.")
+		end
+		return
+	end
+	attached = true
+end)
+```
+
+</TabItem>
+<TabItem label="Raw DataStoreService">
+
+:::caution[Session locking]
+Raw `DataStoreService` does not provide cross-server session locking. For games with currencies or trading, prefer a session-locking library such as `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra`.
+:::
+
+```luau title="src/server/DataStore.luau"
+--!strict
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+local RoGrid = require("@rogrid")
+local Data = require("@server/Data")
+
+local Store = DataStoreService:GetDataStore("PlayerData_v1")
+local latestByPlayer: { [Player]: any } = {}
+
+local function saveWithRetry(userId: number, snapshot: any)
+	for attempt = 1, 3 do
+		local ok, err = pcall(function()
+			Store:UpdateAsync(`Player_{userId}`, function()
+				return snapshot
+			end)
+		end)
+		if ok then
+			return
+		end
+		warn(`[Data] Save attempt {attempt} failed for Player_{userId}: {err}`)
+		task.wait(attempt * 1.5)
+	end
+end
+
+RoGrid.onPlayer(function(player: Player)
+	local okLoad, raw = pcall(function()
+		return Store:GetAsync(`Player_{player.UserId}`)
+	end)
+	if not okLoad then
+		if player.Parent == Players then
+			player:Kick("Failed to load your saved data. Please rejoin.")
+		end
+		return
+	end
+
+	local alive = true
+	local initialData = if type(raw) == "table" then raw else Data.DEFAULTS
+
+	local ok, reason = Data.profile.attach(player, initialData, {
+		commit = function(nextData) latestByPlayer[player] = nextData end,
+		read = function() return latestByPlayer[player] end,
+		alive = function() return alive end,
+		release = function()
+			if not alive then
+				return
+			end
+			alive = false
+			local snap = latestByPlayer[player]
+			latestByPlayer[player] = nil
+			if snap ~= nil then
+				saveWithRetry(player.UserId, snap)
+			end
+		end,
+	})
+	if not ok then
+		alive = false
+		latestByPlayer[player] = nil
+		if reason ~= "player_left" and player.Parent == Players then
+			player:Kick("Failed to attach your saved data. Please rejoin.")
+		end
+	end
+end)
+```
+
+</TabItem>
+</Tabs>
+
+## Multiple stores sharing one profile (`session` & `RoGrid.detach`)
+
+If one DataStore profile backs multiple `RoGrid.savedState` slices (for example `Inventory.data` and `Stats.data`), pass a shared `session` table to each `attach()` call and wire `OnSessionEnd` to `RoGrid.detach(player)`:
+
+```luau
+local session = {
+	alive = function()
+		return profile:IsActive()
+	end,
+	release = function()
+		profile:EndSession()
+	end,
+}
+
+profile.OnSessionEnd:Connect(function()
+	RoGrid.detach(player)
+end)
+
+Inventory.data.attach(player, profile.Data.inventory, {
+	commit = function(nextVal) profile.Data.inventory = nextVal end,
+	read = function() return profile.Data.inventory end,
+	session = session,
+})
+
+Stats.data.attach(player, profile.Data.stats, {
+	commit = function(nextVal) profile.Data.stats = nextVal end,
+	read = function() return profile.Data.stats end,
+	session = session,
+})
+```
+
+On leave or `RoGrid.detach(player)`, RoGrid runs `beforeDetach` across every slice while all slices are still writable, locks all slices, and calls `session.release()` at most once.
+
+## Server API reference
+
+### `RoGrid.savedState`
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `.attach` | `(player, loadedData, binding) -> (boolean, SavedStateAttachReason?, string?)` | Reconciles missing required record fields, validates DataStore safety, freezes, runs `commit`, and replicates to `player`. |
+| `.get` | `(player) -> T` | Returns the latest frozen snapshot (throws while `"pending"` or `"detached"`). |
+| `.set` | `(player, nextState) -> ()` | Validates, checks `alive()` / `read()`, runs `commit`, and replicates. |
+| `.update` | `(player, fn: (draft: T) -> ()) -> ()` | Clones a draft, runs `fn` synchronously, validates, runs `commit`, and replicates. |
+| `.status` | `(player) -> "pending" \| "attached" \| "detached"` | Returns the lifecycle status for `player`. |
+| `.canWrite` | `(player) -> boolean` | Returns `true` only when `"attached"` and `alive()` is `true`. |
+| `.beforeDetach` | `(player, fn: () -> ()) -> () -> ()` | Registers a synchronous last-write hook before detach. Returns a cancel function. |
+| `.finalize` | `(player) -> ()` | Runs `beforeDetach` hooks once without calling `release()`. |
+| `.detach` | `(player) -> ()` | Runs `beforeDetach` hooks if alive, locks the store, and invokes `release()` once. |
+
+### `RoGrid.mirrorState`
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `.sync` | `(player, data) -> (boolean, string?)` | Validates DataStore safety, freezes, and replicates the latest snapshot from your store. |
+| `.get` | `(player) -> T` | Returns the latest frozen snapshot (throws while `"pending"` or `"detached"`). |
+| `.detach` | `(player) -> ()` | Marks `player` detached and clears their client state. |
+| `.status` | `(player) -> "pending" \| "attached" \| "detached"` | Returns the lifecycle status for `player`. |
+| `.validate` | `(value: any) -> (boolean, string?)` | Compiled DataStore-safe schema validator (used automatically as `config.schema` by `@rogrid/lyra`). |

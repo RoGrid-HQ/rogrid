@@ -10,13 +10,11 @@ Docs: **[rogrid.dev/docs](https://rogrid.dev/docs/)** | Agent index: **[rogrid.d
 
 ## Why RoGrid?
 
-- **Zero forced folders or filenames:** Organize modules freely under `src/server/`, `src/client/`, and `src/shared/`.
-- **Strict runtime validation & composable server `checks`:** Automatically validates incoming payloads (`number` rejecting `NaN`/`inf`, strict record tables rejecting extra keys, `Instance:IsA(...)`, `Enum.*`, `buffer`, `Content`, unions, optionals, arrays, and maps), supports composable server `checks`, opt-in per-call client request timeouts (`.invokeWithTimeout`), sanitized errors, and client/server schema revision checks.
-- **Built-in Live Network & State Inspector (dev-only):** Stream every `C->S` and `S->C` call, per-check rejection pipeline, `RoGrid.state` / `RoGrid.playerState` diff, and unused endpoint during `rogrid dev` to a local browser UI and structured `rogrid inspect` CLI (`--json` / `--ndjson`), with no inspector module, metadata, or network traffic in `rogrid build` or `rogrid eject`.
-- **In-place alias rewriting:** Only rewrites `@alias` strings inside `require("...")`, keeping your formatting and comments intact and mapping Studio stack traces back to `src/`.
-- **First-class Luau-LSP DX:** Manages a single root `.luaurc`, typed `@net/*` network stubs, and a `.rogrid/sourcemap.json` mapped directly to `src/`.
-- **Bundled `@rogrid/*` submodules (tree-shaken):** Import `@rogrid/react`, `@rogrid/fusion`, or `@rogrid/vide` on the client and `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` on the server with strict editor types, realm enforcement, and zero unused modules emitted in `rogrid build` or `rogrid eject`.
-- **Ecosystem-native with zero lock-in:** Works with **Rojo**, **Argon**, and **Native Roblox Studio Script Sync**, plus **Pesde**, **Wally**, or zero package managers, and includes `rogrid eject` as a clean exit ramp.
+- **Zero forced layout:** Organize modules freely under `src/server/`, `src/client/`, and `src/shared/` with clean `@` aliases and `luau-lsp` autocomplete.
+- **Secure by default:** Compiles your Luau types into strict server-side runtime validators, paired with composable server `checks`.
+- **Bundled UI & DataStore adapters (`@rogrid/*`):** Import `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`, `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` directly with zero unused bytes emitted.
+- **Live Network & State Inspector (dev-only):** Watch live traffic, check pipelines, and state diffs in your browser or `rogrid inspect` CLI during Play Solo, stripped completely from `rogrid build` and `rogrid eject`.
+- **Works with your stack, zero lock-in:** Supports Rojo, Argon, and Roblox Studio Script Sync alongside Pesde, Wally, or no package manager - plus `rogrid eject` for a standalone Rojo exit ramp at any time.
 
 ---
 

@@ -4,36 +4,28 @@ description: Create a RoGrid project, start rogrid dev, and send your first type
 slug: getting-started/quickstart
 ---
 
-In a few minutes, you will create a RoGrid project, connect it to Roblox Studio, and send a typed event from client to server with full autocomplete.
+In five minutes you will scaffold a project, connect it to Roblox Studio, and send a typed event from client to server with full autocomplete.
 
 ## 1. Create a new project
-
-Run `rogrid init` to scaffold a starter project:
 
 ```sh
 rogrid init my-game
 cd my-game
 ```
 
-The prompt asks for three things:
-1. **Project name** (defaults to the folder name).
-2. **Sync backend**: `rojo`, `studio`, or `argon`.
-3. **Package manager**: `none`, `pesde`, or `wally`.
-
-If you want to skip the prompts, pass flags with `--yes`:
+The prompt asks for your project name, sync tool (`rojo`, `studio`, or `argon`), and package manager (`none`, `pesde`, or `wally`). To skip prompts:
 
 ```sh
 rogrid init my-game --sync rojo --pm none --yes
 ```
 
-`rogrid init` creates this starter layout and runs an initial compile so editor autocomplete works right away:
+This creates a clean starter layout and runs an initial compile so autocomplete works right away:
 
 ```text
 my-game/
-  .gitignore
+  rogrid.toml
   .luaurc
   .vscode/settings.json
-  rogrid.toml
   src/
     shared/Types.luau
     server/Hello.luau
@@ -42,33 +34,19 @@ my-game/
     client/main.luau
 ```
 
-`rogrid init` will not overwrite existing files in `src/`, and it refuses to run if `rogrid.toml` already exists.
-
 ## 2. Start `rogrid dev` and connect Studio
-
-Start the dev loop from your project root:
 
 ```sh
 rogrid dev
 ```
 
-In one terminal, `rogrid dev`:
-- Compiles your project and prints a summary table of your events, requests, state, and tags.
-- Watches `src/`, `rogrid.toml`, package folders, and any configured `project.place` file for changes.
-- Starts the localhost Studio Companion listener on `127.0.0.1:34873` (skip it with `--no-plugin`).
-- Starts your sync tool (`rojo serve`, `argon serve`, or prints the folders to link with Studio Script Sync).
+`rogrid dev` compiles your project, watches `src/` and `rogrid.toml` for changes, launches your sync server (for example `rojo serve`), and starts the local [Live Inspector](/docs/workflow/inspector/).
 
-Open Roblox Studio, connect your sync plugin (for example, click **Connect** in the Rojo plugin), and press **Play** (Play Solo).
-
-In Roblox Studio's Output window, you will see the starter modules run:
-- `src/client/main.luau` sends a ping to `src/server/Hello.luau` and asks for a greeting.
-- `src/server/main.luau` sends a welcome banner to `src/client/Banner.luau` when your player joins.
+Open Roblox Studio, connect your sync plugin (for example click **Connect** in Rojo), and press **Play**. You will see the starter modules exchange a greeting and welcome banner in Studio's Output window.
 
 ## 3. Send your first typed event
 
-Suppose you want players to swing a sword when they press a key, and you want the server to know which direction they swung.
-
-Create `src/server/Combat.luau`:
+Suppose players can swing a sword and you want the server to receive the aim direction. Create `src/server/Combat.luau`:
 
 ```luau title="src/server/Combat.luau"
 --!strict
@@ -83,7 +61,7 @@ end)
 return Combat
 ```
 
-Save the file. `rogrid dev` compiles it right away and generates a typed client view at `@net/server/Combat`.
+Save the file. `rogrid dev` immediately generates a typed client view at `@net/server/Combat`.
 
 Now open `src/client/main.luau` and call `Combat.swingSword.fire(...)`:
 
@@ -94,37 +72,37 @@ local Combat = require("@net/server/Combat")
 
 Hello.ping.fire("client-ready")
 
--- Autocomplete knows `swingSword.fire` expects a Vector3 (and no Player argument)
+-- Autocomplete knows swingSword.fire expects a Vector3 (and no Player argument)
 Combat.swingSword.fire(Vector3.new(0, 0, -1))
 ```
 
-Press **Play** in Roblox Studio again. You will see `[Server] YourName swung toward 0, 0, -1` in the Output window.
+Press **Play** in Studio and you will see `[Server] YourName swung toward 0, 0, -1`.
 
-Try passing `"wrong"` instead of a `Vector3` in `src/client/main.luau`. Your editor flags the type error immediately, and even if an exploiter sends a bad value over the remote at runtime, RoGrid drops it before your server handler runs.
+Try changing the argument to `"wrong"` instead of a `Vector3`: your editor flags it right away, and even if an exploiter sends a spoofed value at runtime, RoGrid rejects it before your handler ever runs.
 
 :::tip[Compile errors show up in Studio]
-If you save a file with a syntax or RoGrid error while `rogrid dev` is running, RoGrid pauses normal boot scripts and prints the formatted error straight into Roblox Studio Output so you never accidentally test stale code. Fix the error and save to resume normally.
+If you save a file with a syntax or RoGrid error while `rogrid dev` is running, RoGrid pauses normal boot scripts and prints the error straight into Studio Output so you never test stale code. Fix and save to resume.
 :::
 
 ## 4. Check and build a `.rbxl` file
 
-When you want a one-shot check (for example in CI or before a playtest):
+Run a one-shot validation (great for CI):
 
 ```sh
 rogrid check
 ```
 
-To build a standalone `.rbxl` file (with `sync = "rojo"` or `sync = "argon"`):
+Build a standalone `.rbxl` file (with `sync = "rojo"` or `sync = "argon"`):
 
 ```sh
 rogrid build
 ```
 
-By default this writes `<project.name>.rbxl` (or `project.out` from `rogrid.toml`). Pass `-o path/to/game.rbxl` to choose another path.
+Pass `-o path/to/game.rbxl` to choose a custom output path.
 
 ## Next steps
 
-- [Project Structure](/docs/getting-started/project-structure/) to see how `src/server/`, `src/client/`, and `src/shared/` are organized and kept separate.
-- [Client-Server Networking](/docs/building/networking/) for server-to-client events, requests, and unreliable updates.
-- [Game & Player State](/docs/building/state/) to sync round timers, coins, and inventories to clients.
-- [Tagged World Objects](/docs/building/world-tags/) to bind Luau scripts to `CollectionService` tags.
+- [Project Structure](/docs/getting-started/project-structure/) to learn how `src/server/`, `src/client/`, and `src/shared/` stay cleanly separated.
+- [Client-Server Networking](/docs/building/networking/) for requests, server-to-client events, and unreliable updates.
+- [Game & Player State](/docs/building/state/) to sync round timers, scores, and player data to clients.
+- [DataStores & Saved State](/docs/building/persistence/) to connect ProfileStore, Lapis, or Lyra in a few lines.

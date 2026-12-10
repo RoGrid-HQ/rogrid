@@ -2,6 +2,7 @@ import type { APIRoute } from 'astro';
 import { getCollection } from 'astro:content';
 import {
   SITE_URL,
+  cleanMdxForMarkdown,
   docEntryHtmlPath,
   docEntrySlug,
   getDocsBase,
@@ -25,7 +26,7 @@ export const GET: APIRoute = async () => {
 
   for (const entry of entries) {
     const pageUrl = `${SITE_URL}${docEntryHtmlPath(base, entry.id)}`;
-    const body = rewriteDocsBaseLinks((entry.body || '').trim(), base);
+    const body = rewriteDocsBaseLinks(cleanMdxForMarkdown(entry.body || ''), base);
     sections.push('---', '');
     sections.push(`# ${entry.data.title}`);
     if (entry.data.description) {

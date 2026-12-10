@@ -1,26 +1,24 @@
 ---
 title: UI Framework Bindings
-description: Bind RoGrid replicated state and maps directly to React-Lua, Fusion 0.3, and Vide using compiler-bundled, tree-shaken @rogrid/* client submodules.
+description: Connect live RoGrid state and maps to React-Lua, Fusion 0.3, or Vide using built-in, tree-shaken @rogrid/* client submodules.
 slug: building/ui-bindings
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+import StackBar from '../../../components/StackBar.astro';
 
-RoGrid ships three compiler-bundled client UI adapters: **`@rogrid/react`**, **`@rogrid/fusion`**, and **`@rogrid/vide`**.
+RoGrid includes built-in client bindings for **React-Lua**, **Fusion 0.3**, and **Vide**. Import `@rogrid/<framework>` directly from `src/client/` with no extra packages to install - RoGrid generates autocomplete automatically and strips any UI adapter your game does not import.
 
-- **Zero extra install steps:** Require them directly from `src/client/`. Editor stubs are emitted automatically under `.rogrid/stubs/rogrid/`.
-- **Tree-shaken output:** Only submodules your project actually imports are emitted into `ReplicatedStorage/RoGrid/Modules/` (in `rogrid dev`, `rogrid build`, and `rogrid eject`).
-- **Client-only enforcement:** Importing `@rogrid/react`, `@rogrid/fusion`, or `@rogrid/vide` from `src/server/` or `src/shared/` fails at compile time with [`import/cross-realm`](/docs/reference/error-codes/#import-cross-realm).
-- **Non-yielding by design:** Every adapter builds on RoGrid's non-yielding `.isReady()`, `.peek()`, `.peekAll()`, `.subscribe()`, and `.subscribeKey()` primitives, so UI components mount immediately and react to hydration, updates, and `savedState`/`mirrorState` detaches without yielding inside render functions.
+<StackBar syncKey="ui-framework" label="UI Framework" options={['React-Lua', 'Fusion 0.3', 'Vide']} />
 
-## Choose your UI framework
+## Showing live state in your HUD
+
+Every example below builds the exact same HUD reading global round state (`Match.state`), saved player data (`Data.profile`), and a public player map (`Combat.stats`).
 
 <Tabs syncKey="ui-framework">
 <TabItem label="React-Lua">
 
-`@rogrid/react` provides hooks for React-Lua 17 (`jsdotlua/react-lua`). Each hook stores `{ value, ready }` in a single `React.useState` call to prevent double-render tearing inside `task.spawn`, and re-reads `peek()`/`isReady()` inside `useEffect` to close the render-to-effect gap.
-
-Pass your `React` module directly to each hook, or call `RoGridReact.create(React)` once in a shared client helper module to bind `React` without global state:
+Create a tiny `hooks.luau` helper once so you do not have to pass `React` into every hook call:
 
 ```luau title="src/client/hooks.luau"
 --!strict
@@ -30,8 +28,11 @@ local RoGridReact = require("@rogrid/react")
 return RoGridReact.create(React)
 ```
 
+Then read live state inside any component. Hooks re-render automatically on server updates and handle loading/detach states cleanly:
+
 ```luau title="src/client/Hud.luau"
 --!strict
+local Players = game:GetService("Players")
 local React = require("@packages/React")
 local Hooks = require("@client/hooks")
 local Match = require("@net/server/Match")
@@ -39,39 +40,41 @@ local Data = require("@net/server/Data")
 local Combat = require("@net/server/Combat")
 
 local function Hud()
-	local round = Hooks.useState(Match.state)
+	local match = Hooks.useState(Match.state)
 	local profile, isReady = Hooks.useManagedState(Data.profile)
-	local localStats = Hooks.useMapEntry(Combat.stats, game:GetService("Players").LocalPlayer)
+	local myStats = Hooks.useMapEntry(Combat.stats, Players.LocalPlayer)
 
-	if not isReady or profile == nil or round == nil then
+	if not isReady or not profile or not match then
 		return React.createElement("TextLabel", { Text = "Loading..." })
 	end
 
+	local kills = if myStats then myStats.kills else 0
 	return React.createElement("TextLabel", {
-		Text = `Phase: {round.phase} | Coins: {profile.coins} | Kills: {if localStats then localStats.kills else 0}`,
+		Text = `{match.phase} | Coins: {profile.coins} | Kills: {kills}`,
 	})
 end
 
 return Hud
 ```
 
-### API (`@rogrid/react`)
+### `@rogrid/react` API
 
-| Function | Signature | Notes |
+| Function | Signature | What it returns |
 | :--- | :--- | :--- |
-| `useState` | `(React, proxy: ClientStateProxy<T>) -> T?` | Returns `nil` before initial hydration, then the latest frozen value. |
-| `useManagedState` | `(React, proxy: ClientManagedStateProxy<T>) -> (T?, boolean)` | Returns `(value, ready)`; transitions to `(nil, false)` if detached. |
-| `useMap` | `(React, map: ClientMapProxy<K, T>) -> { [K]: T }?` | Returns the cached frozen snapshot from `map.peekAll()` directly without cloning. |
-| `useMapEntry` | `(React, map: ClientMapProxy<K, T>, key: K?) -> T?` | Subscribes only to changes for `key` (returns `nil` without subscribing when `key` is `nil`). |
-| `create` | `(React) -> ReactHooks` | Stateless factory returning `{ useState, useManagedState, useMap, useMapEntry }` bound to `React`. |
+| `useState` | `(React, proxy) -> T?` | Latest frozen value for `RoGrid.state` / `RoGrid.playerState`. |
+| `useManagedState` | `(React, proxy) -> (T?, boolean)` | `(value, isReady)` for `savedState` / `mirrorState`; flips to `(nil, false)` on detach. |
+| `useMap` | `(React, map) -> { [K]: T }?` | Full frozen map snapshot. |
+| `useMapEntry` | `(React, map, key: K?) -> T?` | One row by key (returns `nil` safely when `key` is `nil`). |
+| `create` | `(React) -> ReactHooks` | Returns `{ useState, useManagedState, useMap, useMapEntry }` pre-bound to `React`. |
 
 </TabItem>
 <TabItem label="Fusion 0.3">
 
-`@rogrid/fusion` pairs with Fusion 0.3 scopes. Your code owns the `scope:Value(...)` instances so `use(val)` stays fully `--!strict`, while RoGrid registers an idempotent cleanup closure onto `scope` **before** calling your initial `onChange(value, ready)` callback (and also returns the cleanup function for manual disposal).
+With Fusion 0.3, your code owns the `scope:Value(...)` objects so `use(...)` stays strictly typed, while `@rogrid/fusion` updates them on every change and registers cleanup onto `scope` automatically:
 
 ```luau title="src/client/Hud.luau"
 --!strict
+local Players = game:GetService("Players")
 local Fusion = require("@packages/Fusion")
 local RoGridFusion = require("@rogrid/fusion")
 local Match = require("@net/server/Match")
@@ -81,21 +84,21 @@ local Combat = require("@net/server/Combat")
 local function mountHud(parent: Instance)
 	local scope = Fusion.scoped(Fusion)
 
-	local round = scope:Value(Match.state.peek())
-	RoGridFusion.bindState(scope, Match.state, function(nextRound: Match.ReadOnly_state?)
-		round:set(nextRound)
+	local match = scope:Value(Match.state.peek())
+	RoGridFusion.bindState(scope, Match.state, function(nextMatch: Match.ReadOnly_state?)
+		match:set(nextMatch)
 	end)
 
 	local coins = scope:Value(0)
 	local ready = scope:Value(false)
 	RoGridFusion.bindManagedState(scope, Data.profile, function(profile: Data.ReadOnly_profile?, isReady: boolean)
 		ready:set(isReady)
-		coins:set(if profile ~= nil then profile.coins else 0)
+		coins:set(if profile then profile.coins else 0)
 	end)
 
-	local redScore = scope:Value(0)
-	RoGridFusion.bindMapEntry(scope, Combat.teams, "Red", function(team: Combat.ReadOnly_teams?)
-		redScore:set(if team ~= nil then team.score else 0)
+	local kills = scope:Value(0)
+	RoGridFusion.bindMapEntry(scope, Combat.stats, Players.LocalPlayer, function(stats: Combat.ReadOnly_stats?)
+		kills:set(if stats then stats.kills else 0)
 	end)
 
 	scope:New("TextLabel")({
@@ -104,8 +107,8 @@ local function mountHud(parent: Instance)
 			if not use(ready) then
 				return "Loading..."
 			end
-			local r = use(round)
-			return `Phase: {if r then r.phase else "..."} | Coins: {use(coins)} | Red: {use(redScore)}`
+			local m = use(match)
+			return `{if m then m.phase else "..."} | Coins: {use(coins)} | Kills: {use(kills)}`
 		end),
 	})
 
@@ -115,22 +118,25 @@ end
 return mountHud
 ```
 
-### API (`@rogrid/fusion`)
+*(Note: OnyxUI is built on Fusion 0.3, so OnyxUI projects use `@rogrid/fusion` directly.)*
+
+### `@rogrid/fusion` API
 
 | Function | Signature | Notes |
 | :--- | :--- | :--- |
-| `bindState` | `(scope, proxy: ClientStateProxy<T>, onChange: (T?, boolean) -> ()) -> () -> ()` | Pushes cleanup onto `scope`, then invokes `onChange(peek(), isReady())`. |
-| `bindManagedState` | `(scope, proxy: ClientManagedStateProxy<T>, onChange: (T?, boolean) -> ()) -> () -> ()` | Fires `(nil, false)` when a `savedState`/`mirrorState` detaches. |
-| `bindMap` | `(scope, map: ClientMapProxy<K, T>, onChange: ({ [K]: T }?, boolean) -> ()) -> () -> ()` | Passes the cached frozen snapshot from `map.peekAll()`. |
-| `bindMapEntry` | `(scope, map: ClientMapProxy<K, T>, key: K, onChange: (T?, boolean) -> ()) -> () -> ()` | Subscribes only to `key`. |
+| `bindState` | `(scope, proxy, onChange: (T?, boolean) -> ()) -> () -> ()` | Registers cleanup on `scope`, then calls `onChange` immediately and on updates. |
+| `bindManagedState` | `(scope, proxy, onChange: (T?, boolean) -> ()) -> () -> ()` | Calls `onChange(nil, false)` when a `savedState`/`mirrorState` detaches. |
+| `bindMap` | `(scope, map, onChange: ({ [K]: T }?, boolean) -> ()) -> () -> ()` | Passes the full frozen map snapshot. |
+| `bindMapEntry` | `(scope, map, key, onChange: (T?, boolean) -> ()) -> () -> ()` | Subscribes only to one key. |
 
 </TabItem>
 <TabItem label="Vide">
 
-`@rogrid/vide` wraps RoGrid proxies into read-only Vide sources. It skips duplicate reference writes, batches `(value, ready)` transitions with `Vide.batch` when available (and orders `ready = false` before clearing `value` on detach), and never calls `Vide.cleanup()` automatically so you can create sources outside a Vide scope or pass the returned `disconnect` function to `Vide.cleanup(disconnect)` inside a component.
+`@rogrid/vide` wraps RoGrid proxies into read-only Vide sources and returns `(getValue, disconnect, isReady)`. Pass `disconnect` to `Vide.cleanup(disconnect)` inside a component, or hold onto it for module-level stores:
 
 ```luau title="src/client/Hud.luau"
 --!strict
+local Players = game:GetService("Players")
 local Vide = require("@packages/Vide")
 local RoGridVide = require("@rogrid/vide")
 local Match = require("@net/server/Match")
@@ -138,23 +144,23 @@ local Data = require("@net/server/Data")
 local Combat = require("@net/server/Combat")
 
 local function Hud()
-	local round, disconnectRound = RoGridVide.toSource(Vide, Match.state)
-	local profile, disconnectProfile, isReady = RoGridVide.toManagedSource(Vide, Data.profile)
-	local redTeam, disconnectRed = RoGridVide.toMapEntrySource(Vide, Combat.teams, "Red")
+	local match, discMatch = RoGridVide.toSource(Vide, Match.state)
+	local profile, discProfile, isReady = RoGridVide.toManagedSource(Vide, Data.profile)
+	local myStats, discStats = RoGridVide.toMapEntrySource(Vide, Combat.stats, Players.LocalPlayer)
 
-	Vide.cleanup(disconnectRound)
-	Vide.cleanup(disconnectProfile)
-	Vide.cleanup(disconnectRed)
+	Vide.cleanup(discMatch)
+	Vide.cleanup(discProfile)
+	Vide.cleanup(discStats)
 
 	return Vide.create("TextLabel")({
 		Text = function()
 			if not isReady() then
 				return "Loading..."
 			end
+			local m = match()
 			local p = profile()
-			local r = round()
-			local red = redTeam()
-			return `Phase: {if r then r.phase else "..."} | Coins: {if p then p.coins else 0} | Red: {if red then red.score else 0}`
+			local s = myStats()
+			return `{if m then m.phase else "..."} | Coins: {if p then p.coins else 0} | Kills: {if s then s.kills else 0}`
 		end,
 	})
 end
@@ -162,29 +168,33 @@ end
 return Hud
 ```
 
-### API (`@rogrid/vide`)
+### `@rogrid/vide` API
 
 | Function | Signature | Returns |
 | :--- | :--- | :--- |
-| `toSource` | `(Vide, proxy: ClientStateProxy<T>)` | `(getValue: () -> T?, disconnect: () -> (), getReady: () -> boolean)` |
-| `toManagedSource` | `(Vide, proxy: ClientManagedStateProxy<T>)` | `(getValue: () -> T?, disconnect: () -> (), getReady: () -> boolean)` |
-| `toMapSource` | `(Vide, map: ClientMapProxy<K, T>)` | `(getAll: () -> { [K]: T }?, disconnect: () -> (), getReady: () -> boolean)` |
-| `toMapEntrySource` | `(Vide, map: ClientMapProxy<K, T>, key: K)` | `(getValue: () -> T?, disconnect: () -> (), getReady: () -> boolean)` |
+| `toSource` | `(Vide, proxy)` | `(getValue: () -> T?, disconnect: () -> (), getReady: () -> boolean)` |
+| `toManagedSource` | `(Vide, proxy)` | `(getValue: () -> T?, disconnect: () -> (), getReady: () -> boolean)` |
+| `toMapSource` | `(Vide, map)` | `(getAll: () -> { [K]: T }?, disconnect: () -> (), getReady: () -> boolean)` |
+| `toMapEntrySource` | `(Vide, map, key)` | `(getValue: () -> T?, disconnect: () -> (), getReady: () -> boolean)` |
 
 </TabItem>
 </Tabs>
 
-## Building custom UI adapters
+## Using another UI library?
 
-If you use another UI library (or your own reactive layer), every client state proxy on `@net/server/*` exposes the same non-yielding primitives used internally by `@rogrid/react`, `@rogrid/fusion`, and `@rogrid/vide`:
+- **Iris (immediate mode):** Just read `Data.profile.peek()` inside your `Iris:Connect(...)` frame loop. No adapter needed.
+- **Custom reactive UI:** Every client proxy on `@net/server/*` exposes the non-yielding primitives below so you can write a 5-line adapter for any library.
+
+<details>
+<summary>Non-yielding client proxy primitives (<code>isReady</code>, <code>peek</code>, <code>subscribe</code>)</summary>
 
 - **On `ClientStateProxy<T>` and `ClientManagedStateProxy<T>`:**
-  - `.isReady() -> boolean`: Returns `true` once hydrated (and attached, for managed stores). Never yields.
-  - `.peek() -> T?`: Returns the latest frozen snapshot, or `nil` while unhydrated or detached. Never yields.
-  - `.subscribe(fn: (value: T?, ready: boolean) -> ()) -> StateConnection`: Registers a non-yielding listener that fires on hydration/attach `(value, true)`, updates `(next, true)`, and managed detach `(nil, false)`. Does **not** fire synchronously on registration; read `.peek()` and `.isReady()` first.
+  - `.isReady() -> boolean`: Returns `true` once hydrated (and attached, for saved/mirror state). Never yields.
+  - `.peek() -> T?`: Returns the latest frozen snapshot, or `nil` while loading or detached. Never yields.
+  - `.subscribe(fn: (value: T?, ready: boolean) -> ()) -> StateConnection`: Fires on hydration/attach `(value, true)`, updates `(next, true)`, and detach `(nil, false)`. Does not fire synchronously on registration; read `.peek()` and `.isReady()` first.
 - **On `ClientMapProxy<K, T>`:**
   - `.isReady() -> boolean`, `.peek(key: K) -> T?`, `.peekAll() -> { [K]: T }?`
   - `.subscribe(fn: (all: { [K]: T }?, ready: boolean) -> ()) -> StateConnection`
   - `.subscribeKey(key: K, fn: (value: T?, ready: boolean) -> ()) -> StateConnection`
 
-Existing `.get()`, `.all()`, `.watch()`, and `.watchAll()` methods remain unchanged and never pass `nil` to `.watch()` callbacks on detach.
+</details>

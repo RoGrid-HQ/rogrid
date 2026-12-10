@@ -1,0 +1,125 @@
+---
+title: Server Checks & Guards
+description: Attach reusable middleware checks for cooldowns, player state, and admin permissions to individual server endpoints or entire modules.
+slug: building/server-checks
+---
+
+Type validation stops malformed payloads, but gameplay rules still depend on live state: is the player alive, are they an admin, or are they clicking too fast?
+
+Instead of copying the same `if` guards into every handler, attach reusable check functions with `{ checks = { ... } }` or protect an entire module with `RoGrid.checks(...)`.
+
+## Writing reusable checks
+
+A check is a plain Luau function that receives `(player, endpoint, ...args)` and returns `true` to allow the call, or `false` (with an optional reason string) to block it:
+
+```luau title="src/server/Checks.luau"
+--!strict
+local Players = game:GetService("Players")
+local RoGrid = require("@rogrid")
+
+local Checks = {}
+
+function Checks.isAlive(player: Player, _endpoint: RoGrid.Endpoint): boolean
+	local character = player.Character
+	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+	return humanoid ~= nil and humanoid.Health > 0
+end
+
+local ADMIN_IDS: { [number]: boolean } = {
+	[12345678] = true,
+}
+
+function Checks.isAdmin(player: Player, _endpoint: RoGrid.Endpoint): (boolean, string?)
+	if ADMIN_IDS[player.UserId] then
+		return true
+	end
+	return false, "AdminOnly"
+end
+
+function Checks.cooldown(seconds: number): RoGrid.Check
+	local lastUsed: { [Player]: number } = {}
+	Players.PlayerRemoving:Connect(function(player)
+		lastUsed[player] = nil
+	end)
+
+	return function(player: Player): (boolean, string?)
+		local now = os.clock()
+		local prev = lastUsed[player]
+		if prev ~= nil and (now - prev) < seconds then
+			return false, "Cooldown"
+		end
+		lastUsed[player] = now
+		return true
+	end
+end
+
+return Checks
+```
+
+## Protecting one endpoint
+
+Pass `{ checks = { ... } }` on any server `RoGrid.event`, `RoGrid.unreliable`, or `RoGrid.request`:
+
+```luau title="src/server/Combat.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Checks = require("@server/Checks")
+
+local Combat = {}
+
+Combat.swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
+	print(`{player.Name} swung toward {targetPosition}`)
+end, {
+	checks = { Checks.isAlive, Checks.cooldown(0.4) },
+})
+
+return Combat
+```
+
+Checks run in order right after RoGrid validates the argument types, stopping at the first `false`:
+
+- On **`RoGrid.event`** and **`RoGrid.unreliable`**, a failed check quietly drops the call.
+- On **`RoGrid.request`**, a failed check rejects the client's `.invoke()` with your reason string (or `"Request rejected"` if you returned `false` alone).
+- If a check throws an error or forgets to return a boolean, RoGrid logs a server warning and blocks the call.
+
+## Protecting an entire module (`RoGrid.checks`)
+
+When every endpoint in a file shares the same guard (such as an admin panel), call `RoGrid.checks({ ... })` once at the top level of that server module:
+
+```luau title="src/server/Admin.luau"
+--!strict
+local RoGrid = require("@rogrid")
+local Checks = require("@server/Checks")
+
+RoGrid.checks({ Checks.isAdmin })
+
+local Admin = {}
+
+Admin.kickPlayer = RoGrid.event(function(player: Player, targetName: string)
+	-- Only runs if Checks.isAdmin returned true
+end)
+
+Admin.grantGold = RoGrid.request(function(player: Player, amount: number): boolean
+	return true
+end, {
+	-- Runs after Checks.isAdmin
+	checks = { Checks.cooldown(2) },
+})
+
+return Admin
+```
+
+Module checks always run before per-endpoint checks.
+
+## Good to know
+
+- **Same-server direct calls bypass checks:** Calling `Combat.swingSword(player, pos)` directly from another server script runs the handler locally without network validation or checks.
+- **Async checks:** Checks on `RoGrid.event` and `RoGrid.request` may yield (for example `GetRankInGroup` or game pass lookups), and RoGrid automatically cancels the call if the player leaves mid-yield. Put cheap synchronous checks first and stateful checks like cooldowns last if an earlier check yields. Checks on `RoGrid.unreliable` must stay synchronous.
+- **Boot-time typo safety:** Inline check lists (`{ Checks.isAlive, Checks.isAdmin }`) are counted at compile time so a typo that evaluates to `nil` fails loudly on server boot instead of silently skipping a guard.
+
+<details>
+<summary>Tip: Mixed check lists with Luau's old type solver</summary>
+
+If you use the older Luau type solver and mix a 1-argument function `(player: Player) -> (boolean, string?)` with a `RoGrid.Check` value inside `{ checks = { ... } }`, the old solver may report an argument-count mismatch. Give checks the `(player: Player, _endpoint: RoGrid.Endpoint)` signature, annotate the table as `:: { RoGrid.Check }`, or enable the new Luau solver.
+
+</details>

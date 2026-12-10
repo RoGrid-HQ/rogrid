@@ -51,3 +51,15 @@ export function rewriteDocsBaseLinks(markdown: string, base: string): string {
   if (base === '/docs') return markdown;
   return markdown.replace(/\]\(\/docs(\/[^)\s]*)?\)/g, (_, rest) => `](${base}${rest || '/'})`);
 }
+
+export function cleanMdxForMarkdown(mdx: string): string {
+  return mdx
+    .replace(/^import\s+[^\n]+\n?/gm, '')
+    .replace(/<StackBar\b[^>]*\/>\s*\n?/g, '')
+    .replace(/<Tabs\b[^>]*>\s*\n?/g, '')
+    .replace(/<\/Tabs>\s*\n?/g, '\n')
+    .replace(/<TabItem\b[^>]*label=["']([^"']+)["'][^>]*>\s*\n?/g, '#### $1\n\n')
+    .replace(/<\/TabItem>\s*\n?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
