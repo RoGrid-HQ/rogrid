@@ -4,6 +4,7 @@ use full_moon::ast::{Ast, Expression, FunctionArgs, FunctionCall, Prefix, Suffix
 use full_moon::tokenizer::{TokenReference, TokenType};
 use full_moon::visitors::Visitor;
 
+use crate::assets::{self, SubmoduleRealm};
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util::{self, PathResolution};
@@ -168,6 +169,7 @@ pub struct RewriteOutput {
     pub rewritten_source: String,
     pub diagnostics: Vec<Diagnostic>,
     pub net_imports: Vec<NetImportRef>,
+    pub rogrid_submodules: Vec<String>,
 }
 
 /// Rewrites all `@alias` string literals inside `require("...")` while preserving
@@ -189,6 +191,7 @@ pub fn rewrite_module(
     let mut edits: Vec<ByteEdit> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut net_imports: Vec<NetImportRef> = Vec::new();
+    let mut rogrid_submodules: Vec<String> = Vec::new();
 
     let pm = crate::adapters::create_package_manager(config.package_manager);
     let server_root = project_root.join(&config.paths.server);
@@ -217,19 +220,8 @@ pub fn rewrite_module(
             }
 
             match alias {
-                "rogrid" => {
-                    if subpath.is_some() {
-                        diagnostics.push(
-                            Diagnostic::error(
-                                codes::IMPORT_UNKNOWN_ALIAS,
-                                format!(
-                                    "invalid `@rogrid` subpath `{req}`; use `require(\"@rogrid\")`"
-                                ),
-                            )
-                            .with_file(source_file.to_path_buf())
-                            .with_span(span),
-                        );
-                    } else {
+                "rogrid" => match subpath {
+                    None => {
                         edits.push(ByteEdit {
                             start: occ.start_byte,
                             end: occ.end_byte,
@@ -239,7 +231,102 @@ pub fn rewrite_module(
                             ),
                         });
                     }
-                }
+                    Some(sub) if sub.is_empty() || sub.contains('/') => {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::IMPORT_UNKNOWN_ALIAS,
+                                format!(
+                                    "invalid `@rogrid` subpath `{req}`; use `require(\"@rogrid\")` or a bundled `@rogrid/<name>` submodule"
+                                ),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span)
+                            .with_help(format!(
+                                "available submodules: {}",
+                                assets::submodule_names_list()
+                            )),
+                        );
+                    }
+                    Some(sub) => {
+                        if let Some(def) = assets::find_submodule(sub) {
+                            let allowed = matches!(
+                                (def.realm, realm),
+                                (SubmoduleRealm::Client, Realm::Client)
+                                    | (SubmoduleRealm::Server, Realm::Server)
+                            );
+                            if allowed {
+                                let target_path = match def.realm {
+                                    SubmoduleRealm::Client => {
+                                        format!(
+                                            "@game/ReplicatedStorage/RoGrid/Modules/{}",
+                                            def.name
+                                        )
+                                    }
+                                    SubmoduleRealm::Server => {
+                                        format!(
+                                            "@game/ServerScriptService/RoGridModules/{}",
+                                            def.name
+                                        )
+                                    }
+                                };
+                                if !rogrid_submodules.iter().any(|s| s == def.name) {
+                                    rogrid_submodules.push(def.name.to_string());
+                                }
+                                edits.push(ByteEdit {
+                                    start: occ.start_byte,
+                                    end: occ.end_byte,
+                                    replacement: format!("{q}{target_path}{q}", q = occ.quote_char),
+                                });
+                            } else {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        codes::IMPORT_CROSS_REALM,
+                                        format!(
+                                            "{} module cannot import {}-only submodule `{req}`",
+                                            realm.as_str(),
+                                            def.realm.as_str()
+                                        ),
+                                    )
+                                    .with_file(source_file.to_path_buf())
+                                    .with_span(span)
+                                    .with_help(format!(
+                                        "`@rogrid/{}` can only be imported from `src/{}/`",
+                                        def.name,
+                                        def.realm.as_str()
+                                    )),
+                                );
+                            }
+                        } else if let Some(def) = assets::find_submodule_case_insensitive(sub) {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::IMPORT_CASE_MISMATCH,
+                                    format!(
+                                        "case-sensitivity mismatch in `require(\"{req}\")`: `@rogrid/*` submodules use lowercase names"
+                                    ),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(format!(
+                                    "use `require(\"@rogrid/{}\")` instead",
+                                    def.name
+                                )),
+                            );
+                        } else {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::IMPORT_UNKNOWN_ALIAS,
+                                    format!("unknown `@rogrid` submodule `{req}`"),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(format!(
+                                    "available submodules: {}",
+                                    assets::submodule_names_list()
+                                )),
+                            );
+                        }
+                    }
+                },
 
                 "shared" => {
                     let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
@@ -607,7 +694,7 @@ pub fn rewrite_module(
                         .with_file(source_file.to_path_buf())
                         .with_span(span)
                         .with_help(
-                            "supported aliases: `@rogrid`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`",
+                            "supported aliases: `@rogrid`, `@rogrid/*`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`",
                         ),
                     );
                 }
@@ -697,6 +784,7 @@ pub fn rewrite_module(
         rewritten_source: rewritten,
         diagnostics,
         net_imports,
+        rogrid_submodules,
     }
 }
 

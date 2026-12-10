@@ -326,11 +326,11 @@ pub fn emit_project_with_options(
         let dest = stubs::module_file_path(&realm_out_base, &m.module_path, m.is_init);
 
         // Entry scripts (`src/server/main.luau` / `src/client/main.luau`), tag behavior modules,
-        // and `RoGrid.onPlayer(...)` hook modules are required as ModuleScripts by `RoGridBoot.*`.
-        // Append `\nreturn nil\n` at the VERY END if they don't already end with a return
-        // statement — preserving line numbers 1..N 1:1 with `src/`.
+        // `RoGrid.onPlayer(...)` hook modules, and modules importing auto-boot `@rogrid/*` submodules
+        // are required as ModuleScripts by `RoGridBoot.*`. Append `\nreturn nil\n` at the VERY END
+        // if they don't already end with a return statement — preserving line numbers 1..N 1:1 with `src/`.
         let is_auto_booted = (m.realm == Realm::Server || m.realm == Realm::Client)
-            && (m.module_path == "main" || !m.tags.is_empty() || m.has_player_hooks);
+            && (m.module_path == "main" || m.is_auto_booted());
         let content = if is_auto_booted && !m.has_top_level_return {
             if m.rewritten_source.ends_with('\n') {
                 format!("{}return nil\n", m.rewritten_source)
@@ -345,8 +345,15 @@ pub fn emit_project_with_options(
     }
 
     // 2. Emit bundled runtime (Dev also emits server-only `ServerScriptService/RoGridInspector.luau`)
+    // and tree-shaken `@rogrid/*` submodules actually imported by user code.
     emit_runtime(&stage_out, mode).map_err(|e| {
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit runtime: {e}"))
+    })?;
+    emit_submodules(ir, &stage_out).map_err(|e| {
+        Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!("failed to emit submodules: {e}"),
+        )
     })?;
 
     // 3. Emit generated Schema.luau with runtime validators & revision hash
@@ -454,6 +461,45 @@ fn emit_runtime(out_dir: &Path, mode: EmitMode) -> anyhow::Result<()> {
             server_dir.join("RoGridInspector.luau"),
             inspector_src.as_ref(),
         )?;
+    }
+
+    Ok(())
+}
+
+/// Emits only the `@rogrid/*` submodules actually imported by user modules in `ir`:
+/// - Client submodules -> `<out_dir>/ReplicatedStorage/RoGrid/Modules/<name>.luau`
+/// - Server submodules -> `<out_dir>/ServerScriptService/RoGridModules/<name>.luau`
+fn emit_submodules(ir: &ProjectIR, out_dir: &Path) -> anyhow::Result<()> {
+    let used: HashSet<&str> = ir
+        .modules
+        .iter()
+        .flat_map(|m| m.rogrid_submodules.iter().map(String::as_str))
+        .collect();
+    if used.is_empty() {
+        return Ok(());
+    }
+
+    for sub in assets::SUBMODULES {
+        if !used.contains(sub.name) {
+            continue;
+        }
+        let raw = assets::submodule_source(sub);
+        let rewritten = assets::rewrite_submodule_runtime_require(
+            raw.as_ref(),
+            "@game/ReplicatedStorage/RoGrid",
+        );
+        let target_dir = match sub.realm {
+            assets::SubmoduleRealm::Client => out_dir
+                .join("ReplicatedStorage")
+                .join("RoGrid")
+                .join("Modules"),
+            assets::SubmoduleRealm::Server => {
+                out_dir.join("ServerScriptService").join("RoGridModules")
+            }
+        };
+        fs::create_dir_all(&target_dir)
+            .with_context(|| format!("failed to create {}", target_dir.display()))?;
+        fs::write(target_dir.join(format!("{}.luau", sub.name)), rewritten)?;
     }
 
     Ok(())

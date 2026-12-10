@@ -261,6 +261,7 @@ export type MirrorStateHandle<T = any> = {
 	sync: (player: any, data: T) -> (boolean, string?),
 	detach: (player: any) -> (),
 	status: (player: any) -> SavedStateStatus,
+	validate: Validator,
 }
 
 export type PublicPlayerMapHandle<T = any> = {
@@ -320,21 +321,31 @@ export type Destroyable = {
 export type Cleanable = (() -> ...any) | RBXScriptConnection | StateConnection | Instance | Destroyable | thread
 
 export type ClientStateProxy<T = any> = {
+	isReady: () -> boolean,
+	peek: () -> T?,
 	get: () -> T,
 	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
+	subscribe: (fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
 }
 
 export type ClientManagedStateProxy<T = any> = {
 	isReady: () -> boolean,
+	peek: () -> T?,
 	get: () -> T,
 	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
+	subscribe: (fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
 }
 
 export type ClientMapProxy<K = any, T = any> = {
+	isReady: () -> boolean,
+	peek: (key: K) -> T?,
+	peekAll: () -> { [K]: T }?,
 	get: (key: K) -> T?,
 	all: () -> { [K]: T },
 	watch: (key: K, fn: (value: T?, previous: T?) -> ()) -> StateConnection,
 	watchAll: (fn: (key: K, value: T?, previous: T?) -> ()) -> StateConnection,
+	subscribe: (fn: (all: { [K]: T }?, ready: boolean) -> ()) -> StateConnection,
+	subscribeKey: (key: K, fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
 }
 
 export type RuntimeSchema = {

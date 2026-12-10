@@ -245,6 +245,7 @@ pub fn parse_project_with_wire_override(
             states,
             tags,
             has_player_hooks,
+            rogrid_submodules: rw.rogrid_submodules,
             type_imports,
         });
     }

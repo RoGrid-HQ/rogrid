@@ -37,6 +37,7 @@ Env.EMPTY_PACKED = table.freeze({ n = 0 })
 
 local injectedEnv: RuntimeEnv? = nil
 local envGeneration = 0
+local serverClosing = false
 local cachedIsStudio: boolean? = nil
 local rogridFacade: any = nil
 local activeInspector: any = nil
@@ -109,6 +110,7 @@ end
 function Env.clearRuntimeState()
 	Env.detachInspector()
 	envGeneration += 1
+	serverClosing = false
 	cachedIsStudio = nil
 	table.clear(helloRateState)
 	table.clear(warnRateState)
@@ -221,6 +223,27 @@ function Env.getPlayers(): any
 		return injectedEnv.Players
 	end
 	return (game :: any):GetService("Players")
+end
+
+function Env.isClosing(): boolean
+	return serverClosing
+end
+
+function Env.setClosing(value: boolean)
+	serverClosing = value == true
+end
+
+function Env.bindToClose(callback: () -> ())
+	assert(type(callback) == "function", "RoGrid._internal.bindToClose expects a callback function")
+	if injectedEnv ~= nil and injectedEnv.bindToClose ~= nil then
+		injectedEnv.bindToClose(callback)
+		return
+	end
+	if game ~= nil and type((game :: any).BindToClose) == "function" then
+		pcall(function()
+			(game :: any):BindToClose(callback)
+		end)
+	end
 end
 
 function Env.getCollectionService(): any

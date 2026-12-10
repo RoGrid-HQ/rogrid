@@ -1140,6 +1140,16 @@ function SavedState.mirrorState<T>(defaults: T): MirrorStateHandle<T>
 		handle._lockForDetach(player)
 	end
 
+	function handle.validate(value: any): (boolean, string?)
+		if validator ~= nil then
+			return validator(value)
+		end
+		if type(value) == "table" then
+			return true, nil
+		end
+		return false, "expected table"
+	end
+
 	function handle._bind(key: string, validateValue: Validator?)
 		stateLabel = key
 		validator = validateValue

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::assets;
 use crate::emitter::validators::luau_string_literal;
 use crate::fs_util;
 use crate::ir::{EndpointKind, ModuleIR, ProjectIR, StateKind};
@@ -180,6 +181,8 @@ export type MirrorStateHandle<T> = {{
 	detach: (player: Player) -> (),
 	--- Returns `"pending"`, `"attached"`, or `"detached"` for `player`.
 	status: (player: Player) -> SavedStateStatus,
+	--- Compiled runtime validator for this store's schema (can be passed directly to Lyra's `config.schema`).
+	validate: (value: any) -> (boolean, string?),
 }}
 
 export type PublicPlayerMapHandle<T> = {{
@@ -240,6 +243,53 @@ export type PrivateKeyedMapHandle<K, T> = {{
 
 export type StateConnection = {{
 	Disconnect: (self: StateConnection) -> (),
+}}
+
+export type ClientStateProxy<T> = {{
+	--- Returns `true` once the client has received the initial replicated state snapshot.
+	isReady: () -> boolean,
+	--- Non-yielding read of the latest frozen snapshot, or `nil` before hydration.
+	peek: () -> T?,
+	--- Waits for initial hydration, then returns the latest frozen snapshot.
+	get: () -> T,
+	--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`.
+	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
+	--- Non-yielding subscription for UI bindings; fires on hydration and updates with `(value, ready)`.
+	subscribe: (fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
+}}
+
+export type ClientManagedStateProxy<T> = {{
+	--- Returns `true` once the server has attached/synced this player's saved state.
+	isReady: () -> boolean,
+	--- Non-yielding read of the latest frozen snapshot, or `nil` while pending or detached.
+	peek: () -> T?,
+	--- Waits until this store is attached/synced, then returns the latest frozen snapshot.
+	get: () -> T,
+	--- Fires once when this store attaches (immediately if already ready), then on every future change.
+	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
+	--- Non-yielding subscription for UI bindings; fires on attach `(value, true)`, updates `(next, true)`, and detach `(nil, false)`.
+	subscribe: (fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
+}}
+
+export type ClientMapProxy<K, T> = {{
+	--- Returns `true` once the client has received the initial replicated state snapshot.
+	isReady: () -> boolean,
+	--- Non-yielding read of the latest frozen row for `key`, or `nil` if absent or before hydration.
+	peek: (key: K) -> T?,
+	--- Non-yielding read of the cached frozen map snapshot, or `nil` before hydration.
+	peekAll: () -> {{ [K]: T }}?,
+	--- Waits for hydration, then returns the latest frozen row for `key`, or `nil` if absent.
+	get: (key: K) -> T?,
+	--- Waits for hydration, then returns a frozen snapshot of all visible rows.
+	all: () -> {{ [K]: T }},
+	--- Fires immediately once with `(value, nil)`, then on every change or removal for `key`.
+	watch: (key: K, fn: (value: T?, previous: T?) -> ()) -> StateConnection,
+	--- Fires immediately for every visible row, then on every add, change, or removal (`value == nil` when removed).
+	watchAll: (fn: (key: K, value: T?, previous: T?) -> ()) -> StateConnection,
+	--- Non-yielding subscription for UI bindings; fires on hydration and map changes with `(all, ready)`.
+	subscribe: (fn: (all: {{ [K]: T }}?, ready: boolean) -> ()) -> StateConnection,
+	--- Non-yielding per-key subscription for UI bindings; fires on hydration and key changes with `(value, ready)`.
+	subscribeKey: (key: K, fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
 }}
 
 export type Cleanable =
@@ -325,7 +375,22 @@ export type RoGridApi = {{
 return (nil :: any) :: RoGridApi
 "#
     );
-    fs_util::safe_write_file(&ir.project_root, &dir.join("init.luau"), content)?;
+    let init_path = dir.join("init.luau");
+    if fs::read_to_string(&init_path).ok().as_deref() != Some(content.as_str()) {
+        fs_util::safe_write_file(&ir.project_root, &init_path, content)?;
+    }
+
+    // Always emit all bundled `@rogrid/*` submodule stubs so editors / Luau-LSP have
+    // autocomplete and strict types before the user adds their first import.
+    for sub in assets::SUBMODULES {
+        let raw = assets::submodule_source(sub);
+        let stub_content = assets::rewrite_submodule_runtime_require(raw.as_ref(), "@rogrid");
+        let sub_path = dir.join(format!("{}.luau", sub.name));
+        if fs::read_to_string(&sub_path).ok().as_deref() != Some(stub_content.as_str()) {
+            fs_util::safe_write_file(&ir.project_root, &sub_path, stub_content)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -347,8 +412,11 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     )
     .unwrap();
 
-    if !m.type_imports.is_empty() {
+    if !m.type_imports.is_empty() || !m.states.is_empty() {
         writeln!(buf).unwrap();
+        if !m.states.is_empty() {
+            writeln!(buf, "local __RoGrid = require(\"@rogrid\")").unwrap();
+        }
         for (local_name, alias_path) in &m.type_imports {
             writeln!(
                 buf,
@@ -361,9 +429,11 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
 
     if !m.states.is_empty() {
         writeln!(buf).unwrap();
-        writeln!(buf, "export type StateConnection = {{").unwrap();
-        writeln!(buf, "\tDisconnect: (self: StateConnection) -> (),").unwrap();
-        writeln!(buf, "}}").unwrap();
+        writeln!(
+            buf,
+            "export type StateConnection = __RoGrid.StateConnection"
+        )
+        .unwrap();
         for st in &m.states {
             writeln!(
                 buf,
@@ -400,72 +470,28 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     }
     for st in &m.states {
         let ro_name = format!("ReadOnly_{}", st.name);
-        writeln!(buf, "\t{}: {{", st.name).unwrap();
         match st.kind {
             StateKind::Global | StateKind::Player => {
-                writeln!(buf, "\t\tget: () -> {ro_name},").unwrap();
-                writeln!(
-                    buf,
-                    "\t\t--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`."
-                )
-                .unwrap();
-                writeln!(
-                    buf,
-                    "\t\twatch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
-                )
-                .unwrap();
+                writeln!(buf, "\t{}: __RoGrid.ClientStateProxy<{ro_name}>,", st.name).unwrap();
             }
             StateKind::SavedPlayer | StateKind::MirrorPlayer => {
                 writeln!(
                     buf,
-                    "\t\t--- Returns `true` once the server has attached/synced this player's saved state."
-                )
-                .unwrap();
-                writeln!(buf, "\t\tisReady: () -> boolean,").unwrap();
-                writeln!(
-                    buf,
-                    "\t\t--- Waits until this store is attached/synced, then returns the latest frozen snapshot."
-                )
-                .unwrap();
-                writeln!(buf, "\t\tget: () -> {ro_name},").unwrap();
-                writeln!(
-                    buf,
-                    "\t\t--- Fires once when this store attaches (immediately if already ready), then on every future change."
-                )
-                .unwrap();
-                writeln!(
-                    buf,
-                    "\t\twatch: (fn: (value: {ro_name}, previous: {ro_name}?) -> ()) -> StateConnection,"
+                    "\t{}: __RoGrid.ClientManagedStateProxy<{ro_name}>,",
+                    st.name
                 )
                 .unwrap();
             }
             StateKind::PublicMap | StateKind::PrivateMap => {
                 let key_ty = st.key_kind.map(|k| k.as_str()).unwrap_or("string");
-                writeln!(buf, "\t\tget: (key: {key_ty}) -> {ro_name}?,").unwrap();
-                writeln!(buf, "\t\tall: () -> {{ [{key_ty}]: {ro_name} }},").unwrap();
                 writeln!(
                     buf,
-                    "\t\t--- Fires immediately once with `(value, nil)`, then on every change or removal for `key`."
-                )
-                .unwrap();
-                writeln!(
-                    buf,
-                    "\t\twatch: (key: {key_ty}, fn: (value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
-                )
-                .unwrap();
-                writeln!(
-                    buf,
-                    "\t\t--- Fires immediately for every visible row, then on every add, change, or removal (`value == nil` when removed)."
-                )
-                .unwrap();
-                writeln!(
-                    buf,
-                    "\t\twatchAll: (fn: (key: {key_ty}, value: {ro_name}?, previous: {ro_name}?) -> ()) -> StateConnection,"
+                    "\t{}: __RoGrid.ClientMapProxy<{key_ty}, {ro_name}>,",
+                    st.name
                 )
                 .unwrap();
             }
         }
-        writeln!(buf, "\t}},").unwrap();
     }
     writeln!(buf, "}}\n").unwrap();
     writeln!(buf, "return (nil :: any) :: NetView").unwrap();

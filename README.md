@@ -15,6 +15,7 @@ Docs: **[rogrid.dev/docs](https://rogrid.dev/docs/)** | Agent index: **[rogrid.d
 - **Built-in Live Network & State Inspector (dev-only):** Stream every `C->S` and `S->C` call, per-check rejection pipeline, `RoGrid.state` / `RoGrid.playerState` diff, and unused endpoint during `rogrid dev` to a local browser UI and structured `rogrid inspect` CLI (`--json` / `--ndjson`), with no inspector module, metadata, or network traffic in `rogrid build` or `rogrid eject`.
 - **In-place alias rewriting:** Only rewrites `@alias` strings inside `require("...")`, keeping your formatting and comments intact and mapping Studio stack traces back to `src/`.
 - **First-class Luau-LSP DX:** Manages a single root `.luaurc`, typed `@net/*` network stubs, and a `.rogrid/sourcemap.json` mapped directly to `src/`.
+- **Bundled `@rogrid/*` submodules (tree-shaken):** Import `@rogrid/react`, `@rogrid/fusion`, or `@rogrid/vide` on the client and `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` on the server with strict editor types, realm enforcement, and zero unused modules emitted in `rogrid build` or `rogrid eject`.
 - **Ecosystem-native with zero lock-in:** Works with **Rojo**, **Argon**, and **Native Roblox Studio Script Sync**, plus **Pesde**, **Wally**, or zero package managers, and includes `rogrid eject` as a clean exit ramp.
 
 ---
@@ -48,7 +49,6 @@ rogrid dev
 | Command | Description |
 | :--- | :--- |
 | `rogrid init [dir]` | Scaffold a new project (`rogrid.toml`, `.gitignore`, `.vscode/settings.json`, starter modules) and emit initial stubs/sourcemap. Supports `--name`, `--sync rojo\|argon\|studio`, `--pm none\|pesde\|wally`, and `--yes`. |
-| `rogrid add datastore <lib>` | Generate a user-owned, auto-loaded `src/server/DataStore.luau` wired to `RoGrid.savedState` / `RoGrid.mirrorState` (`profilestore`, `profileservice`, `lapis`, `documentservice`, `datakeep`, `lyra`, `raw`), with `--diff` and `--update` template upgrades. |
 | `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion & Live Inspector server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--plugin-port`, `--no-plugin`). |
 | `rogrid inspect <cmd>` | Query live or ended Studio sessions from your terminal (`events`, `state`, `endpoints`, `summary`, `logs`, `url`) with `--json` / `--ndjson` output and filters. |
 | `rogrid plugin <cmd>` | Manage the optional Roblox Studio live companion plugin (`install`, `uninstall`, `status`, `export`). |
@@ -169,7 +169,8 @@ conn:Disconnect()
 | `RoGrid.request` | Client → server RPC | Asking the server for an answer (purchase item, fetch loadout) |
 | `RoGrid.state` | Server → all clients | One shared global value (match phase, round timer, current map) |
 | `RoGrid.playerState` | Server → owning client | Strictly private session truth (temp buffs, match inventory, settings) |
-| `RoGrid.savedState` / `RoGrid.mirrorState` | Server → owning client | DataStore-backed player data wired to ProfileStore, ProfileService, Lapis, DocumentService, DataKeep, Lyra, or raw `DataStoreService` |
+| `RoGrid.savedState` / `RoGrid.mirrorState` | Server → owning client | DataStore-backed player data wired to `@rogrid/profilestore`, `@rogrid/lapis`, `@rogrid/lyra`, or manual adapters (ProfileService, DocumentService, DataKeep, raw `DataStoreService`) |
+| `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide` | Client UI bindings | Tree-shaken, non-yielding reactive hooks/binders for React-Lua, Fusion 0.3, and Vide |
 | `RoGrid.publicMap` | Server → all clients | Keyed public collections (player kills/teams, team scores, plots, bosses) |
 | `RoGrid.privateMap` | Server → chosen viewers | Keyed private collections (team plans, match secrets, spectator views) |
 | `RoGrid.tag` | Server or client world | Attaching lifecycle behavior to `CollectionService`-tagged Studio objects |

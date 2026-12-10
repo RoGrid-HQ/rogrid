@@ -50,11 +50,11 @@ Common causes:
 
 Common causes:
 - Unknown `@alias` prefix (for example `require("@utils/Math")`).
-- Subpath passed to `@rogrid` (for example `require("@rogrid/foo")` instead of `require("@rogrid")`).
+- Unknown or nested `@rogrid/*` submodule path (for example `require("@rogrid/foo")` or `require("@rogrid/react/extra")`). Valid submodules are `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`, `@rogrid/profilestore`, `@rogrid/lapis`, and `@rogrid/lyra`.
 - Missing module path after `@shared/`, `@server/`, `@client/`, `@packages/`, or `@serverpackages/`.
 - Invalid `@net` path that does not start with `@net/server/` or `@net/client/`.
 
-**Fix:** Use one of the supported aliases: `@rogrid`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
+**Fix:** Use one of the supported aliases: `@rogrid`, `@rogrid/<submodule>`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
 
 ### `import/not-found`
 
@@ -71,9 +71,9 @@ Common causes:
 **Cross-realm boundary violation.**
 
 Common causes:
-- Client code importing `@server/*`, `@net/client/*`, or `@serverpackages/*`.
-- Server code importing `@client/*` or `@net/server/*`.
-- Shared code importing `@server/*`, `@client/*`, `@net/*`, or `@serverpackages/*`.
+- Client code importing `@server/*`, `@net/client/*`, `@serverpackages/*`, or server-only submodules (`@rogrid/profilestore`, `@rogrid/lapis`, `@rogrid/lyra`).
+- Server code importing `@client/*`, `@net/server/*`, or client-only submodules (`@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`).
+- Shared code importing `@server/*`, `@client/*`, `@net/*`, `@serverpackages/*`, or any realm-specific `@rogrid/*` submodule.
 - A relative require (`../...`) escaping its realm directory.
 
 **Fix:**
@@ -87,7 +87,7 @@ Common causes:
 **Case-sensitivity mismatch in `require` path.**
 
 Common causes:
-- On case-insensitive filesystems (Windows or default macOS), the casing in `require("...")` differs from the actual directory or filename on disk (for example requiring `@server/lobby` when the file is `src/server/Lobby.luau`).
+- On case-insensitive filesystems (Windows or default macOS), the casing in `require("...")` differs from the actual directory or filename on disk (for example requiring `@server/lobby` when the file is `src/server/Lobby.luau`), or a `@rogrid/*` submodule name is capitalized (for example `@rogrid/React` instead of `@rogrid/react`).
 
 **Fix:** Update the `require("...")` string to match the exact filename casing reported by the diagnostic.
 
