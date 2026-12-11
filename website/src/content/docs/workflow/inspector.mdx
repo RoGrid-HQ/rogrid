@@ -31,7 +31,7 @@ rogrid plugin install
 ### Network tab
 - **Every `C->S` and `S->C` call:** Search by endpoint, player, error, or decoded payload with `/`, and filter by `All`, `Requests`, `Events`, or `Errors`.
 - **Check pipeline breakdown:** Click any call to see why it passed or failed (`Types -> isAlive -> cooldown -> hasGold`) with per-check timings and rejection reasons.
-- **Burst folding & size warnings:** High-frequency ticks fold cleanly (`x48 batched`) while errors stay pinned, and `RoGrid.unreliable` payloads near Roblox's ~900-byte drop limit are highlighted.
+- **Burst folding & size warnings:** High-frequency ticks fold cleanly (`x48 batched`) while errors stay pinned, and `RoGrid.unreliable` payloads at or above 850 bytes (approaching Roblox's 1,024-byte `UnreliableRemoteEvent` limit) are highlighted.
 - **Replay & test exploits:** Click **Replay** on any client-to-server call to tweak arguments and re-run it against live Play Solo (toggle `--raw` on standard endpoints to test malformed inputs).
 
 ### State tab

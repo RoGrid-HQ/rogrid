@@ -108,25 +108,25 @@ Common causes:
 
 Common causes:
 - Declaring `RoGrid.request(...)` inside `src/client/`. Invoking a client from the server (`InvokeClient`) is disallowed because it can hang server threads indefinitely.
-- Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, or `RoGrid.tag` inside `src/shared/`.
-- Declaring `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, or `RoGrid.checks` outside `src/server/` (in `src/client/` or `src/shared/`).
+- Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.onPlayer`, or `RoGrid.tag` inside `src/shared/`.
+- Declaring `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.checks`, or `<Adapter>.store(...)` (`ProfileStore.store`, `Lapis.store`, `Lyra.store`) outside `src/server/` (in `src/client/` or `src/shared/`).
 
-**Fix:** Move endpoints and tag bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, and `RoGrid.checks` into `src/server/`.
+**Fix:** Move endpoints, `RoGrid.onPlayer`, and `RoGrid.tag` bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move state, DataStore `.store(...)`, and `RoGrid.checks` declarations into `src/server/`.
 
 ### `api/malformed-call`
 
-**Malformed, unknown, dynamic, or non-top-level `RoGrid.*` call.**
+**Malformed, unknown, dynamic, or non-top-level `RoGrid.*` or adapter call.**
 
 Common causes:
-- Calling `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`, or `RoGrid.tag` inside a function, loop, or conditional block instead of statically at module top level.
+- Calling `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.onPlayer`, `RoGrid.tag`, or `<Adapter>.store(...)` inside a function, loop, or conditional block instead of statically at module top level.
 - Calling `RoGrid.checks(...)` more than once in the same server module, or in a server module that declares no endpoints.
-- Passing a variable reference instead of an inline `function(...) ... end` literal.
-- Calling `RoGrid.*` without parentheses, with the wrong number of arguments, or chaining calls on the result.
+- Passing a variable reference instead of an inline `function(...) ... end` literal to an endpoint.
+- Calling `RoGrid.*` or `<Adapter>.store` without parentheses, with the wrong number of arguments, with a non-string store name on `<Adapter>.store(...)`, or chaining calls on the result.
 - Passing a non-literal or empty tag name to `RoGrid.tag`.
-- Passing a function literal to `RoGrid.state` or `RoGrid.playerState` (pass the starting value directly instead).
+- Passing a function literal to `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, or `<Adapter>.store(...)` (pass the starting value directly instead).
 - Calling an unknown method on `RoGrid`.
 
-**Fix:** Declare endpoints and state statically at module top level on the returned module table with inline function literals, and declare `RoGrid.tag("TagName", function(inst: Model) ... end)` as a top-level statement.
+**Fix:** Declare endpoints, states, and `<Adapter>.store(...)` statically at module top level on the returned module table, and declare `RoGrid.tag("TagName", function(inst: Model) ... end)` and `RoGrid.onPlayer(function(player: Player) ... end)` as top-level statements.
 
 ### `api/duplicate-name`
 
@@ -151,12 +151,13 @@ Common causes:
 **Invalid endpoint options table or `checks` list.**
 
 Common causes:
-- Passing an options table to a client-side `RoGrid.event` or `RoGrid.unreliable` (endpoint options are server-only).
-- Passing a non-literal variable instead of a static table literal `{ ... }` for the options table.
-- Using non-named keys or unknown option names (only `checks` is supported; use client-side `.invokeWithTimeout(seconds, ...)` for per-call timeouts, and `checks` or in-handler locks for rate/concurrency rules).
+- Passing `checks` on a client-side `RoGrid.event` or `RoGrid.unreliable` (`checks` is server-only).
+- Passing `batch` on `RoGrid.unreliable` (unreliable endpoints never batch).
+- Passing a non-literal variable instead of a static table literal `{ ... }` for the options table, or a non-literal value for `wire` (`"standard"` or `"buffer"`) or `batch` (`true` or `false`).
+- Using non-named keys or unknown option names (server endpoints support `checks`, `wire`, and on reliable endpoints `batch`; client endpoints support `wire` and on `event` `batch`; use client-side `.invokeWithTimeout(seconds, ...)` for per-call timeouts, and `checks` or in-handler locks for rate/concurrency rules).
 - Passing an empty `{}` list, named keys, primitive literals, or a bare function instead of a list of check functions to `checks` or `RoGrid.checks(...)`.
 
-**Fix:** Pass a static options table literal `{ checks = { ... } }` on server endpoints.
+**Fix:** Pass a static options table literal with supported keys (`checks` on server endpoints only, `wire = "standard" | "buffer"`, and `batch = true | false` on reliable endpoints).
 
 ### `api/missing-player`
 
@@ -198,12 +199,14 @@ Common causes:
 **Invalid replicated state type.**
 
 Common causes:
-- Marking a top-level field of a `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, or `RoGrid.privateMap` record as `read` (prevents `.update()` draft mutation).
+- Marking a top-level field of a `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.publicMap`, or `RoGrid.privateMap` record as `read` (prevents `.update()` draft mutation).
 - Passing a non-record or empty table to `RoGrid.publicMap` / `RoGrid.privateMap`, or using a non-`string` map key inside replicated state (for example `{ [Player]: number }` or `{ [number]: string }`).
+- Using non-DataStore-safe types in `RoGrid.savedState`, `RoGrid.mirrorState`, or `<Adapter>.store(...)` (`Instance`, Roblox DataTypes such as `Vector3` or `CFrame`, `Enum` / `EnumItem`, `buffer`, or arrays of optional values like `{ string? }`).
 
 **Fix:**
 - Remove `read` from top-level fields on the state record type (nested value types may still use `read`).
 - Change map keys to `string`, keying players by `tostring(player.UserId)`.
+- In saved or mirrored state, stick to JSON-safe DataStore types (`boolean`, `number`, `string`, dense arrays `{ T }`, records, string-keyed maps, and literal unions).
 
 ## Build, world place, and plugin
 
@@ -224,11 +227,11 @@ Common causes:
 **Studio place file (`project.place`) error.**
 
 Common causes:
-- Unsupported file extension on `project.place` (expected `.rbxl` or `.rbxlx`).
+- Unsupported file extension on `project.place` (expected `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx`).
 - Place file could not be opened, is corrupt, or failed binary/XML parsing.
-- Place file exceeds the 64 MiB size limit, exceeds 64 levels of instance nesting depth, or contains more than 4,096 unique `CollectionService` tags.
+- Place file exceeds the 64-level instance nesting depth guard.
 
-**Fix:** Re-save the place from Roblox Studio as `.rbxl` or `.rbxlx`, ensure it is within the safety limits, or use the [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for live syncing.
+**Fix:** Re-save the place from Roblox Studio as `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx`, ensure instance nesting stays within 64 levels, or use the [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for live syncing.
 
 ### `plugin/error`
 

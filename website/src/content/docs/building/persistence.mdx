@@ -101,6 +101,7 @@ Update player data from any server module - RoGrid writes through to your DataSt
 --!strict
 local Data = require("@server/Data")
 
+-- Inside any server handler with `player: Player`
 if Data.profile.canWrite(player) then
 	Data.profile.update(player, function(profile)
 		profile.coins += 25
@@ -115,6 +116,7 @@ end
 --!strict
 local Data = require("@server/Data")
 
+-- Inside any server handler with `player: Player`
 if Data.profile.canWrite(player) then
 	Data.profile.update(player, function(profile)
 		profile.coins += 25
@@ -129,6 +131,7 @@ end
 --!strict
 local Data = require("@server/Data")
 
+-- Inside any server handler with `player: Player`
 -- Lyra mutators run in an async transaction and must return true to commit
 Data.profile.update(player, function(profile)
 	profile.coins += 25
@@ -252,6 +255,10 @@ If you vendored ProfileStore, Lapis, or Lyra under a custom path or alias name, 
 :::
 
 ## Saving right before disconnect (`beforeDetach`)
+
+:::note[ProfileStore and Lapis only]
+`beforeDetach` and `canWrite` exist on `savedState` handles (`@rogrid/profilestore` and `@rogrid/lapis`). `@rogrid/lyra` uses a `mirrorState` handle, which does not expose `beforeDetach` or `canWrite` (use Lyra's own transaction APIs or `RoGrid.onLeave` instead).
+:::
 
 If another system tracks temporary values that must be saved right before a player leaves or the server shuts down (such as elapsed playtime), register a synchronous `beforeDetach` hook:
 

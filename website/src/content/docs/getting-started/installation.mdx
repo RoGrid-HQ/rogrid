@@ -79,12 +79,14 @@ Install the [Luau Language Server](https://marketplace.visualstudio.com/items?it
   "luau-lsp.sourcemap.enabled": true,
   "luau-lsp.sourcemap.autogenerate": false,
   "luau-lsp.sourcemap.sourcemapFile": ".rogrid/sourcemap.json",
-  "luau-lsp.ignoreGlobs": [".rogrid/out/**"],
+  "luau-lsp.ignoreGlobs": [".rogrid/out/**", ".rogrid/.staging-*/**"],
   "search.exclude": {
-    "**/.rogrid/out": true
+    "**/.rogrid/out": true,
+    "**/.rogrid/.staging-*": true
   },
   "files.watcherExclude": {
-    "**/.rogrid/out/**": true
+    "**/.rogrid/out/**": true,
+    "**/.rogrid/.staging-*/**": true
   }
 }
 ```

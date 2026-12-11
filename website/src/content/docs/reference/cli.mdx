@@ -46,8 +46,9 @@ rogrid dev [path] [OPTIONS]
 | `[path]` | `.` | Path to the RoGrid project directory. |
 | `--no-sync` | `false` | Run the file watcher without spawning `rojo serve` or `argon serve`. |
 | `--once` | `false` | Run one build cycle (including Studio error overlay on failure) and exit. Exits non-zero if the build fails. |
-| `--debounce-ms <MS>` | `150` | Debounce window in milliseconds for filesystem events. |
-| `--plugin-port <PORT>` | `34873` | Localhost port for the Studio Companion server (`127.0.0.1:<port>`). |
+| `--debounce-ms <MS>` | `150` (or `ROGRID_DEBOUNCE_MS`) | Debounce window in milliseconds for filesystem events. |
+| `--sync-port <PORT>` | Backend default (or `ROGRID_SYNC_PORT`) | Port for the Rojo or Argon live sync server. |
+| `--plugin-port <PORT>` | `34873` (or `ROGRID_COMPANION_PORT`) | Localhost port for the Studio Companion server (`127.0.0.1:<port>`). |
 | `--no-plugin` | `false` | Disable the localhost Studio Companion server and plugin auto-update check. |
 | `--read-only` | `false` | Disable interactive Inspector write commands (`set-state`, `call`, `replay`) for this dev session. |
 
@@ -94,7 +95,7 @@ rogrid inspect events [OPTIONS]
 
 ### `rogrid inspect state`
 
-Prints live replicated `RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, and `RoGrid.privateMap` snapshots along with recent mutation diffs.
+Prints live replicated `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, and `RoGrid.privateMap` snapshots along with recent mutation diffs.
 
 ```sh
 rogrid inspect state [STORE] [OPTIONS]
@@ -319,3 +320,4 @@ rogrid eject [path] [OPTIONS]
 | :--- | :--- | :--- |
 | `[path]` | `.` | Path to the RoGrid project directory. |
 | `-f`, `--force` | `false` | Overwrite existing `ejected/` directory or root `default.project.json`. |
+| `--wire <WIRE>` | Project setting (`rogrid.toml`) | Override wire encoding for the ejected project (`auto`, `buffer`, or `standard`; `standard` emits readable, hand-editable validators). |

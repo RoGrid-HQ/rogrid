@@ -199,6 +199,6 @@ Any file with a top-level `RoGrid.onPlayer(...)` runs automatically at boot (no 
 | `.remove` | - | - | `(key) -> ()` (`string`/`number` only) |
 | `.setViewers` | - | - | `(key, players) -> ()` (`privateMap` only) |
 
-On the client, all proxies also expose non-yielding `.isReady()`, `.peek()`, `.peekAll()`, `.subscribe()`, and `.subscribeKey()` (documented on [UI Framework Bindings](/docs/building/ui-bindings/)).
+On the client, every state proxy exposes non-yielding `.isReady()`, `.peek()`, and `.subscribe()`, while map proxies (`publicMap` / `privateMap`) additionally expose `.peekAll()` and `.subscribeKey()` (documented on [UI Framework Bindings](/docs/building/ui-bindings/)).
 
 </details>

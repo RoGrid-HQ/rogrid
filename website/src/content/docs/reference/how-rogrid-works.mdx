@@ -15,37 +15,42 @@ This page documents RoGrid's compiler architecture, generated runtime artifacts,
 For every `.luau` file under `src/server/`, `src/client/`, and `src/shared/`, the compiler:
 
 1. Parses the file with `full_moon`.
-2. Extracts top-level `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, and `RoGrid.tag` declarations, plus local `type` / `export type` aliases.
-3. Validates every `require("...")` target for realm isolation (`import/cross-realm`), existence (`import/not-found`), valid `@net/*` target (`import/invalid-net-target`), and exact on-disk filename casing (`import/case-mismatch`).
+2. Extracts top-level `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.onPlayer`, and `RoGrid.tag` declarations, plus `ProfileStore.store(...)` / `Lapis.store(...)` / `Lyra.store(...)` adapter calls and local `type` / `export type` aliases.
+3. Validates every `require("...")` target for valid aliases (`import/unknown-alias`), realm isolation (`import/cross-realm`), existence (`import/not-found`), valid `@net/*` target (`import/invalid-net-target`), and exact on-disk filename casing (`import/case-mismatch`).
 4. Rewrites `@alias` string literals inside `require("...")` calls in place, leaving your formatting and comments intact.
 
-For `main.luau` and tag-only modules that omit a top-level `return`, RoGrid appends `return nil` at the end of the compiled file so `RoGridBoot` can `require(...)` them cleanly.
+For `main.luau` and any auto-booted module (`RoGrid.tag`, `RoGrid.onPlayer`, or modules importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra`) that omits a top-level `return`, RoGrid appends `return nil` at the end of the compiled file so `RoGridBoot` can `require(...)` it cleanly while preserving source line numbers 1:1.
 
 ### Accepted static declaration forms
 
-To extract endpoint and state schemas statically, declarations must appear at module top level on the table returned by the module, using inline `function(...) ... end` literals (`api/malformed-call`, `api/unreturned-table`):
+To extract endpoint and state schemas statically, declarations must appear at module top level on the table returned by the module (`api/malformed-call`, `api/unreturned-table`). Endpoints must pass inline `function(...) ... end` literals; state declarations take their initial value directly (factory functions are rejected at compile time and runtime):
 
 1. **Field assignment:** `Lobby.setReady = RoGrid.event(function(player: Player, ready: boolean) ... end)` followed by `return Lobby`.
 2. **Local table constructor:** `local Lobby = { setReady = RoGrid.event(function(...) ... end) }` followed by `return Lobby`.
 3. **Inline return table:** `return { setReady = RoGrid.event(function(...) ... end) }`.
 
-Server endpoint options must be a static table literal (`{ checks = ... }` on server `event`, `unreliable`, and `request`; `api/invalid-options`). Inside `checks`, either an inline list literal `{ fn1, fn2 }`, an immutable same-file local table (`local ADMIN = { fn1, fn2 }`), or a runtime list expression is accepted. `RoGrid.checks(...)` may appear at most once at the top level of a server module that declares at least one endpoint.
+Endpoint options must be a static table literal (`api/invalid-options`):
+- **Server endpoints** (`event`, `unreliable`, `request`) accept `checks`, `wire = "standard" | "buffer"`, and `batch` (boolean; not allowed on `unreliable`).
+- **Client endpoints** accept `wire = "standard" | "buffer"` and (on `event` only) `batch` (boolean).
+
+Inside `checks`, either an inline list literal `{ fn1, fn2 }`, an immutable same-file local table (`local ADMIN = { fn1, fn2 }`), or a runtime list expression is accepted. `RoGrid.checks(...)` may appear at most once at the top level of a server module that declares at least one endpoint.
 
 ### Generated `.rogrid/` and `.luaurc` layout
 
-Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageMode: "strict"`) and the `.rogrid/` directory:
+Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageMode: "strict"`) and the dev `.rogrid/` directory (`rogrid build` and `rogrid eject` emit to isolated `.rogrid/release-out/` and `.rogrid/release.project.json` with no Inspector files):
 
 ```text
-.luaurc                              # Root Luau alias map pointing at src/ and .rogrid/stubs/
+.luaurc                              # Root Luau alias map (src/, .rogrid/stubs/, plus @packages / @serverpackages when configured)
 .rogrid/
-  default.project.json               # Rojo/Argon project mapping .rogrid/out/
+  default.project.json               # Rojo/Argon dev project mapping .rogrid/out/ (plus Packages / ServerPackages when configured)
+  release.project.json               # Rojo/Argon release project mapping .rogrid/release-out/ (emitted by build/eject)
   sourcemap.json                     # Sourcemap pointing at src/ and stubs/ (NOT out/)
   stubs/
-    rogrid/init.luau                 # Typed RoGridApi + WorldTag union
+    rogrid/init.luau                 # Typed RoGridApi + WorldTag union (or `string` when no tags are known)
     rogrid/<submodule>.luau          # Always-emitted @rogrid/* submodule stubs
     net/server/<Module>.luau         # Client-facing read-only network stubs
     net/client/<Module>.luau         # Server-facing read-only network stubs
-  out/
+  out/                               # Dev emit (release-out/ uses the same layout minus RoGridInspector.luau)
     ReplicatedStorage/
       RoGrid/                        # Bundled runtime modules + Schema.luau
         Modules/                     # Tree-shaken client @rogrid/* submodules (only if imported)
@@ -54,6 +59,7 @@ Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageM
       Net/Client/                    # Runtime server->client proxies
     ServerScriptService/
       RoGridBoot.server.luau         # Server bootstrapper + SERVER_TAGS and SERVER_CHECKS metadata
+      RoGridInspector.luau           # Studio Live Inspector server runtime (rogrid dev only; never in build or eject)
       RoGridModules/                 # Tree-shaken server @rogrid/* submodules (only if imported)
       Server/                        # Compiled src/server/
     StarterPlayer/StarterPlayerScripts/
@@ -61,7 +67,7 @@ Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageM
       Client/                        # Compiled src/client/
 ```
 
-Alias rewriting targets in `.rogrid/out/`:
+Alias rewriting targets in `.rogrid/out/` (and `.rogrid/release-out/`):
 - `@rogrid` -> `@game/ReplicatedStorage/RoGrid`
 - `@rogrid/<client-submodule>` -> `@game/ReplicatedStorage/RoGrid/Modules/<name>`
 - `@rogrid/<server-submodule>` -> `@game/ServerScriptService/RoGridModules/<name>`
@@ -77,7 +83,7 @@ Alias rewriting targets in `.rogrid/out/`:
 
 ### `ReplicatedStorage.__RoGridNet`
 
-During server initialization, `RoGrid._internal.initServer(Schema, SERVER_TAGS, SERVER_CHECKS)` creates:
+During server initialization, `RoGrid._internal.initServer(Schema[, SERVER_TAGS][, SERVER_CHECKS])` passes only the metadata tables needed by the project (`nil` fills the tag slot when only `SERVER_CHECKS` exists) and creates:
 
 ```text
 ReplicatedStorage/
@@ -86,37 +92,48 @@ ReplicatedStorage/
       Revision: string   # 64-bit FNV-1a hex hash (16 lowercase hex chars)
       Ready: boolean     # Set to true once all server modules finish registering
     __RoGridState (RemoteEvent)        # Created during initServer for replicated state sync
+    __RoGridReliable (RemoteEvent)     # Default shared channel for batched reliable endpoints (when batching is active)
     Server (Folder)
-      <ModulePath>::<EndpointName>     # RemoteEvent or UnreliableRemoteEvent (client -> server)
+      <ModulePath>::<EndpointName>     # Per-endpoint RemoteEvent / UnreliableRemoteEvent (unreliable, batch = false, or wire = "standard" / batch = "off")
     Client (Folder)
-      <ModulePath>::<EndpointName>     # RemoteEvent or UnreliableRemoteEvent (server -> client)
+      <ModulePath>::<EndpointName>     # Per-endpoint RemoteEvent / UnreliableRemoteEvent (unreliable, batch = false, or wire = "standard" / batch = "off")
 ```
 
-- **Schema revision hash:** Computed deterministically at compile time using 64-bit FNV-1a over all sorted endpoints (`realm`, `module_path`, `name`, `kind`, `params`, `return_type`) and replicated states (`realm`, `module_path`, `name`, `kind`, `value_type`). During client boot, `initClient(Schema)` waits for `Ready == true` and compares the server's `Revision` attribute against `Schema.revision`, throwing `"RoGrid schema revision mismatch"` on mismatch.
+- **Schema revision hash:** Computed deterministically at compile time using 64-bit FNV-1a over all sorted endpoints (`realm`, `module_path`, `name`, `kind`, `params`, `return_type`, `wire` when `buffer`, `batched` when active), replicated states (`realm`, `module_path`, `name`, `kind`, `key_kind`, `value_type`), and protocol flags (`state_wire`, `reliable_batch`, and non-default `max_packet_bytes` / `max_batch_messages`). During client boot, `initClient(Schema)` waits for `Ready == true` and compares the server's `Revision` attribute against `Schema.revision`, throwing `"RoGrid schema revision mismatch"` on mismatch.
 - **Client-bound remote sink:** On the server, RoGrid attaches a no-op `OnServerEvent` listener to every remote under `__RoGridNet.Client` so exploiters firing client-bound remotes cannot fill Roblox's unhandled remote queue.
 
 ### Startup order
 
 **`ServerScriptService/RoGridBoot.server.luau`:**
-1. Calls `RoGrid._internal.initServer(Schema, SERVER_TAGS, SERVER_CHECKS)`.
-2. Registers every server module declaring endpoints or replicated state.
-3. Sets `Ready = true` on `ReplicatedStorage.__RoGridNet`.
-4. Auto-requires every server module containing `RoGrid.tag(...)` (excluding `main.luau`).
-5. Requires `src/server/main.luau` last (if present).
+1. Calls `RoGrid._internal.initServer(Schema[, SERVER_TAGS][, SERVER_CHECKS])`.
+2. In `rogrid dev` builds only, attaches `ServerScriptService/RoGridInspector` gated behind `RunService:IsStudio()`.
+3. Registers every server module declaring endpoints or replicated state.
+4. Sets `Ready = true` on `ReplicatedStorage.__RoGridNet`.
+5. Auto-requires every server module containing `RoGrid.tag(...)`, `RoGrid.onPlayer(...)`, or importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` (excluding `main.luau` and already-registered modules).
+6. Requires `src/server/main.luau` last (if present).
 
 **`StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau`:**
-1. Calls `RoGrid._internal.initClient(Schema)`, waits for `Ready == true`, verifies `Revision`, and hydrates replicated state.
+1. Calls `RoGrid._internal.initClient(Schema)`, waits for `Ready == true`, verifies `Revision`, waits for `__RoGridReliable` when batching is enabled, and hydrates replicated state.
 2. Registers every client module declaring endpoints.
-3. Auto-requires every client module containing `RoGrid.tag(...)` (excluding `main.luau`).
+3. Auto-requires every client module containing `RoGrid.tag(...)` or `RoGrid.onPlayer(...)` (excluding `main.luau` and already-registered modules).
 4. Requires `src/client/main.luau` last (if present).
+
+## Wire encoding and batching
+
+Network transport behavior is configured under `[network]` in `rogrid.toml` and can be overridden per endpoint:
+
+- **`wire` (`"auto"` default, `"buffer"`, or `"standard"`):** In `"auto"` mode, tiny unbatched calls (such as unreliable single-primitive or `Vector3` ticks) stay on native Roblox arguments (`standard`), while structs, arrays, maps, `CFrame`s, and multi-argument calls compile to binary `buffer` codecs (`Codec.luau` + generated `write*`/`read*` functions in `Schema.luau`). Any Roblox `Instance` or non-native DataType inside a binary payload is passed alongside the buffer as a compact reference array (capped at 2,048 refs).
+- **`batch` (`"auto"` default or `"off"`):** When active (and `wire ~= "standard"`), reliable `RoGrid.event` and `RoGrid.request` calls coalesce into per-`Heartbeat` frames on `__RoGridReliable` with run-length encoded (RLE) endpoint headers and single-encode `FireAllClients` broadcasts. `RoGrid.unreliable` never batches, and individual reliable endpoints can opt out with `{ batch = false }`.
+- **Packet and frame caps:** `max_packet_bytes` (default `65536`, range `1024` to `1048576`) bounds reliable binary packet size, and `max_batch_messages` (default `256`, range `16` to `4096`) bounds inbound client-to-server messages per batch frame.
+- **Synchronous flush (`RoGrid.flush()`):** Flushes all queued reliable events, request replies, and dirty replicated state immediately on server or client without waiting for `Heartbeat` (useful right before `player:Kick()` or inside `game:BindToClose()`).
 
 ## `Schema.luau` validators and DataType checks
 
-RoGrid compiles every endpoint parameter type, request return type, and replicated state type into `ReplicatedStorage/RoGrid/Schema.luau` using the primitives in `Validators.luau`.
+RoGrid compiles every endpoint parameter type, request return type, and replicated state type into `ReplicatedStorage/RoGrid/Schema.luau` using the primitives in `Validators.luau` and (when binary wire is active) `Codec.luau`.
 
 ### Runtime checks
 
-- **Arity (`Validators.tuple`):** Rejects extra non-nil arguments beyond declared parameters (`"unexpected extra argument at position N"`). Missing trailing `T?` parameters pass `nil` to `Validators.optional(...)`.
+- **Binary decoders vs. `Validators.tuple`:** Buffer-wire and batched endpoints decode and validate arguments in a single pass via generated `Schema.luau` binary decoders (enforcing bounds, finite numbers, string/container budgets, and trailing-byte checks). `standard`-wire endpoints validate native Roblox argument tuples through `Validators.tuple`, rejecting extra non-nil arguments (`"unexpected extra argument at position N"`) and passing `nil` for missing trailing `T?` parameters.
 - **Strict records (`Validators.record`):** Rejects any key not declared in the record type (`"unexpected field: <key>"`).
 - **Dense arrays (`Validators.array`):** Verifies contiguous positive integer keys `1..#t` with no holes, no string keys, and no `0`/fractional/non-finite keys.
 - **Numbers (`Validators.number`):** Rejects `NaN`, `math.huge`, and `-math.huge`.
@@ -142,14 +159,19 @@ These 17 Roblox DataTypes cannot cross `RemoteEvent` / `RemoteFunction` boundari
 
 ## `RoGrid.request` (`requestId` and `invokeWithTimeout`) mechanics
 
-`RoGrid.request` runs over a dedicated `RemoteEvent` under `__RoGridNet.Server` rather than `RemoteFunction`, using client-generated correlation IDs:
+`RoGrid.request` never uses `RemoteFunction`. It correlates calls with client-generated integer `requestId` values over one of three transport modes depending on `[network]` and per-endpoint options:
 
-1. The client increments a local monotonic integer `requestId`, fires the endpoint's `RemoteEvent` with `(requestId, ...args)`, and yields until the matching reply arrives. Plain `.invoke(...)` schedules no timer; opt-in `.invokeWithTimeout(seconds, ...)` schedules a `task.delay` that evicts the pending `requestId` entry and throws `"RoGrid request timed out"` if the deadline elapses first.
-2. On the server, RoGrid verifies `requestId` is a positive finite integer. Malformed requests are dropped with a rate-limited warning.
-3. RoGrid runs the generated argument validator. On failure, it logs a rate-limited warning and replies with `"Invalid request arguments"`.
-4. RoGrid spawns the execution thread via `task.spawn`. If the endpoint has server checks, they run next before the handler.
-5. If the handler (or a check) errors, or the return value fails the generated return validator, RoGrid logs the real error on the server and replies to the client with `"Internal server error"`.
-6. Before sending a successful reply, RoGrid flushes dirty replicated state deltas synchronously so state mutations from the handler arrive before `.invoke()` resumes.
+- **Batched mode (default):** Requests and replies multiplex over `__RoGridReliable` using generated binary codecs. Pending global binary state deltas can be embedded directly ahead of reliable messages in the same frame (tag `0x00`), preserving causal ordering in a single packet.
+- **Buffer wire (`batch = false` or `batch = "off"` with binary wire):** Uses a dedicated `RemoteEvent` under `__RoGridNet.Server` carrying a packed binary request/reply buffer envelope (plus optional ref array) and flushing dirty state synchronously beforehand.
+- **Standard wire (`wire = "standard"`):** Uses a dedicated `RemoteEvent` under `__RoGridNet.Server` sending native `(requestId, ...args)` and receiving `(requestId, ok, payload)`, flushing dirty state synchronously beforehand.
+
+Across all three modes:
+
+1. The client allocates a `requestId`, sends or queues the request, and yields until the matching reply arrives. Plain `.invoke(...)` schedules no timer; opt-in `.invokeWithTimeout(seconds, ...)` schedules a `task.delay` that evicts the pending `requestId` entry and throws `"RoGrid request timed out"` if the deadline elapses first.
+2. On the server, RoGrid verifies `requestId` and runs the generated decoder or argument validator. Malformed requests are dropped with a rate-limited warning (or replied to with `"Invalid request arguments"` when a valid `requestId` is present).
+3. RoGrid spawns the execution thread via `task.spawn`. If the endpoint has server checks, they run next before the handler.
+4. If the handler (or a check) errors, or the return value fails return validation/encoding, RoGrid logs the real error on the server and replies to the client with `"Internal server error"`.
+5. Before sending a successful reply, RoGrid ensures dirty replicated state deltas are ordered ahead of the reply so state mutations from the handler arrive before `.invoke()` resumes.
 
 Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__call` metamethod that forwards directly to the handler function without network transport, remote validation, or server checks.
 
@@ -167,12 +189,24 @@ Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__c
 
 ## Replicated state wire protocol and lifecycle
 
-- **Synchronous draft checks:** Both state factories and `.update(fn)` run inside `State.runSyncNoYield`. Yielding, returning a non-nil value from `.update`, nested `.set`/`.update`, colon syntax (`:`), or cyclic tables throw runtime errors. Every committed snapshot is deep-cloned and deep-frozen.
-- **Heartbeat delta batching:** Dirty state computes minimal `{ replace, set, remove }` patches on `RunService.Heartbeat`. Record and map tables diff recursively into field-level `set`/`remove` operations; dense arrays, primitives, buffers, and Roblox DataTypes replace atomically at their path.
-- **Causal ordering:** Calling `.fire`, `.fireAll`, `.fireExcept`, or `.fireList` on a reliable `RoGrid.event`, or sending a `RoGrid.request` reply, synchronously flushes dirty state over `__RoGridState` first so Roblox's `RemoteEvent` FIFO order delivers state ahead of the event or reply. `RoGrid.unreliable` does not trigger a flush.
-- **Late-joiner hydration:** During `initClient(Schema)`, if the project declares any state, the client sends `"hello"` on `__RoGridState` and blocks `RoGridBoot.client.luau` until `"snapshot"` arrives (retrying `"hello"` every 4 seconds, warning after 5 seconds). The server flushes pending global deltas to existing players, deep-clones all global states and that player's `playerState`s, marks the player hydrated, and sends `"snapshot"`. Any delta received before hydration is ignored.
-- **Client watchers:** `.watch(fn)` fires immediately with `(currentValue, nil)`, then on subsequent changes only when `not State.deepEqual(prevVal, nextVal)`. Each callback runs via `task.spawn` + `pcall`.
-- **`PlayerRemoving` lifecycle:** On `Players.PlayerRemoving`, the player is immediately marked `"leaving"` and removed from hydrated delta recipients. Late async `.set`/`.update` calls warn and no-op. Removing the player's state entry is deferred via `task.defer` so synchronous `PlayerRemoving` / `BindToClose` save handlers can still call `.get(player)`.
+- **Synchronous draft checks:** `.update(fn)` runs inside `State.runSyncNoYield`. Yielding, returning a non-nil value from `.update`, nested `.set`/`.update`, colon syntax (`:`), or cyclic tables throw runtime errors. State factory functions are rejected at both compile time and runtime. Every committed snapshot is deep-cloned and deep-frozen.
+- **Binary op-coded frames vs. standard tables:** By default (`wire ~= "standard"`), `__RoGridState` sends compact op-coded binary frames (`SNAPSHOT`, `DELTA_SINGLE`, `DELTA_BATCH`) generated in `Schema.luau`. Payloads larger than `56,000` bytes are automatically split into `SNAPSHOT_CHUNK` / `DELTA_CHUNK` frames (up to a `16 MiB` reassembly cap). When `wire = "standard"`, `__RoGridState` falls back to recursive `{ replace, set, remove }` patch tables.
+- **Causal ordering and embedded deltas:** Calling `.fire`, `.fireAll`, `.fireExcept`, or `.fireList` on a reliable `RoGrid.event`, or sending a `RoGrid.request` reply, guarantees dirty state arrives first. With reliable batching enabled, dirty binary global deltas (with zero refs that fit in one packet) are embedded directly into the `__RoGridReliable` frame under tag `0x00`; otherwise `StateWire.flushStates()` sends them over `__RoGridState` strictly beforehand. `RoGrid.unreliable` does not trigger a flush.
+- **Late-joiner hydration:** During `initClient(Schema)`, if the project declares any state, the client sends `"hello"` on `__RoGridState` and blocks `RoGridBoot.client.luau` until the server's snapshot arrives (retrying `"hello"` every 4 seconds, warning after 5 seconds). The server flushes pending global deltas to existing players, encodes a binary `SNAPSHOT` (or `"snapshot"` table on `standard` wire) covering all global states and that player's slices (with managed `savedState` / `mirrorState` presence flags), marks the player hydrated, and sends it. Any delta received before hydration is ignored.
+- **Client watchers:** `.watch(fn)` fires immediately with `(currentValue, nil)` once ready, then on subsequent changes only when `not State.deepEqual(prevVal, nextVal)`. Each callback runs via `task.spawn` + `xpcall` so errors in one watcher never disrupt other watchers or state application.
+- **`PlayerRemoving` and `BindToClose` lifecycle:** On `Players.PlayerRemoving`, the player is immediately marked `"leaving"` and removed from hydrated delta recipients. Late async writes to ephemeral state warn and no-op, while `.get(player)` remains readable and managed `savedState` remains writable during `RoGrid.onLeave` callbacks before a deferred `SavedState.detach(player)` and state cleanup run. During `game:BindToClose`, RoGrid flushes `onLeave` cleanups, runs `SavedState.detach` for all tracked players, and waits up to 25 seconds for in-flight session `release()` calls to finish.
+
+## Persistent state and DataStore adapters
+
+- **Server primitives:** `RoGrid.savedState` (write-through mutable sessions with `attach`, `beforeDetach`, `canWrite`, and two-phase `detach`) and `RoGrid.mirrorState` (immutable snapshot replication via `sync` / `detach` for external transaction engines such as Lyra) enforce DataStore-safe types at compile time (`state/invalid-type`).
+- **One-call adapters:** Importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` exposes `ProfileStore.store(...)`, `Lapis.store(...)`, and `Lyra.store(...)`, which declare a managed player state slice and auto-boot the module during `RoGridBoot.server.luau`.
+- **Tree-shaken emission & `ServerPackages` resolution:** Unused `@rogrid/*` submodules are never emitted. Imported server adapters emit under `ServerScriptService/RoGridModules/`. When no explicit `{ lib = ... }` option is passed, the compiler locates `ProfileStore`, `Lapis`, or `Lyra` inside `ServerPackages/` at compile time and injects a static require to `@game/ServerStorage/ServerPackages/<name>` so projects eject cleanly. If the library is accidentally installed in client `Packages/` instead of `ServerPackages/`, the compiler fails with `import/cross-realm` so DataStore code is never replicated to clients.
+
+## Release builds and eject
+
+- **Isolated release emits:** `rogrid build` and `rogrid eject` compile with `EmitMode::Release` into `.rogrid/release-out/` and `.rogrid/release.project.json`, leaving any running `rogrid dev` session's `.rogrid/out/` untouched.
+- **Zero dev tooling in production:** Release emits omit `ServerScriptService/RoGridInspector.luau`, `SERVER_INSPECTOR_META`, and the `attachInspector` call completely.
+- **Standalone eject (`rogrid eject`):** Copies `.rogrid/release-out/` into `ejected/` and writes a root `default.project.json` referencing `ejected/` (plus any configured packages and `[tree]` entries) with zero RoGrid CLI dependency. Pass `--wire standard` to emit human-editable `Validators.luau` checks instead of binary codecs.
 
 ## World tag runtime metadata
 
@@ -191,22 +225,20 @@ Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__c
 
 ### Place file (`project.place`) extraction
 
-When reading a `.rbxl` or `.rbxlx` file, RoGrid extracts top-level instances from up to 14 Roblox services (`Workspace`, `ReplicatedStorage`, `ReplicatedFirst`, `ServerStorage`, `ServerScriptService`, `StarterGui`, `StarterPack`, `StarterPlayer`, `Lighting`, `SoundService`, `Teams`, `TextChatService`, `MaterialService`, `Chat`) while preserving its own script nodes (`RoGrid`, `Shared`, `Net`, `Server`, `Client`).
+When reading a `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx` file, RoGrid extracts top-level instances from up to 14 default Roblox services (`Workspace`, `ReplicatedStorage`, `ReplicatedFirst`, `ServerStorage`, `ServerScriptService`, `StarterGui`, `StarterPack`, `StarterPlayer`, `Lighting`, `SoundService`, `Teams`, `TextChatService`, `MaterialService`, `Chat`), or the custom list configured in `[world] services`, while preserving its own script nodes (`RoGrid`, `Shared`, `Net`, `Server`, `Client`).
 
-Exceeding these hard safety limits fails with [`world/invalid-place`](/docs/reference/error-codes/#world-invalid-place):
+Exceeding the nesting depth guard fails with [`world/invalid-place`](/docs/reference/error-codes/#world-invalid-place):
 
 | Place file limit | Value |
 | :--- | :--- |
-| Max place file size | 64 MiB (`67,108,864` bytes) |
 | Max instance nesting depth | 64 levels |
-| Max unique `CollectionService` tags | 4,096 tags |
 
 ### Studio Companion HTTP server (`127.0.0.1`)
 
 Security checks enforced by `rogrid dev`'s companion server:
 - Binds strictly to `127.0.0.1:<port>` (never `0.0.0.0`).
 - Accepts only `Host` headers matching `127.0.0.1[:port]`, `localhost[:port]`, or `[::1]:port` (`403 Forbidden` otherwise), blocking DNS rebinding.
-- Rejects any request containing an `Origin` header or a `Sec-Fetch-Site` value other than `none` or `same-origin` (`403 Forbidden`).
+- Rejects any `Origin` header on plugin routes, and on `/v1/inspect/*` routes allows only exact same-origin `http://127.0.0.1:<port>` or `http://localhost:<port>` for the local Inspector web UI. Rejects duplicate `Origin` headers or any `Sec-Fetch-Site` value other than `none` or `same-origin` (`403 Forbidden`).
 - Requires `Content-Type: application/json` on `POST` (`415 Unsupported Media Type`) and rejects `Transfer-Encoding: chunked` (`400 Bad Request`).
 
 Resource limits enforced on the companion server and plugin:
@@ -215,9 +247,9 @@ Resource limits enforced on the companion server and plugin:
 | :--- | :--- |
 | Max HTTP body size | 4 MiB |
 | Max HTTP header size | 16 KiB |
-| Max concurrent HTTP connections | 8 (`503 Service Unavailable` when busy) |
+| Max concurrent HTTP connections | 12 (`503 Service Unavailable` when busy), with a cap of 2 concurrent long-poll requests |
 | Socket I/O timeout / request deadline | 5s / 10s |
-| Max world nodes / nesting depth / unique tags | 25,000 / 64 / 4,096 |
+| Max world nodes / nesting depth | 25,000 (configurable via `[world] max_nodes`) / 64 |
 | Max log entries per request / bytes per entry | 500 / 16 KiB |
 | Plugin instance `Name` watchers | 4,000 |
 | Plugin world edit debounce (`POST /v1/world`) | 0.25s |
