@@ -6,10 +6,24 @@ on:
     paths-ignore:
       - 'website/**'
       - '.github/workflows/docs-*.yml'
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'CONTRIBUTING.md'
+      - 'NON_GOALS.md'
+      - '.github/pull_request_template.md'
+      - '.github/cliff.toml'
+      - 'benchmarks/**'
   pull_request:
     paths-ignore:
       - 'website/**'
       - '.github/workflows/docs-*.yml'
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'CONTRIBUTING.md'
+      - 'NON_GOALS.md'
+      - '.github/pull_request_template.md'
+      - '.github/cliff.toml'
+      - 'benchmarks/**'
 
 permissions:
   contents: read
@@ -20,6 +34,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   lint:
@@ -75,14 +90,17 @@ jobs:
           rojo --version
           lune --version
 
-      - name: Run Rust workspace tests
-        run: cargo test --workspace --locked
+      - name: Run Rust crate tests
+        run: cargo test -p rogrid --locked
 
       - name: Run Luau runtime tests
         run: lune run tests/luau/runtime.spec.luau
 
       - name: Run Luau buffer wire codec tests
         run: lune run tests/luau/codec.spec.luau
+
+      - name: Run Luau submodules tests
+        run: lune run tests/luau/submodules.spec.luau
 
       - name: Check and build examples/basic
         run: |

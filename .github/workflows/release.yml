@@ -54,6 +54,8 @@ jobs:
     name: Verify Format, Clippy & Tests
     needs: verify
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,36 +80,36 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
+          cargo test -p rogrid --locked
           lune run tests/luau/runtime.spec.luau
           lune run tests/luau/codec.spec.luau
+          lune run tests/luau/submodules.spec.luau
           cargo run --locked -p rogrid -- check examples/basic
           cargo run --locked -p rogrid -- build examples/basic
           lune run tests/luau/e2e_example.spec.luau
           node --test tests/web/inspector.spec.mjs
 
   build:
-    name: Build (${{ matrix.asset_suffix }})
-    needs: [verify, test]
+    name: Build (${{ matrix.name }})
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset_suffix: windows-x86_64
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            pairs: "x86_64-pc-windows-msvc:windows-x86_64"
             bin: rogrid.exe
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset_suffix: linux-x86_64
+          - name: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            pairs: "x86_64-unknown-linux-gnu:linux-x86_64"
             bin: rogrid
-          - os: macos-15
-            target: x86_64-apple-darwin
-            asset_suffix: macos-x86_64
-            bin: rogrid
-          - os: macos-15
-            target: aarch64-apple-darwin
-            asset_suffix: macos-aarch64
+          - name: macos
+            os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            pairs: "aarch64-apple-darwin:macos-aarch64 x86_64-apple-darwin:macos-x86_64"
             bin: rogrid
     runs-on: ${{ matrix.os }}
     steps:
@@ -119,57 +121,73 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
-      - name: Build release binary
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "release-${{ matrix.name }}"
+
+      - name: Build release binaries
         shell: bash
         env:
-          BUILD_TARGET: ${{ matrix.target }}
-        run: cargo build --release --locked -p rogrid --target "$BUILD_TARGET"
+          BUILD_PAIRS: ${{ matrix.pairs }}
+        run: |
+          for pair in $BUILD_PAIRS; do
+            target="${pair%%:*}"
+            cargo build --release --locked -p rogrid --target "$target"
+          done
 
-      - name: Package zip archive (Unix)
+      - name: Package zip archives (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
-          BUILD_TARGET: ${{ matrix.target }}
+          BUILD_PAIRS: ${{ matrix.pairs }}
           BIN_NAME: ${{ matrix.bin }}
         run: |
           mkdir -p dist
-          ARCHIVE="rogrid-${RELEASE_VERSION}-${ASSET_SUFFIX}.zip"
-          zip -j "dist/${ARCHIVE}" "target/${BUILD_TARGET}/release/${BIN_NAME}"
+          for pair in $BUILD_PAIRS; do
+            target="${pair%%:*}"
+            suffix="${pair#*:}"
+            archive="rogrid-${RELEASE_VERSION}-${suffix}.zip"
+            zip -j "dist/${archive}" "target/${target}/release/${BIN_NAME}"
+          done
 
-      - name: Package zip archive (Windows)
+      - name: Package zip archives (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
-          BUILD_TARGET: ${{ matrix.target }}
+          BUILD_PAIRS: ${{ matrix.pairs }}
           BIN_NAME: ${{ matrix.bin }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $archive = "dist/rogrid-$env:RELEASE_VERSION-$env:ASSET_SUFFIX.zip"
-          Compress-Archive -Path "target/$env:BUILD_TARGET/release/$env:BIN_NAME" -DestinationPath $archive -Force
+          foreach ($pair in $env:BUILD_PAIRS.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $parts = $pair.Split(':')
+            $target = $parts[0]
+            $suffix = $parts[1]
+            $archive = "dist/rogrid-$env:RELEASE_VERSION-$suffix.zip"
+            Compress-Archive -Path "target/$target/release/$env:BIN_NAME" -DestinationPath $archive -Force
+          }
 
       - name: Upload release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rogrid-${{ matrix.asset_suffix }}
+          name: rogrid-${{ matrix.name }}
           path: dist/*.zip
           if-no-files-found: error
 
       - name: Export Studio companion plugin (RoGrid.rbxm)
-        if: matrix.asset_suffix == 'linux-x86_64'
+        if: matrix.name == 'linux-x86_64'
         shell: bash
         env:
-          BUILD_TARGET: ${{ matrix.target }}
+          BUILD_TARGET: ${{ matrix.targets }}
           BIN_NAME: ${{ matrix.bin }}
         run: ./target/${BUILD_TARGET}/release/${BIN_NAME} plugin export dist/RoGrid.rbxm
 
       - name: Upload Studio companion plugin artifact
-        if: matrix.asset_suffix == 'linux-x86_64'
+        if: matrix.name == 'linux-x86_64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rogrid-studio-plugin
@@ -178,7 +196,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [verify, build]
+    needs: [verify, test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -226,6 +244,7 @@ jobs:
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
           name: RoGrid ${{ needs.verify.outputs.tag }}
+          prerelease: ${{ contains(needs.verify.outputs.tag, '-') }}
           body_path: ${{ steps.git-cliff.outputs.changelog }}
           files: dist/*
 

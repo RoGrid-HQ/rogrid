@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: docs-deploy-${{ github.ref }}-${{ inputs.target || 'auto' }}
+  group: docs-deploy
   cancel-in-progress: false
 
 jobs:
@@ -86,14 +86,27 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Skip next snapshot if HEAD is already tagged
+        id: tag_check
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'next' && github.event_name == 'push' && github.ref_type == 'branch'
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch --tags --quiet || true
+          if git tag --points-at HEAD 'v*' | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::notice::Skipping /docs/next/ publish because HEAD is already tagged as a stable release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup pnpm
-        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip' && steps.tag_check.outputs.skip != 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: website/package.json
 
       - name: Setup Node.js
-        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip' && steps.tag_check.outputs.skip != 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -101,7 +114,7 @@ jobs:
           cache-dependency-path: website/pnpm-lock.yaml
 
       - name: Install dependencies
-        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip'
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target != 'skip' && steps.tag_check.outputs.skip != 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Deploy latest (/docs/) to Cloudflare Workers & archive minor snapshot
@@ -122,24 +135,15 @@ jobs:
           fi
 
       - name: Publish unreleased/pre-release snapshot (/docs/next/) to R2
-        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'next'
+        if: steps.creds.outputs.configured == 'true' && steps.mode.outputs.target == 'next' && steps.tag_check.outputs.skip != 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DOCS_BASE: /docs/next
           DOCS_VERSION: next
           DOCS_NOINDEX: 'true'
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
         run: |
           pnpm build
-          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "branch" ]; then
-            git fetch --tags --quiet || true
-            if git tag --points-at HEAD 'v*' | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-              echo "::notice::Skipping /docs/next/ publish because HEAD is already tagged as a stable release."
-              exit 0
-            fi
-          fi
           node scripts/publish-snapshot.mjs
 
       - name: Publish archived release snapshot (/docs/vX.Y/) to R2
