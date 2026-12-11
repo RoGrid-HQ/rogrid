@@ -18,22 +18,15 @@ export type BuyPayload = {
 	currency: "coins" | "gems",
 }
 
-local Shop = {}
-
-Shop.buy = RoGrid.event(function(player: Player, payload: BuyPayload)
-	-- Already verified by RoGrid:
-	-- 1. payload has ONLY itemId, quantity, and currency
-	-- 2. itemId is a string, quantity is finite (no NaN/inf), currency is "coins" or "gems"
-	-- 3. No extra arguments were sent
-
-	-- Check your game rules:
-	if payload.quantity < 1 or payload.quantity > 99 or payload.quantity ~= math.floor(payload.quantity) then
-		return
-	end
-	processPurchase(player, payload)
-end)
-
-return Shop
+return {
+	buy = RoGrid.event(function(player: Player, payload: BuyPayload)
+		-- RoGrid already verified the exact shape, field types, and no NaN/inf
+		if payload.quantity < 1 or payload.quantity > 99 or payload.quantity ~= math.floor(payload.quantity) then
+			return
+		end
+		processPurchase(player, payload)
+	end),
+}
 ```
 
 Invalid payloads are dropped immediately with a rate-limited server warning.

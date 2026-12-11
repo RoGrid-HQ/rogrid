@@ -23,23 +23,24 @@ Pass the starting table directly in `src/server/`. RoGrid infers field types aut
 --!strict
 local RoGrid = require("@rogrid")
 
-local Match = {}
+return {
+	state = RoGrid.state({
+		phase = "lobby" :: "lobby" | "playing",
+		timeLeft = 30,
+		mapName = "Arena",
+	}),
+}
+```
 
-Match.state = RoGrid.state({
-	phase = "lobby" :: "lobby" | "playing",
-	timeLeft = 30,
-	mapName = "Arena",
-})
+Update it from any server module:
 
-function Match.startRound(mapName: string)
-	Match.state.update(function(s)
-		s.phase = "playing"
-		s.timeLeft = 90
-		s.mapName = mapName
-	end)
-end
+```luau
+local Match = require("@server/Match")
 
-return Match
+Match.state.update(function(s)
+	s.phase = "playing"
+	s.timeLeft = 90
+end)
 ```
 
 ## Per-player session state (`RoGrid.playerState`)
@@ -50,20 +51,22 @@ return Match
 --!strict
 local RoGrid = require("@rogrid")
 
-local Session = {}
+return {
+	hud = RoGrid.playerState({
+		stamina = 100,
+		combo = 0,
+	}),
+}
+```
 
-Session.hud = RoGrid.playerState({
-	stamina = 100,
-	combo = 0,
-})
+Update a player's slice from any server module:
 
-function Session.addCombo(player: Player)
-	Session.hud.update(player, function(s)
-		s.combo += 1
-	end)
-end
+```luau
+local Session = require("@server/Session")
 
-return Session
+Session.hud.update(player, function(s)
+	s.combo += 1
+end)
 ```
 
 ## Keyed state maps (`RoGrid.publicMap` & `RoGrid.privateMap`)
@@ -76,20 +79,18 @@ Use maps whenever you have multiple rows keyed by `"Player"`, `"string"`, or `"n
 --!strict
 local RoGrid = require("@rogrid")
 
-local Combat = {}
+return {
+	stats = RoGrid.publicMap("Player", {
+		kills = 0,
+		team = "Lobby" :: "Lobby" | "Red" | "Blue",
+	}),
+}
+```
 
-Combat.stats = RoGrid.publicMap("Player", {
-	kills = 0,
-	team = "Lobby" :: "Lobby" | "Red" | "Blue",
-})
-
-function Combat.onKill(killer: Player)
-	Combat.stats.update(killer, function(s)
-		s.kills += 1
-	end)
-end
-
-return Combat
+```luau
+Combat.stats.update(killer, function(s)
+	s.kills += 1
+end)
 ```
 
 - **`"string"` / `"number"` maps** manage rows with `.add(key)`, `.set(key, row)`, `.update(key, fn)`, and `.remove(key)`:
@@ -98,18 +99,16 @@ return Combat
 --!strict
 local RoGrid = require("@rogrid")
 
-local Teams = {}
+return {
+	scores = RoGrid.publicMap("string", { score = 0 }),
+}
+```
 
-Teams.scores = RoGrid.publicMap("string", { score = 0 })
-
-function Teams.addPoint(teamName: string)
-	Teams.scores.add(teamName)
-	Teams.scores.update(teamName, function(t)
-		t.score += 1
-	end)
-end
-
-return Teams
+```luau
+Teams.scores.add("Red")
+Teams.scores.update("Red", function(t)
+	t.score += 1
+end)
 ```
 
 - **`RoGrid.privateMap`** works the same way, except rows stay hidden until you call `.setViewers(key, players)` (and players who leave are pruned automatically):
@@ -118,16 +117,14 @@ return Teams
 --!strict
 local RoGrid = require("@rogrid")
 
-local TeamPlans = {}
+return {
+	plans = RoGrid.privateMap("string", { target = "" }),
+}
+```
 
-TeamPlans.plans = RoGrid.privateMap("string", { target = "" })
-
-function TeamPlans.assign(teamName: string, target: string, teamPlayers: { Player })
-	TeamPlans.plans.set(teamName, { target = target })
-	TeamPlans.plans.setViewers(teamName, teamPlayers)
-end
-
-return TeamPlans
+```luau
+TeamPlans.plans.set("Red", { target = "PointB" })
+TeamPlans.plans.setViewers("Red", redTeamPlayers)
 ```
 
 ## Reading and watching on the client
@@ -171,7 +168,7 @@ RoGrid.onPlayer(function(player: Player)
 	local pet = spawnPetFor(player)
 
 	-- Automatically destroys the pet when the player leaves (or immediately if they already left)
-	local cancelCleanup = RoGrid.onLeave(player, pet)
+	RoGrid.onLeave(player, pet)
 
 	-- You can also pass a cleanup function, RBXScriptConnection, or thread
 	RoGrid.onLeave(player, function()
