@@ -700,7 +700,7 @@
     } else if (ev.outcome === "error") {
       body.appendChild(el("div", "verdict-box", "Server error: " + (ev.detail || "handler threw")));
     } else if (ev.sizeWarn) {
-      body.appendChild(el("div", "verdict-box warn", "Unreliable payload ~" + (ev.approxBytes || 0) + "B approaches Roblox's ~900B silent drop limit."));
+      body.appendChild(el("div", "verdict-box warn", "Unreliable payload ~" + (ev.approxBytes || 0) + "B approaches Roblox's 1024B UnreliableRemoteEvent limit (warns at 850B+)."));
     }
 
     if (canReplay && state.replayOpenSeq === ev.seq) {

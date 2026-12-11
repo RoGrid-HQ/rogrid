@@ -4,14 +4,14 @@ A minimal Roblox project demonstrating RoGrid's typed networking, runtime payloa
 
 ## What's Inside
 
-- `src/shared/Types.luau` — Shared strict Luau types (`Loadout`, `Rarity`, `MatchState`, `PlayerData`, `Content`, `read`-only fields)
-- `src/server/Lobby.luau` — Server endpoints (`RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `buffer`, `Content`, `Enum.KeyCode`) plus a private server-only helper (`Lobby.resetAll`)
-- `src/server/Match.luau` — Global replicated state (`RoGrid.state`) replicated to all players
-- `src/server/Profile.luau` — Private per-player replicated state (`RoGrid.playerState`) replicated only to its owner, showing the `if not data.loaded then return end` save guard pattern
-- `src/server/world/Coin.luau` — Studio world tag behavior (`RoGrid.tag("Coin", function(coin: BasePart) ... end)`) auto-loaded by `RoGridBoot` with automatic cleanup
-- `src/server/main.luau` — Server entrypoint updating replicated state, saving profiles on `PlayerRemoving`, and calling `@net/client/ui/Notifications` (`.fire`, `.fireAll`, `.fireExcept`, `.fireList`)
-- `src/client/ui/Notifications.luau` — Client endpoints (`Notifications.show`, `Notifications.toast`)
-- `src/client/main.luau` — Client entrypoint reading/watching `@net/server/Match` and `@net/server/Profile` and calling `@net/server/Lobby`
+- `src/shared/Types.luau`: Shared strict Luau types (`Loadout`, `Rarity`, `MatchState`, `PlayerData`, `Content`)
+- `src/server/Lobby.luau`: Server endpoints (`RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `buffer`, `Content`, `Enum.KeyCode`) plus a private server-only helper (`Lobby.resetAll`)
+- `src/server/Match.luau`: Global replicated state (`RoGrid.state`) replicated to all players
+- `src/server/Profile.luau`: Private per-player replicated state (`RoGrid.playerState`) replicated only to its owner, showing the `if not data.loaded then return end` save guard pattern
+- `src/server/world/Coin.luau`: Studio world tag behavior (`RoGrid.tag("Coin", function(coin: BasePart) ... end)`) auto-loaded by `RoGridBoot` with automatic cleanup
+- `src/server/main.luau`: Server entrypoint updating replicated state, saving profiles on `PlayerRemoving`, and calling `@net/client/ui/Notifications` (`.fire`, `.fireAll`, `.fireExcept`, `.fireList`)
+- `src/client/ui/Notifications.luau`: Client endpoints (`Notifications.show`, `Notifications.toast`)
+- `src/client/main.luau`: Client entrypoint reading/watching `@net/server/Match` and `@net/server/Profile` and calling `@net/server/Lobby`
 
 ## Commands
 

@@ -77,6 +77,13 @@ When you update [Game & Player State](/docs/building/state/) and then fire a rel
 
 Use `RoGrid.request` when the client needs a typed return value back (such as buying an item or fetching a loadout). Always annotate the return type:
 
+```luau title="src/shared/Types.luau"
+--!strict
+export type PurchaseResult = { ok: boolean, reason: string? }
+
+return {}
+```
+
 ```luau title="src/server/Shop.luau"
 --!strict
 local RoGrid = require("@rogrid")

@@ -2836,6 +2836,241 @@ test("DataStore security & race regressions (H1, M2, M3, M4, L1, L2, L3)", funct
 end)
 
 --------------------------------------------------------------------------------
+-- 12. Non-yielding .watch()/.watchAll() + active guards + no double-fire
+--------------------------------------------------------------------------------
+
+test("Client .watch()/.watchAll(): non-yielding pre-hydration (standard + binary), active guards, no double-fire, tracebacks", function()
+	local function runWireCheck(useBinary: boolean)
+		local h = setupHarness(nil, true)
+		local schema: any = {
+			revision = if useBinary then "rev-watch-bin" else "rev-watch-std",
+			server = {},
+			client = {},
+			state = {
+				Match = {
+					state = {
+						kind = "state",
+						validateValue = Validators.plainRecord({ phase = Validators.string }),
+						writeValue = if useBinary
+							then function(buf: buffer, off: number, _refs: any, rc: number, val: any)
+								buf, off = Codec.writeString(buf, off, val.phase, 4096)
+								return buf, off, rc
+							end
+							else nil,
+						readValue = if useBinary
+							then function(buf: buffer, off: number, len: number, _refs: any, ri: number, _rc: number, budget: number)
+								local phase: string
+								phase, off = Codec.readString(buf, off, len)
+								return { phase = phase }, off, ri, budget
+							end
+							else nil,
+					},
+				},
+			},
+			publicMap = {
+				Board = {
+					scores = {
+						kind = "publicMap",
+						keyKind = "string",
+						validateValue = Validators.plainRecord({ points = Validators.number }),
+						writeValue = if useBinary
+							then function(buf: buffer, off: number, _refs: any, rc: number, val: any)
+								local keys: { string } = {}
+								for k in pairs(val) do
+									table.insert(keys, k)
+								end
+								buf, off = Codec.writeU32Compact(buf, off, #keys, 4096)
+								for _, k in ipairs(keys) do
+									buf, off = Codec.writeString(buf, off, k, 4096)
+									buf = Codec.ensure(buf, off, 8, 4096)
+									buffer.writef64(buf, off, val[k].points)
+									off += 8
+								end
+								return buf, off, rc
+							end
+							else nil,
+						readValue = if useBinary
+							then function(buf: buffer, off: number, len: number, _refs: any, ri: number, _rc: number, budget: number)
+								local n: number
+								n, off = Codec.readU32Compact(buf, off, len)
+								local out: { [string]: any } = {}
+								for _ = 1, n do
+									local k: string
+									k, off = Codec.readString(buf, off, len)
+									local pts = buffer.readf64(buf, off)
+									off += 8
+									out[k] = { points = pts }
+								end
+								return out, off, ri, budget
+							end
+							else nil,
+					},
+				},
+			},
+			savedState = {
+				Data = {
+					profile = {
+						kind = "savedState",
+						managed = true,
+						validateValue = Validators.plainRecord({ coins = Validators.number }),
+						writeValue = if useBinary
+							then function(buf: buffer, off: number, _refs: any, rc: number, val: any)
+								buf = Codec.ensure(buf, off, 8, 4096)
+								buffer.writef64(buf, off, val.coins)
+								return buf, off + 8, rc
+							end
+							else nil,
+						readValue = if useBinary
+							then function(buf: buffer, off: number, _len: number, _refs: any, ri: number, _rc: number, budget: number)
+								local coins = buffer.readf64(buf, off)
+								return { coins = coins }, off + 8, ri, budget
+							end
+							else nil,
+					},
+				},
+			},
+		}
+
+		local matchState = RoGrid.state({ phase = "Lobby" })
+		local scoresMap = RoGrid.publicMap("string", { points = 0 })
+		local profileState = RoGrid.savedState({ coins = 0 })
+		RoGrid._internal.initServer(schema)
+		RoGrid._internal.registerServerModule("Match", { state = matchState }, schema)
+		RoGrid._internal.registerServerModule("Board", { scores = scoresMap }, schema)
+		RoGrid._internal.registerServerModule("Data", { profile = profileState }, schema)
+		RoGrid._internal.markServerReady()
+
+		scoresMap.set("red", { points = 10 })
+		scoresMap.set("blue", { points = 20 })
+		local okAttach = profileState.attach(h.localPlayer, { coins = 77 }, {
+			commit = function() end,
+			alive = function()
+				return true
+			end,
+			release = function() end,
+		})
+		assertTrue(okAttach)
+
+		local matchProxy = RoGrid._internal.createGlobalStateProxy("Match", "state")
+		local scoresProxy = RoGrid._internal.createPublicMapProxy("Board", "scores", "string")
+		local profileProxy = RoGrid._internal.createManagedStateProxy("Data", "profile")
+
+		-- Pre-hydration: watch / watchAll must return immediately without yielding
+		local stateSeen: { any } = {}
+		local cancelledFired = false
+		local redSeen: { any } = {}
+		local missingSeenCount = 0
+		local missingLastVal: any = "sentinel"
+		local allRows: { [string]: number } = {}
+		local savedWatchFromSubCount = 0
+
+		local cState = matchProxy.watch(function(v: any)
+			table.insert(stateSeen, v)
+		end)
+		local cCancel = matchProxy.watch(function()
+			cancelledFired = true
+		end)
+		cCancel:Disconnect()
+
+		local cRed = scoresProxy.watch("red", function(v: any)
+			table.insert(redSeen, v)
+		end)
+		local cMissing = scoresProxy.watch("green", function(v: any)
+			missingSeenCount += 1
+			missingLastVal = v
+		end)
+		local cAll = scoresProxy.watchAll(function(k: string, v: any)
+			if v ~= nil then
+				allRows[k] = v.points
+			end
+		end)
+
+		-- Registering savedState.watch inside a hydration-pass subscriber must fire ONCE (no double-fire)
+		local cSub = matchProxy.subscribe(function()
+			profileProxy.watch(function(p: any)
+				assertEqual(p.coins, 77)
+				savedWatchFromSubCount += 1
+			end)
+		end)
+
+		-- Before hydration completes, none of the pre-hydration watchers should have fired
+		assertEqual(#stateSeen, 0, "pre-hydration state.watch must not fire (nil, nil)")
+		assertEqual(#redSeen, 0, "pre-hydration map.watch must not fire before hydration")
+		assertEqual(missingSeenCount, 0)
+
+		-- Now hydrate client
+		RoGrid._internal.initClient(schema)
+		task.wait(0.01)
+
+		assertEqual(#stateSeen, 1, "pre-hydration state.watch must fire once on hydration")
+		assertEqual(stateSeen[1].phase, "Lobby")
+		assertFalse(cancelledFired, "Disconnect before hydration must prevent firing")
+		assertEqual(#redSeen, 1)
+		assertEqual(redSeen[1].points, 10)
+		assertEqual(missingSeenCount, 1, "map.watch on absent key must fire (nil, nil) on hydration")
+		assertEqual(missingLastVal, nil)
+		assertEqual(allRows.red, 10)
+		assertEqual(allRows.blue, 20)
+		assertEqual(savedWatchFromSubCount, 1, "savedState.watch registered during hydration subscriber must fire once, not twice")
+
+		-- Post-hydration: yielding initial callback must NOT block .watch() or .watchAll()
+		local t0 = os.clock()
+		local cYield1 = matchProxy.watch(function()
+			task.wait(0.03)
+		end)
+		local cYield2 = scoresProxy.watchAll(function()
+			task.wait(0.03)
+		end)
+		assertTrue(os.clock() - t0 < 0.015, "yielding initial callback must not block .watch()/.watchAll()")
+
+		-- Active guard: disconnecting watcher B inside watcher A during same update skips B
+		local bFired = false
+		local cB: any = nil
+		local cA = matchProxy.watch(function(v: any)
+			if v.phase == "Live" and cB ~= nil then
+				cB:Disconnect()
+			end
+		end)
+		cB = matchProxy.watch(function(v: any)
+			if v.phase == "Live" then
+				bFired = true
+			end
+		end)
+		matchState.set({ phase = "Live" })
+		RoGrid._internal.flushStates()
+		task.wait(0.01)
+		assertFalse(bFired, "watcher disconnected by an earlier watcher in the same batch must not fire")
+
+		-- Map initial watcher error preserves stack traceback (xpcall)
+		local warnsBefore = #h.warnings
+		local cErr = scoresProxy.watch("red", function()
+			error("boom-map-trace")
+		end)
+		task.wait(0.01)
+		assertTrue(#h.warnings > warnsBefore)
+		assertTrue(
+			string.find(h.warnings[#h.warnings], "boom-map-trace", 1, true) ~= nil,
+			"map initial watcher error must be logged via xpcall"
+		)
+
+		cState:Disconnect()
+		cRed:Disconnect()
+		cMissing:Disconnect()
+		cAll:Disconnect()
+		cSub:Disconnect()
+		cYield1:Disconnect()
+		cYield2:Disconnect()
+		cA:Disconnect()
+		cB:Disconnect()
+		cErr:Disconnect()
+		task.wait(0.04)
+	end
+
+	runWireCheck(false)
+	runWireCheck(true)
+end)
+
+--------------------------------------------------------------------------------
 -- Summary
 --------------------------------------------------------------------------------
 

@@ -26,7 +26,7 @@ Docs: **[rogrid.dev/docs](https://rogrid.dev/docs/)** | Agent index: **[rogrid.d
 rokit add RoGrid-HQ/rogrid
 ```
 
-### Cargo (Recommended)
+### Cargo
 
 ```sh
 cargo install rogrid
@@ -47,12 +47,12 @@ rogrid dev
 | Command | Description |
 | :--- | :--- |
 | `rogrid init [dir]` | Scaffold a new project (`rogrid.toml`, `.gitignore`, `.vscode/settings.json`, starter modules) and emit initial stubs/sourcemap. Supports `--name`, `--sync rojo\|argon\|studio`, `--pm none\|pesde\|wally`, and `--yes`. |
-| `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion & Live Inspector server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--plugin-port`, `--no-plugin`). |
-| `rogrid inspect <cmd>` | Query live or ended Studio sessions from your terminal (`events`, `state`, `endpoints`, `summary`, `logs`, `url`) with `--json` / `--ndjson` output and filters. |
+| `rogrid dev [path]` | Watch `src/` and `rogrid.toml`, rebuild live, push Studio error overlays on compile failure, run the localhost Studio companion & Live Inspector server, and run your configured sync backend (`--no-sync`, `--once`, `--debounce-ms`, `--sync-port`, `--plugin-port`, `--no-plugin`, `--read-only`). |
+| `rogrid inspect <cmd>` | Query or interact with live or ended Studio sessions from your terminal (`events`, `state`, `endpoints`, `summary`, `logs`, `url`, `set-state`, `call`, `replay`) with `--json` / `--ndjson` output and filters. |
 | `rogrid plugin <cmd>` | Manage the optional Roblox Studio live companion plugin (`install`, `uninstall`, `status`, `export`). |
 | `rogrid check [path]` | Validate RoGrid endpoints, state schemas, realm boundaries, tags, and filename casing; print the public endpoint audit table; and update `.rogrid/`. Use `luau-lsp analyze` for general Luau type errors. |
 | `rogrid build [path]` | Compile and build a release `.rbxl` place file (with no inspector module, metadata, or network traffic) via your configured sync backend (`-o <path>` to override output). |
-| `rogrid eject [path]` | Materialize a standalone release Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency. |
+| `rogrid eject [path]` | Materialize a standalone release Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency (`--force`, `--wire`). |
 
 ---
 
@@ -115,39 +115,43 @@ Notifications.show.fireExcept(player, "Someone joined")
 
 Importing `@server/*` from client code (or `@client/*` from server code) fails at compile time with `error[import/cross-realm]` and suggests the matching `@net/*` module. RoGrid automatically boots networking before `src/server/main.luau` and `src/client/main.luau` run.
 
-### Replicated State (`RoGrid.state`, `RoGrid.playerState`, `RoGrid.publicMap`, `RoGrid.privateMap`)
+### Replicated State (`RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`)
 
 Choose the state primitive by what you are storing:
 
 | | **Public (whole server)** | **Private (limited players)** |
 | :--- | :--- | :--- |
-| **One value** | **`RoGrid.state`** (round timer, match phase, weather) | **`RoGrid.playerState`** (a player's own coins, inventory, settings) |
+| **One value** | **`RoGrid.state`** (round timer, match phase, weather) | **`RoGrid.playerState`** (session HUD, buffs, settings) or **`RoGrid.savedState` / `RoGrid.mirrorState`** (DataStore-backed profiles via `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra`) |
 | **Multiple entries** *(by Player, Team, or ID)* | **`RoGrid.publicMap`** (leaderboards, team scores, plots, bosses) | **`RoGrid.privateMap`** (Mafia roles, dungeon parties, team callouts) |
 
-All four support zero-type literal inference, automatic delta batching, late-joiner hydration, and causal ordering ahead of reliable events and request replies:
+All primitives support zero-type literal inference, automatic delta batching, late-joiner hydration, and causal ordering ahead of reliable events and request replies:
 
 ```luau
--- Server (src/server/Match.luau, Profile.luau & Combat.luau)
+-- src/server/Match.luau
 local RoGrid = require("@rogrid")
-
 local Match = {}
 Match.info = RoGrid.state({ phase = "lobby", timeLeft = 30 })
+return Match
 
+-- src/server/Profile.luau
+local RoGrid = require("@rogrid")
 local Profile = {}
 Profile.data = RoGrid.playerState({ coins = 0, inventory = {} :: { string } })
+return Profile
 
+-- src/server/Combat.luau
+local RoGrid = require("@rogrid")
 local Combat = {}
 Combat.stats = RoGrid.publicMap("Player", { kills = 0, team = "Lobby" })
-Combat.stats.update(killer, function(s)
-	s.kills += 1
-end)
+return Combat
 
+-- src/server/Teams.luau
+local RoGrid = require("@rogrid")
 local Teams = {}
 Teams.plans = RoGrid.privateMap("string", { target = "" })
-Teams.plans.add("Red")
-Teams.plans.setViewers("Red", redTeamPlayers)
+return Teams
 
--- Client (read-only view, hydrated before client/main.luau runs)
+-- src/client/Leaderboard.luau (read-only view, hydrated before client/main.luau runs)
 local CombatNet = require("@net/server/Combat")
 local conn = CombatNet.stats.watchAll(function(player, stats, prev)
 	if stats == nil then removeRow(player) return end
@@ -226,7 +230,7 @@ rogrid inspect logs --level error
 rogrid inspect url
 ```
 
-- **Browser UI:** Inspect live `C->S` and `S->C` traffic, per-check pipelines (`Types -> isAlive -> hasGold`), bounded Roblox payload previews, ~800B unreliable size warnings, rate-based burst aggregation, `RoGrid.state` / `RoGrid.playerState` snapshots and diffs, and unused declared endpoints.
+- **Browser UI:** Inspect live `C->S` and `S->C` traffic, per-check pipelines (`Types -> isAlive -> hasGold`), bounded Roblox payload previews, 850B+ unreliable payload warnings (near Roblox's 1,024B limit), rate-based burst aggregation, live `state`, `playerState`, `savedState`, `mirrorState`, `publicMap`, and `privateMap` snapshots and diffs, interactive state editing and call replay, and unused declared endpoints.
 - **Strictly dev-only:** `rogrid build` and `rogrid eject` emit to `.rogrid/release-out/` with zero inspector files or metadata, so nothing ships to published games.
 
 See the complete runnable reference project in [examples/basic](examples/basic/README.md).

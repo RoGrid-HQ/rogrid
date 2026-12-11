@@ -16,11 +16,17 @@ A check is a plain Luau function that receives `(player, endpoint, ...args)` and
 --!strict
 local RoGrid = require("@rogrid")
 
+local ADMIN_IDS = { [123456] = true }
+
 return {
 	isAlive = function(player: Player, _endpoint: RoGrid.Endpoint): boolean
 		local character = player.Character
 		local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
 		return humanoid ~= nil and humanoid.Health > 0
+	end,
+
+	isAdmin = function(player: Player, _endpoint: RoGrid.Endpoint): boolean
+		return ADMIN_IDS[player.UserId] == true
 	end,
 }
 ```
@@ -57,6 +63,7 @@ When every endpoint in a file shares the same guard (such as an admin panel), ca
 --!strict
 local RoGrid = require("@rogrid")
 local Checks = require("@server/Checks")
+local Cooldown = require("@server/Cooldown")
 
 RoGrid.checks({ Checks.isAdmin })
 
@@ -69,7 +76,7 @@ return {
 		return true
 	end, {
 		-- Runs after Checks.isAdmin
-		checks = { Checks.cooldown(2) },
+		checks = { Cooldown.cooldown(2) },
 	}),
 }
 ```
@@ -80,7 +87,7 @@ Module checks always run before per-endpoint checks.
 
 Checks can also be factory functions that track per-player state and return a custom rejection reason:
 
-```luau title="src/server/Checks.luau"
+```luau title="src/server/Cooldown.luau"
 --!strict
 local Players = game:GetService("Players")
 local RoGrid = require("@rogrid")
@@ -111,7 +118,7 @@ return {
 
 - **Same-server direct calls bypass checks:** Calling `Combat.swingSword(player, pos)` directly from another server script runs the handler locally without network validation or checks.
 - **Async checks:** Checks on `RoGrid.event` and `RoGrid.request` may yield (for example `GetRankInGroup` or game pass lookups), and RoGrid automatically cancels the call if the player leaves mid-yield. Put cheap synchronous checks first and stateful checks like cooldowns last if an earlier check yields. Checks on `RoGrid.unreliable` must stay synchronous.
-- **Boot-time typo safety:** Inline check lists (`{ Checks.isAlive, Checks.isAdmin }`) are counted at compile time so a typo that evaluates to `nil` fails loudly on server boot instead of silently skipping a guard.
+- **Boot-time typo safety:** Inline lists of plain function references (`{ Checks.isAlive, Checks.isAdmin }`) are counted statically at compile time so a typo that evaluates to `nil` fails loudly on server boot instead of silently skipping a guard.
 
 <details>
 <summary>Tip: Mixed check lists with Luau's old type solver</summary>

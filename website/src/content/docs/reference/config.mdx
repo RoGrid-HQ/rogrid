@@ -31,6 +31,10 @@ max_packet_bytes = 65536
 batch = "auto"
 max_batch_messages = 256
 
+[world]
+max_nodes = 25000
+# services = ["Workspace", "ReplicatedStorage", "StarterGui"]
+
 [tree.ReplicatedStorage.Assets]
 "$path" = "assets/shared"
 ```
@@ -48,7 +52,7 @@ max_batch_messages = 256
 | :--- | :--- | :--- | :--- |
 | `name` | `string` | `"rogrid-game"` | 1 to 128 characters. Must not be `.` or `..`, and must not contain `/`, `\`, `..`, or control characters. Used as the Rojo project `name` and default build filename. |
 | `out` | `string` (optional) | `<project.name>.rbxl` | Relative output path for `rogrid build`. Overridden by `-o` / `--output`. |
-| `place` | `string` (optional) | Unset | Relative path to a Studio-saved `.rbxl` or `.rbxlx` place file for world sourcemap and `CollectionService` tag sync. |
+| `place` | `string` (optional) | Unset | Relative path to a Studio-saved `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx` file for world sourcemap and `CollectionService` tag sync. |
 | `extra_tags` | `string[]` | `[]` | Additional `CollectionService` tag names (such as tags applied purely at runtime) included in the generated `WorldTag` union type. Blank/whitespace-only entries are ignored. |
 
 ## `[paths]`
@@ -75,6 +79,15 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 | `max_packet_bytes` | `integer` | `65536` | Maximum reliable packet size in bytes (`1024` to `1048576`). |
 | `batch` | `"auto" \| "off"` | `"auto"` | Enables (`auto`) or disables (`off`) adaptive reliable frame-batching across `RoGrid.event` and `RoGrid.request`. Automatically disabled when `wire = "standard"`. |
 | `max_batch_messages` | `integer` | `256` | Maximum inbound client-to-server messages accepted in a single reliable batch packet (`16` to `4096`). |
+
+## `[world]`
+
+Controls how RoGrid extracts DataModel hierarchy into `.rogrid/sourcemap.json` from `project.place` and the live Studio Companion plugin.
+
+| Key | Type | Default | Constraints / Description |
+| :--- | :--- | :--- | :--- |
+| `max_nodes` | `integer` | `25000` | Maximum instance nodes accepted in a live world snapshot from the Studio Companion plugin (minimum `100`). |
+| `services` | `string[]` (optional) | Default Roblox service list | Optional override listing which top-level DataModel services are synced into `.rogrid/sourcemap.json` (must contain non-empty service names). Defaults to 14 services for `project.place` and 7 services (`Workspace`, `StarterGui`, `ServerStorage`, `Lighting`, `SoundService`, `ReplicatedFirst`, `ReplicatedStorage`) for the live Studio plugin. |
 
 ## `[tree]`
 

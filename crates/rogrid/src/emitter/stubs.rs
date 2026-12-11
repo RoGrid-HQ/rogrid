@@ -256,9 +256,9 @@ export type ClientStateProxy<T> = {{
 	peek: () -> T?,
 	--- Waits for initial hydration, then returns the latest frozen snapshot.
 	get: () -> T,
-	--- Fires immediately once with `(value, nil)`, then on every future change with `(value, previous)`.
+	--- Non-yielding watcher: fires once when hydrated (immediately if already ready), then on every future change with `(value, previous)`.
 	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
-	--- Non-yielding subscription for UI bindings; fires on hydration and updates with `(value, ready)`.
+	--- Non-yielding low-level subscription for UI adapters (does not fire on registration; pair with `.peek()`). Fires on hydration and updates with `(value, ready)`.
 	subscribe: (fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
 }}
 
@@ -267,11 +267,11 @@ export type ClientManagedStateProxy<T> = {{
 	isReady: () -> boolean,
 	--- Non-yielding read of the latest frozen snapshot, or `nil` while pending or detached.
 	peek: () -> T?,
-	--- Waits until this store is attached/synced, then returns the latest frozen snapshot.
+	--- Waits until this store is attached/synced, then returns the latest frozen snapshot. Avoid calling at client module top level.
 	get: () -> T,
-	--- Fires once when this store attaches (immediately if already ready), then on every future change.
+	--- Non-yielding watcher: fires once when this store attaches (immediately if already ready), then on every future change. Does not fire on detach; use UI bindings or `.subscribe()` to react to `(nil, false)`.
 	watch: (fn: (value: T, previous: T?) -> ()) -> StateConnection,
-	--- Non-yielding subscription for UI bindings; fires on attach `(value, true)`, updates `(next, true)`, and detach `(nil, false)`.
+	--- Non-yielding low-level subscription for UI adapters (does not fire on registration; pair with `.peek()`). Fires on attach `(value, true)`, updates `(next, true)`, and detach `(nil, false)`.
 	subscribe: (fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
 }}
 
@@ -286,13 +286,13 @@ export type ClientMapProxy<K, T> = {{
 	get: (key: K) -> T?,
 	--- Waits for hydration, then returns a frozen snapshot of all visible rows.
 	all: () -> {{ [K]: T }},
-	--- Fires immediately once with `(value, nil)`, then on every change or removal for `key`.
+	--- Non-yielding watcher: fires once when hydrated (immediately if already ready), then on every change or removal for `key`.
 	watch: (key: K, fn: (value: T?, previous: T?) -> ()) -> StateConnection,
-	--- Fires immediately for every visible row, then on every add, change, or removal (`value == nil` when removed).
+	--- Non-yielding watcher: fires for every visible row once hydrated (immediately if already ready), then on every add, change, or removal (`value == nil` when removed).
 	watchAll: (fn: (key: K, value: T?, previous: T?) -> ()) -> StateConnection,
-	--- Non-yielding subscription for UI bindings; fires on hydration and map changes with `(all, ready)`.
+	--- Non-yielding low-level subscription for UI adapters (does not fire on registration; pair with `.peekAll()`). Fires on hydration and map changes with `(all, ready)`.
 	subscribe: (fn: (all: {{ [K]: T }}?, ready: boolean) -> ()) -> StateConnection,
-	--- Non-yielding per-key subscription for UI bindings; fires on hydration and key changes with `(value, ready)`.
+	--- Non-yielding low-level per-key subscription for UI adapters (does not fire on registration; pair with `.peek(key)`). Fires on hydration and key changes with `(value, ready)`.
 	subscribeKey: (key: K, fn: (value: T?, ready: boolean) -> ()) -> StateConnection,
 }}
 
