@@ -7,20 +7,41 @@ slug: building/persistence
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 import StackBar from '../../../components/StackBar.astro';
 
-RoGrid does not replace your DataStore library. Instead, it ships built-in server adapters for **ProfileStore**, **Lapis**, and **Lyra** that wire session loading, validation, live client replication, and crash-safe saves together automatically.
-
-Pick your DataStore library once to switch every example on this page:
+RoGrid connects your existing DataStore library (**ProfileStore**, **Lapis**, or **Lyra**) to strict Luau state and live client replication. Pick your library once to update every example on this page:
 
 <StackBar syncKey="datastore" label="DataStore" options={['ProfileStore', 'Lapis', 'Lyra']} />
 
-*(Using ProfileService, DocumentService, DataKeep, or raw `DataStoreService`? See [Custom DataStore Adapters](/docs/building/custom-datastores/).)*
-
-## 1. Define your player data (`src/server/Data.luau`)
+## Prerequisites
 
 <Tabs syncKey="datastore">
 <TabItem label="ProfileStore">
 
-Declare your defaults with `RoGrid.savedState`. Your game mutates data through `Data.profile.update(player, ...)` and RoGrid writes straight through into ProfileStore and replicates diffs to the client:
+1. Add **ProfileStore** to your server packages so it can be imported as `@serverpackages/ProfileStore` (via Wally, Pesde, or by dropping `ProfileStore.luau` into `ServerPackages/` - see [Package Managers](/docs/workflow/sync-and-packages/#package-managers)).
+2. `@rogrid/profilestore` is built into RoGrid - nothing extra to install.
+
+</TabItem>
+<TabItem label="Lapis">
+
+1. Add **Lapis** to your server packages so it can be imported as `@serverpackages/Lapis` (via Wally, Pesde, or by dropping it into `ServerPackages/` - see [Package Managers](/docs/workflow/sync-and-packages/#package-managers)).
+2. `@rogrid/lapis` is built into RoGrid - nothing extra to install.
+
+</TabItem>
+<TabItem label="Lyra">
+
+1. Add **Lyra** to your server packages so it can be imported as `@serverpackages/Lyra` (via Wally, Pesde, or by dropping it into `ServerPackages/` - see [Package Managers](/docs/workflow/sync-and-packages/#package-managers)).
+2. `@rogrid/lyra` is built into RoGrid - nothing extra to install.
+
+</TabItem>
+</Tabs>
+
+*(Using ProfileService, DocumentService, DataKeep, or raw `DataStoreService`? See [Custom DataStore Adapters](/docs/building/custom-datastores/).)*
+
+## 1. Define your player data
+
+Start with the shape and defaults for each player's profile in `src/server/Data.luau`:
+
+<Tabs syncKey="datastore">
+<TabItem label="ProfileStore">
 
 ```luau title="src/server/Data.luau"
 --!strict
@@ -49,8 +70,6 @@ return Data
 </TabItem>
 <TabItem label="Lapis">
 
-Declare your defaults with `RoGrid.savedState`. Your game mutates data through `Data.profile.update(player, ...)` and RoGrid writes straight through into your Lapis document and replicates diffs to the client:
-
 ```luau title="src/server/Data.luau"
 --!strict
 local RoGrid = require("@rogrid")
@@ -78,7 +97,7 @@ return Data
 </TabItem>
 <TabItem label="Lyra">
 
-Because Lyra owns writes through async transactions, declare your defaults with `RoGrid.mirrorState`. Whenever Lyra saves or updates a player's data, RoGrid mirrors the latest snapshot to the client automatically:
+Because Lyra owns writes through async transactions, declare your defaults with `RoGrid.mirrorState`:
 
 ```luau title="src/server/Data.luau"
 --!strict
@@ -99,9 +118,9 @@ return Data
 </TabItem>
 </Tabs>
 
-## 2. Connect your DataStore (`src/server/DataStore.luau`)
+## 2. Connect your DataStore
 
-Any server file importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` boots automatically - no need to require it from `main.luau`.
+Create `src/server/DataStore.luau`. Any server file importing a `@rogrid/*` DataStore adapter boots automatically - no need to require it from `main.luau`.
 
 <Tabs syncKey="datastore">
 <TabItem label="ProfileStore">
@@ -114,24 +133,8 @@ local Data = require("@server/Data")
 
 local store = ProfileStore.New("PlayerData_v1", Data.DEFAULTS)
 
-local binding = RoGridProfileStore.bind(Data.profile, store, {
-	-- Optional: runs BEFORE profile:Reconcile() so you can migrate old fields
-	beforeAttach = function(_player, profile)
-		if profile.Data.legacyGold ~= nil then
-			profile.Data.coins = (profile.Data.coins or 0) + profile.Data.legacyGold
-			profile.Data.legacyGold = nil
-		end
-	end,
-	-- Optional: runs after the player's data is loaded and replicated
-	onAttached = function(player, _profile)
-		print(`Loaded profile for {player.Name}`)
-	end,
-})
-
-return binding
+return RoGridProfileStore.bind(Data.profile, store)
 ```
-
-Need the raw ProfileStore `profile` (for example to call `profile:Save()` or `Store.Mock` in Studio)? Call `binding.getSession(player)`.
 
 </TabItem>
 <TabItem label="Lapis">
@@ -146,26 +149,8 @@ local collection = Lapis.createCollection("PlayerData_v1", {
 	defaultData = Data.DEFAULTS,
 })
 
-local binding = RoGridLapis.bind(Data.profile, collection, {
-	-- Optional: migrate fields before RoGrid validates and replicates doc:read()
-	beforeAttach = function(_player, doc)
-		local raw = doc:read()
-		if raw.legacyGold ~= nil then
-			doc:write({
-				coins = (raw.coins or 0) + raw.legacyGold,
-				inventory = raw.inventory or {},
-			})
-		end
-	end,
-	-- Optional: runs inside Lapis's single doc:beforeClose slot (use doc:write here)
-	beforeClose = function(_player, _doc)
-	end,
-})
-
-return binding
+return RoGridLapis.bind(Data.profile, collection)
 ```
-
-Need the raw Lapis `doc` (for example to call `doc:save()`)? Call `binding.getSession(player)`.
 
 </TabItem>
 <TabItem label="Lyra">
@@ -176,22 +161,18 @@ local Lyra = require("@serverpackages/Lyra")
 local RoGridLyra = require("@rogrid/lyra")
 local Data = require("@server/Data")
 
-local playerData = RoGridLyra.createPlayerStore(Lyra, Data.profile, {
+return RoGridLyra.createPlayerStore(Lyra, Data.profile, {
 	name = "PlayerData_v1",
 	template = Data.DEFAULTS,
-	-- schema defaults to Data.profile.validate automatically
-	-- any existing changedCallbacks are preserved
 })
-
-return playerData
 ```
-
-`@rogrid/lyra` automatically registers `BindToClose -> store:closeAsync()` (pass `{ bindToClose = false }` as the 4th argument if you handle shutdown yourself).
 
 </TabItem>
 </Tabs>
 
-## 3. Update on the server, read on the client
+## 3. Read and write data
+
+Update player data from any server module - RoGrid writes straight through to your DataStore session and replicates diffs to the client automatically:
 
 <Tabs syncKey="datastore">
 <TabItem label="ProfileStore">
@@ -230,13 +211,13 @@ end)
 </TabItem>
 </Tabs>
 
-On the client, import `@net/server/Data` - client boot is never blocked waiting for DataStore loads, so your loading screen renders immediately:
+Read the player's data on the client via `@net/server/Data`. Client boot never yields waiting for DataStore loads, so your loading screen renders immediately:
 
 ```luau title="src/client/CoinsLabel.luau"
 --!strict
 local Data = require("@net/server/Data")
 
--- Fires as soon as the server loads the player's data, then on every change
+-- Fires once the server loads the player's profile, then on every change
 local conn = Data.profile.watch(function(profile)
 	print(`Coins: {profile.coins}`)
 end)
@@ -244,9 +225,103 @@ end)
 
 Using **React-Lua, Fusion 0.3, or Vide**? Pair `@net/server/Data` with [UI Framework Bindings](/docs/building/ui-bindings/).
 
-## Last-write hooks (`beforeDetach`)
+## Migrations & lifecycle hooks
 
-If another system tracks temporary values that need to be saved right before a player leaves or the server shuts down (like elapsed playtime), register a synchronous `beforeDetach` hook:
+When you need to migrate older saved fields, run post-load setup, or access the underlying session handle, pass an options table as the 3rd argument:
+
+<Tabs syncKey="datastore">
+<TabItem label="ProfileStore">
+
+```luau title="src/server/DataStore.luau"
+--!strict
+local ProfileStore = require("@serverpackages/ProfileStore")
+local RoGridProfileStore = require("@rogrid/profilestore")
+local Data = require("@server/Data")
+
+local store = ProfileStore.New("PlayerData_v1", Data.DEFAULTS)
+
+local binding = RoGridProfileStore.bind(Data.profile, store, {
+	-- Runs BEFORE profile:Reconcile() so you can migrate legacy fields
+	beforeAttach = function(_player, profile)
+		if profile.Data.legacyGold ~= nil then
+			profile.Data.coins = (profile.Data.coins or 0) + profile.Data.legacyGold
+			profile.Data.legacyGold = nil
+		end
+	end,
+	-- Runs after the profile is loaded and replicated to the client
+	onAttached = function(player, _profile)
+		print(`Loaded profile for {player.Name}`)
+	end,
+})
+
+return binding
+```
+
+Need the raw ProfileStore `profile` (for example to call `profile:Save()` or use `store.Mock` in Studio)? Call `binding.getSession(player)`.
+
+</TabItem>
+<TabItem label="Lapis">
+
+```luau title="src/server/DataStore.luau"
+--!strict
+local Lapis = require("@serverpackages/Lapis")
+local RoGridLapis = require("@rogrid/lapis")
+local Data = require("@server/Data")
+
+local collection = Lapis.createCollection("PlayerData_v1", {
+	defaultData = Data.DEFAULTS,
+})
+
+local binding = RoGridLapis.bind(Data.profile, collection, {
+	-- Runs before RoGrid validates and replicates doc:read()
+	beforeAttach = function(_player, doc)
+		local raw = doc:read()
+		if raw.legacyGold ~= nil then
+			doc:write({
+				coins = (raw.coins or 0) + raw.legacyGold,
+				inventory = raw.inventory or {},
+			})
+		end
+	end,
+	-- Runs inside Lapis's single doc:beforeClose slot (use doc:write here)
+	beforeClose = function(_player, _doc)
+	end,
+})
+
+return binding
+```
+
+Need the raw Lapis `doc` (for example to call `doc:save()`)? Call `binding.getSession(player)`.
+
+</TabItem>
+<TabItem label="Lyra">
+
+```luau title="src/server/DataStore.luau"
+--!strict
+local Lyra = require("@serverpackages/Lyra")
+local RoGridLyra = require("@rogrid/lyra")
+local Data = require("@server/Data")
+
+-- schema defaults to Data.profile.validate; existing changedCallbacks are preserved
+local playerData = RoGridLyra.createPlayerStore(Lyra, Data.profile, {
+	name = "PlayerData_v1",
+	template = Data.DEFAULTS,
+	migrationSteps = {
+		-- Add Lyra migrationSteps here as your schema evolves
+	},
+})
+
+return playerData
+```
+
+`@rogrid/lyra` registers `BindToClose -> store:closeAsync()` automatically. Pass `{ bindToClose = false }` as the 4th argument if you manage server shutdown yourself, or access the raw store via `playerData.store`.
+
+</TabItem>
+</Tabs>
+
+## Saving right before disconnect (`beforeDetach`)
+
+If another system tracks temporary values that must be saved right before a player leaves or the server shuts down (such as elapsed playtime), register a synchronous `beforeDetach` hook:
 
 ```luau title="src/server/Playtime.luau"
 --!strict
@@ -261,17 +336,17 @@ RoGrid.onPlayer(function(player: Player)
 end)
 ```
 
-`@rogrid/profilestore` and `@rogrid/lapis` automatically run your `beforeDetach` hooks before the final save commits.
+`@rogrid/profilestore` and `@rogrid/lapis` run all `beforeDetach` hooks automatically before the final save commits.
 
 :::note[Server shutdown and `RoGrid.onLeave`]
-During `game:BindToClose`, Roblox runs shutdown callbacks concurrently. Put critical final-save state mutations in `savedState.beforeDetach` (or direct `doc:write` inside Lapis's `beforeClose` option) rather than `RoGrid.onLeave` so they always land before the session locks.
+During `game:BindToClose`, Roblox runs shutdown callbacks concurrently. Put critical final-save mutations in `savedState.beforeDetach` (or `doc:write` inside Lapis's `beforeClose` option) rather than `RoGrid.onLeave` so they always land before the session locks.
 :::
 
-## Safety guardrails built in
+## Safety guardrails
 
 - **DataStore-safe types enforced at compile time:** Non-serializable types (`Instance`, `Vector3`, `CFrame`, `Enum`, `buffer`, sparse optional arrays) are rejected before you even run Studio.
-- **No writes to dead sessions:** Every `.set()` / `.update()` checks `alive()` and writes synchronously into your DataStore session.
-- **Read-only in Live Inspector:** You can inspect live player profiles during Play Solo without risking accidental edits.
+- **No writes to dead sessions:** Every `.set()` / `.update()` checks `alive()` and writes synchronously into your active DataStore session.
+- **Read-only in Live Inspector:** Inspect live player profiles during Play Solo without risking accidental edits.
 
 ## Next steps
 
@@ -284,7 +359,7 @@ During `game:BindToClose`, Roblox runs shutdown callbacks concurrently. Put crit
 In v0.9.0, the `rogrid add datastore` CLI scaffolder was replaced by the bundled `@rogrid/profilestore`, `@rogrid/lapis`, and `@rogrid/lyra` submodules.
 
 - **Existing projects keep working:** Any `src/server/DataStore.luau` generated in v0.8 is plain Luau and continues working as-is.
-- **To switch:** Replace `src/server/DataStore.luau` with the ~15-line snippet above and remove the old `-- @rogrid-template` comment header.
+- **To switch:** Replace `src/server/DataStore.luau` with the minimal snippet in Step 2 above and remove the old `-- @rogrid-template` comment header.
 - **If you called `DataStore.saveNow(player)`:** Call your session handle directly (`binding.getSession(player):Save()`, `doc:save()`, or `playerData.store:saveAsync(player)`).
 
 </details>
