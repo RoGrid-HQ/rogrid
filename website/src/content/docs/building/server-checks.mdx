@@ -8,52 +8,21 @@ Type validation stops malformed payloads, but gameplay rules still depend on liv
 
 Instead of copying the same `if` guards into every handler, attach reusable check functions with `{ checks = { ... } }` or protect an entire module with `RoGrid.checks(...)`.
 
-## Writing reusable checks
+## Writing a check
 
 A check is a plain Luau function that receives `(player, endpoint, ...args)` and returns `true` to allow the call, or `false` (with an optional reason string) to block it:
 
 ```luau title="src/server/Checks.luau"
 --!strict
-local Players = game:GetService("Players")
 local RoGrid = require("@rogrid")
 
-local Checks = {}
-
-function Checks.isAlive(player: Player, _endpoint: RoGrid.Endpoint): boolean
-	local character = player.Character
-	local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
-	return humanoid ~= nil and humanoid.Health > 0
-end
-
-local ADMIN_IDS: { [number]: boolean } = {
-	[12345678] = true,
+return {
+	isAlive = function(player: Player, _endpoint: RoGrid.Endpoint): boolean
+		local character = player.Character
+		local humanoid = if character then character:FindFirstChildOfClass("Humanoid") else nil
+		return humanoid ~= nil and humanoid.Health > 0
+	end,
 }
-
-function Checks.isAdmin(player: Player, _endpoint: RoGrid.Endpoint): (boolean, string?)
-	if ADMIN_IDS[player.UserId] then
-		return true
-	end
-	return false, "AdminOnly"
-end
-
-function Checks.cooldown(seconds: number): RoGrid.Check
-	local lastUsed: { [Player]: number } = {}
-	Players.PlayerRemoving:Connect(function(player)
-		lastUsed[player] = nil
-	end)
-
-	return function(player: Player): (boolean, string?)
-		local now = os.clock()
-		local prev = lastUsed[player]
-		if prev ~= nil and (now - prev) < seconds then
-			return false, "Cooldown"
-		end
-		lastUsed[player] = now
-		return true
-	end
-end
-
-return Checks
 ```
 
 ## Protecting one endpoint
@@ -65,15 +34,13 @@ Pass `{ checks = { ... } }` on any server `RoGrid.event`, `RoGrid.unreliable`, o
 local RoGrid = require("@rogrid")
 local Checks = require("@server/Checks")
 
-local Combat = {}
-
-Combat.swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
-	print(`{player.Name} swung toward {targetPosition}`)
-end, {
-	checks = { Checks.isAlive, Checks.cooldown(0.4) },
-})
-
-return Combat
+return {
+	swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
+		print(`{player.Name} swung toward {targetPosition}`)
+	end, {
+		checks = { Checks.isAlive },
+	}),
+}
 ```
 
 Checks run in order right after RoGrid validates the argument types, stopping at the first `false`:
@@ -93,23 +60,52 @@ local Checks = require("@server/Checks")
 
 RoGrid.checks({ Checks.isAdmin })
 
-local Admin = {}
+return {
+	kickPlayer = RoGrid.event(function(player: Player, targetName: string)
+		-- Only runs if Checks.isAdmin returned true
+	end),
 
-Admin.kickPlayer = RoGrid.event(function(player: Player, targetName: string)
-	-- Only runs if Checks.isAdmin returned true
-end)
-
-Admin.grantGold = RoGrid.request(function(player: Player, amount: number): boolean
-	return true
-end, {
-	-- Runs after Checks.isAdmin
-	checks = { Checks.cooldown(2) },
-})
-
-return Admin
+	grantGold = RoGrid.request(function(player: Player, amount: number): boolean
+		return true
+	end, {
+		-- Runs after Checks.isAdmin
+		checks = { Checks.cooldown(2) },
+	}),
+}
 ```
 
 Module checks always run before per-endpoint checks.
+
+## Stateful checks (cooldowns & rejection reasons)
+
+Checks can also be factory functions that track per-player state and return a custom rejection reason:
+
+```luau title="src/server/Checks.luau"
+--!strict
+local Players = game:GetService("Players")
+local RoGrid = require("@rogrid")
+
+local function cooldown(seconds: number): RoGrid.Check
+	local lastUsed: { [Player]: number } = {}
+	Players.PlayerRemoving:Connect(function(player)
+		lastUsed[player] = nil
+	end)
+
+	return function(player: Player): (boolean, string?)
+		local now = os.clock()
+		local prev = lastUsed[player]
+		if prev ~= nil and (now - prev) < seconds then
+			return false, "Cooldown"
+		end
+		lastUsed[player] = now
+		return true
+	end
+end
+
+return {
+	cooldown = cooldown,
+}
+```
 
 ## Good to know
 

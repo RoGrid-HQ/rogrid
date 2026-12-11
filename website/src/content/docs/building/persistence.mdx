@@ -47,24 +47,12 @@ Start with the shape and defaults for each player's profile in `src/server/Data.
 --!strict
 local RoGrid = require("@rogrid")
 
-local DEFAULTS = {
-	coins = 0,
-	inventory = {} :: { string },
+return {
+	profile = RoGrid.savedState({
+		coins = 0,
+		inventory = {} :: { string },
+	}),
 }
-
-local Data = {}
-Data.DEFAULTS = DEFAULTS
-Data.profile = RoGrid.savedState(DEFAULTS)
-
-function Data.awardCoins(player: Player, amount: number)
-	if Data.profile.canWrite(player) then
-		Data.profile.update(player, function(d)
-			d.coins += amount
-		end)
-	end
-end
-
-return Data
 ```
 
 </TabItem>
@@ -74,24 +62,12 @@ return Data
 --!strict
 local RoGrid = require("@rogrid")
 
-local DEFAULTS = {
-	coins = 0,
-	inventory = {} :: { string },
+return {
+	profile = RoGrid.savedState({
+		coins = 0,
+		inventory = {} :: { string },
+	}),
 }
-
-local Data = {}
-Data.DEFAULTS = DEFAULTS
-Data.profile = RoGrid.savedState(DEFAULTS)
-
-function Data.awardCoins(player: Player, amount: number)
-	if Data.profile.canWrite(player) then
-		Data.profile.update(player, function(d)
-			d.coins += amount
-		end)
-	end
-end
-
-return Data
 ```
 
 </TabItem>
@@ -103,16 +79,12 @@ Because Lyra owns writes through async transactions, declare your defaults with 
 --!strict
 local RoGrid = require("@rogrid")
 
-local DEFAULTS = {
-	coins = 0,
-	inventory = {} :: { string },
+return {
+	profile = RoGrid.mirrorState({
+		coins = 0,
+		inventory = {} :: { string },
+	}),
 }
-
-local Data = {}
-Data.DEFAULTS = DEFAULTS
-Data.profile = RoGrid.mirrorState(DEFAULTS)
-
-return Data
 ```
 
 </TabItem>
@@ -131,7 +103,10 @@ local ProfileStore = require("@serverpackages/ProfileStore")
 local RoGridProfileStore = require("@rogrid/profilestore")
 local Data = require("@server/Data")
 
-local store = ProfileStore.New("PlayerData_v1", Data.DEFAULTS)
+local store = ProfileStore.New("PlayerData_v1", {
+	coins = 0,
+	inventory = {},
+})
 
 return RoGridProfileStore.bind(Data.profile, store)
 ```
@@ -146,7 +121,10 @@ local RoGridLapis = require("@rogrid/lapis")
 local Data = require("@server/Data")
 
 local collection = Lapis.createCollection("PlayerData_v1", {
-	defaultData = Data.DEFAULTS,
+	defaultData = {
+		coins = 0,
+		inventory = {},
+	},
 })
 
 return RoGridLapis.bind(Data.profile, collection)
@@ -163,7 +141,10 @@ local Data = require("@server/Data")
 
 return RoGridLyra.createPlayerStore(Lyra, Data.profile, {
 	name = "PlayerData_v1",
-	template = Data.DEFAULTS,
+	template = {
+		coins = 0,
+		inventory = {},
+	},
 })
 ```
 
@@ -181,7 +162,11 @@ Update player data from any server module - RoGrid writes straight through to yo
 --!strict
 local Data = require("@server/Data")
 
-Data.awardCoins(player, 25)
+if Data.profile.canWrite(player) then
+	Data.profile.update(player, function(profile)
+		profile.coins += 25
+	end)
+end
 ```
 
 </TabItem>
@@ -191,7 +176,11 @@ Data.awardCoins(player, 25)
 --!strict
 local Data = require("@server/Data")
 
-Data.awardCoins(player, 25)
+if Data.profile.canWrite(player) then
+	Data.profile.update(player, function(profile)
+		profile.coins += 25
+	end)
+end
 ```
 
 </TabItem>
@@ -238,7 +227,10 @@ local ProfileStore = require("@serverpackages/ProfileStore")
 local RoGridProfileStore = require("@rogrid/profilestore")
 local Data = require("@server/Data")
 
-local store = ProfileStore.New("PlayerData_v1", Data.DEFAULTS)
+local store = ProfileStore.New("PlayerData_v1", {
+	coins = 0,
+	inventory = {},
+})
 
 local binding = RoGridProfileStore.bind(Data.profile, store, {
 	-- Runs BEFORE profile:Reconcile() so you can migrate legacy fields
@@ -269,7 +261,10 @@ local RoGridLapis = require("@rogrid/lapis")
 local Data = require("@server/Data")
 
 local collection = Lapis.createCollection("PlayerData_v1", {
-	defaultData = Data.DEFAULTS,
+	defaultData = {
+		coins = 0,
+		inventory = {},
+	},
 })
 
 local binding = RoGridLapis.bind(Data.profile, collection, {
@@ -305,7 +300,10 @@ local Data = require("@server/Data")
 -- schema defaults to Data.profile.validate; existing changedCallbacks are preserved
 local playerData = RoGridLyra.createPlayerStore(Lyra, Data.profile, {
 	name = "PlayerData_v1",
-	template = Data.DEFAULTS,
+	template = {
+		coins = 0,
+		inventory = {},
+	},
 	migrationSteps = {
 		-- Add Lyra migrationSteps here as your schema evolves
 	},
@@ -331,7 +329,11 @@ local Data = require("@server/Data")
 RoGrid.onPlayer(function(player: Player)
 	local joinedAt = os.clock()
 	Data.profile.beforeDetach(player, function()
-		Data.awardCoins(player, math.floor(os.clock() - joinedAt))
+		if Data.profile.canWrite(player) then
+			Data.profile.update(player, function(profile)
+				profile.coins += math.floor(os.clock() - joinedAt)
+			end)
+		end
 	end)
 end)
 ```

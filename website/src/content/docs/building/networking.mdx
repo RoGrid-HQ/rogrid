@@ -25,19 +25,15 @@ Write the handler in `src/server/`. Every server handler takes `player: Player` 
 --!strict
 local RoGrid = require("@rogrid")
 
-local Combat = {}
-
-Combat.swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
-	-- targetPosition is already verified to be a finite Vector3
-	print(`{player.Name} swung toward {targetPosition}`)
-end)
-
--- Plain functions stay server-only and are never exposed to clients
-function Combat.resetCooldowns()
-end
-
-return Combat
+return {
+	swingSword = RoGrid.event(function(player: Player, targetPosition: Vector3)
+		-- targetPosition is already verified to be a finite Vector3
+		print(`{player.Name} swung toward {targetPosition}`)
+	end),
+}
 ```
+
+Any plain functions you also export from the module stay server-only and are never exposed on `@net/*`.
 
 On the client, import `@net/server/Combat` and call `.fire(...)` (Roblox supplies `player` automatically on the server):
 
@@ -56,13 +52,11 @@ Define the handler in `src/client/` without a `player` parameter:
 --!strict
 local RoGrid = require("@rogrid")
 
-local KillFeed = {}
-
-KillFeed.showMessage = RoGrid.event(function(text: string, isHighlight: boolean)
-	print(`[KillFeed] {text} (highlight: {isHighlight})`)
-end)
-
-return KillFeed
+return {
+	showMessage = RoGrid.event(function(text: string, isHighlight: boolean)
+		print(`[KillFeed] {text} (highlight: {isHighlight})`)
+	end),
+}
 ```
 
 On the server, import `@net/client/ui/KillFeed` and pick who receives it:
@@ -88,14 +82,12 @@ Use `RoGrid.request` when the client needs a typed return value back (such as bu
 local RoGrid = require("@rogrid")
 local Types = require("@shared/Types")
 
-local Shop = {}
-
-Shop.buyItem = RoGrid.request(function(player: Player, itemId: string): Types.PurchaseResult
-	local ok, reason = tryBuy(player, itemId)
-	return { ok = ok, reason = reason }
-end)
-
-return Shop
+return {
+	buyItem = RoGrid.request(function(player: Player, itemId: string): Types.PurchaseResult
+		local ok, reason = tryBuy(player, itemId)
+		return { ok = ok, reason = reason }
+	end),
+}
 ```
 
 On the client, call `.invoke(...)` or `.invokeWithTimeout(seconds, ...)` inside `pcall` so your UI handles rejected checks, errors, or timeouts cleanly:
@@ -130,13 +122,11 @@ For rapid, droppable updates like aim vectors or VFX hints, use `RoGrid.unreliab
 --!strict
 local RoGrid = require("@rogrid")
 
-local LookTracker = {}
-
-LookTracker.updateAim = RoGrid.unreliable(function(player: Player, direction: Vector3)
-	-- Update character head tilt or relay to nearby players
-end)
-
-return LookTracker
+return {
+	updateAim = RoGrid.unreliable(function(player: Player, direction: Vector3)
+		-- Update character head tilt or relay to nearby players
+	end),
+}
 ```
 
 ```luau title="src/client/LookClient.luau"

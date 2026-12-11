@@ -52,13 +52,11 @@ Suppose players can swing a sword and you want the server to receive the aim dir
 --!strict
 local RoGrid = require("@rogrid")
 
-local Combat = {}
-
-Combat.swingSword = RoGrid.event(function(player: Player, aimDirection: Vector3)
-	print(`[Server] {player.Name} swung toward {aimDirection}`)
-end)
-
-return Combat
+return {
+	swingSword = RoGrid.event(function(player: Player, aimDirection: Vector3)
+		print(`[Server] {player.Name} swung toward {aimDirection}`)
+	end),
+}
 ```
 
 Save the file. `rogrid dev` immediately generates a typed client view at `@net/server/Combat`.

@@ -11,18 +11,11 @@ Instead of wiring up `RemoteEvent` folders by hand, maintaining `default.project
 --!strict
 local RoGrid = require("@rogrid")
 
-local Shop = {}
-
--- Exposed to clients with automatic runtime validation on every argument.
-Shop.buyItem = RoGrid.request(function(player: Player, itemId: string, quantity: number): boolean
-	return tryPurchase(player, itemId, quantity)
-end)
-
--- Plain functions stay strictly on the server.
-function Shop.restockDailyDeals()
-end
-
-return Shop
+return {
+	buyItem = RoGrid.request(function(player: Player, itemId: string, quantity: number): boolean
+		return tryPurchase(player, itemId, quantity)
+	end),
+}
 ```
 
 On the client, import `@net/server/Shop` and call it with full autocomplete and type checking:
