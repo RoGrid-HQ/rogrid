@@ -349,7 +349,7 @@ pub fn emit_project_with_options(
     emit_runtime(&stage_out, mode).map_err(|e| {
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit runtime: {e}"))
     })?;
-    emit_submodules(ir, &stage_out).map_err(|e| {
+    emit_submodules(ir, config, &stage_out).map_err(|e| {
         Diagnostic::error(
             codes::BUILD_FAILED,
             format!("failed to emit submodules: {e}"),
@@ -469,7 +469,7 @@ fn emit_runtime(out_dir: &Path, mode: EmitMode) -> anyhow::Result<()> {
 /// Emits only the `@rogrid/*` submodules actually imported by user modules in `ir`:
 /// - Client submodules -> `<out_dir>/ReplicatedStorage/RoGrid/Modules/<name>.luau`
 /// - Server submodules -> `<out_dir>/ServerScriptService/RoGridModules/<name>.luau`
-fn emit_submodules(ir: &ProjectIR, out_dir: &Path) -> anyhow::Result<()> {
+fn emit_submodules(ir: &ProjectIR, config: &RoGridConfig, out_dir: &Path) -> anyhow::Result<()> {
     let used: HashSet<&str> = ir
         .modules
         .iter()
@@ -479,15 +479,41 @@ fn emit_submodules(ir: &ProjectIR, out_dir: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let server_packages_dir = ir.project_root.join(config.resolved_server_packages_rel());
+
     for sub in assets::SUBMODULES {
         if !used.contains(sub.name) {
             continue;
         }
         let raw = assets::submodule_source(sub);
-        let rewritten = assets::rewrite_submodule_runtime_require(
+        let mut rewritten = assets::rewrite_submodule_runtime_require(
             raw.as_ref(),
             "@game/ReplicatedStorage/RoGrid",
         );
+
+        // Compile-time library auto-resolution for first-party DataStore adapters:
+        // when the library exists in `ServerPackages/`, emit a static lazy require so
+        // `ProfileStore.store(...)` / `Lapis.store(...)` / `Lyra.store(...)` work with
+        // one import and eject cleanly to standalone Rojo Luau.
+        let canonical_pkg = match sub.name {
+            "profilestore" => Some("ProfileStore"),
+            "lapis" => Some("Lapis"),
+            "lyra" => Some("Lyra"),
+            _ => None,
+        };
+        if let Some(pkg_name) = canonical_pkg
+            && let Some(exact_name) =
+                fs_util::find_package_module_exact_name(&server_packages_dir, pkg_name)
+        {
+            let req_lit = validators::luau_string_literal(&format!(
+                "@game/ServerStorage/ServerPackages/{exact_name}"
+            ));
+            let injected = format!(
+                "local _loadDefaultLib: (() -> any)? = function()\n\treturn require({req_lit})\nend"
+            );
+            rewritten = rewritten.replace("local _loadDefaultLib: (() -> any)? = nil", &injected);
+        }
+
         let target_dir = match sub.realm {
             assets::SubmoduleRealm::Client => out_dir
                 .join("ReplicatedStorage")

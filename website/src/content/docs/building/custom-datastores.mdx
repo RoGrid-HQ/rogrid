@@ -6,7 +6,23 @@ slug: building/custom-datastores
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-If your game uses a DataStore library outside the three bundled submodules ([ProfileStore, Lapis, and Lyra](/docs/building/persistence/)), or splits one profile into multiple `RoGrid.savedState` slices, wire directly into `savedState.attach()` and `mirrorState.sync()`.
+If your game uses a DataStore library outside the three bundled submodules ([ProfileStore, Lapis, and Lyra](/docs/building/persistence/)), or splits one profile into multiple `RoGrid.savedState` slices, declare your schema with `RoGrid.savedState` and wire directly into `attach()` / `sync()`.
+
+## Define your saved state
+
+Declare the shape and defaults once in `src/server/Data.luau` (the recipes below reuse `Data.profile.defaults()` so you never duplicate the schema):
+
+```luau title="src/server/Data.luau"
+--!strict
+local RoGrid = require("@rogrid")
+
+return {
+	profile = RoGrid.savedState({
+		coins = 0,
+		inventory = {} :: { string },
+	}),
+}
+```
 
 ## Recipes for other DataStore libraries
 
@@ -20,10 +36,7 @@ local ProfileService = require("@serverpackages/ProfileService")
 local RoGrid = require("@rogrid")
 local Data = require("@server/Data")
 
-local Store = ProfileService.GetProfileStore("PlayerData_v1", {
-	coins = 0,
-	inventory = {},
-})
+local Store = ProfileService.GetProfileStore("PlayerData_v1", Data.profile.defaults())
 
 RoGrid.onPlayer(function(player: Player)
 	local okLoad, profile = pcall(function()
@@ -82,10 +95,7 @@ local Store = DocumentService.DocumentStore.new({
 	check = function(value: any)
 		return type(value) == "table", "expected table"
 	end,
-	default = {
-		coins = 0,
-		inventory = {},
-	},
+	default = Data.profile.defaults(),
 	migrations = {},
 	lockSessions = true,
 })
@@ -145,10 +155,7 @@ local DataKeep = require("@serverpackages/DataKeep")
 local RoGrid = require("@rogrid")
 local Data = require("@server/Data")
 
-local StorePromise = DataKeep.GetStore("PlayerData_v1", {
-	coins = 0,
-	inventory = {},
-})
+local StorePromise = DataKeep.GetStore("PlayerData_v1", Data.profile.defaults())
 
 RoGrid.onPlayer(function(player: Player)
 	local okStore, Store = StorePromise:await()
@@ -257,7 +264,7 @@ RoGrid.onPlayer(function(player: Player)
 	end
 
 	local alive = true
-	local initialData = if type(raw) == "table" then raw else { coins = 0, inventory = {} }
+	local initialData = if type(raw) == "table" then raw else Data.profile.defaults()
 
 	local ok, reason = Data.profile.attach(player, initialData, {
 		commit = function(nextData) latestByPlayer[player] = nextData end,
@@ -336,6 +343,7 @@ On leave or `RoGrid.detach(player)`, RoGrid runs `beforeDetach` across every sli
 | `.beforeDetach` | `(player, fn: () -> ()) -> () -> ()` | Registers a synchronous last-write hook before detach. Returns a cancel function. |
 | `.finalize` | `(player) -> ()` | Runs `beforeDetach` hooks once without calling `release()`. |
 | `.detach` | `(player) -> ()` | Runs `beforeDetach` hooks if alive, locks the store, and invokes `release()` once. |
+| `.defaults` | `() -> T` | Returns a fresh unfrozen deep clone of the declared defaults table. |
 
 ### `RoGrid.mirrorState`
 
@@ -346,3 +354,4 @@ On leave or `RoGrid.detach(player)`, RoGrid runs `beforeDetach` across every sli
 | `.detach` | `(player) -> ()` | Marks `player` detached and clears their client state. |
 | `.status` | `(player) -> "pending" \| "attached" \| "detached"` | Returns the lifecycle status for `player`. |
 | `.validate` | `(value: any) -> (boolean, string?)` | Compiled DataStore-safe schema validator (used automatically as `config.schema` by `@rogrid/lyra`). |
+| `.defaults` | `() -> T` | Returns a fresh unfrozen deep clone of the declared defaults table. |

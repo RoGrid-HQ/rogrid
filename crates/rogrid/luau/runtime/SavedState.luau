@@ -306,7 +306,11 @@ local function returnFalse(): boolean
 	return false
 end
 
-function SavedState.savedState<T>(defaults: T): SavedStateHandle<T>
+local function createSavedStateInternal<T>(
+	defaults: T,
+	configure: ((handle: any) -> ())?,
+	onBound: ((handle: any) -> ())?
+): SavedStateHandle<T>
 	assert(
 		type(defaults) ~= "function",
 		"RoGrid.savedState expects a defaults value directly, not a factory function"
@@ -942,6 +946,10 @@ function SavedState.savedState<T>(defaults: T): SavedStateHandle<T>
 		invokeReleaseOnce(relFn, relTok, stateLabel)
 	end
 
+	function handle.defaults(): T
+		return State.deepClone(defaultTemplate)
+	end
+
 	function handle._bind(key: string, validateValue: Validator?, shape: any?)
 		stateLabel = key
 		validator = validateValue
@@ -960,6 +968,11 @@ function SavedState.savedState<T>(defaults: T): SavedStateHandle<T>
 		if activeInspector ~= nil then
 			pcall(activeInspector.markStateDirty)
 		end
+		if onBound ~= nil then
+			local fn = onBound
+			onBound = nil
+			fn(handle)
+		end
 	end
 
 	attachManagedWireMethods(handle, entries)
@@ -969,10 +982,30 @@ function SavedState.savedState<T>(defaults: T): SavedStateHandle<T>
 		beforeDetachHooks[player] = nil
 	end
 
+	if configure ~= nil then
+		configure(handle)
+	end
+
 	return table.freeze(handle) :: SavedStateHandle<T>
 end
 
-function SavedState.mirrorState<T>(defaults: T): MirrorStateHandle<T>
+function SavedState.savedState<T>(defaults: T): SavedStateHandle<T>
+	return createSavedStateInternal(defaults, nil, nil)
+end
+
+function SavedState.createSavedState<T>(
+	defaults: T,
+	configure: ((handle: any) -> ())?,
+	onBound: ((handle: any) -> ())?
+): SavedStateHandle<T>
+	return createSavedStateInternal(defaults, configure, onBound)
+end
+
+local function createMirrorStateInternal<T>(
+	defaults: T,
+	configure: ((handle: any) -> ())?,
+	onBound: ((handle: any) -> ())?
+): MirrorStateHandle<T>
 	assert(
 		type(defaults) ~= "function",
 		"RoGrid.mirrorState expects a defaults value directly, not a factory function"
@@ -1150,6 +1183,10 @@ function SavedState.mirrorState<T>(defaults: T): MirrorStateHandle<T>
 		return false, "expected table"
 	end
 
+	function handle.defaults(): T
+		return State.deepClone(defaultTemplate)
+	end
+
 	function handle._bind(key: string, validateValue: Validator?)
 		stateLabel = key
 		validator = validateValue
@@ -1167,6 +1204,11 @@ function SavedState.mirrorState<T>(defaults: T): MirrorStateHandle<T>
 		if activeInspector ~= nil then
 			pcall(activeInspector.markStateDirty)
 		end
+		if onBound ~= nil then
+			local fn = onBound
+			onBound = nil
+			fn(handle)
+		end
 	end
 
 	attachManagedWireMethods(handle, entries)
@@ -1175,7 +1217,23 @@ function SavedState.mirrorState<T>(defaults: T): MirrorStateHandle<T>
 		entries[player] = nil
 	end
 
+	if configure ~= nil then
+		configure(handle)
+	end
+
 	return table.freeze(handle) :: MirrorStateHandle<T>
+end
+
+function SavedState.mirrorState<T>(defaults: T): MirrorStateHandle<T>
+	return createMirrorStateInternal(defaults, nil, nil)
+end
+
+function SavedState.createMirrorState<T>(
+	defaults: T,
+	configure: ((handle: any) -> ())?,
+	onBound: ((handle: any) -> ())?
+): MirrorStateHandle<T>
+	return createMirrorStateInternal(defaults, configure, onBound)
 end
 
 function SavedState.detach(player: any)

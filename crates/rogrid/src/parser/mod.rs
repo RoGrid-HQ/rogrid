@@ -28,6 +28,39 @@ use crate::parser::types::{
 };
 use crate::world;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataStoreAdapter {
+    ProfileStore,
+    Lapis,
+    Lyra,
+}
+
+impl DataStoreAdapter {
+    fn from_require_path(path: &str) -> Option<Self> {
+        match path {
+            "@rogrid/profilestore" => Some(Self::ProfileStore),
+            "@rogrid/lapis" => Some(Self::Lapis),
+            "@rogrid/lyra" => Some(Self::Lyra),
+            _ => None,
+        }
+    }
+
+    fn package_name(self) -> &'static str {
+        match self {
+            Self::ProfileStore => "ProfileStore",
+            Self::Lapis => "Lapis",
+            Self::Lyra => "Lyra",
+        }
+    }
+
+    fn state_kind(self) -> StateKind {
+        match self {
+            Self::ProfileStore | Self::Lapis => StateKind::SavedPlayer,
+            Self::Lyra => StateKind::MirrorPlayer,
+        }
+    }
+}
+
 struct ParsedFile {
     realm: Realm,
     module_path: String,
@@ -36,6 +69,7 @@ struct ParsedFile {
     source: String,
     ast: Ast,
     rogrid_alias: Option<String>,
+    datastore_aliases: Vec<(String, DataStoreAdapter)>,
     returned_ident: Option<String>,
     returns_inline_table: bool,
     has_top_level_return: bool,
@@ -98,10 +132,12 @@ pub fn parse_project_with_wire_override(
             let top_requires = rewriter::extract_top_level_requires(&ast);
 
             let mut rogrid_alias: Option<String> = None;
-            let mut canonical_rogrid_byte: Option<usize> = None;
+            let mut canonical_special_bytes: HashSet<usize> = HashSet::new();
+            let mut datastore_aliases: Vec<(String, DataStoreAdapter)> = Vec::new();
             let mut imports = BTreeMap::new();
             for (local_name, req_path, req_byte, req_span) in top_requires {
                 if req_path == "@rogrid" {
+                    canonical_special_bytes.insert(req_byte);
                     if rogrid_alias.is_some() {
                         diagnostics.push(
                             Diagnostic::error(
@@ -114,9 +150,39 @@ pub fn parse_project_with_wire_override(
                                 "import `@rogrid` once at module top level as `local RoGrid = require(\"@rogrid\")`",
                             ),
                         );
+                    } else if datastore_aliases.iter().any(|(a, _)| a == &local_name) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::API_MALFORMED_CALL,
+                                format!("`require(\"@rogrid\")` shadows an existing DataStore adapter binding `{local_name}`"),
+                            )
+                            .with_file(file.clone())
+                            .with_span(req_span)
+                            .with_help("use distinct local names for `@rogrid` and `@rogrid/*` imports"),
+                        );
                     } else {
                         rogrid_alias = Some(local_name);
-                        canonical_rogrid_byte = Some(req_byte);
+                    }
+                } else if let Some(ds_adapter) = DataStoreAdapter::from_require_path(&req_path) {
+                    canonical_special_bytes.insert(req_byte);
+                    if rogrid_alias.as_deref() == Some(local_name.as_str())
+                        || datastore_aliases.iter().any(|(a, _)| a == &local_name)
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::API_MALFORMED_CALL,
+                                format!(
+                                    "duplicate or shadowing binding `{local_name}` for `require(\"{req_path}\")`"
+                                ),
+                            )
+                            .with_file(file.clone())
+                            .with_span(req_span)
+                            .with_help(
+                                "use a unique local name for each `@rogrid` and `@rogrid/*` import",
+                            ),
+                        );
+                    } else {
+                        datastore_aliases.push((local_name, ds_adapter));
                     }
                 } else if let Some((target_realm, target_mod)) =
                     rewriter::resolve_alias_to_key(&req_path)
@@ -125,29 +191,29 @@ pub fn parse_project_with_wire_override(
                 }
             }
 
-            // Flag any non-canonical `require("@rogrid")` (type cast `:: any`, inline `.event(...)`,
-            // or nested inside a block/function) so endpoints are never silently dropped.
-            for (req_byte, req_span) in rewriter::find_rogrid_requires(&ast) {
-                if canonical_rogrid_byte == Some(req_byte) {
+            // Flag any non-canonical `require("@rogrid")` or `require("@rogrid/{profilestore,lapis,lyra}")`
+            // (type cast `:: any`, inline `.event(...)` / `.store(...)`, or nested inside a block/function)
+            // so endpoints and DataStore states are never silently dropped.
+            for (req_path, req_byte, req_span) in rewriter::find_rogrid_and_datastore_requires(&ast)
+            {
+                if canonical_special_bytes.contains(&req_byte) {
                     continue;
                 }
-                // Avoid double-reporting a duplicate canonical top-level binding already diagnosed above.
-                let is_dup_canonical = rewriter::extract_top_level_requires(&ast)
-                    .iter()
-                    .any(|(_, p, b, _)| p == "@rogrid" && *b == req_byte);
-                if is_dup_canonical {
-                    continue;
-                }
+                let example = if req_path == "@rogrid" {
+                    "local RoGrid = require(\"@rogrid\")".to_string()
+                } else {
+                    format!("local Store = require(\"{req_path}\")")
+                };
                 diagnostics.push(
                     Diagnostic::error(
                         codes::API_MALFORMED_CALL,
-                        "non-canonical `require(\"@rogrid\")` expression is not allowed",
+                        format!("non-canonical `require(\"{req_path}\")` expression is not allowed"),
                     )
                     .with_file(file.clone())
                     .with_span(req_span)
-                    .with_help(
-                        "bind `@rogrid` directly at module top level without casts or chained calls: `local RoGrid = require(\"@rogrid\")`",
-                    ),
+                    .with_help(format!(
+                        "bind `{req_path}` directly at module top level without casts or chained calls: `{example}`"
+                    )),
                 );
             }
 
@@ -183,6 +249,7 @@ pub fn parse_project_with_wire_override(
                 source,
                 ast,
                 rogrid_alias,
+                datastore_aliases,
                 returned_ident,
                 returns_inline_table,
                 has_top_level_return,
@@ -218,8 +285,8 @@ pub fn parse_project_with_wire_override(
         let mut has_player_hooks = false;
         let mut type_imports: BTreeMap<String, String> = BTreeMap::new();
 
-        if let Some(rogrid_alias) = &pf.rogrid_alias {
-            let decls = extract_module_declarations(&pf, rogrid_alias, &type_index);
+        if pf.rogrid_alias.is_some() || !pf.datastore_aliases.is_empty() {
+            let decls = extract_module_declarations(&pf, &type_index, project_root, config);
             endpoints = decls.endpoints;
             has_module_checks = decls.has_module_checks;
             inline_module_check_count = decls.inline_module_check_count;
@@ -486,11 +553,14 @@ fn inspect_top_level_return(ast: &Ast) -> (bool, Option<String>, bool) {
     }
 }
 
-/// Finds every `RoGrid.*` call and indirect/aliased reference anywhere in the AST so dynamic,
-/// misplaced, or indirect calls are ALWAYS caught with `api/malformed-call` instead of silently ignored.
+/// Finds every `RoGrid.*` and `<DataStoreAdapter>.store(...)` call or indirect/colon/bracket use
+/// in a single AST pass so dynamic, misplaced, or indirect calls are ALWAYS caught with
+/// `api/malformed-call` instead of silently ignored.
 struct RoGridCallCollector<'a> {
-    alias: &'a str,
+    alias: Option<&'a str>,
+    ds_aliases: &'a [(String, DataStoreAdapter)],
     calls: Vec<(usize, SourceSpan, String)>,
+    ds_store_calls: Vec<(usize, SourceSpan, String)>,
     indirect_uses: Vec<(SourceSpan, String, &'static str)>,
 }
 
@@ -511,35 +581,71 @@ const ROGRID_DECLARATION_METHODS: &[&str] = &[
 
 impl<'a> Visitor for RoGridCallCollector<'a> {
     fn visit_function_call(&mut self, call: &FunctionCall) {
-        if let Some((method_name, span)) = match_rogrid_call_head(call, self.alias) {
-            // `RoGrid.flush()`, `RoGrid.onLeave(player, resource)`, and `RoGrid.detach(player)` are runtime helpers callable anywhere.
-            if method_name == "flush" || method_name == "onLeave" || method_name == "detach" {
+        if let Some(rogrid_alias) = self.alias {
+            if let Some((method_name, span)) = match_rogrid_call_head(call, rogrid_alias) {
+                // `RoGrid.flush()`, `RoGrid.onLeave(player, resource)`, and `RoGrid.detach(player)` are runtime helpers callable anywhere.
+                if method_name == "flush" || method_name == "onLeave" || method_name == "detach" {
+                    return;
+                }
+                let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
+                self.calls.push((start_byte, span, method_name));
                 return;
             }
-            let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
-            self.calls.push((start_byte, span, method_name));
-            return;
+            if let Prefix::Name(prefix_tok) = call.prefix()
+                && extract_ident(prefix_tok) == rogrid_alias
+            {
+                let span = node_span(call).unwrap_or_else(|| token_span(prefix_tok));
+                match call.suffixes().next() {
+                    Some(Suffix::Index(Index::Brackets { .. })) => {
+                        self.indirect_uses.push((
+                            span,
+                            format!("bracket-indexing `{rogrid_alias}[...]` is not supported"),
+                            "call `RoGrid.<method>(...)` directly with dot syntax at module top level",
+                        ));
+                    }
+                    Some(Suffix::Call(_)) => {
+                        self.indirect_uses.push((
+                            span,
+                            format!("cannot call `{rogrid_alias}(...)` directly"),
+                            "call a specific method such as `RoGrid.event(...)` or `RoGrid.checks({ ... })`",
+                        ));
+                    }
+                    _ => {}
+                }
+                return;
+            }
         }
-        if let Prefix::Name(prefix_tok) = call.prefix()
-            && extract_ident(prefix_tok) == self.alias
-        {
-            let span = node_span(call).unwrap_or_else(|| token_span(prefix_tok));
-            match call.suffixes().next() {
-                Some(Suffix::Index(Index::Brackets { .. })) => {
-                    self.indirect_uses.push((
-                        span,
-                        format!("bracket-indexing `{}[...]` is not supported", self.alias),
-                        "call `RoGrid.<method>(...)` directly with dot syntax at module top level",
-                    ));
+
+        if let Prefix::Name(prefix_tok) = call.prefix() {
+            let ident = extract_ident(prefix_tok);
+            if self.ds_aliases.iter().any(|(a, _)| a == &ident) {
+                let span = node_span(call).unwrap_or_else(|| token_span(prefix_tok));
+                if let Some((method_name, head_span)) = match_rogrid_call_head(call, &ident) {
+                    if method_name == "store" {
+                        let start_byte = call.range().map(|(s, _)| s.bytes()).unwrap_or(0);
+                        self.ds_store_calls.push((start_byte, head_span, ident));
+                    }
+                    return;
                 }
-                Some(Suffix::Call(_)) => {
-                    self.indirect_uses.push((
-                        span,
-                        format!("cannot call `{}(...)` directly", self.alias),
-                        "call a specific method such as `RoGrid.event(...)` or `RoGrid.checks({ ... })`",
-                    ));
+                match call.suffixes().next() {
+                    Some(Suffix::Index(Index::Brackets { .. })) => {
+                        self.indirect_uses.push((
+                            span,
+                            format!("bracket-indexing `{ident}[...]` is not supported"),
+                            "call `<Adapter>.store(...)` directly with dot syntax on the returned module table",
+                        ));
+                    }
+                    Some(Suffix::Call(Call::MethodCall(method_call)))
+                        if extract_ident(method_call.name()) == "store" =>
+                    {
+                        self.indirect_uses.push((
+                            span,
+                            format!("use `{ident}.store(...)` with a dot (.), not a colon (:)"),
+                            "declare DataStore-backed state with dot syntax: `return { profile = Adapter.store(\"PlayerData_v1\", { ... }) }`",
+                        ));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -548,43 +654,74 @@ impl<'a> Visitor for RoGridCallCollector<'a> {
         let Prefix::Name(prefix_tok) = var.prefix() else {
             return;
         };
-        if extract_ident(prefix_tok) != self.alias {
+        let ident = extract_ident(prefix_tok);
+        let span = node_span(var).unwrap_or_else(|| token_span(prefix_tok));
+
+        if self.alias == Some(ident.as_str()) {
+            match var.suffixes().next() {
+                Some(Suffix::Index(Index::Brackets { .. })) => {
+                    self.indirect_uses.push((
+                        span,
+                        format!("bracket-indexing `{ident}[...]` is not supported"),
+                        "call `RoGrid.<method>(...)` directly with dot syntax at module top level",
+                    ));
+                }
+                Some(Suffix::Index(Index::Dot { name, .. })) => {
+                    let field = extract_ident(name);
+                    if ROGRID_DECLARATION_METHODS.contains(&field.as_str()) {
+                        self.indirect_uses.push((
+                            span,
+                            format!(
+                                "cannot reference `{ident}.{field}` as a value or pass it indirectly"
+                            ),
+                            "call `RoGrid.<method>(...)` directly at module top level instead of aliasing or wrapping it",
+                        ));
+                    }
+                }
+                _ => {}
+            }
             return;
         }
-        let span = node_span(var).unwrap_or_else(|| token_span(prefix_tok));
-        match var.suffixes().next() {
-            Some(Suffix::Index(Index::Brackets { .. })) => {
-                self.indirect_uses.push((
-                    span,
-                    format!("bracket-indexing `{}[...]` is not supported", self.alias),
-                    "call `RoGrid.<method>(...)` directly with dot syntax at module top level",
-                ));
-            }
-            Some(Suffix::Index(Index::Dot { name, .. })) => {
-                let field = extract_ident(name);
-                if ROGRID_DECLARATION_METHODS.contains(&field.as_str()) {
+
+        if self.ds_aliases.iter().any(|(a, _)| a == &ident) {
+            match var.suffixes().next() {
+                Some(Suffix::Index(Index::Brackets { .. })) => {
+                    self.indirect_uses.push((
+                        span,
+                        format!("bracket-indexing `{ident}[...]` is not supported"),
+                        "call `<Adapter>.store(...)` directly with dot syntax on the returned module table",
+                    ));
+                }
+                Some(Suffix::Index(Index::Dot { name, .. })) if extract_ident(name) == "store" => {
                     self.indirect_uses.push((
                         span,
                         format!(
-                            "cannot reference `{}.{field}` as a value or pass it indirectly",
-                            self.alias
+                            "cannot reference `{ident}.store` as a value or pass it indirectly"
                         ),
-                        "call `RoGrid.<method>(...)` directly at module top level instead of aliasing or wrapping it",
+                        "call `<Adapter>.store(...)` directly on the returned module table instead of aliasing or wrapping it",
                     ));
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
     fn visit_expression(&mut self, expr: &Expression) {
-        if let Expression::Var(Var::Name(tok)) = expr
-            && extract_ident(tok) == self.alias
-        {
+        let Expression::Var(Var::Name(tok)) = expr else {
+            return;
+        };
+        let ident = extract_ident(tok);
+        if self.alias == Some(ident.as_str()) {
             self.indirect_uses.push((
                 token_span(tok),
-                format!("cannot alias or pass `{}` as a value", self.alias),
+                format!("cannot alias or pass `{ident}` as a value"),
                 "call `RoGrid.<method>(...)` directly on the imported `@rogrid` binding",
+            ));
+        } else if self.ds_aliases.iter().any(|(a, _)| a == &ident) {
+            self.indirect_uses.push((
+                token_span(tok),
+                format!("cannot alias or pass `{ident}` as a value"),
+                "call `<Adapter>.store(...)` or `<Adapter>.bind(...)` directly on the imported `@rogrid/*` binding",
             ));
         }
     }
@@ -713,11 +850,42 @@ struct ModuleDeclarations {
     diagnostics: Vec<Diagnostic>,
 }
 
+fn extract_datastore_store_call<'a>(
+    call: &'a FunctionCall,
+    ds_aliases: &'a [(String, DataStoreAdapter)],
+) -> Option<(DataStoreAdapter, &'a str, &'a FunctionArgs)> {
+    for (alias, adapter) in ds_aliases {
+        if let Some((method_name, args)) = extract_rogrid_call_args(call, alias)
+            && method_name == "store"
+        {
+            return Some((*adapter, alias.as_str(), args));
+        }
+    }
+    None
+}
+
+enum CandidateCall<'a> {
+    RoGrid {
+        call: &'a FunctionCall,
+        method_name: String,
+        func_args: &'a FunctionArgs,
+    },
+    DataStore {
+        adapter: DataStoreAdapter,
+        alias: &'a str,
+        call: &'a FunctionCall,
+        func_args: &'a FunctionArgs,
+    },
+}
+
 fn extract_module_declarations(
     pf: &ParsedFile,
-    rogrid_alias: &str,
     type_index: &TypeIndex,
+    project_root: &Path,
+    config: &RoGridConfig,
 ) -> ModuleDeclarations {
+    let rogrid_alias = pf.rogrid_alias.as_deref();
+    let ds_aliases = &pf.datastore_aliases;
     let mut endpoints = Vec::new();
     let mut has_module_checks = false;
     let mut inline_module_check_count: Option<usize> = None;
@@ -729,8 +897,8 @@ fn extract_module_declarations(
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut recognized_call_bytes: HashSet<usize> = HashSet::new();
 
-    // Candidate static endpoint declarations: (endpoint_name, call_node)
-    let mut candidates: Vec<(String, &FunctionCall)> = Vec::new();
+    // Candidate static endpoint/state declarations: (export_name, candidate_call)
+    let mut candidates: Vec<(String, CandidateCall<'_>)> = Vec::new();
     // Candidate top-level `RoGrid.tag(...)` calls
     let mut tag_candidates: Vec<&FunctionCall> = Vec::new();
     // Candidate top-level `RoGrid.onPlayer(...)` calls
@@ -752,7 +920,7 @@ fn extract_module_declarations(
     > = HashMap::new();
     let mut poisoned_local_consts: HashSet<String> = HashSet::new();
 
-    // Form 1: `<ReturnedTable>.<endpointName> = RoGrid.<kind>(...)`
+    // Form 1: `<ReturnedTable>.<endpointName> = RoGrid.<kind>(...)` or `<Adapter>.store(...)`
     for stmt in pf.ast.nodes().stmts() {
         match stmt {
             Stmt::Assignment(assign) => {
@@ -775,30 +943,51 @@ fn extract_module_declarations(
                     && exprs.len() == 1
                     && let (Var::Expression(var_expr), Expression::FunctionCall(call)) =
                         (vars[0], exprs[0])
-                    && extract_rogrid_call_args(call, rogrid_alias).is_some()
                     && let Some((table_name, field_name)) = extract_simple_table_field(var_expr)
                 {
-                    if pf.returned_ident.as_deref() == Some(table_name.as_str()) {
-                        if let Some((start, _)) = call.range() {
-                            recognized_call_bytes.insert(start.bytes());
-                        }
-                        candidates.push((field_name, call));
+                    let matched_candidate = if let Some((method_name, func_args)) =
+                        rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
+                    {
+                        Some(CandidateCall::RoGrid {
+                            call,
+                            method_name,
+                            func_args,
+                        })
+                    } else if let Some((adapter, alias, func_args)) =
+                        extract_datastore_store_call(call, ds_aliases)
+                    {
+                        Some(CandidateCall::DataStore {
+                            adapter,
+                            alias,
+                            call,
+                            func_args,
+                        })
                     } else {
-                        if let Some((start, _)) = call.range() {
-                            recognized_call_bytes.insert(start.bytes());
+                        None
+                    };
+                    if let Some(cand) = matched_candidate {
+                        if pf.returned_ident.as_deref() == Some(table_name.as_str()) {
+                            if let Some((start, _)) = call.range() {
+                                recognized_call_bytes.insert(start.bytes());
+                            }
+                            candidates.push((field_name, cand));
+                        } else {
+                            if let Some((start, _)) = call.range() {
+                                recognized_call_bytes.insert(start.bytes());
+                            }
+                            let mut d = Diagnostic::error(
+                                codes::API_UNRETURNED_TABLE,
+                                format!(
+                                    "endpoint `{table_name}.{field_name}` is assigned to `{table_name}`, which is not the returned module table"
+                                ),
+                            )
+                            .with_file(pf.source_file.clone())
+                            .with_help(format!("return `{table_name}` at the bottom of the module"));
+                            if let Some(span) = node_span(call) {
+                                d = d.with_span(span);
+                            }
+                            diagnostics.push(d);
                         }
-                        let mut d = Diagnostic::error(
-                                        codes::API_UNRETURNED_TABLE,
-                                        format!(
-                                            "endpoint `{table_name}.{field_name}` is assigned to `{table_name}`, which is not the returned module table"
-                                        ),
-                                    )
-                                    .with_file(pf.source_file.clone())
-                                    .with_help(format!("return `{table_name}` at the bottom of the module"));
-                        if let Some(span) = node_span(call) {
-                            d = d.with_span(span);
-                        }
-                        diagnostics.push(d);
                     }
                 }
             }
@@ -822,6 +1011,7 @@ fn extract_module_declarations(
                         collect_table_constructor_endpoints(
                             tbl,
                             rogrid_alias,
+                            ds_aliases,
                             &mut recognized_call_bytes,
                             &mut candidates,
                         );
@@ -845,7 +1035,9 @@ fn extract_module_declarations(
             }
             // Form 4: Top-level `RoGrid.tag("TagName", ...)`, `RoGrid.onPlayer(...)`, and `RoGrid.checks({ ... })`
             Stmt::FunctionCall(call) => {
-                if let Some((method_name, _)) = extract_rogrid_call_args(call, rogrid_alias) {
+                if let Some(alias) = rogrid_alias
+                    && let Some((method_name, _)) = extract_rogrid_call_args(call, alias)
+                {
                     if method_name == "tag" {
                         if let Some((start, _)) = call.range() {
                             recognized_call_bytes.insert(start.bytes());
@@ -868,7 +1060,7 @@ fn extract_module_declarations(
         }
     }
 
-    // Form 3: `return { foo = RoGrid.event(...) }`
+    // Form 3: `return { foo = RoGrid.event(...) }` or `return { profile = ProfileStore.store(...) }`
     if pf.returns_inline_table
         && let Some(LastStmt::Return(ret)) = pf.ast.nodes().last_stmt()
         && let Some(Expression::TableConstructor(tbl)) = ret.returns().iter().next()
@@ -876,65 +1068,21 @@ fn extract_module_declarations(
         collect_table_constructor_endpoints(
             tbl,
             rogrid_alias,
+            ds_aliases,
             &mut recognized_call_bytes,
             &mut candidates,
         );
     }
 
-    // Walk the ENTIRE AST to catch ANY unrecognized/dynamic/nested/indirect `RoGrid` use!
+    // Walk the ENTIRE AST once to catch ANY unrecognized/dynamic/nested/indirect `RoGrid` or `<Adapter>.store` use!
     let mut collector = RoGridCallCollector {
         alias: rogrid_alias,
+        ds_aliases,
         calls: Vec::new(),
+        ds_store_calls: Vec::new(),
         indirect_uses: Vec::new(),
     };
     collector.visit_ast(&pf.ast);
-
-    // Filter out any local table literal that is shadowed, reassigned, aliased, or referenced
-    // anywhere outside direct `RoGrid.checks(X)` / `{ checks = X }` positions (or `table.unpack`).
-    let candidate_names: HashSet<String> = local_table_candidates
-        .keys()
-        .filter(|k| !poisoned_local_tables.contains(*k))
-        .cloned()
-        .collect();
-    let mut allowed_var_bytes: HashSet<usize> = HashSet::new();
-    for call in &checks_candidates {
-        if let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
-            extract_rogrid_call_args(call, rogrid_alias)
-            && arguments.len() == 1
-            && let Some(Expression::Var(Var::Name(tok))) = arguments.iter().next()
-        {
-            allowed_var_bytes.insert(tok.token().start_position().bytes());
-        }
-    }
-    for (_, call) in &candidates {
-        if let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
-            extract_rogrid_call_args(call, rogrid_alias)
-            && let Some(Expression::TableConstructor(opts_tbl)) = arguments.iter().nth(1)
-        {
-            for field in opts_tbl.fields().iter() {
-                if let Field::NameKey { key, value, .. } = field
-                    && extract_ident(key) == "checks"
-                    && let Expression::Var(Var::Name(tok)) = value.as_ref()
-                {
-                    allowed_var_bytes.insert(tok.token().start_position().bytes());
-                }
-            }
-        }
-    }
-    let mut mutation_scanner = LocalTableMutationScanner {
-        candidate_names: &candidate_names,
-        allowed_var_bytes,
-        mutated: HashSet::new(),
-    };
-    if !candidate_names.is_empty() {
-        mutation_scanner.visit_ast(&pf.ast);
-    }
-    let immutable_local_tables: HashMap<String, &TableConstructor> = local_table_candidates
-        .into_iter()
-        .filter(|(k, _)| {
-            !poisoned_local_tables.contains(k) && !mutation_scanner.mutated.contains(k)
-        })
-        .collect();
 
     for (span, msg, help) in collector.indirect_uses {
         diagnostics.push(
@@ -1001,6 +1149,74 @@ fn extract_module_declarations(
         );
     }
 
+    for (start_byte, span, alias) in collector.ds_store_calls {
+        if recognized_call_bytes.contains(&start_byte) {
+            continue;
+        }
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_MALFORMED_CALL,
+                format!("dynamic or non-top-level `{alias}.store(...)` call is not allowed"),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(span)
+            .with_help(format!(
+                "declare a replicated DataStore statically on the returned module table, e.g. `return {{ profile = {alias}.store(\"PlayerData_v1\", {{ ... }}) }}`"
+            )),
+        );
+    }
+
+    // Filter out any local table literal that is shadowed, reassigned, aliased, or referenced
+    // anywhere outside direct `RoGrid.checks(X)` / `{ checks = X }` positions (or `table.unpack`).
+    let candidate_names: HashSet<String> = local_table_candidates
+        .keys()
+        .filter(|k| !poisoned_local_tables.contains(*k))
+        .cloned()
+        .collect();
+    let mut allowed_var_bytes: HashSet<usize> = HashSet::new();
+    if let Some(alias) = rogrid_alias {
+        for call in &checks_candidates {
+            if let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
+                extract_rogrid_call_args(call, alias)
+                && arguments.len() == 1
+                && let Some(Expression::Var(Var::Name(tok))) = arguments.iter().next()
+            {
+                allowed_var_bytes.insert(tok.token().start_position().bytes());
+            }
+        }
+        for (_, cand) in &candidates {
+            if let CandidateCall::RoGrid {
+                func_args: FunctionArgs::Parentheses { arguments, .. },
+                ..
+            } = cand
+                && let Some(Expression::TableConstructor(opts_tbl)) = arguments.iter().nth(1)
+            {
+                for field in opts_tbl.fields().iter() {
+                    if let Field::NameKey { key, value, .. } = field
+                        && extract_ident(key) == "checks"
+                        && let Expression::Var(Var::Name(tok)) = value.as_ref()
+                    {
+                        allowed_var_bytes.insert(tok.token().start_position().bytes());
+                    }
+                }
+            }
+        }
+    }
+    let mut mutation_scanner = LocalTableMutationScanner {
+        candidate_names: &candidate_names,
+        allowed_var_bytes,
+        mutated: HashSet::new(),
+    };
+    if !candidate_names.is_empty() {
+        mutation_scanner.visit_ast(&pf.ast);
+    }
+    let immutable_local_tables: HashMap<String, &TableConstructor> = local_table_candidates
+        .into_iter()
+        .filter(|(k, _)| {
+            !poisoned_local_tables.contains(k) && !mutation_scanner.mutated.contains(k)
+        })
+        .collect();
+
     // Validate top-level `RoGrid.checks({ ... })` declarations
     let mut first_module_checks_span: Option<SourceSpan> = None;
     for (idx, call) in checks_candidates.iter().enumerate() {
@@ -1032,7 +1248,8 @@ fn extract_module_declarations(
             );
             continue;
         }
-        let Some((_, func_args)) = extract_rogrid_call_args(call, rogrid_alias) else {
+        let Some((_, func_args)) = rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
+        else {
             continue;
         };
         let list_result = match func_args {
@@ -1098,7 +1315,7 @@ fn extract_module_declarations(
         }
 
         let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
-            extract_rogrid_call_args(call, rogrid_alias)
+            rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
         else {
             diagnostics.push(
                 Diagnostic::error(
@@ -1147,7 +1364,7 @@ fn extract_module_declarations(
         }
 
         let Some((_, FunctionArgs::Parentheses { arguments, .. })) =
-            extract_rogrid_call_args(call, rogrid_alias)
+            rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
         else {
             diagnostics.push(
                 Diagnostic::error(
@@ -1267,19 +1484,46 @@ fn extract_module_declarations(
 
     // Validate each recognized static endpoint candidate
     let mut saw_endpoint_declaration = false;
-    for (ep_name, call) in candidates {
-        let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+    let server_packages_dir = project_root.join(config.resolved_server_packages_rel());
+    let client_packages_dir = project_root.join(config.resolved_packages_rel());
 
-        let Some((method_name, func_args)) = extract_rogrid_call_args(call, rogrid_alias) else {
-            diagnostics.push(
-                Diagnostic::error(
-                    codes::API_MALFORMED_CALL,
-                    format!("malformed `RoGrid.*` call for `{ep_name}`"),
-                )
-                .with_file(pf.source_file.clone())
-                .with_span(call_span),
-            );
-            continue;
+    for (ep_name, cand) in candidates {
+        let (method_name, func_args, call_span) = match cand {
+            CandidateCall::DataStore {
+                adapter,
+                alias: ds_alias,
+                call,
+                func_args,
+            } => {
+                let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+                if let Some(st) = validate_datastore_store_declaration(
+                    pf,
+                    &ep_name,
+                    adapter,
+                    ds_alias,
+                    func_args,
+                    call_span,
+                    type_index,
+                    &current_key,
+                    &local_const_defs,
+                    &poisoned_local_consts,
+                    &server_packages_dir,
+                    &client_packages_dir,
+                    &mut seen_names,
+                    &mut diagnostics,
+                ) {
+                    states.push(st);
+                }
+                continue;
+            }
+            CandidateCall::RoGrid {
+                call,
+                method_name,
+                func_args,
+            } => {
+                let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+                (method_name, func_args, call_span)
+            }
         };
 
         // Dispatch `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, and `RoGrid.privateMap` declarations
@@ -1764,6 +2008,212 @@ fn validate_state_declaration<'a>(
     }
 
     let init_expr = arg_list[0];
+    validate_state_value_expr(
+        pf,
+        state_name,
+        kind,
+        &format!("RoGrid.{ctor_name}"),
+        kind != StateKind::MirrorPlayer,
+        init_expr,
+        call_span,
+        type_index,
+        current_key,
+        local_const_defs,
+        poisoned_local_consts,
+        diagnostics,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_datastore_store_declaration<'a>(
+    pf: &ParsedFile,
+    state_name: &str,
+    adapter: DataStoreAdapter,
+    ds_alias: &str,
+    func_args: &'a FunctionArgs,
+    call_span: SourceSpan,
+    type_index: &TypeIndex,
+    current_key: &(Realm, String),
+    local_const_defs: &HashMap<
+        String,
+        (
+            usize,
+            Option<&'a full_moon::ast::luau::TypeSpecifier>,
+            &'a Expression,
+        ),
+    >,
+    poisoned_local_consts: &HashSet<String>,
+    server_packages_dir: &Path,
+    client_packages_dir: &Path,
+    seen_names: &mut HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<StateDef> {
+    let ctor_label = format!("{ds_alias}.store");
+
+    if pf.realm != Realm::Server {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_DISALLOWED_REALM,
+                format!(
+                    "cannot declare `{ctor_label}` inside `src/{}/`",
+                    pf.realm.as_str()
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span)
+            .with_help("declare DataStore-backed player state under `src/server/` and watch it from the client via `@net/server/...`"),
+        );
+        return None;
+    }
+
+    if !seen_names.insert(state_name.to_string()) {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_DUPLICATE_NAME,
+                format!(
+                    "duplicate RoGrid export `{state_name}` in module `{}`",
+                    pf.module_path
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span),
+        );
+        return None;
+    }
+
+    let FunctionArgs::Parentheses { arguments, .. } = func_args else {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_MALFORMED_CALL,
+                format!("`{ctor_label}` must be called with parentheses"),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span),
+        );
+        return None;
+    };
+
+    let arg_list: Vec<&Expression> = arguments.iter().collect();
+    if arg_list.len() != 2 && arg_list.len() != 3 {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_MALFORMED_CALL,
+                format!(
+                    "`{ctor_label}` expects 2 or 3 arguments (store name, defaults table, and optional options table), found {}",
+                    arg_list.len()
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(call_span)
+            .with_help(format!(
+                "declare `{ctor_label}(\"PlayerData_v1\", {{ coins = 0 }})`"
+            )),
+        );
+        return None;
+    }
+
+    // Reject obvious non-string literals for the store name (arg 1).
+    let mut name_expr = arg_list[0];
+    while let Expression::Parentheses { expression, .. } = name_expr {
+        name_expr = expression.as_ref();
+    }
+    let bad_name = match name_expr {
+        Expression::Number(_) | Expression::TableConstructor(_) | Expression::Function(_) => true,
+        Expression::Symbol(tok) => matches!(
+            tok.token_type(),
+            TokenType::Symbol {
+                symbol: Symbol::True | Symbol::False | Symbol::Nil
+            }
+        ),
+        _ => false,
+    };
+    if bad_name {
+        let name_span = node_span(arg_list[0]).unwrap_or(call_span);
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_MALFORMED_CALL,
+                format!("`{ctor_label}` expects a store name string as its 1st argument"),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(name_span)
+            .with_help(format!(
+                "pass a non-empty DataStore name string, e.g. `{ctor_label}(\"PlayerData_v1\", {{ ... }})`"
+            )),
+        );
+        return None;
+    }
+
+    // Catch the common mistake of installing a server DataStore library in client `Packages/`
+    // instead of `ServerPackages/` when no explicit `lib` override was provided.
+    let has_explicit_lib = match arg_list.get(2) {
+        Some(Expression::TableConstructor(tbl)) => tbl
+            .fields()
+            .iter()
+            .any(|f| matches!(f, Field::NameKey { key, .. } if extract_ident(key) == "lib")),
+        // If opts is a runtime variable/expression, we cannot statically rule out `opts.lib`.
+        Some(_) => true,
+        None => false,
+    };
+    if !has_explicit_lib {
+        let pkg_name = adapter.package_name();
+        if fs_util::find_package_module_exact_name(server_packages_dir, pkg_name).is_none()
+            && fs_util::find_package_module_exact_name(client_packages_dir, pkg_name).is_some()
+        {
+            diagnostics.push(
+                Diagnostic::error(
+                    codes::IMPORT_CROSS_REALM,
+                    format!(
+                        "`{pkg_name}` was found in client `Packages/` instead of `ServerPackages/`"
+                    ),
+                )
+                .with_file(pf.source_file.clone())
+                .with_span(call_span)
+                .with_help(format!(
+                    "install `{pkg_name}` as a server dependency (`ServerPackages/`) so DataStore code is not replicated to clients, or pass `{{ lib = ... }}`"
+                )),
+            );
+            return None;
+        }
+    }
+
+    validate_state_value_expr(
+        pf,
+        state_name,
+        adapter.state_kind(),
+        &ctor_label,
+        true,
+        arg_list[1],
+        call_span,
+        type_index,
+        current_key,
+        local_const_defs,
+        poisoned_local_consts,
+        diagnostics,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_state_value_expr<'a>(
+    pf: &ParsedFile,
+    state_name: &str,
+    kind: StateKind,
+    ctor_label: &str,
+    forbid_top_level_read: bool,
+    init_expr: &'a Expression,
+    call_span: SourceSpan,
+    type_index: &TypeIndex,
+    current_key: &(Realm, String),
+    local_const_defs: &HashMap<
+        String,
+        (
+            usize,
+            Option<&'a full_moon::ast::luau::TypeSpecifier>,
+            &'a Expression,
+        ),
+    >,
+    poisoned_local_consts: &HashSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<StateDef> {
     let init_span = node_span(init_expr).unwrap_or(call_span);
 
     let mut unwrapped = init_expr;
@@ -1771,17 +2221,22 @@ fn validate_state_declaration<'a>(
         unwrapped = expression.as_ref();
     }
     if matches!(unwrapped, Expression::Function(_)) {
+        let example = if ctor_label.starts_with("RoGrid.") {
+            format!("{ctor_label}({{ ... }})")
+        } else {
+            format!("{ctor_label}(\"PlayerData_v1\", {{ ... }})")
+        };
         diagnostics.push(
             Diagnostic::error(
                 codes::API_MALFORMED_CALL,
                 format!(
-                    "`RoGrid.{ctor_name}` takes the initial value directly, not a factory function"
+                    "`{ctor_label}` takes the initial value directly, not a factory function"
                 ),
             )
             .with_file(pf.source_file.clone())
             .with_span(init_span)
             .with_help(format!(
-                "pass the starting value directly, e.g. `RoGrid.{ctor_name}({{ ... }})` (use `:: MyType` if you want a strict type)"
+                "pass the starting value directly, e.g. `{example}` (use `:: MyType` if you want a strict type)"
             )),
         );
         return None;
@@ -1854,16 +2309,14 @@ fn validate_state_declaration<'a>(
     // 1. Top-level record fields MUST NOT be marked `read` on stores that support `.update()` drafts.
     //    `RoGrid.mirrorState` is push-only (no `.update()`), so top-level `read` fields are allowed there.
     let mut state_type_ok = true;
-    if kind != StateKind::MirrorPlayer
-        && let TypeIR::Record(fields) = &res_ty
-    {
+    if forbid_top_level_read && let TypeIR::Record(fields) = &res_ty {
         for field in fields {
             if field.access == PropertyAccess::Read {
                 diagnostics.push(
                     Diagnostic::error(
                         codes::STATE_INVALID_TYPE,
                         format!(
-                            "top-level field `{}` on `RoGrid.{ctor_name}` `{state_name}` is marked `read`, so `.update()` drafts cannot mutate it",
+                            "top-level field `{}` on `{ctor_label}` `{state_name}` is marked `read`, so `.update()` drafts cannot mutate it",
                             field.name
                         ),
                     )
@@ -1884,26 +2337,24 @@ fn validate_state_declaration<'a>(
         state_type_ok = false;
     }
 
-    // 3. DataStore-safe type check for `RoGrid.savedState` / `RoGrid.mirrorState`.
+    // 3. DataStore-safe type check for `RoGrid.savedState` / `RoGrid.mirrorState` / `<Adapter>.store`.
     if kind.is_managed() {
         if !matches!(res_ty, TypeIR::Record(_)) {
             diagnostics.push(
                 Diagnostic::error(
                     codes::STATE_INVALID_TYPE,
                     format!(
-                        "`RoGrid.{ctor_name}` `{state_name}` must use a top-level record table (found `{display_type}`)"
+                        "`{ctor_label}` `{state_name}` must use a top-level record table (found `{display_type}`)"
                     ),
                 )
                 .with_file(pf.source_file.clone())
                 .with_span(init_span)
-                .with_help(format!(
-                    "wrap your saved fields in a record table, e.g. `RoGrid.{ctor_name}({{ coins = 0 }})`"
-                )),
+                .with_help("wrap your saved fields in a record table, e.g. `{ coins = 0 }`"),
             );
             state_type_ok = false;
         } else if !validate_datastore_safe_type(
             &res_ty,
-            ctor_name,
+            ctor_label,
             state_name,
             &pf.source_file,
             init_span,
@@ -2204,7 +2655,7 @@ fn validate_datastore_safe_type(
                 Diagnostic::error(
                     codes::STATE_INVALID_TYPE,
                     format!(
-                        "type `{}` cannot be stored in Roblox DataStores for `RoGrid.{ctor_name}` `{state_name}`",
+                        "type `{}` cannot be stored in Roblox DataStores for `{ctor_name}` `{state_name}`",
                         ty.to_luau_type()
                     ),
                 )
@@ -2222,7 +2673,7 @@ fn validate_datastore_safe_type(
                     Diagnostic::error(
                         codes::STATE_INVALID_TYPE,
                         format!(
-                            "array of optional values `{}` is not allowed in `RoGrid.{ctor_name}` `{state_name}` (nil holes corrupt DataStore JSON arrays)",
+                            "array of optional values `{}` is not allowed in `{ctor_name}` `{state_name}` (nil holes corrupt DataStore JSON arrays)",
                             ty.to_luau_type()
                         ),
                     )
@@ -2320,19 +2771,45 @@ fn extract_simple_table_field(var_expr: &VarExpression) -> Option<(String, Strin
 
 fn collect_table_constructor_endpoints<'a>(
     tbl: &'a TableConstructor,
-    rogrid_alias: &str,
+    rogrid_alias: Option<&str>,
+    ds_aliases: &'a [(String, DataStoreAdapter)],
     recognized: &mut HashSet<usize>,
-    candidates: &mut Vec<(String, &'a FunctionCall)>,
+    candidates: &mut Vec<(String, CandidateCall<'a>)>,
 ) {
     for field in tbl.fields().iter() {
         if let Field::NameKey { key, value, .. } = field
             && let Expression::FunctionCall(call) = value.as_ref()
-            && extract_rogrid_call_args(call, rogrid_alias).is_some()
         {
-            if let Some((start, _)) = call.range() {
-                recognized.insert(start.bytes());
+            if let Some((method_name, func_args)) =
+                rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
+            {
+                if let Some((start, _)) = call.range() {
+                    recognized.insert(start.bytes());
+                }
+                candidates.push((
+                    extract_ident(key),
+                    CandidateCall::RoGrid {
+                        call,
+                        method_name,
+                        func_args,
+                    },
+                ));
+            } else if let Some((adapter, alias, func_args)) =
+                extract_datastore_store_call(call, ds_aliases)
+            {
+                if let Some((start, _)) = call.range() {
+                    recognized.insert(start.bytes());
+                }
+                candidates.push((
+                    extract_ident(key),
+                    CandidateCall::DataStore {
+                        adapter,
+                        alias,
+                        call,
+                        func_args,
+                    },
+                ));
             }
-            candidates.push((extract_ident(key), call));
         }
     }
 }

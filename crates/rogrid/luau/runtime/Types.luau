@@ -252,6 +252,7 @@ export type SavedStateHandle<T = any> = {
 	beforeDetach: (player: any, fn: () -> ()) -> () -> (),
 	status: (player: any) -> SavedStateStatus,
 	canWrite: (player: any) -> boolean,
+	defaults: () -> T,
 }
 
 export type MirrorStateHandle<T = any> = {
@@ -262,6 +263,7 @@ export type MirrorStateHandle<T = any> = {
 	detach: (player: any) -> (),
 	status: (player: any) -> SavedStateStatus,
 	validate: Validator,
+	defaults: () -> T,
 }
 
 export type PublicPlayerMapHandle<T = any> = {
