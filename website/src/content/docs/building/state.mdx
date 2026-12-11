@@ -9,7 +9,7 @@ RoGrid gives you four server-owned state primitives depending on whether you are
 | | **Public (whole server)** | **Private (selected players)** |
 | :--- | :--- | :--- |
 | **One value** | **`RoGrid.state`**<br />Round timer, match phase, current map | **`RoGrid.playerState`**<br />Session energy, quest progress, local settings |
-| **Multiple rows** *(by Player, Team, or ID)* | **`RoGrid.publicMap`**<br />Leaderboards, team scores, plots, bosses | **`RoGrid.privateMap`**<br />Mafia roles, party callouts, hidden team plans |
+| **Multiple rows** *(keyed by `Player`, `string`, or `number`)* | **`RoGrid.publicMap`**<br />Leaderboards, team scores, plots, bosses | **`RoGrid.privateMap`**<br />Mafia roles, party callouts, hidden team plans |
 
 :::tip[Saving to DataStores?]
 These four primitives sync live session data while players are in the server. For DataStore-backed profiles (ProfileStore, Lapis, Lyra), use **`RoGrid.savedState`** or **`RoGrid.mirrorState`** on the [DataStores & Saved State](/docs/building/persistence/) page.
@@ -131,17 +131,23 @@ TeamPlans.plans.setViewers("Red", redTeamPlayers)
 
 Import the server module via `@net/server/*`. Clients get a read-only view (no `.set()` or `.update()`), and initial state is already synced before `src/client/main.luau` runs.
 
+| Method | What it does | Yields? |
+| :--- | :--- | :--- |
+| **`.watch(fn)`** / **`.watchAll(fn)`** | Runs once hydrated (via `task.spawn` if already synced), then on every change. Safe anywhere, including module top level. | **No** |
+| **`.get()`** / **`.all()`** | Returns the current value (or row / map snapshot), waiting for initial sync if called before hydration completes. | **Yes** (until hydrated) |
+| **`.peek()`** / **`.peekAll()`** | Reads the current cached value immediately, returning `nil` (or `{}`) if not hydrated yet. | **No** |
+
 ```luau title="src/client/Hud.luau"
 --!strict
 local Players = game:GetService("Players")
 local Match = require("@net/server/Match")
 local Combat = require("@net/server/Combat")
 
--- Read synchronously
+-- Wait until hydrated, then read
 local match = Match.state.get()
 print(`{match.phase} on {match.mapName}`)
 
--- Watch changes (runs once right away, then on every server update)
+-- Non-yielding: fires once hydrated, then on every server update
 local conn = Match.state.watch(function(nextMatch, prev)
 	print(`Time left: {nextMatch.timeLeft}s`)
 end)
@@ -153,6 +159,8 @@ local myConn = Combat.stats.watch(Players.LocalPlayer, function(stats)
 	end
 end)
 ```
+
+For low-level UI adapters, `.subscribe()` and `.subscribeKey()` do not fire on registration and pass `(value?, ready)` (including `(nil, false)` when a saved profile detaches); pair them with `.peek()`, `.peekAll()`, or `.isReady()`.
 
 Using **React-Lua, Fusion 0.3, or Vide**? Use the built-in [UI Framework Bindings](/docs/building/ui-bindings/) (`@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`) instead of managing `watch` connections manually.
 

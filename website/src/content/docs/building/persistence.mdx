@@ -132,7 +132,7 @@ end
 local Data = require("@server/Data")
 
 -- Inside any server handler with `player: Player`
--- Lyra mutators run in an async transaction and must return true to commit
+-- Lyra mutators run in an async transaction and must return true to commit (ProfileStore and Lapis mutators must not return a value)
 Data.profile.update(player, function(profile)
 	profile.coins += 25
 	return true
@@ -142,19 +142,23 @@ end)
 </TabItem>
 </Tabs>
 
-Read the player's data on the client via `@net/server/Data`. Client boot never yields waiting for DataStore loads, so your loading screen renders immediately:
+Read the player's data on the client via `@net/server/Data` (see the [client reading methods](/docs/building/state/#reading-and-watching-on-the-client)). Client boot never yields waiting for DataStore loads, so your loading screen renders immediately:
 
 ```luau title="src/client/CoinsLabel.luau"
 --!strict
 local Data = require("@net/server/Data")
 
--- Fires once the server loads the player's profile, then on every change
+-- Non-yielding: fires once the server loads the player's profile, then on every change
 local conn = Data.profile.watch(function(profile)
 	print(`Coins: {profile.coins}`)
 end)
 ```
 
-Using **React-Lua, Fusion 0.3, or Vide**? Pair `@net/server/Data` with [UI Framework Bindings](/docs/building/ui-bindings/).
+`Data.profile.watch(...)` does not fire if the profile later detaches; use [UI Framework Bindings](/docs/building/ui-bindings/) or `.subscribe()` to react to `(nil, false)`.
+
+:::caution[Avoid `.get()` at client module top level]
+Never call `Data.profile.get()` at the top level of a client module. Because saved profiles hydrate asynchronously after the DataStore finishes loading, a top-level `.get()` yields and stalls sequential client boot for every later module (including `src/client/main.luau`). Use `.watch()`, `.peek()`, or [UI Framework Bindings](/docs/building/ui-bindings/) instead.
+:::
 
 ## Options, Studio mocking & migrations
 

@@ -223,8 +223,8 @@ end)
 </TabItem>
 <TabItem label="Raw DataStoreService">
 
-:::caution[Session locking]
-Raw `DataStoreService` does not provide cross-server session locking. For games with currencies or trading, prefer a session-locking library such as `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra`.
+:::caution[No session locking or autosave]
+Raw `DataStoreService` does not provide cross-server session locking or periodic autosaving. This recipe only saves when a session is released on player leave or clean shutdown, so a server crash (or all 3 save retries failing) loses that session's progress. For production games, prefer `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra`.
 :::
 
 ```luau title="src/server/DataStore.luau"

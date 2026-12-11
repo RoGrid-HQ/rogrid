@@ -919,8 +919,16 @@ local function findPlayerByWireKey(wireKey: string): any
 	return nil
 end
 
-local function runMapWatcher(label: string, fn: (...any) -> (), ...: any)
-	local ok, err = xpcall(fn, Env.captureTraceback, ...)
+type MapWatcherEntry = {
+	fn: (...any) -> (),
+	active: boolean,
+}
+
+local function runMapWatcher(entry: MapWatcherEntry, label: string, ...: any)
+	if not entry.active then
+		return
+	end
+	local ok, err = xpcall(entry.fn, Env.captureTraceback, ...)
 	if not ok then
 		Env.logWarn(string.format("[RoGrid] Error in map watcher for '%s': %s", label, tostring(err)))
 	end
@@ -956,8 +964,8 @@ local function getOrCreateClientMapView(
 	local rows: { [any]: any } = {}
 	local resolvedPlayers: { [string]: any } = {}
 	local pendingByWireKey: { [string]: any } = {}
-	local keyWatchers: { [any]: { (value: any, previous: any?) -> () } } = {}
-	local allWatchers: { (key: any, value: any, previous: any?) -> () } = {}
+	local keyWatchers: { [any]: { MapWatcherEntry } } = {}
+	local allWatchers: { MapWatcherEntry } = {}
 	local keySubscribers: { [any]: { MapSubscriberEntry } } = {}
 	local allSubscribers: { MapSubscriberEntry } = {}
 	local cachedAll: { [any]: any }? = nil
@@ -987,14 +995,18 @@ local function getOrCreateClientMapView(
 			local kList = keyWatchers[ch.key]
 			if kList ~= nil then
 				local snap = table.clone(kList)
-				for _, cb in ipairs(snap) do
-					t.spawn(runMapWatcher, watchKey, cb, ch.nextVal, ch.prevVal)
+				for _, entry in ipairs(snap) do
+					if entry.active then
+						t.spawn(runMapWatcher, entry, watchKey, ch.nextVal, ch.prevVal)
+					end
 				end
 			end
 			if #allWatchers > 0 then
 				local snap = table.clone(allWatchers)
-				for _, cb in ipairs(snap) do
-					t.spawn(runMapWatcher, watchKey, cb, ch.key, ch.nextVal, ch.prevVal)
+				for _, entry in ipairs(snap) do
+					if entry.active then
+						t.spawn(runMapWatcher, entry, watchKey, ch.key, ch.nextVal, ch.prevVal)
+					end
 				end
 			end
 			local ksList = keySubscribers[ch.key]
@@ -1173,20 +1185,52 @@ local function getOrCreateClientMapView(
 		end
 		hydrationNotified = true
 		local t = Env.getTask()
-		if #allSubscribers > 0 then
-			local snapAll = getAllFrozen()
-			local snap = table.clone(allSubscribers)
-			for _, entry in ipairs(snap) do
+		-- Capture all watcher & subscriber lists BEFORE firing any callback so newly
+		-- registered watchers inside callbacks are never double-fired by this pass.
+		local snapAllWatchers = if #allWatchers > 0 then table.clone(allWatchers) else nil
+		local keyWatcherBatches: { { key: any, entries: { MapWatcherEntry } } } = {}
+		for extKey, wList in pairs(keyWatchers) do
+			if #wList > 0 then
+				table.insert(keyWatcherBatches, { key = extKey, entries = table.clone(wList) })
+			end
+		end
+		local snapAllSubs = if #allSubscribers > 0 then table.clone(allSubscribers) else nil
+		local keySubBatches: { { key: any, entries: { MapSubscriberEntry } } } = {}
+		for extKey, kList in pairs(keySubscribers) do
+			if #kList > 0 then
+				table.insert(keySubBatches, { key = extKey, entries = table.clone(kList) })
+			end
+		end
+		local snapAll = if (snapAllWatchers ~= nil or snapAllSubs ~= nil) then getAllFrozen() else nil
+
+		if snapAllWatchers ~= nil and snapAll ~= nil then
+			for _, entry in ipairs(snapAllWatchers) do
+				if entry.active then
+					for extKey, row in pairs(snapAll) do
+						if not entry.active then
+							break
+						end
+						t.spawn(runMapWatcher, entry, watchKey, extKey, row, nil)
+					end
+				end
+			end
+		end
+		for _, batch in ipairs(keyWatcherBatches) do
+			local currentVal = rows[batch.key]
+			for _, entry in ipairs(batch.entries) do
+				if entry.active then
+					t.spawn(runMapWatcher, entry, watchKey, currentVal, nil)
+				end
+			end
+		end
+		if snapAllSubs ~= nil and snapAll ~= nil then
+			for _, entry in ipairs(snapAllSubs) do
 				if entry.active then
 					t.spawn(runMapSubscriber, entry, watchKey, snapAll, true)
 				end
 			end
 		end
-		local keyBatches: { { key: any, entries: { MapSubscriberEntry } } } = {}
-		for extKey, kList in pairs(keySubscribers) do
-			table.insert(keyBatches, { key = extKey, entries = table.clone(kList) })
-		end
-		for _, batch in ipairs(keyBatches) do
+		for _, batch in ipairs(keySubBatches) do
 			local currentVal = rows[batch.key]
 			for _, entry in ipairs(batch.entries) do
 				if entry.active then
@@ -1297,37 +1341,32 @@ function Maps.createClientMapProxy(
 		end
 		assert(type(fn) == "function", "RoGrid: map.watch expects a callback function")
 		local view = getOrCreateClientMapView(scope, key, keyKind)
-		view.ensureSynced()
 
 		local list = view.keyWatchers[normKey]
 		if list == nil then
 			list = {}
 			view.keyWatchers[normKey] = list
 		end
-		table.insert(list, fn)
+		local entry: MapWatcherEntry = {
+			fn = fn,
+			active = true,
+		}
+		table.insert(list, entry)
 
-		local currentVal = view.rows[normKey]
-		local ok, err = pcall(fn, currentVal, nil)
-		if not ok then
-			Env.logWarn(
-				string.format(
-					"[RoGrid] Error in initial map watcher for '%s': %s",
-					watchKey,
-					tostring(err)
-				)
-			)
+		if view.syncIfHydrated() then
+			local currentVal = view.rows[normKey]
+			Env.getTask().spawn(runMapWatcher, entry, watchKey, currentVal, nil)
 		end
 
-		local disconnected = false
 		return table.freeze({
 			Disconnect = function(_self: any)
-				if disconnected then
+				if not entry.active then
 					return
 				end
-				disconnected = true
+				entry.active = false
 				local currentList = view.keyWatchers[normKey]
 				if currentList ~= nil then
-					local idx = table.find(currentList, fn)
+					local idx = table.find(currentList, entry)
 					if idx ~= nil then
 						table.remove(currentList, idx)
 					end
@@ -1348,32 +1387,31 @@ function Maps.createClientMapProxy(
 		end
 		assert(type(fn) == "function", "RoGrid: map.watchAll expects a callback function")
 		local view = getOrCreateClientMapView(scope, key, keyKind)
-		view.ensureSynced()
 
-		table.insert(view.allWatchers, fn)
+		local entry: MapWatcherEntry = {
+			fn = fn,
+			active = true,
+		}
+		table.insert(view.allWatchers, entry)
 
-		local snap = view.getAllFrozen()
-		for extKey, row in pairs(snap) do
-			local ok, err = pcall(fn, extKey, row, nil)
-			if not ok then
-				Env.logWarn(
-					string.format(
-						"[RoGrid] Error in initial map watchAll for '%s': %s",
-						watchKey,
-						tostring(err)
-					)
-				)
+		if view.syncIfHydrated() then
+			local snap = view.getAllFrozen()
+			local t = Env.getTask()
+			for extKey, row in pairs(snap) do
+				if not entry.active then
+					break
+				end
+				t.spawn(runMapWatcher, entry, watchKey, extKey, row, nil)
 			end
 		end
 
-		local disconnected = false
 		return table.freeze({
 			Disconnect = function(_self: any)
-				if disconnected then
+				if not entry.active then
 					return
 				end
-				disconnected = true
-				local idx = table.find(view.allWatchers, fn)
+				entry.active = false
+				local idx = table.find(view.allWatchers, entry)
 				if idx ~= nil then
 					table.remove(view.allWatchers, idx)
 				end

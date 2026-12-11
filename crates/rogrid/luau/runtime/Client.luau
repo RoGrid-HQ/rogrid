@@ -663,44 +663,16 @@ local function createClientStateProxy(
 	end
 
 	function proxy.watch(fn: (value: any, previous: any?) -> ()): StateConnection
+		if (fn :: any) == proxy then
+			error(string.format("RoGrid: use %s.watch(fn) with a dot (.), not a colon (:)", key), 2)
+		end
 		assert(type(fn) == "function", "RoGrid: state.watch expects a callback function")
-		StateWire.waitForClientHydration()
 
-		local list = StateWire.clientWatchers[watchKey]
-		if list == nil then
-			list = {}
-			StateWire.clientWatchers[watchKey] = list
+		local entry, conn = StateWire.addWatcher(watchKey, fn)
+		if StateWire.isClientHydrated() then
+			Env.getTask().spawn(StateWire.runWatcher, entry, watchKey, store[key], nil)
 		end
-		table.insert(list, fn)
-
-		local currentValue = store[key]
-		local ok, err = xpcall(fn, Env.captureTraceback, currentValue, nil)
-		if not ok then
-			Env.logWarn(
-				string.format(
-					"[RoGrid] Error in initial state watcher for '%s': %s",
-					watchKey,
-					tostring(err)
-				)
-			)
-		end
-
-		local disconnected = false
-		return table.freeze({
-			Disconnect = function(_self: any)
-				if disconnected then
-					return
-				end
-				disconnected = true
-				local currentList = StateWire.clientWatchers[watchKey]
-				if currentList ~= nil then
-					local idx = table.find(currentList, fn)
-					if idx ~= nil then
-						table.remove(currentList, idx)
-					end
-				end
-			end,
-		})
+		return conn
 	end
 
 	function proxy.subscribe(fn: (value: any, ready: boolean) -> ()): StateConnection
@@ -758,43 +730,11 @@ function Client.createManagedStateProxy(
 		end
 		assert(type(fn) == "function", "RoGrid: state.watch expects a callback function")
 
-		local list = StateWire.clientWatchers[watchKey]
-		if list == nil then
-			list = {}
-			StateWire.clientWatchers[watchKey] = list
-		end
-		table.insert(list, fn)
-
+		local entry, conn = StateWire.addWatcher(watchKey, fn)
 		if StateWire.isClientHydrated() and StateWire.clientManagedReady[key] == true then
-			local currentValue = StateWire.clientPlayerStore[key]
-			local ok, err = xpcall(fn, Env.captureTraceback, currentValue, nil)
-			if not ok then
-				Env.logWarn(
-					string.format(
-						"[RoGrid] Error in initial state watcher for '%s': %s",
-						watchKey,
-						tostring(err)
-					)
-				)
-			end
+			Env.getTask().spawn(StateWire.runWatcher, entry, watchKey, StateWire.clientPlayerStore[key], nil)
 		end
-
-		local disconnected = false
-		return table.freeze({
-			Disconnect = function(_self: any)
-				if disconnected then
-					return
-				end
-				disconnected = true
-				local currentList = StateWire.clientWatchers[watchKey]
-				if currentList ~= nil then
-					local idx = table.find(currentList, fn)
-					if idx ~= nil then
-						table.remove(currentList, idx)
-					end
-				end
-			end,
-		})
+		return conn
 	end
 
 	function proxy.subscribe(fn: (value: any, ready: boolean) -> ()): StateConnection

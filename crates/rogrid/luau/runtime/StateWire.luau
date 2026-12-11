@@ -52,7 +52,12 @@ local clientManagedReady: { [string]: boolean } = {}
 local clientManagedWaiters: { [string]: { thread } } = {}
 local clientGlobalStore: { [string]: any } = {}
 local clientPlayerStore: { [string]: any } = {}
-local clientWatchers: { [string]: { (value: any, previous: any?) -> () } } = {}
+type WatcherEntry = {
+	fn: (value: any, previous: any?) -> (),
+	active: boolean,
+}
+
+local clientWatchers: { [string]: { WatcherEntry } } = {}
 local clientSubscribers: { [string]: { SubscriberEntry } } = {}
 local clientMapViews: { [string]: any } = {}
 local activeApplyEmbeddedBinaryState: ((
@@ -675,8 +680,11 @@ end
 
 -- Client state helpers
 
-local function runWatcher(cb: (any, any?) -> (), storeKey: string, nextVal: any, prevVal: any)
-	local ok, err = xpcall(cb, Env.captureTraceback, nextVal, prevVal)
+local function runWatcher(entry: WatcherEntry, storeKey: string, nextVal: any, prevVal: any)
+	if not entry.active then
+		return
+	end
+	local ok, err = xpcall(entry.fn, Env.captureTraceback, nextVal, prevVal)
 	if not ok then
 		Env.logWarn(
 			string.format(
@@ -686,6 +694,44 @@ local function runWatcher(cb: (any, any?) -> (), storeKey: string, nextVal: any,
 			)
 		)
 	end
+end
+
+StateWire.runWatcher = runWatcher
+
+function StateWire.addWatcher(
+	watchKey: string,
+	fn: (value: any, previous: any?) -> ()
+): (WatcherEntry, StateConnection)
+	local list = clientWatchers[watchKey]
+	if list == nil then
+		list = {}
+		clientWatchers[watchKey] = list
+	end
+	local entry: WatcherEntry = {
+		fn = fn,
+		active = true,
+	}
+	table.insert(list, entry)
+
+	local conn: StateConnection = table.freeze({
+		Disconnect = function(_self: any)
+			if not entry.active then
+				return
+			end
+			entry.active = false
+			local currentList = clientWatchers[watchKey]
+			if currentList ~= nil then
+				local idx = table.find(currentList, entry)
+				if idx ~= nil then
+					table.remove(currentList, idx)
+				end
+				if #currentList == 0 then
+					clientWatchers[watchKey] = nil
+				end
+			end
+		end,
+	})
+	return entry, conn
 end
 
 local function runSubscriber(entry: SubscriberEntry, storeKey: string, nextVal: any, ready: boolean)
@@ -753,18 +799,31 @@ function StateWire.addSubscriber(
 	})
 end
 
+local function dispatchWatcherList(
+	snapshotList: { WatcherEntry }?,
+	storeKey: string,
+	nextVal: any,
+	prevVal: any
+)
+	if snapshotList == nil or #snapshotList == 0 then
+		return
+	end
+	local t = Env.getTask()
+	for _, entry in ipairs(snapshotList) do
+		if entry.active then
+			t.spawn(runWatcher, entry, storeKey, nextVal, prevVal)
+		end
+	end
+end
+
 local function notifyWatchers(storeKey: string, nextVal: any, prevVal: any)
 	local mapView = clientMapViews[storeKey]
 	if mapView ~= nil and mapView.onWireUpdate ~= nil then
 		mapView.onWireUpdate(nextVal)
 	end
 	local list = clientWatchers[storeKey]
-	if list ~= nil then
-		local snapshotList = table.clone(list)
-		local t = Env.getTask()
-		for _, cb in ipairs(snapshotList) do
-			t.spawn(runWatcher, cb, storeKey, nextVal, prevVal)
-		end
+	if list ~= nil and #list > 0 then
+		dispatchWatcherList(table.clone(list), storeKey, nextVal, prevVal)
 	end
 	notifySubscribers(storeKey, nextVal, true)
 end
@@ -1026,14 +1085,39 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 					error("trailing bytes in state snapshot", 0)
 				end
 				clientHydrated = true
+				-- Capture watcher lists BEFORE any subscriber/watcher callback runs so newly
+				-- registered watchers inside callbacks (which fire their own initial value)
+				-- are never double-fired by this hydration pass.
+				local initialWatcherSnaps: { [string]: { WatcherEntry } } = {}
+				if not alreadyHydrated then
+					for _, item in ipairs(pendingInitialSubs) do
+						local wList = clientWatchers[item.key]
+						if wList ~= nil and #wList > 0 then
+							initialWatcherSnaps[item.key] = table.clone(wList)
+						end
+					end
+				end
+				local eventWatcherSnaps: { { WatcherEntry }? } = {}
+				for i, ev in ipairs(pendingWatcherEvents) do
+					local wList = clientWatchers[ev.key]
+					if wList ~= nil and #wList > 0 then
+						eventWatcherSnaps[i] = table.clone(wList)
+					end
+				end
 				if not alreadyHydrated then
 					flushInitialMapHydrations()
 					for _, item in ipairs(pendingInitialSubs) do
+						dispatchWatcherList(initialWatcherSnaps[item.key], item.key, item.val, nil)
 						notifySubscribers(item.key, item.val, true)
 					end
 				end
-				for _, ev in ipairs(pendingWatcherEvents) do
-					notifyWatchers(ev.key, ev.nextVal, ev.prevVal)
+				for i, ev in ipairs(pendingWatcherEvents) do
+					local mapView = clientMapViews[ev.key]
+					if mapView ~= nil and mapView.onWireUpdate ~= nil then
+						mapView.onWireUpdate(ev.nextVal)
+					end
+					dispatchWatcherList(eventWatcherSnaps[i], ev.key, ev.nextVal, ev.prevVal)
+					notifySubscribers(ev.key, ev.nextVal, true)
 				end
 				for _, dKey in ipairs(pendingDetachSubs) do
 					notifySubscribers("player:" .. dKey, nil, false)
@@ -1288,14 +1372,39 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 					end
 				end
 				clientHydrated = true
+				-- Capture watcher lists BEFORE any subscriber/watcher callback runs so newly
+				-- registered watchers inside callbacks (which fire their own initial value)
+				-- are never double-fired by this hydration pass.
+				local initialWatcherSnaps: { [string]: { WatcherEntry } } = {}
+				if not alreadyHydrated then
+					for _, item in ipairs(pendingInitialSubs) do
+						local wList = clientWatchers[item.key]
+						if wList ~= nil and #wList > 0 then
+							initialWatcherSnaps[item.key] = table.clone(wList)
+						end
+					end
+				end
+				local eventWatcherSnaps: { { WatcherEntry }? } = {}
+				for i, ev in ipairs(pendingWatcherEvents) do
+					local wList = clientWatchers[ev.key]
+					if wList ~= nil and #wList > 0 then
+						eventWatcherSnaps[i] = table.clone(wList)
+					end
+				end
 				if not alreadyHydrated then
 					flushInitialMapHydrations()
 					for _, item in ipairs(pendingInitialSubs) do
+						dispatchWatcherList(initialWatcherSnaps[item.key], item.key, item.val, nil)
 						notifySubscribers(item.key, item.val, true)
 					end
 				end
-				for _, ev in ipairs(pendingWatcherEvents) do
-					notifyWatchers(ev.key, ev.nextVal, ev.prevVal)
+				for i, ev in ipairs(pendingWatcherEvents) do
+					local mapView = clientMapViews[ev.key]
+					if mapView ~= nil and mapView.onWireUpdate ~= nil then
+						mapView.onWireUpdate(ev.nextVal)
+					end
+					dispatchWatcherList(eventWatcherSnaps[i], ev.key, ev.nextVal, ev.prevVal)
+					notifySubscribers(ev.key, ev.nextVal, true)
 				end
 				for _, dKey in ipairs(pendingDetachSubs) do
 					notifySubscribers("player:" .. dKey, nil, false)

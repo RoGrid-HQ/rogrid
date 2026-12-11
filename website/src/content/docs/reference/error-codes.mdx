@@ -205,7 +205,7 @@ Common causes:
 
 **Fix:**
 - Remove `read` from top-level fields on the state record type (nested value types may still use `read`).
-- Change map keys to `string`, keying players by `tostring(player.UserId)`.
+- For top-level per-player maps of records, use `RoGrid.publicMap("Player", { ... })` or `RoGrid.privateMap("Player", { ... })`. For nested sub-maps inside a record or saved state, change map keys to `string` (keying players by `tostring(player.UserId)`).
 - In saved or mirrored state, stick to JSON-safe DataStore types (`boolean`, `number`, `string`, dense arrays `{ T }`, records, string-keyed maps, and literal unions).
 
 ## Build, world place, and plugin
