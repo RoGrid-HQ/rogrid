@@ -72,6 +72,24 @@ function rewriteDocsBaseIntegration() {
   };
 }
 
+function realmBadgePlugin() {
+  return {
+    name: 'rogrid-realm-badge',
+    hooks: {
+      postprocessRenderedBlock: ({ codeBlock, renderData }) => {
+        const title = String(codeBlock.props?.title ?? '');
+        const match = /^src\/(server|client|shared)\//.exec(title);
+        if (match) {
+          renderData.blockAst.properties = {
+            ...renderData.blockAst.properties,
+            dataRealm: match[1],
+          };
+        }
+      },
+    },
+  };
+}
+
 const head = [
   {
     tag: 'meta',
@@ -104,6 +122,7 @@ export default defineConfig({
   base: docsBase,
   outDir,
   trailingSlash: 'ignore',
+  prefetch: { prefetchAll: true, defaultStrategy: 'hover' },
   vite: {
     plugins: [
       {
@@ -131,8 +150,45 @@ export default defineConfig({
         },
       ],
       head,
-      customCss: ['./src/styles/custom.css'],
+      customCss: [
+        '@fontsource-variable/inter/wght.css',
+        '@fontsource-variable/inter/wght-italic.css',
+        '@fontsource-variable/jetbrains-mono/wght.css',
+        './src/styles/custom.css',
+      ],
+      expressiveCode: {
+        themes: ['github-dark-default', 'github-light-default'],
+        useStarlightUiThemeColors: false,
+        plugins: [realmBadgePlugin()],
+        styleOverrides: {
+          borderRadius: '0.625rem',
+          borderWidth: '1px',
+          borderColor: 'var(--rg-line)',
+          codeBackground: 'var(--rg-code-bg)',
+          codeFontFamily: 'var(--__sl-font-mono)',
+          codeFontSize: 'var(--sl-text-code)',
+          codeLineHeight: '1.68',
+          codePaddingBlock: '0.9rem',
+          codePaddingInline: '1.125rem',
+          uiFontFamily: 'var(--__sl-font)',
+          focusBorder: 'var(--rg-focus)',
+          frames: {
+            editorBackground: 'var(--rg-code-bg)',
+            terminalBackground: 'var(--rg-code-bg)',
+            editorTabBarBackground: 'var(--rg-code-head)',
+            terminalTitlebarBackground: 'var(--rg-code-head)',
+            frameBoxShadowCssValue: 'none',
+            tooltipSuccessBackground: 'var(--rg-ink)',
+            tooltipSuccessForeground: 'var(--rg-bg)',
+          },
+        },
+      },
       components: {
+        Head: './src/components/Head.astro',
+        PageFrame: './src/components/PageFrame.astro',
+        Header: './src/components/Header.astro',
+        TwoColumnContent: './src/components/TwoColumnContent.astro',
+        ThemeSelect: './src/components/ThemeSelect.astro',
         SiteTitle: './src/components/SiteTitleWithVersion.astro',
         Banner: './src/components/VersionBanner.astro',
         PageTitle: './src/components/PageTitleWithMarkdown.astro',

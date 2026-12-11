@@ -1,0 +1,48 @@
+---
+import Default from '@astrojs/starlight/components/Head.astro';
+import { ClientRouter } from 'astro:transitions';
+---
+
+<meta name="color-scheme" content="dark light" />
+<style is:inline>
+  html {
+    background-color: #09090b;
+    color-scheme: dark;
+  }
+  html[data-theme='light'] {
+    background-color: #ffffff;
+    color-scheme: light;
+  }
+</style>
+<Default><slot /></Default>
+<ClientRouter />
+
+<script>
+  let sidebarScrollTop = 0;
+
+  document.addEventListener('astro:before-preparation', () => {
+    document.querySelectorAll<HTMLDialogElement>('site-search dialog[open]').forEach((d) => {
+      d.close();
+    });
+    const pane = document.getElementById('starlight__sidebar') as
+      | (HTMLElement & { hidePopover?: () => void })
+      | null;
+    try {
+      if (pane?.matches(':popover-open')) pane.hidePopover?.();
+    } catch {
+      // Ignore if popover API is unavailable.
+    }
+  });
+
+  document.addEventListener('astro:before-swap', (event) => {
+    const nextDoc = (event as Event & { newDocument?: Document }).newDocument;
+    const theme = document.documentElement.dataset.theme;
+    if (theme && nextDoc) nextDoc.documentElement.dataset.theme = theme;
+    sidebarScrollTop = document.querySelector<HTMLElement>('.sidebar-pane')?.scrollTop ?? 0;
+  });
+
+  document.addEventListener('astro:after-swap', () => {
+    const pane = document.querySelector<HTMLElement>('.sidebar-pane');
+    if (pane && sidebarScrollTop > 0) pane.scrollTop = sidebarScrollTop;
+  });
+</script>

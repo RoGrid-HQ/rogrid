@@ -17,56 +17,54 @@ const currentBase = getDocsBase();
 ></div>
 
 <script>
-  (() => {
+  type BannerManifest = {
+    latest?: string;
+    versions?: Array<{ id: string; path: string }>;
+    prerelease?: { id?: string; label?: string; path?: string };
+  };
+
+  let bannerPromise: Promise<BannerManifest | null> | null = null;
+  const fetchBannerManifest = () =>
+    (bannerPromise ??= fetch('/versions.json')
+      .then((r) => (r.ok ? (r.json() as Promise<BannerManifest>) : null))
+      .catch(() => null));
+
+  function initVersionBanner() {
     const banner = document.getElementById('rg-version-banner');
-    if (!banner) return;
+    if (!banner || banner.dataset.bound === '1') return;
+    banner.dataset.bound = '1';
 
     const currentVersion = banner.dataset.currentVersion || '';
     const currentBase = (banner.dataset.currentBase || '/docs').replace(/\/+$/, '');
 
-    function mapToLatest(latestPath: string): string {
-      const cleanLatest = latestPath.replace(/\/+$/, '');
+    fetchBannerManifest().then((manifest) => {
+      if (!manifest?.latest) return;
+      const isPre = currentVersion === 'next' || manifest.prerelease?.id === currentVersion;
+      const isLegacy = !isPre && currentVersion !== manifest.latest;
+      if (!isPre && !isLegacy) return;
+
+      const latestPath = (
+        manifest.versions?.find((v) => v.id === manifest.latest)?.path || '/docs/'
+      ).replace(/\/+$/, '');
       const pathname = window.location.pathname;
-      const suffix = pathname.startsWith(currentBase)
-        ? pathname.slice(currentBase.length)
-        : '/';
-      return `${cleanLatest}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
-    }
+      const suffix = pathname.startsWith(currentBase) ? pathname.slice(currentBase.length) : '/';
 
-    fetch('/versions.json')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((manifest) => {
-        if (!manifest || !manifest.latest) return;
-
-        const isPrerelease =
-          currentVersion === 'next' ||
-          (manifest.prerelease && manifest.prerelease.id === currentVersion);
-        const isLegacy = !isPrerelease && currentVersion !== manifest.latest;
-        if (!isPrerelease && !isLegacy) return;
-
-        const latestEntry = Array.isArray(manifest.versions)
-          ? manifest.versions.find((v: { id: string; path: string }) => v.id === manifest.latest)
-          : null;
-        const latestHref = mapToLatest(latestEntry?.path || '/docs/');
-
-        banner.textContent = '';
-        banner.dataset.kind = isPrerelease ? 'prerelease' : 'legacy';
-
-        const text = document.createTextNode(
-          isPrerelease
+      banner.textContent = '';
+      banner.dataset.kind = isPre ? 'prerelease' : 'legacy';
+      banner.appendChild(
+        document.createTextNode(
+          isPre
             ? `You are viewing pre-release docs (${manifest.prerelease?.label || currentVersion}). APIs may change. `
             : `You are viewing archived docs for RoGrid ${currentVersion}. `,
-        );
-        const link = document.createElement('a');
-        link.href = latestHref;
-        link.textContent = `Switch to latest (${manifest.latest})`;
+        ),
+      );
+      const link = document.createElement('a');
+      link.href = `${latestPath}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
+      link.textContent = `Switch to latest (${manifest.latest})`;
+      banner.appendChild(link);
+      banner.hidden = false;
+    });
+  }
 
-        banner.appendChild(text);
-        banner.appendChild(link);
-        banner.hidden = false;
-      })
-      .catch(() => {
-        // Ignore if /versions.json is unavailable in local dev.
-      });
-  })();
+  document.addEventListener('astro:page-load', initVersionBanner);
 </script>
