@@ -7,13 +7,119 @@ slug: building/ui-bindings
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 import StackBar from '../../../components/StackBar.astro';
 
-RoGrid includes built-in client bindings for **React-Lua**, **Fusion 0.3**, and **Vide**. Import `@rogrid/<framework>` directly from `src/client/` with no extra packages to install - RoGrid generates autocomplete automatically and strips any UI adapter your game does not import.
+RoGrid ships built-in client bindings for **React-Lua**, **Fusion 0.3**, and **Vide**. Pick your UI library once to update every example on this page:
 
 <StackBar syncKey="ui-framework" label="UI Framework" options={['React-Lua', 'Fusion 0.3', 'Vide']} />
 
-## Showing live state in your HUD
+## Prerequisites
 
-Every example below builds the exact same HUD reading global round state (`Match.state`), saved player data (`Data.profile`), and a public player map (`Combat.stats`).
+<Tabs syncKey="ui-framework">
+<TabItem label="React-Lua">
+
+1. Add **React-Lua** to your packages so it can be imported as `@packages/React` (via Wally, Pesde, or `Packages/` - see [Package Managers](/docs/workflow/sync-and-packages/#package-managers)).
+2. `@rogrid/react` is built into RoGrid - nothing extra to install, and unused UI adapters are stripped automatically.
+
+</TabItem>
+<TabItem label="Fusion 0.3">
+
+1. Add **Fusion 0.3** (or OnyxUI, which is built on Fusion 0.3) to your packages so it can be imported as `@packages/Fusion` (see [Package Managers](/docs/workflow/sync-and-packages/#package-managers)).
+2. `@rogrid/fusion` is built into RoGrid - nothing extra to install, and unused UI adapters are stripped automatically.
+
+</TabItem>
+<TabItem label="Vide">
+
+1. Add **Vide** to your packages so it can be imported as `@packages/Vide` (see [Package Managers](/docs/workflow/sync-and-packages/#package-managers)).
+2. `@rogrid/vide` is built into RoGrid - nothing extra to install, and unused UI adapters are stripped automatically.
+
+</TabItem>
+</Tabs>
+
+## 1. Bind live state to a component
+
+Start by reading a player's saved profile (`Data.profile`) inside a simple coins label:
+
+<Tabs syncKey="ui-framework">
+<TabItem label="React-Lua">
+
+```luau title="src/client/CoinsLabel.luau"
+--!strict
+local React = require("@packages/React")
+local RoGridReact = require("@rogrid/react")
+local Data = require("@net/server/Data")
+
+local function CoinsLabel()
+	local profile, isReady = RoGridReact.useManagedState(React, Data.profile)
+
+	return React.createElement("TextLabel", {
+		Text = if isReady and profile then `Coins: {profile.coins}` else "Loading...",
+	})
+end
+
+return CoinsLabel
+```
+
+</TabItem>
+<TabItem label="Fusion 0.3">
+
+```luau title="src/client/CoinsLabel.luau"
+--!strict
+local Fusion = require("@packages/Fusion")
+local RoGridFusion = require("@rogrid/fusion")
+local Data = require("@net/server/Data")
+
+local function CoinsLabel(parent: Instance)
+	local scope = Fusion.scoped(Fusion)
+	local coins = scope:Value(0)
+	local ready = scope:Value(false)
+
+	RoGridFusion.bindManagedState(scope, Data.profile, function(profile: Data.ReadOnly_profile?, isReady: boolean)
+		ready:set(isReady)
+		coins:set(if profile then profile.coins else 0)
+	end)
+
+	scope:New("TextLabel")({
+		Parent = parent,
+		Text = scope:Computed(function(use)
+			return if use(ready) then `Coins: {use(coins)}` else "Loading..."
+		end),
+	})
+
+	return scope
+end
+
+return CoinsLabel
+```
+
+</TabItem>
+<TabItem label="Vide">
+
+```luau title="src/client/CoinsLabel.luau"
+--!strict
+local Vide = require("@packages/Vide")
+local RoGridVide = require("@rogrid/vide")
+local Data = require("@net/server/Data")
+
+local function CoinsLabel()
+	local profile, disconnect, isReady = RoGridVide.toManagedSource(Vide, Data.profile)
+	Vide.cleanup(disconnect)
+
+	return Vide.create("TextLabel")({
+		Text = function()
+			local p = profile()
+			return if isReady() and p then `Coins: {p.coins}` else "Loading..."
+		end,
+	})
+end
+
+return CoinsLabel
+```
+
+</TabItem>
+</Tabs>
+
+## 2. Combine multiple states & maps
+
+A real HUD usually reads global state (`Match.state`), saved player data (`Data.profile`), and a public player map (`Combat.stats`) together:
 
 <Tabs syncKey="ui-framework">
 <TabItem label="React-Lua">
@@ -28,7 +134,7 @@ local RoGridReact = require("@rogrid/react")
 return RoGridReact.create(React)
 ```
 
-Then read live state inside any component. Hooks re-render automatically on server updates and handle loading/detach states cleanly:
+Then read any combination of states and maps inside your HUD:
 
 ```luau title="src/client/Hud.luau"
 --!strict
@@ -70,7 +176,7 @@ return Hud
 </TabItem>
 <TabItem label="Fusion 0.3">
 
-With Fusion 0.3, your code owns the `scope:Value(...)` objects so `use(...)` stays strictly typed, while `@rogrid/fusion` updates them on every change and registers cleanup onto `scope` automatically:
+Your code owns the `scope:Value(...)` objects so `use(...)` stays strictly typed, while `@rogrid/fusion` updates them on every change and registers cleanup onto `scope` automatically:
 
 ```luau title="src/client/Hud.luau"
 --!strict
@@ -117,8 +223,6 @@ end
 
 return mountHud
 ```
-
-*(Note: OnyxUI is built on Fusion 0.3, so OnyxUI projects use `@rogrid/fusion` directly.)*
 
 ### `@rogrid/fusion` API
 
