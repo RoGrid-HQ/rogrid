@@ -2649,6 +2649,65 @@ return Vault
 	RoGrid._internal.resetEnv()
 end)
 
+test("Batched S->C event arriving after initClient and before registerClientModule queues cleanly without warning", function()
+	local mock = createMockEnv()
+	local alice = mock.addPlayer("Alice", 901)
+	mock.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(mock)
+
+	RoGrid._internal.initServer(GeneratedSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(GeneratedSchema)
+
+	-- Server fires a batched S->C event (e.g. during PlayerAdded) before registerClientModule runs
+	local warnCountBefore = #mock.warnings
+	local showProxy = RoGrid._internal.createClientEventProxy("Notice", "show", "event", GeneratedSchema.client.Notice.show)
+	local loadout1 = {
+		id = 1,
+		name = "First",
+		rarity = "common",
+		icon = nil,
+		tags = { "starter" },
+		stats = { power = 10 },
+	}
+	local loadout2 = {
+		id = 2,
+		name = "Second",
+		rarity = "epic",
+		icon = nil,
+		tags = { "vip" },
+		stats = { power = 99 },
+	}
+	showProxy.fire(alice, "Welcome first!", loadout1, nil)
+	showProxy.fire(alice, "Welcome second!", loadout2, nil)
+	mock.Heartbeat:_fire()
+
+	expectEq(#mock.warnings, warnCountBefore, "pre-registration batched S->C event must not warn or drop")
+
+	-- Now registerClientModule attaches the handler and drains queued events in FIFO order
+	local received: { { text: string, id: number } } = {}
+	RoGrid._internal.registerClientModule("Notice", {
+		show = RoGrid.event(function(text: string, loadout: any, _target: any)
+			table.insert(received, { text = text, id = loadout.id })
+		end),
+		pulse = RoGrid.unreliable(function() end),
+	}, GeneratedSchema)
+
+	expectEq(#received, 2, "both pre-registration batched events delivered")
+	expectEq(received[1].text, "Welcome first!", "first queued event text preserved")
+	expectEq(received[1].id, 1, "first queued event payload preserved")
+	expectEq(received[2].text, "Welcome second!", "second queued event text preserved")
+	expectEq(received[2].id, 2, "second queued event payload preserved")
+
+	-- Subsequent events continue delivering directly without re-firing old queue
+	showProxy.fire(alice, "Live event", loadout1, nil)
+	mock.Heartbeat:_fire()
+	expectEq(#received, 3, "live event delivered after drain")
+	expectEq(received[3].text, "Live event", "live event text preserved")
+
+	RoGrid._internal.resetEnv()
+end)
+
 -- Cleanup temp fixture dir
 removeDirRecursive(TMP_DIR)
 

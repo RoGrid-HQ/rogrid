@@ -25,6 +25,8 @@ type RequestRemoteState = Batch.RequestRemoteState
 
 local Client = {}
 
+local MAX_PRE_REGISTER_QUEUE = 256
+
 local clientReliableConnection: any = nil
 
 Env.onReset(function()
@@ -103,6 +105,26 @@ function Client.initClient(schema: RuntimeSchema)
 			end
 		end
 
+		-- Pre-register batched S->C event decoders so frames arriving before
+		-- registerClientModule (e.g. PlayerAdded fires flushed while initClient
+		-- awaits initial state hydration) decode cleanly without dropping the
+		-- rest of the frame, and buffer until the module handler attaches.
+		if schema.client ~= nil then
+			for modulePath, endpoints in pairs(schema.client) do
+				for endpointName, epSchema in pairs(endpoints) do
+					if epSchema.batchId ~= nil and epSchema.readArgs ~= nil then
+						clientBatchById[epSchema.batchId] = {
+							kind = "event",
+							remoteName = Env.makeRemoteName(modulePath, endpointName),
+							readArgs = epSchema.readArgs,
+							handler = nil,
+							queued = {},
+						}
+					end
+				end
+			end
+		end
+
 		Env.disconnect(clientReliableConnection)
 		clientReliableConnection = nil
 
@@ -125,6 +147,25 @@ function Client.initClient(schema: RuntimeSchema)
 					)
 				)
 				return false, prevOff, newRi, newBudget
+			end
+			if entry.handler == nil then
+				local q = entry.queued
+				if q == nil then
+					q = {}
+					entry.queued = q
+				end
+				if #q < MAX_PRE_REGISTER_QUEUE then
+					table.insert(q, table.pack(...))
+				else
+					Env.logWarn(
+						string.format(
+							"[RoGrid] Dropped queued client event '%s': pre-registration queue full (%d)",
+							entry.remoteName,
+							MAX_PRE_REGISTER_QUEUE
+						)
+					)
+				end
+				return true, newOff, newRi, newBudget
 			end
 			local okCall, errCall = pcall(entry.handler, ...)
 			if not okCall then
@@ -319,12 +360,33 @@ function Client.registerClientModule(
 		local epBatchId = if batchMode then epSchema.batchId else nil
 
 		if epBatchId ~= nil and epSchema.readArgs ~= nil then
+			local existing = Batch.clientBatchById[epBatchId]
+			local queued = if existing ~= nil then existing.queued else nil
 			Batch.clientBatchById[epBatchId] = {
 				kind = "event",
 				remoteName = remoteName,
 				readArgs = epSchema.readArgs,
 				handler = handler,
+				queued = nil,
 			}
+			if queued ~= nil and #queued > 0 then
+				local function runQueued(packed: { [number]: any, n: number })
+					local okCall, errCall = pcall(handler, table.unpack(packed, 1, packed.n))
+					if not okCall then
+						Env.logWarn(
+							string.format(
+								"[RoGrid] Error in client event handler '%s': %s",
+								remoteName,
+								tostring(errCall)
+							)
+						)
+					end
+				end
+				local spawn = Env.getTask().spawn
+				for i = 1, #queued do
+					spawn(runQueued, queued[i])
+				end
+			end
 			continue
 		end
 
