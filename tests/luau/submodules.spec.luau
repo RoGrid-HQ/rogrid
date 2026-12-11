@@ -275,7 +275,7 @@ type Harness = {
 	getStateRemote: () -> any,
 }
 
-local function setupHarness(customTask: any?): Harness
+local function setupHarness(customTask: any?, isStudio: boolean?): Harness
 	local rs = createMockInstance("ReplicatedStorage", "ReplicatedStorage")
 	local players = createMockInstance("Players", "Players")
 	players.PlayerAdded = createSignal()
@@ -331,6 +331,7 @@ local function setupHarness(customTask: any?): Harness
 	local env = {
 		ReplicatedStorage = rs,
 		Players = players,
+		isStudio = isStudio,
 		InstanceNew = function(className: string)
 			local obj = createMockInstance(className, className)
 			if className == "RemoteEvent" or className == "UnreliableRemoteEvent" then
@@ -1387,6 +1388,7 @@ test("@rogrid/profilestore: migrations in beforeAttach, OnLastSave->finalize, un
 						coins = Validators.number,
 						version = Validators.number,
 					}),
+					reconcileShape = { coins = true, version = true },
 				},
 			},
 		},
@@ -1503,11 +1505,11 @@ test("@rogrid/profilestore: migrations in beforeAttach, OnLastSave->finalize, un
 	local p1 = h.localPlayer
 	local prof1 = createdProfiles["Custom_101"]
 	assertTrue(prof1 ~= nil, "custom key must be used")
-	assertEqual(prof1._order[1], "beforeAttach", "beforeAttach must run BEFORE Reconcile")
-	assertEqual(prof1._order[2], "Reconcile")
-	assertEqual(prof1._order[3], "onAttached")
+	assertFalse(prof1:_wasReconciled(), "adapter must not call profile:Reconcile() (RoGrid reconciles required fields safely)")
+	assertEqual(prof1._order[1], "beforeAttach", "beforeAttach must run BEFORE attach/onAttached")
+	assertEqual(prof1._order[2], "onAttached")
 	assertEqual(profileState.get(p1).coins, 75, "migration in beforeAttach must apply")
-	assertEqual(profileState.get(p1).version, 2, "Reconcile must fill defaults")
+	assertEqual(profileState.get(p1).version, 2, "RoGrid attach must fill missing required defaults")
 	assertEqual(binding.getSession(p1), prof1)
 	assertEqual(#attachedPlayers, 1)
 
@@ -2250,6 +2252,587 @@ test("Regressions (ProfileStore force-detach kick & shutdown, Lapis beforeClose 
 	h3.removePlayer(h3.localPlayer)
 	task.wait(0.01)
 	assertEqual(unloadCount, 0, "bindToClose = false must still skip unloadAsync once RoGrid shutdown begins")
+end)
+
+--------------------------------------------------------------------------------
+-- 10. Single-call .store() APIs + state.defaults()
+--------------------------------------------------------------------------------
+
+test("@rogrid/{profilestore,lapis,lyra}.store() + state.defaults()", function()
+	-- 1. savedState.defaults() and mirrorState.defaults() return fresh unfrozen deep clones
+	local s0 = RoGrid.savedState({ coins = 10, bag = { "sword" } })
+	local d1 = s0.defaults()
+	assertFalse(table.isfrozen(d1), "savedState.defaults() must return an unfrozen table")
+	d1.coins = 999
+	table.insert(d1.bag, "shield")
+	local d2 = s0.defaults()
+	assertEqual(d2.coins, 10, "mutating defaults() clone must not mutate internal template")
+	assertEqual(#d2.bag, 1, "mutating nested defaults() clone must not mutate internal template")
+
+	local m0 = RoGrid.mirrorState({ level = 1 })
+	local md1 = m0.defaults()
+	md1.level = 50
+	assertEqual(m0.defaults().level, 1, "mirrorState.defaults() must return a fresh clone")
+
+	-- 2. ProfileStore.store(): mock = "studio" in Studio uses .Mock, and mock = true outside Studio warns
+	local h1 = setupHarness(nil, true)
+	local psSchema: any = {
+		revision = "rev-ps-store",
+		server = {},
+		client = {},
+		state = {},
+		savedState = {
+			Data = {
+				profile = {
+					kind = "savedState",
+					managed = true,
+					validateValue = Validators.plainRecord({
+						coins = Validators.number,
+						inventory = Validators.plainArray(Validators.string),
+					}),
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(psSchema)
+
+	local capturedTemplate: any = nil
+	local usedMockStore = false
+	local savedData: any = nil
+	local mockProfileStoreObj = {
+		StartSessionAsync = function(_self: any, _key: string)
+			usedMockStore = true
+			local p: any = {
+				Data = { coins = 5, inventory = {} },
+				OnLastSave = createSignal(),
+				OnSessionEnd = createSignal(),
+				AddUserId = function() end,
+				Reconcile = function() end,
+				IsActive = function()
+					return true
+				end,
+				EndSession = function() end,
+			}
+			savedData = p
+			return p
+		end,
+	}
+	local mockProfileStoreLib = {
+		New = function(name: string, template: any)
+			assertEqual(name, "PlayerData_v1")
+			assertFalse(table.isfrozen(template), "ProfileStore.New must receive an unfrozen template clone")
+			capturedTemplate = template
+			return {
+				StartSessionAsync = function()
+					error("expected .Mock store in studio")
+				end,
+				Mock = mockProfileStoreObj,
+			}
+		end,
+	}
+
+	local psHandle = ProfileStoreMod.store("PlayerData_v1", {
+		coins = 0,
+		inventory = {} :: { string },
+	}, {
+		lib = mockProfileStoreLib,
+		mock = "studio",
+	})
+	assertEqual(psHandle.store, mockProfileStoreObj, "mock = 'studio' must expose .Mock store in Studio")
+	assertEqual(capturedTemplate.coins, 0)
+	RoGrid._internal.registerServerModule("Data", { profile = psHandle }, psSchema)
+	RoGrid._internal.markServerReady()
+	task.wait(0.01)
+
+	assertTrue(usedMockStore, "ProfileStore.store() must bind and start sessions after _bind")
+	assertEqual(psHandle.get(h1.localPlayer).coins, 5)
+	assertEqual(psHandle.getSession(h1.localPlayer), savedData)
+	psHandle.update(h1.localPlayer, function(draft)
+		draft.coins += 10
+	end)
+	assertEqual(savedData.Data.coins, 15)
+	assertThrows(function()
+		(psHandle :: any):get(h1.localPlayer)
+	end, "dot (.)", "colon call on ProfileStoreHandle must keep friendly dot error")
+	assertThrows(function()
+		(psHandle :: any):getSession(h1.localPlayer)
+	end, "dot (.)", "colon call on ProfileStoreHandle.getSession must throw friendly dot error")
+
+	-- Non-Studio safety (L3): mock = true outside Studio throws; mock = "studio" uses live store
+	local hProd = setupHarness(nil, false)
+	local liveStoreObj = { StartSessionAsync = function() return nil end }
+	local mockOnlyObj = { StartSessionAsync = function() return nil end }
+	local prodLib = {
+		New = function()
+			return {
+				StartSessionAsync = liveStoreObj.StartSessionAsync,
+				Mock = mockOnlyObj,
+			}
+		end,
+	}
+	assertThrows(function()
+		ProfileStoreMod.store("ProdWarn", { coins = 0 }, { lib = prodLib, mock = true })
+	end, "outside Studio", "ProfileStore mock = true outside Studio must throw")
+	local prodSafeHandle = ProfileStoreMod.store("ProdSafe", { coins = 0 }, { lib = prodLib, mock = "studio" })
+	assertFalse(prodSafeHandle.store == mockOnlyObj, "mock = 'studio' outside Studio must NOT use .Mock")
+	assertEqual(#hProd.warnings, 0, "mock = 'studio' outside Studio must not warn")
+
+	-- 3. Lapis.store(): does not forward RoGrid-only options into createCollection
+	local h2 = setupHarness()
+	local lapisSchema: any = {
+		revision = "rev-lapis-store",
+		server = {},
+		client = {},
+		state = {},
+		savedState = {
+			Data = {
+				profile = {
+					kind = "savedState",
+					managed = true,
+					validateValue = Validators.plainRecord({ xp = Validators.number }),
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(lapisSchema)
+
+	local capturedLapisOpts: any = nil
+	local lapisDocData: any = { xp = 7 }
+	local mockLapisCol = {
+		load = function()
+			return {
+				await = function()
+					local doc: any = {
+						read = function()
+							return lapisDocData
+						end,
+						write = function(_s: any, nextVal: any)
+							lapisDocData = nextVal
+						end,
+						beforeClose = function() end,
+						close = function()
+							return {
+								await = function()
+									return true
+								end,
+							}
+						end,
+					}
+					return true, doc
+				end,
+			}
+		end,
+	}
+	local mockLapisLib = {
+		createCollection = function(name: string, colOpts: any)
+			assertEqual(name, "Stats_v1")
+			capturedLapisOpts = colOpts
+			assertEqual(colOpts.lib, nil, "RoGrid-only opts.lib must not leak to Lapis.createCollection")
+			assertEqual(colOpts.beforeClose, nil, "RoGrid-only opts.beforeClose must not leak to Lapis.createCollection")
+			assertFalse(table.isfrozen(colOpts.defaultData), "Lapis defaultData must be unfrozen")
+			return mockLapisCol
+		end,
+	}
+	local lapisHandle = LapisMod.store("Stats_v1", { xp = 0 }, {
+		lib = mockLapisLib,
+		migrations = {},
+		beforeClose = function() end,
+	})
+	assertEqual(lapisHandle.collection, mockLapisCol)
+	assertTrue(type(capturedLapisOpts.migrations) == "table", "Lapis migrations must be forwarded")
+	RoGrid._internal.registerServerModule("Data", { profile = lapisHandle }, lapisSchema)
+	RoGrid._internal.markServerReady()
+	task.wait(0.01)
+	assertEqual(lapisHandle.get(h2.localPlayer).xp, 7)
+	lapisHandle.update(h2.localPlayer, function(d)
+		d.xp = 42
+	end)
+	assertEqual(lapisDocData.xp, 42)
+	assertTrue(lapisHandle.getSession(h2.localPlayer) ~= nil)
+	assertThrows(function()
+		(lapisHandle :: any):getSession(h2.localPlayer)
+	end, "dot (.)", "colon call on LapisStoreHandle.getSession must throw friendly dot error")
+
+	-- 4. Lyra.store(): unified handle (.get + .update + .store) + mock services + auto-template
+	local h3 = setupHarness(nil, true)
+	local lyraSchema: any = {
+		revision = "rev-lyra-store",
+		server = {},
+		client = {},
+		state = {},
+		mirrorState = {
+			Data = {
+				profile = {
+					kind = "mirrorState",
+					managed = true,
+					validateValue = Validators.plainRecord({ gold = Validators.number }),
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(lyraSchema)
+
+	local lyraCbs: { any } = {}
+	local lyraSchemaFn: any = nil
+	local lyraCurrent: any = { gold = 12 }
+	local createdMockDs = false
+	local createdMockMs = false
+	local mockLyraLib = {
+		MockDataStoreService = {
+			new = function()
+				createdMockDs = true
+				return { kind = "MockDS" }
+			end,
+		},
+		MockMemoryStoreService = {
+			new = function()
+				createdMockMs = true
+				return { kind = "MockMS" }
+			end,
+		},
+		createPlayerStore = function(cfg: any)
+			assertEqual(cfg.name, "Gold_v1")
+			assertEqual(cfg.template.gold, 0)
+			assertFalse(table.isfrozen(cfg.template), "Lyra template must be unfrozen")
+			assertTrue(cfg.dataStoreService ~= nil and cfg.memoryStoreService ~= nil, "mock='studio' must wire Lyra mock services")
+			lyraSchemaFn = cfg.schema
+			assertTrue(type(lyraSchemaFn) == "function", "Lyra.store must wire schema validator")
+			assertTrue(lyraSchemaFn(cfg.template), "pre-_bind schema check on template must succeed")
+			lyraCbs = cfg.changedCallbacks
+			return {
+				loadAsync = function(_s: any, p: Player)
+					for _, cb in ipairs(lyraCbs) do
+						cb(tostring(p.UserId), lyraCurrent)
+					end
+				end,
+				updateAsync = function(_s: any, p: Player, mutator: (any) -> boolean)
+					local draft = { gold = lyraCurrent.gold }
+					local ok = mutator(draft)
+					if ok then
+						lyraCurrent = draft
+						for _, cb in ipairs(lyraCbs) do
+							cb(tostring(p.UserId), lyraCurrent)
+						end
+					end
+					return ok
+				end,
+				unloadAsync = function() end,
+				closeAsync = function() end,
+			}
+		end,
+	}
+
+	local lyraHandle = LyraMod.store("Gold_v1", { gold = 0 }, {
+		lib = mockLyraLib,
+		mock = "studio",
+	})
+	assertTrue(createdMockDs and createdMockMs, "Lyra mock services must be created")
+	assertTrue(lyraHandle.store ~= nil)
+	RoGrid._internal.registerServerModule("Data", { profile = lyraHandle }, lyraSchema)
+	RoGrid._internal.markServerReady()
+	task.wait(0.01)
+
+	assertEqual(lyraHandle.get(h3.localPlayer).gold, 12)
+	local updated = lyraHandle.update(h3.localPlayer, function(draft)
+		draft.gold += 8
+		return true
+	end)
+	assertTrue(updated)
+	assertEqual(lyraHandle.get(h3.localPlayer).gold, 20)
+	local okValid = lyraSchemaFn({ gold = 20 })
+	assertTrue(okValid, "post-_bind Lyra schema must accept valid data")
+	local okBad = lyraSchemaFn({ gold = "not-a-number" })
+	assertFalse(okBad, "post-_bind Lyra schema must enforce compiled validator")
+	assertThrows(function()
+		(lyraHandle :: any):update(h3.localPlayer, function()
+			return true
+		end)
+	end, "dot (.)", "colon call on LyraPlayerStoreHandle.update must throw friendly dot error")
+
+	-- 5. Lyra.createPlayerStore auto-fills template from state.defaults() and guards colon calls
+	local m2 = RoGrid.mirrorState({ gems = 3 })
+	local seenAutoTemplate: any = nil
+	local lyraManual = LyraMod.createPlayerStore({
+		createPlayerStore = function(cfg: any)
+			seenAutoTemplate = cfg.template
+			return {
+				loadAsync = function() end,
+				updateAsync = function()
+					return true
+				end,
+				unloadAsync = function() end,
+				closeAsync = function() end,
+			}
+		end,
+	}, m2, { name = "Gems_v1" }, { bindToClose = false })
+	assertEqual(seenAutoTemplate.gems, 3, "Lyra.createPlayerStore must default template from state.defaults()")
+	assertThrows(function()
+		(lyraManual :: any):update(h3.localPlayer, function()
+			return true
+		end)
+	end, "dot (.)", "colon call on Lyra.createPlayerStore handle.update must throw friendly dot error")
+end)
+
+--------------------------------------------------------------------------------
+-- 11. Security & Data-Loss Regressions (H1, M2, M3, M4, L1, L2, L3)
+--------------------------------------------------------------------------------
+
+test("DataStore security & race regressions (H1, M2, M3, M4, L1, L2, L3)", function()
+	-- H1: ProfileStore must NOT re-add deleted map entries or cleared optional fields on rejoin
+	local h1 = setupHarness(nil, true)
+	local h1Schema: any = {
+		revision = "rev-h1",
+		server = {},
+		client = {},
+		state = {},
+		savedState = {
+			Data = {
+				profile = {
+					kind = "savedState",
+					managed = true,
+					validateValue = Validators.plainRecord({
+						coins = Validators.number,
+						bag = Validators.plainMap(Validators.string, Validators.number),
+						pet = Validators.optional(Validators.string),
+					}),
+					reconcileShape = { coins = true, bag = true },
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(h1Schema)
+	local h1Prof: any = {
+		Data = { coins = 3, bag = {} }, -- player sold starter sword and cleared pet
+		OnLastSave = createSignal(),
+		OnSessionEnd = createSignal(),
+		AddUserId = function() end,
+		Reconcile = function(self: any)
+			-- Upstream ProfileStore:Reconcile() would re-add starter items!
+			self.Data.bag.sword = 1
+			self.Data.pet = "dog"
+		end,
+		IsActive = function()
+			return true
+		end,
+		EndSession = function() end,
+	}
+	local h1Handle = ProfileStoreMod.store("H1_v1", {
+		coins = 0,
+		bag = { sword = 1 } :: { [string]: number },
+		pet = "dog" :: string?,
+	}, {
+		lib = {
+			New = function()
+				return {
+					StartSessionAsync = function()
+						return h1Prof
+					end,
+				}
+			end,
+		},
+	})
+	RoGrid._internal.registerServerModule("Data", { profile = h1Handle }, h1Schema)
+	RoGrid._internal.markServerReady()
+	task.wait(0.01)
+	assertEqual(h1Handle.get(h1.localPlayer).bag.sword, nil, "H1: deleted starter map entry must stay deleted on rejoin")
+	assertEqual(h1Handle.get(h1.localPlayer).pet, nil, "H1: cleared optional field must stay nil on rejoin")
+
+	-- M2 + L1: Lyra defers unloadAsync so earlier-registered onLeave writes succeed AND cancels in-flight loads
+	local h2 = setupHarness(nil, true)
+	local m2Schema: any = {
+		revision = "rev-m2",
+		server = {},
+		client = {},
+		state = {},
+		mirrorState = {
+			Data = {
+				profile = {
+					kind = "mirrorState",
+					managed = true,
+					validateValue = Validators.plainRecord({ coins = Validators.number }),
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(m2Schema)
+	local lyraUnloaded = false
+	local lyraFinalCoins = 10
+	local lyraCbs: { any } = {}
+	local lyraHandle: any = nil
+	-- Register user onPlayer BEFORE Lyra binds (LIFO means user onLeave runs AFTER adapter's onLeave callback)
+	RoGrid.onPlayer(function(p: Player)
+		RoGrid.onLeave(p, function()
+			if lyraHandle ~= nil then
+				lyraHandle.update(p, function(d: any)
+					d.coins = 99
+					return true
+				end)
+			end
+		end)
+	end)
+	lyraHandle = LyraMod.store("M2_v1", { coins = 0 }, {
+		lib = {
+			createPlayerStore = function(cfg: any)
+				lyraCbs = cfg.changedCallbacks
+				return {
+					loadAsync = function(_s: any, p: Player)
+						for _, cb in ipairs(lyraCbs) do
+							cb(tostring(p.UserId), { coins = lyraFinalCoins })
+						end
+					end,
+					updateAsync = function(_s: any, _p: Player, mutator: (any) -> boolean)
+						assert(not lyraUnloaded, "Session is closed")
+						local draft = { coins = lyraFinalCoins }
+						if mutator(draft) then
+							lyraFinalCoins = draft.coins
+							return true
+						end
+						return false
+					end,
+					unloadAsync = function()
+						lyraUnloaded = true
+					end,
+					closeAsync = function() end,
+				}
+			end,
+		},
+	})
+	RoGrid._internal.registerServerModule("Data", { profile = lyraHandle }, m2Schema)
+	RoGrid._internal.markServerReady()
+	task.wait(0.01)
+	h2.removePlayer(h2.localPlayer)
+	task.wait(0.01)
+	assertEqual(lyraFinalCoins, 99, "M2: earlier-registered onLeave write must land before deferred unloadAsync")
+	assertTrue(lyraUnloaded, "M2: deferred unloadAsync must still run")
+
+	-- L1: leave while loadAsync is still yielding must still invoke unloadAsync to cancel in-flight load
+	local hL1 = setupHarness(nil, true)
+	RoGrid._internal.initServer(m2Schema)
+	local cancelUnloadCalled = false
+	local l1Handle = LyraMod.store("L1_v1", { coins = 0 }, {
+		lib = {
+			createPlayerStore = function()
+				return {
+					loadAsync = function()
+						task.wait(0.02)
+					end,
+					updateAsync = function()
+						return true
+					end,
+					unloadAsync = function()
+						cancelUnloadCalled = true
+					end,
+					closeAsync = function() end,
+				}
+			end,
+		},
+	})
+	RoGrid._internal.registerServerModule("Data", { profile = l1Handle }, m2Schema)
+	RoGrid._internal.markServerReady()
+	task.wait(0.005)
+	hL1.removePlayer(hL1.localPlayer)
+	task.wait(0.03)
+	assertTrue(cancelUnloadCalled, "L1: leaving during an in-flight Lyra loadAsync must call unloadAsync")
+
+	-- L3: Lyra mock = true outside Studio throws
+	setupHarness(nil, false)
+	assertThrows(function()
+		LyraMod.store("L3_v1", { coins = 0 }, {
+			lib = {
+				createPlayerStore = function()
+					return {}
+				end,
+			},
+			mock = true,
+		})
+	end, "outside Studio", "L3: Lyra mock = true outside Studio must throw")
+
+	-- M3 + M4 + L2: Lapis yielding beforeClose does not abort save, force-detach kicks player, and close() throw retries
+	local h3 = setupHarness(nil, true)
+	local lapisSchema: any = {
+		revision = "rev-lapis-sec",
+		server = {},
+		client = {},
+		state = {},
+		savedState = {
+			Data = {
+				profile = {
+					kind = "savedState",
+					managed = true,
+					validateValue = Validators.plainRecord({ coins = Validators.number }),
+				},
+			},
+		},
+	}
+	RoGrid._internal.initServer(lapisSchema)
+	local closeAttempts = 0
+	local closeSucceeded = false
+	local beforeCloseSlot: (() -> ())? = nil
+	local lapisData = { coins = 50 }
+	local lapisHandle = LapisMod.store("LapisSec_v1", { coins = 0 }, {
+		lib = {
+			createCollection = function()
+				return {
+					load = function()
+						return {
+							await = function()
+								return true, {
+									read = function()
+										return lapisData
+									end,
+									write = function(_s: any, nextVal: any)
+										lapisData = nextVal
+									end,
+									beforeClose = function(_s: any, fn: () -> ())
+										beforeCloseSlot = fn
+									end,
+									close = function()
+										closeAttempts += 1
+										-- L2: throw synchronously on 1st attempt (e.g. inside beforeSave)
+										if closeAttempts == 1 then
+											error("cannot close during save")
+										end
+										-- M3: Lapis enforces no-yield inside beforeCloseSlot
+										if beforeCloseSlot ~= nil then
+											local co = coroutine.create(beforeCloseSlot)
+											local okRun, errRun = coroutine.resume(co)
+											assert(okRun, tostring(errRun))
+											assert(coroutine.status(co) == "dead", "Attempted to yield inside beforeClose")
+										end
+										closeSucceeded = true
+										return {
+											await = function()
+												return true
+											end,
+										}
+									end,
+								}
+							end,
+						}
+					end,
+				}
+			end,
+		},
+		beforeClose = function()
+			-- M3: deliberate yield inside user beforeClose must be isolated, not abort doc:close()
+			task.wait(0.01)
+		end,
+	})
+	RoGrid._internal.registerServerModule("Data", { profile = lapisHandle }, lapisSchema)
+	RoGrid._internal.markServerReady()
+	task.wait(0.01)
+
+	-- M4: simulate out-of-band tamper -> RoGrid force-detaches -> player must be kicked & L2 retries close cleanly
+	lapisData = { coins = 9999 }
+	assertThrows(function()
+		lapisHandle.update(h3.localPlayer, function(d)
+			d.coins += 1
+		end)
+	end, "out-of-band mutation")
+	task.wait(0.02)
+	assertEqual(#h3.localPlayer.kicks, 1, "M4: Lapis force-detach must kick still-connected player")
+	assertEqual(closeAttempts, 2, "L2: Lapis release must retry doc:close() on next tick after sync throw")
+	assertTrue(closeSucceeded, "M3: yielding user beforeClose must not abort Lapis doc:close()")
 end)
 
 --------------------------------------------------------------------------------

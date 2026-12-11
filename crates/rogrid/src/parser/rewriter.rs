@@ -621,7 +621,7 @@ pub fn rewrite_module(
                         );
                         continue;
                     };
-                    if check_module_exists(
+                    if check_package_exists(
                         &packages_root,
                         sub,
                         req,
@@ -666,7 +666,7 @@ pub fn rewrite_module(
                         );
                         continue;
                     }
-                    if check_module_exists(
+                    if check_package_exists(
                         &server_packages_root,
                         sub,
                         req,
@@ -796,7 +796,43 @@ fn check_module_exists(
     span: crate::diagnostics::SourceSpan,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> bool {
-    match fs_util::resolve_luau_module(base_dir, subpath) {
+    check_resolution_exists(
+        fs_util::resolve_luau_module(base_dir, subpath),
+        base_dir,
+        full_req,
+        source_file,
+        span,
+        diagnostics,
+    )
+}
+
+fn check_package_exists(
+    base_dir: &Path,
+    subpath: &str,
+    full_req: &str,
+    source_file: &Path,
+    span: crate::diagnostics::SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    check_resolution_exists(
+        fs_util::resolve_package_module(base_dir, subpath),
+        base_dir,
+        full_req,
+        source_file,
+        span,
+        diagnostics,
+    )
+}
+
+fn check_resolution_exists(
+    resolution: PathResolution,
+    base_dir: &Path,
+    full_req: &str,
+    source_file: &Path,
+    span: crate::diagnostics::SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    match resolution {
         PathResolution::Exact(_) => true,
         PathResolution::CaseMismatch {
             requested, actual, ..
@@ -873,17 +909,25 @@ pub fn extract_top_level_requires(
     out
 }
 
-/// Finds every `require("@rogrid")` occurrence anywhere in the AST so non-canonical or duplicate
-/// bindings (`require("@rogrid") :: any`, inline `require("@rogrid").event(...)`, nested requires)
-/// are diagnosed instead of silently dropping endpoints.
-pub fn find_rogrid_requires(ast: &Ast) -> Vec<(usize, crate::diagnostics::SourceSpan)> {
+/// Finds every `require("@rogrid")` and `require("@rogrid/{profilestore,lapis,lyra}")`
+/// occurrence anywhere in the AST so non-canonical or duplicate bindings
+/// (`require("@rogrid") :: any`, inline `require("@rogrid/profilestore").store(...)`, nested requires)
+/// are diagnosed instead of silently dropping endpoints or DataStore state declarations.
+pub fn find_rogrid_and_datastore_requires(
+    ast: &Ast,
+) -> Vec<(String, usize, crate::diagnostics::SourceSpan)> {
     let mut finder = RequireFinder { found: Vec::new() };
     finder.visit_ast(ast);
     finder
         .found
         .into_iter()
-        .filter(|occ| occ.raw_literal == "@rogrid")
-        .map(|occ| (occ.start_byte, token_span(&occ.token)))
+        .filter(|occ| {
+            matches!(
+                occ.raw_literal.as_str(),
+                "@rogrid" | "@rogrid/profilestore" | "@rogrid/lapis" | "@rogrid/lyra"
+            )
+        })
+        .map(|occ| (occ.raw_literal, occ.start_byte, token_span(&occ.token)))
         .collect()
 }
 

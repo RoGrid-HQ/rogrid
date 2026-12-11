@@ -170,6 +170,8 @@ export type SavedStateHandle<T> = {{
 	status: (player: Player) -> SavedStateStatus,
 	--- Returns `true` only if `player` is `"attached"` and `alive()` currently returns `true`.
 	canWrite: (player: Player) -> boolean,
+	--- Returns a fresh unfrozen deep clone of the declared defaults table.
+	defaults: () -> T,
 }}
 
 export type MirrorStateHandle<T> = {{
@@ -183,6 +185,8 @@ export type MirrorStateHandle<T> = {{
 	status: (player: Player) -> SavedStateStatus,
 	--- Compiled runtime validator for this store's schema (can be passed directly to Lyra's `config.schema`).
 	validate: (value: any) -> (boolean, string?),
+	--- Returns a fresh unfrozen deep clone of the declared defaults table.
+	defaults: () -> T,
 }}
 
 export type PublicPlayerMapHandle<T> = {{

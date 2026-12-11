@@ -539,63 +539,177 @@ pub fn resolve_exact_path(base_dir: &Path, rel_segments: &[&str]) -> PathResolut
     }
 }
 
-/// Resolves a Luau module path (e.g. `ui/Notifications`) under `base_dir`, checking
-/// `<path>.luau` and `<path>/init.luau` with strict case sensitivity.
-pub fn resolve_luau_module(base_dir: &Path, module_rel: &str) -> PathResolution {
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> &'a str {
+    if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        &s[..s.len() - suffix.len()]
+    } else {
+        s
+    }
+}
+
+fn resolve_module_with_exts(
+    base_dir: &Path,
+    module_rel: &str,
+    file_exts: &[&str],
+    init_files: &[&str],
+) -> PathResolution {
     let clean = module_rel.trim_matches('/');
+    let mut first_mismatch: Option<PathResolution> = None;
+
     if clean.is_empty() {
-        return resolve_exact_path(base_dir, &["init.luau"]);
+        for init_name in init_files {
+            match resolve_exact_path(base_dir, &[init_name]) {
+                PathResolution::Exact(p) => return PathResolution::Exact(p),
+                mismatch @ PathResolution::CaseMismatch { .. } => {
+                    if first_mismatch.is_none() {
+                        first_mismatch = Some(mismatch);
+                    }
+                }
+                PathResolution::NotFound => {}
+            }
+        }
+        return first_mismatch.unwrap_or(PathResolution::NotFound);
     }
 
     let parts: Vec<&str> = clean.split('/').collect();
 
-    // Try `<parts...>.luau`
-    let mut file_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
-    if let Some(last) = file_parts.last_mut() {
-        last.push_str(".luau");
-    }
-    let file_refs: Vec<&str> = file_parts.iter().map(String::as_str).collect();
-    match resolve_exact_path(base_dir, &file_refs) {
-        PathResolution::Exact(p) => return PathResolution::Exact(p),
-        PathResolution::CaseMismatch {
-            requested,
-            actual,
-            actual_path,
-        } => {
-            return PathResolution::CaseMismatch {
-                requested: requested
-                    .strip_suffix(".luau")
-                    .unwrap_or(&requested)
-                    .to_string(),
-                actual: actual.strip_suffix(".luau").unwrap_or(&actual).to_string(),
-                actual_path,
-            };
+    for ext in file_exts {
+        let mut file_parts: Vec<String> = parts.iter().map(|s| (*s).to_string()).collect();
+        if let Some(last) = file_parts.last_mut() {
+            last.push_str(ext);
         }
-        PathResolution::NotFound => {}
+        let file_refs: Vec<&str> = file_parts.iter().map(String::as_str).collect();
+        match resolve_exact_path(base_dir, &file_refs) {
+            PathResolution::Exact(p) => return PathResolution::Exact(p),
+            PathResolution::CaseMismatch {
+                requested,
+                actual,
+                actual_path,
+            } => {
+                if first_mismatch.is_none() {
+                    first_mismatch = Some(PathResolution::CaseMismatch {
+                        requested: strip_suffix_ignore_ascii_case(&requested, ext).to_string(),
+                        actual: strip_suffix_ignore_ascii_case(&actual, ext).to_string(),
+                        actual_path,
+                    });
+                }
+            }
+            PathResolution::NotFound => {}
+        }
     }
 
-    // Try `<parts...>/init.luau`
-    let mut dir_refs: Vec<&str> = parts;
-    dir_refs.push("init.luau");
-    match resolve_exact_path(base_dir, &dir_refs) {
-        PathResolution::Exact(p) => PathResolution::Exact(p),
-        PathResolution::CaseMismatch {
-            requested,
-            actual,
-            actual_path,
-        } => PathResolution::CaseMismatch {
-            requested: requested
-                .strip_suffix("/init.luau")
-                .unwrap_or(&requested)
-                .to_string(),
-            actual: actual
-                .strip_suffix("/init.luau")
-                .unwrap_or(&actual)
-                .to_string(),
-            actual_path,
-        },
-        PathResolution::NotFound => PathResolution::NotFound,
+    for init_name in init_files {
+        let mut dir_refs: Vec<&str> = parts.clone();
+        dir_refs.push(init_name);
+        let init_suffix = format!("/{init_name}");
+        match resolve_exact_path(base_dir, &dir_refs) {
+            PathResolution::Exact(p) => return PathResolution::Exact(p),
+            PathResolution::CaseMismatch {
+                requested,
+                actual,
+                actual_path,
+            } => {
+                if first_mismatch.is_none() {
+                    first_mismatch = Some(PathResolution::CaseMismatch {
+                        requested: strip_suffix_ignore_ascii_case(&requested, &init_suffix)
+                            .to_string(),
+                        actual: strip_suffix_ignore_ascii_case(&actual, &init_suffix).to_string(),
+                        actual_path,
+                    });
+                }
+            }
+            PathResolution::NotFound => {}
+        }
     }
+
+    first_mismatch.unwrap_or(PathResolution::NotFound)
+}
+
+/// Resolves a user Luau module path (e.g. `ui/Notifications`) under `base_dir`, checking
+/// `<path>.luau` and `<path>/init.luau` with strict case sensitivity.
+pub fn resolve_luau_module(base_dir: &Path, module_rel: &str) -> PathResolution {
+    resolve_module_with_exts(base_dir, module_rel, &[".luau"], &["init.luau"])
+}
+
+/// Resolves a third-party package module path under `Packages/` or `ServerPackages/`,
+/// accepting both `.luau` and Wally-generated `.lua` linker files with strict case sensitivity.
+pub fn resolve_package_module(base_dir: &Path, module_rel: &str) -> PathResolution {
+    resolve_module_with_exts(
+        base_dir,
+        module_rel,
+        &[".luau", ".lua"],
+        &["init.luau", "init.lua"],
+    )
+}
+
+fn dir_has_init_script(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(s) = fname.to_str() else {
+            continue;
+        };
+        if (s.eq_ignore_ascii_case("init.luau") || s.eq_ignore_ascii_case("init.lua"))
+            && entry.file_type().is_ok_and(|ft| ft.is_file())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Searches `base_dir` in a single `read_dir` pass for a top-level package matching
+/// `canonical_name` (exact casing first, then case-insensitive fallback), supporting
+/// `.luau`, `.lua`, `/init.luau`, and `/init.lua`.
+/// Returns the exact Roblox module stem name on disk (e.g. `"ProfileStore"` or `"profilestore"`).
+pub fn find_package_module_exact_name(base_dir: &Path, canonical_name: &str) -> Option<String> {
+    let entries = fs::read_dir(base_dir).ok()?;
+    let mut fallback: Option<String> = None;
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(fname_str) = fname.to_str() else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let stem = if ft.is_file() {
+            let s1 = strip_suffix_ignore_ascii_case(fname_str, ".luau");
+            if s1.len() != fname_str.len() {
+                Some(s1)
+            } else {
+                let s2 = strip_suffix_ignore_ascii_case(fname_str, ".lua");
+                if s2.len() != fname_str.len() {
+                    Some(s2)
+                } else {
+                    None
+                }
+            }
+        } else if ft.is_dir() && dir_has_init_script(&entry.path()) {
+            Some(fname_str)
+        } else {
+            None
+        };
+
+        let Some(stem) = stem else {
+            continue;
+        };
+        if stem == canonical_name {
+            return Some(stem.to_string());
+        }
+        if stem.eq_ignore_ascii_case(canonical_name) {
+            match &fallback {
+                None => fallback = Some(stem.to_string()),
+                Some(prev) if stem < prev.as_str() => fallback = Some(stem.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    fallback
 }
 
 /// Normalizes a path by lexically resolving `.` and `..` without touching the filesystem.

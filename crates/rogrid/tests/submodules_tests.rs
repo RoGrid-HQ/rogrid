@@ -131,7 +131,7 @@ return {
 local PS = require("@rogrid/profilestore")
 local Lapis = require("@rogrid/lapis")
 local Lyra = require("@rogrid/lyra")
-return { PS = PS, Lapis = Lapis, Lyra = Lyra }
+return { PS = PS.bind, Lapis = Lapis.bind, Lyra = Lyra.createPlayerStore }
 "#,
     );
 
@@ -200,7 +200,7 @@ return { react = RoGridReact }
         "src/server/Stores.luau",
         r#"--!strict
 local PS = require("@rogrid/profilestore")
-return { PS = PS }
+return { PS = PS.bind }
 "#,
     );
     check_project(root).expect("subset submodule imports must compile");
@@ -353,11 +353,16 @@ return Data
 "#,
         );
         // Standalone DataStore.luau: NO `require("@rogrid")`, NO trailing `return`!
+        let helper_method = if sub == "lyra" {
+            "createPlayerStore"
+        } else {
+            "bind"
+        };
         write_file(
             root,
             "src/server/DataStore.luau",
             &format!(
-                "--!strict\nlocal Sub = require(\"@rogrid/{sub}\")\nlocal Data = require(\"@server/Data\")\nlocal _ = Sub\nlocal _ = Data\n"
+                "--!strict\nlocal Sub = require(\"@rogrid/{sub}\")\nlocal Data = require(\"@server/Data\")\nlocal _ = Sub.{helper_method}\nlocal _ = Data\n"
             ),
         );
         write_file(root, "src/server/main.luau", "--!strict\nlocal _ = 1\n");
@@ -443,7 +448,7 @@ return Data
         r#"--!strict
 local ProfileStoreBind = require("@rogrid/profilestore")
 local Data = require("@server/Data")
-local _ = ProfileStoreBind
+local _ = ProfileStoreBind.bind
 local _ = Data
 "#,
     );
@@ -522,6 +527,388 @@ local _ = Data
     assert!(
         status.success(),
         "standalone ejected project with submodules must build via rojo"
+    );
+    assert!(out_rbxl.exists());
+}
+
+#[test]
+fn datastore_store_single_import_compiles_and_injects_package_loader() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "rogrid.toml",
+        "[project]\nname = \"ds-store-test\"\nsync = \"rojo\"\n",
+    );
+    // Wally-style `.lua` linker for ProfileStore + Pesde-style lowercase `.luau` for lapis
+    write_file(root, "ServerPackages/ProfileStore.lua", "return {}\n");
+    write_file(root, "ServerPackages/lapis.luau", "return {}\n");
+    write_file(root, "ServerPackages/Lyra/init.lua", "return {}\n");
+
+    write_file(
+        root,
+        "src/server/Data.luau",
+        r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+
+return {
+	profile = ProfileStore.store("PlayerData_v1", {
+		coins = 0,
+		inventory = {} :: { string },
+	}, { mock = "studio" }),
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/server/LapisData.luau",
+        r#"--!strict
+local Lapis = require("@rogrid/lapis")
+
+local DEFAULTS = {
+	xp = 0,
+}
+
+local LapisData = {}
+LapisData.stats = Lapis.store("Stats_v1", DEFAULTS)
+return LapisData
+"#,
+    );
+    write_file(
+        root,
+        "src/server/LyraData.luau",
+        r#"--!strict
+local Lyra = require("@rogrid/lyra")
+
+local LyraData = {
+	bag = Lyra.store("Bag_v1", {
+		items = {} :: { string },
+	}),
+}
+return LyraData
+"#,
+    );
+    write_file(
+        root,
+        "src/client/main.luau",
+        r#"--!strict
+local Data = require("@net/server/Data")
+local LapisData = require("@net/server/LapisData")
+local LyraData = require("@net/server/LyraData")
+local _ = { Data, LapisData, LyraData }
+"#,
+    );
+
+    let res = rogrid::check_project(root)
+        .expect("single-import DataStore.store() declarations must compile");
+
+    let data_mod = res
+        .ir
+        .modules
+        .iter()
+        .find(|m| m.module_path == "Data")
+        .unwrap();
+    assert_eq!(data_mod.states.len(), 1);
+    assert_eq!(data_mod.states[0].name, "profile");
+    assert_eq!(data_mod.states[0].kind, rogrid::ir::StateKind::SavedPlayer);
+
+    let lapis_mod = res
+        .ir
+        .modules
+        .iter()
+        .find(|m| m.module_path == "LapisData")
+        .unwrap();
+    assert_eq!(lapis_mod.states.len(), 1);
+    assert_eq!(lapis_mod.states[0].name, "stats");
+    assert_eq!(lapis_mod.states[0].kind, rogrid::ir::StateKind::SavedPlayer);
+
+    let lyra_mod = res
+        .ir
+        .modules
+        .iter()
+        .find(|m| m.module_path == "LyraData")
+        .unwrap();
+    assert_eq!(lyra_mod.states.len(), 1);
+    assert_eq!(lyra_mod.states[0].name, "bag");
+    assert_eq!(lyra_mod.states[0].kind, rogrid::ir::StateKind::MirrorPlayer);
+
+    // Emitted submodules receive exact-casing compile-time lazy requires
+    let emitted_ps = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGridModules/profilestore.luau"),
+    )
+    .unwrap();
+    assert!(
+        emitted_ps.contains("require(\"@game/ServerStorage/ServerPackages/ProfileStore\")"),
+        "expected ProfileStore loader injection, got:\n{emitted_ps}"
+    );
+    let emitted_lapis =
+        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridModules/lapis.luau"))
+            .unwrap();
+    assert!(
+        emitted_lapis.contains("require(\"@game/ServerStorage/ServerPackages/lapis\")"),
+        "expected exact lowercase lapis loader injection"
+    );
+    let emitted_lyra =
+        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridModules/lyra.luau"))
+            .unwrap();
+    assert!(
+        emitted_lyra.contains("require(\"@game/ServerStorage/ServerPackages/Lyra\")"),
+        "expected Lyra init.lua loader injection"
+    );
+
+    // Editor stubs NEVER receive the package loader injection (keeps luau-lsp clean)
+    let stub_ps = fs::read_to_string(root.join(".rogrid/stubs/rogrid/profilestore.luau")).unwrap();
+    assert!(stub_ps.contains("local _loadDefaultLib: (() -> any)? = nil"));
+}
+
+#[test]
+fn datastore_store_rejects_malformed_unsafe_and_client_package_misplacement() {
+    // 1. Bare unreturned call
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_file(root, "rogrid.toml", "[project]\nname = \"bad-bare\"\n");
+        write_file(
+            root,
+            "src/server/Data.luau",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+ProfileStore.store("PlayerData_v1", { coins = 0 })
+"#,
+        );
+        let diags = rogrid::check_project(root)
+            .err()
+            .expect("bare ProfileStore.store() must fail");
+        assert!(
+            diags.iter().any(|d| d.code == "api/malformed-call"),
+            "expected api/malformed-call, got: {diags:?}"
+        );
+    }
+
+    // 2. Non-DataStore-safe field type
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_file(root, "rogrid.toml", "[project]\nname = \"bad-type\"\n");
+        write_file(
+            root,
+            "src/server/Data.luau",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+return {
+	profile = ProfileStore.store("PlayerData_v1", { pos = Vector3.zero }),
+}
+"#,
+        );
+        let diags = rogrid::check_project(root)
+            .err()
+            .expect("Vector3 in ProfileStore.store() must fail");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "state/invalid-type" && d.message.contains("ProfileStore.store")),
+            "expected state/invalid-type mentioning ProfileStore.store, got: {diags:?}"
+        );
+    }
+
+    // 3. Library accidentally installed in client Packages/ instead of ServerPackages/
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_file(root, "rogrid.toml", "[project]\nname = \"bad-realm\"\n");
+        write_file(root, "Packages/ProfileStore.lua", "return {}\n");
+        write_file(
+            root,
+            "src/server/Data.luau",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+return {
+	profile = ProfileStore.store("PlayerData_v1", { coins = 0 }),
+}
+"#,
+        );
+        let diags = rogrid::check_project(root)
+            .err()
+            .expect("ProfileStore in client Packages/ must fail");
+        assert!(
+            diags.iter().any(|d| d.code == "import/cross-realm"),
+            "expected import/cross-realm, got: {diags:?}"
+        );
+    }
+
+    // 4. Colon call, non-canonical require, indirect reference, and shadowing alias are all rejected
+    for (label, code) in [
+        (
+            "colon call",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+return {
+	profile = ProfileStore:store("PlayerData_v1", { coins = 0 }),
+}
+"#,
+        ),
+        (
+            "non-canonical inline require",
+            r#"--!strict
+return {
+	profile = require("@rogrid/profilestore").store("PlayerData_v1", { coins = 0 }),
+}
+"#,
+        ),
+        (
+            "indirect .store reference",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+local mk = ProfileStore.store
+return {
+	profile = mk("PlayerData_v1", { coins = 0 }),
+}
+"#,
+        ),
+        (
+            "shadowing adapter binding",
+            r#"--!strict
+local S = require("@rogrid/profilestore")
+local S = require("@rogrid/lyra")
+return {
+	profile = S.store("PlayerData_v1", { coins = 0 }),
+}
+"#,
+        ),
+        (
+            "aliased adapter local (M1)",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+local PS = ProfileStore
+return {
+	profile = PS.store("PlayerData_v1", { coins = 0 }),
+}
+"#,
+        ),
+        (
+            "parenthesized adapter call (M1)",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+return {
+	profile = (ProfileStore).store("PlayerData_v1", { coins = 0 }),
+}
+"#,
+        ),
+        (
+            "passing adapter to helper (M1)",
+            r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+local function make(lib: any)
+	return lib.store("PlayerData_v1", { coins = 0 })
+end
+return {
+	profile = make(ProfileStore),
+}
+"#,
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_file(root, "rogrid.toml", "[project]\nname = \"bad-ds\"\n");
+        write_file(root, "src/server/Data.luau", code);
+        let diags = rogrid::check_project(root)
+            .err()
+            .unwrap_or_else(|| panic!("{label} must fail"));
+        assert!(
+            diags.iter().any(|d| d.code == "api/malformed-call"),
+            "{label}: expected api/malformed-call, got: {diags:?}"
+        );
+    }
+
+    // 5. `.lua` files in `src/server/` are NOT resolved (only `Packages/` / `ServerPackages/` allow `.lua`)
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_file(root, "rogrid.toml", "[project]\nname = \"no-src-lua\"\n");
+        write_file(root, "src/server/Helper.lua", "return {}\n");
+        write_file(
+            root,
+            "src/server/main.luau",
+            "--!strict\nlocal Helper = require(\"@server/Helper\")\nlocal _ = Helper\n",
+        );
+        let diags = rogrid::check_project(root)
+            .err()
+            .expect("require(\"@server/Helper\") targeting a .lua file in src/ must fail");
+        assert!(
+            diags.iter().any(|d| d.code == "import/not-found"),
+            "expected import/not-found for src/server/Helper.lua, got: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn eject_with_datastore_store_and_wally_lua_package_builds_standalone_rbxl() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    write_file(
+        root,
+        "rogrid.toml",
+        "[project]\nname = \"eject-ds-store\"\nsync = \"rojo\"\n",
+    );
+    write_file(
+        root,
+        "ServerPackages/ProfileStore.lua",
+        "return { New = function() return { StartSessionAsync = function() return nil end } end }\n",
+    );
+    write_file(
+        root,
+        "src/server/Data.luau",
+        r#"--!strict
+local ProfileStore = require("@rogrid/profilestore")
+
+return {
+	profile = ProfileStore.store("PlayerData_v1", {
+		coins = 0,
+	}),
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/client/main.luau",
+        r#"--!strict
+local Data = require("@net/server/Data")
+local _ = Data
+"#,
+    );
+
+    let ejected = eject_project(
+        root,
+        EjectOptions {
+            force: false,
+            wire: None,
+        },
+    )
+    .expect("eject with ProfileStore.store() must succeed");
+
+    let ejected_ps = fs::read_to_string(
+        root.join("ejected/ServerScriptService/RoGridModules/profilestore.luau"),
+    )
+    .unwrap();
+    assert!(
+        ejected_ps.contains("require(\"@game/ServerStorage/ServerPackages/ProfileStore\")"),
+        "ejected profilestore adapter must include injected static require"
+    );
+
+    fs::remove_dir_all(root.join(".rogrid")).unwrap();
+    let out_rbxl = root.join("standalone.rbxl");
+    let status = Command::new("rojo")
+        .arg("build")
+        .arg(ejected.project_json)
+        .arg("-o")
+        .arg(&out_rbxl)
+        .status()
+        .expect("rojo must be installed");
+    assert!(
+        status.success(),
+        "standalone ejected project using ProfileStore.store() must build via rojo"
     );
     assert!(out_rbxl.exists());
 }
