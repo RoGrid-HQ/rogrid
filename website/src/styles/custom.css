@@ -1014,7 +1014,6 @@ rg-theme-toggle button[aria-pressed='true'] {
 
 .expressive-code .frame.has-title:not(.is-terminal)[data-realm] .header::before,
 .expressive-code .frame.is-terminal .header::before {
-  content: '';
   position: static;
   display: inline-flex;
   flex: none;
@@ -1033,9 +1032,9 @@ rg-theme-toggle button[aria-pressed='true'] {
   mask-image: none;
 }
 
-.expressive-code .frame[data-realm='server'] .header::before { content: 'SERVER'; color: var(--rg-green); }
-.expressive-code .frame[data-realm='client'] .header::before { content: 'CLIENT'; color: var(--rg-blue); }
-.expressive-code .frame[data-realm='shared'] .header::before { content: 'SHARED'; color: var(--rg-violet); }
+.expressive-code .frame.has-title:not(.is-terminal)[data-realm='server'] .header::before { content: 'SERVER'; color: var(--rg-green); }
+.expressive-code .frame.has-title:not(.is-terminal)[data-realm='client'] .header::before { content: 'CLIENT'; color: var(--rg-blue); }
+.expressive-code .frame.has-title:not(.is-terminal)[data-realm='shared'] .header::before { content: 'SHARED'; color: var(--rg-violet); }
 .expressive-code .frame.is-terminal .header::before { content: 'TERMINAL'; }
 
 .expressive-code .frame:is(.has-title, .is-terminal) .copy {
