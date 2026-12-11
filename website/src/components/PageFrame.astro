@@ -1,0 +1,55 @@
+---
+import MobileMenuToggle from '@astrojs/starlight/components/MobileMenuToggle.astro';
+import SocialIcons from '@astrojs/starlight/components/SocialIcons.astro';
+import ThemeSelect from './ThemeSelect.astro';
+
+const { hasSidebar } = Astro.locals.starlightRoute;
+---
+
+<div class="rg-shell">
+  <div class="rg-rail">
+    <header class="header"><slot name="header" /></header>
+    {
+      hasSidebar && (
+        <nav class="sidebar print:hidden" aria-label={Astro.locals.t('sidebarNav.accessibleLabel')}>
+          <MobileMenuToggle />
+          <sl-sidebar-pane popover="" id="starlight__sidebar" class="sidebar-pane">
+            <div class="sidebar-content sl-flex"><slot name="sidebar" /></div>
+          </sl-sidebar-pane>
+        </nav>
+      )
+    }
+    <div class="rg-rail-foot sl-hidden md:sl-flex print:hidden">
+      <ThemeSelect />
+      <div class="rg-rail-social sl-flex"><SocialIcons /></div>
+    </div>
+  </div>
+  <div class="main-frame"><slot /></div>
+</div>
+
+<script>
+  class StarlightSidebarPane extends HTMLElement {
+    constructor() {
+      super();
+      const mq = matchMedia('(min-width: 50em)');
+      const sync = () => {
+        this.popover = mq.matches ? null : 'auto';
+      };
+      sync();
+      mq.addEventListener('change', sync);
+      this.addEventListener('toggle', (e) => {
+        const open = (e as ToggleEvent).newState === 'open';
+        document.querySelectorAll<HTMLElement>('.main-frame, .sl-skip-link').forEach((el) => {
+          el.toggleAttribute('inert', open);
+        });
+      });
+    }
+  }
+  if (!customElements.get('sl-sidebar-pane')) {
+    customElements.define('sl-sidebar-pane', StarlightSidebarPane);
+  }
+</script>
+
+<script>
+  import '../scripts/docs-ui';
+</script>

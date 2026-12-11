@@ -1,0 +1,103 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+
+const options = [
+  { value: 'light', icon: 'sun', label: Astro.locals.t('themeSelect.light') },
+  { value: 'dark', icon: 'moon', label: Astro.locals.t('themeSelect.dark') },
+  { value: 'auto', icon: 'laptop', label: Astro.locals.t('themeSelect.auto') },
+] as const;
+---
+
+<rg-theme-toggle
+  role="group"
+  aria-label={Astro.locals.t('themeSelect.accessibleLabel')}
+  data-active="auto"
+>
+  {
+    options.map((opt) => (
+      <button
+        type="button"
+        data-theme-value={opt.value}
+        aria-pressed={opt.value === 'auto' ? 'true' : 'false'}
+        aria-label={opt.label}
+        title={opt.label}
+      >
+        <Icon name={opt.icon} />
+      </button>
+    ))
+  }
+</rg-theme-toggle>
+
+<script is:inline>
+  (() => {
+    const raw = typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+    const mode = raw === 'light' || raw === 'dark' ? raw : 'auto';
+    document.querySelectorAll('rg-theme-toggle').forEach((el) => {
+      el.dataset.active = mode;
+      el.querySelectorAll('button').forEach((btn) => {
+        btn.setAttribute('aria-pressed', String(btn.dataset.themeValue === mode));
+      });
+    });
+  })();
+</script>
+
+<script>
+  type Mode = 'light' | 'dark' | 'auto';
+  const KEY = 'starlight-theme';
+  const parse = (v: unknown): Mode => (v === 'light' || v === 'dark' ? v : 'auto');
+  const read = (): Mode => parse(typeof localStorage !== 'undefined' && localStorage.getItem(KEY));
+  const system = (): 'light' | 'dark' =>
+    matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+
+  function apply(mode: Mode) {
+    document.querySelectorAll<HTMLElement>('rg-theme-toggle').forEach((el) => {
+      el.dataset.active = mode;
+      el.querySelectorAll<HTMLButtonElement>('button[data-theme-value]').forEach((btn) => {
+        btn.setAttribute('aria-pressed', String(btn.dataset.themeValue === mode));
+      });
+    });
+    document.documentElement.dataset.theme = mode === 'auto' ? system() : mode;
+    try {
+      localStorage.setItem(KEY, mode === 'auto' ? '' : mode);
+    } catch {}
+  }
+
+  function switchTheme(mode: Mode) {
+    const doc = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished?: Promise<unknown> };
+    };
+    if (typeof doc.startViewTransition === 'function' && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      document.documentElement.dataset.themeTransition = '1';
+      const vt = doc.startViewTransition(() => apply(mode));
+      const done = () => delete document.documentElement.dataset.themeTransition;
+      vt?.finished?.then(done, done);
+    } else {
+      apply(mode);
+    }
+  }
+
+  matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+    if (read() === 'auto') apply('auto');
+  });
+
+  class RgThemeToggle extends HTMLElement {
+    constructor() {
+      super();
+      this.addEventListener('click', (e) => {
+        const btn = (e.target as Element | null)?.closest<HTMLButtonElement>('button[data-theme-value]');
+        if (btn) switchTheme(parse(btn.dataset.themeValue));
+      });
+    }
+    connectedCallback() {
+      const mode = read();
+      this.dataset.active = mode;
+      this.querySelectorAll<HTMLButtonElement>('button[data-theme-value]').forEach((btn) => {
+        btn.setAttribute('aria-pressed', String(btn.dataset.themeValue === mode));
+      });
+    }
+  }
+
+  if (!customElements.get('rg-theme-toggle')) {
+    customElements.define('rg-theme-toggle', RgThemeToggle);
+  }
+</script>

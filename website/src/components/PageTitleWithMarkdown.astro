@@ -2,83 +2,60 @@
 import Default from '@astrojs/starlight/components/PageTitle.astro';
 import { docEntryMdPath, getDocsBase } from '../lib/docs-meta';
 
-const base = getDocsBase();
-const entryId = Astro.locals.starlightRoute.entry.id;
-const mdHref = docEntryMdPath(base, entryId);
+const mdHref = docEntryMdPath(getDocsBase(), Astro.locals.starlightRoute.entry.id);
 ---
 
-<div class="rg-title-row">
-  <div class="rg-title-main">
-    <Default><slot /></Default>
+<div class="rg-title">
+  <div class="rg-title-row">
+    <div class="rg-title-main"><Default><slot /></Default></div>
+    <button
+      type="button"
+      class="rg-copy-md"
+      data-copy-md={mdHref}
+      data-pagefind-ignore
+      title="Copy this page as Markdown"
+    >
+      <svg class="rg-icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="5.5" y="5.5" width="8" height="8" rx="1.75"></rect>
+        <path d="M10.5 5.5V4.25A1.75 1.75 0 0 0 8.75 2.5h-4.5A1.75 1.75 0 0 0 2.5 4.25v4.5c0 .97.78 1.75 1.75 1.75H5.5"></path>
+      </svg>
+      <svg class="rg-icon-done" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m3.5 8.5 3 3 6-7"></path>
+      </svg>
+      <span data-copy-label>Copy Markdown</span>
+    </button>
   </div>
-  <button
-    type="button"
-    class="rg-copy-md-btn"
-    data-copy-md={mdHref}
-    data-pagefind-ignore
-    title="Copy this page as Markdown"
-  >
-    Copy Markdown
-  </button>
 </div>
 
 <script>
-  (() => {
+  function initCopyMarkdown() {
     const btn = document.querySelector<HTMLButtonElement>('[data-copy-md]');
-    if (!btn) return;
-    const mdUrl = btn.dataset.copyMd;
-    if (!mdUrl) return;
+    const label = btn?.querySelector<HTMLElement>('[data-copy-label]');
+    const mdUrl = btn?.dataset.copyMd;
+    if (!btn || !label || !mdUrl || btn.dataset.bound === '1') return;
+    btn.dataset.bound = '1';
+
+    const original = label.textContent || 'Copy Markdown';
+    let timer: number | undefined;
 
     btn.addEventListener('click', async () => {
-      const original = btn.textContent || 'Copy Markdown';
+      window.clearTimeout(timer);
       try {
         const res = await fetch(mdUrl);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const text = await res.text();
-        await navigator.clipboard.writeText(text);
-        btn.textContent = 'Copied!';
+        await navigator.clipboard.writeText(await res.text());
+        btn.dataset.state = 'copied';
+        label.textContent = 'Copied';
       } catch {
-        btn.textContent = 'Copy failed';
+        btn.dataset.state = 'error';
+        label.textContent = 'Copy failed';
       }
-      window.setTimeout(() => {
-        btn.textContent = original;
+      timer = window.setTimeout(() => {
+        delete btn.dataset.state;
+        label.textContent = original;
       }, 1800);
     });
-  })();
+  }
+
+  document.addEventListener('astro:page-load', initCopyMarkdown);
 </script>
-
-<style>
-  .rg-title-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 0.75rem 1rem;
-  }
-
-  .rg-title-main {
-    min-width: 0;
-    flex: 1 1 auto;
-  }
-
-  .rg-copy-md-btn {
-    margin-top: 0.35rem;
-    display: inline-flex;
-    align-items: center;
-    padding: 0.22rem 0.6rem;
-    font-size: 0.75rem;
-    font-weight: 500;
-    line-height: 1.4;
-    border-radius: 0.375rem;
-    border: 1px solid var(--sl-color-gray-5);
-    background: transparent;
-    color: var(--sl-color-gray-3);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .rg-copy-md-btn:hover {
-    border-color: var(--sl-color-text-accent);
-    color: var(--sl-color-white);
-  }
-</style>

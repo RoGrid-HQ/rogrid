@@ -8,14 +8,13 @@ interface Props {
 const { syncKey, label, options } = Astro.props;
 ---
 
-<div class="rg-stack-bar not-content" data-rg-stack-bar data-sync-key={syncKey} data-pagefind-ignore>
-  <span class="rg-stack-label">{label}</span>
-  <div class="rg-stack-pills" role="group" aria-label={label}>
+<div class="rg-stack not-content" data-rg-stack-bar data-sync-key={syncKey} data-pagefind-ignore>
+  <div class="rg-tab-strip" role="group" aria-label={label}>
     {
       options.map((opt, idx) => (
         <button
           type="button"
-          class="rg-stack-pill"
+          class="rg-tab-btn"
           data-stack-option={opt}
           aria-pressed={idx === 0 ? 'true' : 'false'}
         >
@@ -24,148 +23,19 @@ const { syncKey, label, options } = Astro.props;
       ))
     }
   </div>
+  <span class="rg-stack-label">{label}</span>
 </div>
 
-<script>
+<script is:inline>
   (() => {
-    const STORAGE_PREFIX = 'starlight-synced-tabs__';
-
-    const updateBars = (syncKey: string, value: string) => {
-      document
-        .querySelectorAll<HTMLElement>(`[data-rg-stack-bar][data-sync-key="${CSS.escape(syncKey)}"]`)
-        .forEach((bar) => {
-          bar.querySelectorAll<HTMLButtonElement>('[data-stack-option]').forEach((btn) => {
-            btn.setAttribute('aria-pressed', btn.dataset.stackOption === value ? 'true' : 'false');
-          });
-        });
-    };
-
-    const syncStarlightTabs = (syncKey: string, value: string) => {
-      try {
-        localStorage.setItem(`${STORAGE_PREFIX}${syncKey}`, value);
-      } catch {
-        // Ignore storage errors in restricted browsing modes.
-      }
-      const tabsEl = document.querySelector<HTMLElement>(
-        `starlight-tabs[data-sync-key="${CSS.escape(syncKey)}"]`,
-      );
-      if (!tabsEl) return;
-      const tabButtons = tabsEl.querySelectorAll<HTMLAnchorElement | HTMLButtonElement>(
-        '[role="tab"]',
-      );
-      for (const tab of tabButtons) {
-        if ((tab.textContent || '').trim() === value) {
-          tab.click();
-          return;
-        }
-      }
-    };
-
-    const init = () => {
-      const bars = document.querySelectorAll<HTMLElement>('[data-rg-stack-bar]');
-      const seenKeys = new Set<string>();
-
-      bars.forEach((bar) => {
-        const syncKey = bar.dataset.syncKey;
-        if (!syncKey) return;
-        seenKeys.add(syncKey);
-
-        let saved: string | null = null;
-        try {
-          saved = localStorage.getItem(`${STORAGE_PREFIX}${syncKey}`);
-        } catch {
-          saved = null;
-        }
-
-        const buttons = Array.from(bar.querySelectorAll<HTMLButtonElement>('[data-stack-option]'));
-        const validSaved = saved && buttons.some((b) => b.dataset.stackOption === saved);
-        if (validSaved && saved) {
-          updateBars(syncKey, saved);
-        }
-
-        buttons.forEach((btn) => {
-          btn.addEventListener('click', () => {
-            const value = btn.dataset.stackOption;
-            if (!value) return;
-            updateBars(syncKey, value);
-            syncStarlightTabs(syncKey, value);
-          });
-        });
-      });
-
-      // Keep StackBar pills synchronized when a reader clicks a Starlight tab directly.
-      seenKeys.forEach((syncKey) => {
-        document
-          .querySelectorAll<HTMLElement>(
-            `starlight-tabs[data-sync-key="${CSS.escape(syncKey)}"] [role="tab"]`,
-          )
-          .forEach((tab) => {
-            tab.addEventListener('click', () => {
-              const labelText = (tab.textContent || '').trim();
-              if (labelText) updateBars(syncKey, labelText);
-            });
-          });
-      });
-    };
-
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', init, { once: true });
-    } else {
-      init();
-    }
+    const bar = document.currentScript?.previousElementSibling;
+    if (!bar?.matches('[data-rg-stack-bar]')) return;
+    let saved = null;
+    try {
+      saved = localStorage.getItem('starlight-synced-tabs__' + bar.dataset.syncKey);
+    } catch {}
+    const btns = Array.from(bar.querySelectorAll('[data-stack-option]'));
+    if (!saved || !btns.some((b) => b.dataset.stackOption === saved)) return;
+    btns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.stackOption === saved)));
   })();
 </script>
-
-<style>
-  .rg-stack-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.6rem 0.75rem;
-    margin: 1rem 0 1.35rem;
-    padding: 0.6rem 0.85rem;
-    border-radius: 0.55rem;
-    border: 1px solid var(--sl-color-gray-5);
-    background: var(--sl-color-gray-6);
-  }
-
-  .rg-stack-label {
-    font-size: 0.78rem;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
-    color: var(--sl-color-gray-2);
-  }
-
-  .rg-stack-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem;
-  }
-
-  .rg-stack-pill {
-    appearance: none;
-    border: 1px solid var(--sl-color-gray-5);
-    border-radius: 999px;
-    padding: 0.25rem 0.75rem;
-    font-size: 0.82rem;
-    font-weight: 500;
-    line-height: 1.35;
-    background: var(--sl-color-bg);
-    color: var(--sl-color-gray-2);
-    cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
-  }
-
-  .rg-stack-pill:hover {
-    border-color: var(--sl-color-text-accent);
-    color: var(--sl-color-white);
-  }
-
-  .rg-stack-pill[aria-pressed='true'] {
-    border-color: var(--sl-color-accent);
-    background: var(--sl-color-accent-low);
-    color: var(--sl-color-accent-high);
-    font-weight: 600;
-  }
-</style>

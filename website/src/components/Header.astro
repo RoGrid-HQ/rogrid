@@ -1,0 +1,9 @@
+---
+import Search from '@astrojs/starlight/components/Search.astro';
+import SiteTitle from './SiteTitleWithVersion.astro';
+---
+
+<div class="rg-brand">
+  <div class="rg-brand-row"><SiteTitle /></div>
+  <div class="rg-search print:hidden" transition:persist="rg-search"><Search /></div>
+</div>
