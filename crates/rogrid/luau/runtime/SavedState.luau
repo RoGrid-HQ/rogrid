@@ -86,14 +86,14 @@ local function invokeReleaseOnce(releaseFn: (() -> ())?, token: any, label: stri
 	end)
 end
 
-local function detachSessionStores(player: any, sessionToken: any, skipFinalize: boolean): boolean
+local function detachStores(player: any, sessionToken: any?, skipFinalize: boolean): boolean
 	local playerStates = StateWire.playerStates
+	local filterByToken = sessionToken ~= nil
 	if not skipFinalize then
 		for _, ps in pairs(playerStates) do
 			if
-				ps._hasSessionToken ~= nil
-				and ps._hasSessionToken(player, sessionToken)
-				and ps._finalizeForDetach ~= nil
+				ps._finalizeForDetach ~= nil
+				and (not filterByToken or (ps._hasSessionToken ~= nil and ps._hasSessionToken(player, sessionToken)))
 			then
 				ps._finalizeForDetach(player)
 			end
@@ -103,9 +103,8 @@ local function detachSessionStores(player: any, sessionToken: any, skipFinalize:
 	local pendingReleases: { { fn: () -> (), token: any } } = {}
 	for _, ps in pairs(playerStates) do
 		if
-			ps._hasSessionToken ~= nil
-			and ps._hasSessionToken(player, sessionToken)
-			and ps._lockForDetach ~= nil
+			ps._lockForDetach ~= nil
+			and (not filterByToken or (ps._hasSessionToken ~= nil and ps._hasSessionToken(player, sessionToken)))
 		then
 			matched = true
 			local relFn, relTok = ps._lockForDetach(player)
@@ -118,6 +117,10 @@ local function detachSessionStores(player: any, sessionToken: any, skipFinalize:
 		invokeReleaseOnce(item.fn, item.token, "savedState")
 	end
 	return matched
+end
+
+local function detachSessionStores(player: any, sessionToken: any, skipFinalize: boolean): boolean
+	return detachStores(player, sessionToken, skipFinalize)
 end
 
 local function attachManagedWireMethods(handle: any, entries: { [any]: any })
@@ -1243,27 +1246,7 @@ function SavedState.detach(player: any)
 	if player == nil or not Env.checkInstanceClass(player, "Player") then
 		error("RoGrid: RoGrid.detach expects a Player argument", 2)
 	end
-	local playerStates = StateWire.playerStates
-	-- Phase 1: run beforeDetach hooks across all managed stores while all stores are still writable
-	for _, ps in pairs(playerStates) do
-		if ps._finalizeForDetach ~= nil then
-			ps._finalizeForDetach(player)
-		end
-	end
-	-- Phase 2: lock all managed stores for this player and collect unique releases
-	local pendingReleases: { { fn: () -> (), token: any } } = {}
-	for _, ps in pairs(playerStates) do
-		if ps._lockForDetach ~= nil then
-			local relFn, relTok = ps._lockForDetach(player)
-			if relFn ~= nil then
-				table.insert(pendingReleases, { fn = relFn, token = relTok })
-			end
-		end
-	end
-	-- Phase 3: invoke each unique release() at most once (isolated via task.spawn + pcall)
-	for _, item in ipairs(pendingReleases) do
-		invokeReleaseOnce(item.fn, item.token, "savedState")
-	end
+	detachStores(player, nil, false)
 end
 
 return table.freeze(SavedState)

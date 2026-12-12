@@ -361,12 +361,45 @@
     });
   }
 
+  function playerKey(p) {
+    return p.userId ? "id:" + p.userId : "n:" + p.name;
+  }
+
+  function coerceMapKey(meta, rawId) {
+    if (meta.keyKind === "number") return Number(rawId);
+    if (meta.keyKind === "Player") return Number(rawId) || rawId;
+    return rawId;
+  }
+
+  function submitStateCommand(payload, opts) {
+    if (opts.btn) opts.btn.disabled = true;
+    return runInspectorCommand(payload).then(function (resp) {
+      if (opts.onSettled) opts.onSettled();
+      if (resp.status === "completed") {
+        if (opts.btn && !opts.keepDisabledOnSuccess) opts.btn.disabled = false;
+        if (opts.onSuccess) opts.onSuccess(resp);
+        state.applyStatus = { ok: true, msg: opts.successMsg };
+        state.lastStateRaw = "";
+        pollNow();
+      } else {
+        if (opts.btn) opts.btn.disabled = false;
+        state.applyStatus = { ok: false, msg: resp.error || opts.failMsg };
+        renderStateApplyBar(opts.activeMeta, opts.selectedEntry, opts.snapValue);
+      }
+    }).catch(function (err) {
+      if (opts.onSettled) opts.onSettled();
+      if (opts.btn) opts.btn.disabled = false;
+      state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
+      renderStateApplyBar(opts.activeMeta, opts.selectedEntry, opts.snapValue);
+    });
+  }
+
   function getKnownPlayers() {
     const byKey = {};
     const out = [];
     function addPlayer(p) {
       if (!p || !p.name) return;
-      const k = p.userId ? "id:" + p.userId : "n:" + p.name;
+      const k = playerKey(p);
       if (byKey[k]) return;
       byKey[k] = true;
       out.push({ name: p.name, userId: p.userId || 0 });
@@ -707,13 +740,14 @@
       const defPlayer = ev.player
         ? (ev.player.userId ? String(ev.player.userId) : (ev.player.name || ""))
         : "";
+      const isLossy = isPreviewTruncatedOrLossy(ev.args);
       body.appendChild(buildInvokeDrawer({
         title: "Replay / Invoke in Play Solo",
         endpointKey: ev.endpoint,
         wire: ev.wire || "standard",
         defaultPlayer: defPlayer,
-        defaultArgs: isPreviewTruncatedOrLossy(ev.args) ? "[]" : JSON.stringify(unboxPreviewForJson(ev.args || [])),
-        lossyWarning: isPreviewTruncatedOrLossy(ev.args)
+        defaultArgs: isLossy ? "[]" : JSON.stringify(unboxPreviewForJson(ev.args || [])),
+        lossyWarning: isLossy
           ? "Captured args contained truncated/non-JSON preview values — enter explicit JSON args below."
           : "",
         buttonLabel: "Send",
@@ -1150,38 +1184,27 @@
         });
       }
 
-      if (entries.length > 0) {
-        const desired = state.selectedStore && (state.selectedStore.entry || state.selectedStore.player);
-        const exactMatch = desired ? entries.find(function (e) { return e.id === desired; }) : null;
-        if (
-          hasPendingStateEdits() &&
-          state.pendingTarget &&
-          state.pendingTarget.key === activeMeta.key &&
-          state.pendingTarget.entry !== null &&
-          (!exactMatch || exactMatch.id !== state.pendingTarget.entry)
-        ) {
-          clearPendingStateEdits();
-          state.applyStatus = {
-            ok: false,
-            msg: "Selected player/row disappeared — unsaved edits were discarded.",
-          };
-        }
-        selectedEntry = exactMatch || entries[0];
-        state.selectedStore.entry = selectedEntry.id;
-        if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = selectedEntry.id;
-        snapValue = selectedEntry.value;
-        snapTitle = displayEndpoint(activeMeta.key) + " · " + selectedEntry.label;
-      } else if (
+      const desired = state.selectedStore && (state.selectedStore.entry || state.selectedStore.player);
+      const exactMatch = desired ? entries.find(function (e) { return e.id === desired; }) : null;
+      if (
         hasPendingStateEdits() &&
         state.pendingTarget &&
         state.pendingTarget.key === activeMeta.key &&
-        state.pendingTarget.entry !== null
+        state.pendingTarget.entry !== null &&
+        (!exactMatch || exactMatch.id !== state.pendingTarget.entry)
       ) {
         clearPendingStateEdits();
         state.applyStatus = {
           ok: false,
           msg: "Selected player/row disappeared — unsaved edits were discarded.",
         };
+      }
+      if (entries.length > 0) {
+        selectedEntry = exactMatch || entries[0];
+        state.selectedStore.entry = selectedEntry.id;
+        if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = selectedEntry.id;
+        snapValue = selectedEntry.value;
+        snapTitle = displayEndpoint(activeMeta.key) + " · " + selectedEntry.label;
       }
     }
 
@@ -1193,13 +1216,35 @@
       dom.stateEntryBar.classList.remove("hidden");
       const topRow = el("div", "entry-bar-row");
       const leftGrp = el("div", "entry-bar-group");
+      const selectHost = el("span", "");
 
-      const ef = (state.entryFilter || "").trim().toLowerCase();
-      const filteredEntries = ef
-        ? entries.filter(function (e) {
-            return e.label.toLowerCase().indexOf(ef) !== -1 || e.id.toLowerCase().indexOf(ef) !== -1;
-          })
-        : entries;
+      function populateEntrySelect() {
+        clearNode(selectHost);
+        const ef = (state.entryFilter || "").trim().toLowerCase();
+        const filteredEntries = ef
+          ? entries.filter(function (e) {
+              return e.label.toLowerCase().indexOf(ef) !== -1 || e.id.toLowerCase().indexOf(ef) !== -1;
+            })
+          : entries;
+        if (filteredEntries.length > 0) {
+          const sel = el("select", "select-input entry-select");
+          filteredEntries.forEach(function (e, idx) {
+            const opt = el("option", "", e.label + " (" + (idx + 1) + "/" + filteredEntries.length + ")");
+            opt.value = e.id;
+            if (selectedEntry && selectedEntry.id === e.id) opt.selected = true;
+            sel.appendChild(opt);
+          });
+          sel.addEventListener("change", function () {
+            clearPendingStateEdits();
+            state.selectedStore.entry = sel.value;
+            if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = sel.value;
+            renderState();
+          });
+          selectHost.appendChild(sel);
+        } else {
+          selectHost.appendChild(el("span", "muted-meta", entries.length === 0 ? "No rows yet" : "No matching rows"));
+        }
+      }
 
       if (entries.length > 6) {
         const fInput = el("input", "search-input entry-filter-input");
@@ -1208,29 +1253,13 @@
         fInput.value = state.entryFilter;
         fInput.addEventListener("input", function () {
           state.entryFilter = fInput.value || "";
-          renderState();
+          populateEntrySelect();
         });
         leftGrp.appendChild(fInput);
       }
 
-      if (filteredEntries.length > 0) {
-        const sel = el("select", "select-input entry-select");
-        filteredEntries.forEach(function (e, idx) {
-          const opt = el("option", "", e.label + " (" + (idx + 1) + "/" + filteredEntries.length + ")");
-          opt.value = e.id;
-          if (selectedEntry && selectedEntry.id === e.id) opt.selected = true;
-          sel.appendChild(opt);
-        });
-        sel.addEventListener("change", function () {
-          clearPendingStateEdits();
-          state.selectedStore.entry = sel.value;
-          if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = sel.value;
-          renderState();
-        });
-        leftGrp.appendChild(sel);
-      } else {
-        leftGrp.appendChild(el("span", "muted-meta", entries.length === 0 ? "No rows yet" : "No matching rows"));
-      }
+      populateEntrySelect();
+      leftGrp.appendChild(selectHost);
       topRow.appendChild(leftGrp);
 
       if (activeMeta.readOnly) {
@@ -1257,28 +1286,22 @@
         addBtn.addEventListener("click", function () {
           const rawKey = (addKeyInput.value || "").trim();
           if (!rawKey) return;
-          const kVal = activeMeta.keyKind === "number" ? Number(rawKey) : rawKey;
-          addBtn.disabled = true;
-          runInspectorCommand({
+          const kVal = coerceMapKey(activeMeta, rawKey);
+          submitStateCommand({
             kind: "setState",
             store: activeMeta.key,
             action: "add",
             key: kVal,
-          }).then(function (resp) {
-            addBtn.disabled = false;
-            if (resp.status === "completed") {
+          }, {
+            btn: addBtn,
+            activeMeta: activeMeta,
+            selectedEntry: selectedEntry,
+            snapValue: snapValue,
+            successMsg: "Added row " + JSON.stringify(kVal),
+            failMsg: "Failed to add row",
+            onSuccess: function () {
               state.selectedStore.entry = String(kVal);
-              state.applyStatus = { ok: true, msg: "Added row " + JSON.stringify(kVal) };
-              state.lastStateRaw = "";
-              pollNow();
-            } else {
-              state.applyStatus = { ok: false, msg: resp.error || "Failed to add row" };
-              renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-            }
-          }).catch(function (err) {
-            addBtn.disabled = false;
-            state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
-            renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+            },
           });
         });
         mapActions.appendChild(addBtn);
@@ -1287,29 +1310,23 @@
           const rmBtn = el("button", "top-btn", "Remove");
           rmBtn.type = "button";
           rmBtn.addEventListener("click", function () {
-            const kVal = activeMeta.keyKind === "number" ? Number(selectedEntry.id) : selectedEntry.id;
-            rmBtn.disabled = true;
-            runInspectorCommand({
+            const kVal = coerceMapKey(activeMeta, selectedEntry.id);
+            submitStateCommand({
               kind: "setState",
               store: activeMeta.key,
               action: "remove",
               key: kVal,
-            }).then(function (resp) {
-              rmBtn.disabled = false;
-              if (resp.status === "completed") {
+            }, {
+              btn: rmBtn,
+              activeMeta: activeMeta,
+              selectedEntry: selectedEntry,
+              snapValue: snapValue,
+              successMsg: "Removed row " + selectedEntry.label,
+              failMsg: "Failed to remove row",
+              onSuccess: function () {
                 clearPendingStateEdits();
                 state.selectedStore.entry = null;
-                state.applyStatus = { ok: true, msg: "Removed row " + selectedEntry.label };
-                state.lastStateRaw = "";
-                pollNow();
-              } else {
-                state.applyStatus = { ok: false, msg: resp.error || "Failed to remove row" };
-                renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-              }
-            }).catch(function (err) {
-              rmBtn.disabled = false;
-              state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
-              renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+              },
             });
           });
           mapActions.appendChild(rmBtn);
@@ -1325,14 +1342,14 @@
         const vPills = el("div", "viewer-pills");
         const activeViewerIds = {};
         (selectedEntry.viewers || []).forEach(function (v) {
-          activeViewerIds[v.userId ? "id:" + v.userId : "n:" + v.name] = true;
+          activeViewerIds[playerKey(v)] = true;
         });
         const livePlayers = getKnownPlayers();
         if (livePlayers.length === 0) {
           vPills.appendChild(el("span", "muted-meta", "No live players"));
         } else {
           livePlayers.forEach(function (p) {
-            const pk = p.userId ? "id:" + p.userId : "n:" + p.name;
+            const pk = playerKey(p);
             const isOn = Boolean(activeViewerIds[pk]);
             const vBtn = el("button", "viewer-pill" + (isOn ? " on" : ""), (isOn ? "✓ " : "+ ") + p.name);
             vBtn.type = "button";
@@ -1340,35 +1357,23 @@
             vBtn.addEventListener("click", function () {
               const nextViewers = livePlayers
                 .filter(function (lp) {
-                  const lpk = lp.userId ? "id:" + lp.userId : "n:" + lp.name;
+                  const lpk = playerKey(lp);
                   return lpk === pk ? !isOn : Boolean(activeViewerIds[lpk]);
                 })
                 .map(function (lp) { return lp.userId || lp.name; });
-              const keyVal = activeMeta.keyKind === "number"
-                ? Number(selectedEntry.id)
-                : activeMeta.keyKind === "Player"
-                  ? (Number(selectedEntry.id) || selectedEntry.id)
-                  : selectedEntry.id;
-              vBtn.disabled = true;
-              runInspectorCommand({
+              submitStateCommand({
                 kind: "setViewers",
                 store: activeMeta.key,
-                key: keyVal,
+                key: coerceMapKey(activeMeta, selectedEntry.id),
                 viewers: nextViewers,
-              }).then(function (resp) {
-                if (resp.status === "completed") {
-                  state.applyStatus = { ok: true, msg: "Updated viewers for " + selectedEntry.label };
-                  state.lastStateRaw = "";
-                  pollNow();
-                } else {
-                  vBtn.disabled = false;
-                  state.applyStatus = { ok: false, msg: resp.error || "Failed to update viewers" };
-                  renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-                }
-              }).catch(function (err) {
-                vBtn.disabled = false;
-                state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
-                renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+              }, {
+                btn: vBtn,
+                keepDisabledOnSuccess: true,
+                activeMeta: activeMeta,
+                selectedEntry: selectedEntry,
+                snapValue: snapValue,
+                successMsg: "Updated viewers for " + selectedEntry.label,
+                failMsg: "Failed to update viewers",
               });
             });
             vPills.appendChild(vBtn);
@@ -1530,11 +1535,7 @@
         if (activeMeta.stateKind === "playerState" && selectedEntry) {
           payload.player = selectedEntry.userId || selectedEntry.id;
         } else if ((activeMeta.stateKind === "publicMap" || activeMeta.stateKind === "privateMap") && selectedEntry) {
-          payload.key = activeMeta.keyKind === "number"
-            ? Number(selectedEntry.id)
-            : activeMeta.keyKind === "Player"
-              ? (Number(selectedEntry.id) || selectedEntry.id)
-              : selectedEntry.id;
+          payload.key = coerceMapKey(activeMeta, selectedEntry.id);
         }
 
         if (hasJsonEdit) {
@@ -1556,21 +1557,16 @@
         state.commandBusy = true;
         state.applyStatus = null;
         renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-        runInspectorCommand(payload).then(function (resp) {
-          state.commandBusy = false;
-          if (resp.status === "completed") {
-            clearPendingStateEdits();
-            state.applyStatus = { ok: true, msg: "Validated & replicated to Play Solo." };
-            state.lastStateRaw = "";
-            pollNow();
-          } else {
-            state.applyStatus = { ok: false, msg: resp.error || "Apply failed" };
-            renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-          }
-        }).catch(function (err) {
-          state.commandBusy = false;
-          state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
-          renderStateApplyBar(activeMeta, selectedEntry, snapValue);
+        submitStateCommand(payload, {
+          activeMeta: activeMeta,
+          selectedEntry: selectedEntry,
+          snapValue: snapValue,
+          successMsg: "Validated & replicated to Play Solo.",
+          failMsg: "Apply failed",
+          onSettled: function () {
+            state.commandBusy = false;
+          },
+          onSuccess: clearPendingStateEdits,
         });
       });
       actions.appendChild(applyBtn);

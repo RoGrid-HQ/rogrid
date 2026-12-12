@@ -34,10 +34,16 @@ local function isValidIntegerKey(k: any): boolean
 	return type(k) == "number" and k * 0 == 0 and k % 1 == 0 and math.abs(k) <= MAX_SAFE_INT_KEY
 end
 
+local function readUserId(player: any): any
+	return player.UserId
+end
+
+local function readPlayersList(): any
+	return Env.getPlayers():GetPlayers()
+end
+
 local function getPlayerWireKey(player: any): (string?, string?)
-	local ok, uid = pcall(function()
-		return player.UserId
-	end)
+	local ok, uid = pcall(readUserId, player)
 	if not ok or type(uid) ~= "number" or uid * 0 ~= 0 or uid % 1 ~= 0 then
 		return nil, "RoGrid: Player instance is missing a valid integer UserId"
 	end
@@ -900,23 +906,18 @@ end
 
 -- Client map view & proxy
 
-local function findPlayerByWireKey(wireKey: string): any
-	local ok, list = pcall(function()
-		return Env.getPlayers():GetPlayers()
-	end)
+local function buildPlayersByWireKey(): { [string]: any }
+	local byKey: { [string]: any } = {}
+	local ok, list = pcall(readPlayersList)
 	if ok and type(list) == "table" then
 		for _, p in ipairs(list) do
-			local okUid, uid = pcall(function()
-				return p.UserId
-			end)
+			local okUid, uid = pcall(readUserId, p)
 			if okUid and type(uid) == "number" and uid * 0 == 0 and uid % 1 == 0 then
-				if formatIntegerWireKey(uid) == wireKey then
-					return p
-				end
+				byKey[formatIntegerWireKey(uid)] = p
 			end
 		end
 	end
-	return nil
+	return byKey
 end
 
 type MapWatcherEntry = {
@@ -1030,13 +1031,18 @@ local function getOrCreateClientMapView(
 		end
 	end
 
-	local function decodeWireKey(wk: string): any
+	local function decodeWireKey(wk: string, playerCache: { [string]: any }?): (any, { [string]: any }?)
 		if keyKind == "string" then
-			return wk
+			return wk, playerCache
 		elseif keyKind == "number" then
-			return tonumber(wk)
+			return tonumber(wk), playerCache
 		else
-			return resolvedPlayers[wk] or findPlayerByWireKey(wk)
+			local resolved = resolvedPlayers[wk]
+			if resolved ~= nil then
+				return resolved, playerCache
+			end
+			local cache = playerCache or buildPlayersByWireKey()
+			return cache[wk], cache
 		end
 	end
 
@@ -1049,10 +1055,12 @@ local function getOrCreateClientMapView(
 		lastRaw = nextRaw
 
 		local changes: { { key: any, nextVal: any, prevVal: any } } = {}
+		local playerCache: { [string]: any }? = nil
 
 		for wk, nextRow in pairs(nextRaw) do
 			if prevRaw[wk] ~= nextRow then
-				local extKey = decodeWireKey(wk)
+				local extKey
+				extKey, playerCache = decodeWireKey(wk, playerCache)
 				if extKey == nil then
 					if keyKind == "Player" then
 						pendingByWireKey[wk] = nextRow
@@ -1131,8 +1139,10 @@ local function getOrCreateClientMapView(
 		local rawAny = store[key]
 		local raw: { [string]: any } = if type(rawAny) == "table" then rawAny else {}
 		lastRaw = raw
+		local playerCache: { [string]: any }? = nil
 		for wk, row in pairs(raw) do
-			local extKey = decodeWireKey(wk)
+			local extKey
+			extKey, playerCache = decodeWireKey(wk, playerCache)
 			if extKey ~= nil then
 				if keyKind == "Player" then
 					resolvedPlayers[wk] = extKey
@@ -1148,9 +1158,7 @@ local function getOrCreateClientMapView(
 			local okP, players = pcall(Env.getPlayers)
 			if okP and players ~= nil and players.PlayerAdded ~= nil then
 				addedConn = players.PlayerAdded:Connect(function(player: any)
-					local okUid, uid = pcall(function()
-						return player.UserId
-					end)
+					local okUid, uid = pcall(readUserId, player)
 					if not okUid or type(uid) ~= "number" or uid * 0 ~= 0 or uid % 1 ~= 0 then
 						return
 					end
@@ -1334,6 +1342,39 @@ function Maps.createClientMapProxy(
 		return view.getAllFrozen()
 	end
 
+	local function addListConnection<E>(list: { E }, fn: any, cleanupEmpty: (() -> ())?): (E, StateConnection)
+		local entry: any = { fn = fn, active = true }
+		table.insert(list, entry)
+		return entry :: E, table.freeze({
+			Disconnect = function(_self: any)
+				if not entry.active then
+					return
+				end
+				entry.active = false
+				local idx = table.find(list, entry)
+				if idx ~= nil then
+					table.remove(list, idx)
+				end
+				if cleanupEmpty ~= nil and #list == 0 then
+					cleanupEmpty()
+				end
+			end,
+		})
+	end
+
+	local function addKeyedConnection<E>(bucketMap: { [any]: { E } }, normKey: any, fn: any): (E, StateConnection)
+		local list = bucketMap[normKey]
+		if list == nil then
+			list = {}
+			bucketMap[normKey] = list
+		end
+		return addListConnection(list, fn, function()
+			if bucketMap[normKey] == list then
+				bucketMap[normKey] = nil
+			end
+		end)
+	end
+
 	function proxy.watch(k: any, fn: (value: any, previous: any?) -> ()): StateConnection
 		local _, normKey, keyErr = encodeMapKey(keyKind, k, proxy, key, "watch")
 		if keyErr ~= nil then
@@ -1341,41 +1382,12 @@ function Maps.createClientMapProxy(
 		end
 		assert(type(fn) == "function", "RoGrid: map.watch expects a callback function")
 		local view = getOrCreateClientMapView(scope, key, keyKind)
-
-		local list = view.keyWatchers[normKey]
-		if list == nil then
-			list = {}
-			view.keyWatchers[normKey] = list
-		end
-		local entry: MapWatcherEntry = {
-			fn = fn,
-			active = true,
-		}
-		table.insert(list, entry)
-
+		local entry, conn = addKeyedConnection(view.keyWatchers, normKey, fn)
 		if view.syncIfHydrated() then
 			local currentVal = view.rows[normKey]
 			Env.getTask().spawn(runMapWatcher, entry, watchKey, currentVal, nil)
 		end
-
-		return table.freeze({
-			Disconnect = function(_self: any)
-				if not entry.active then
-					return
-				end
-				entry.active = false
-				local currentList = view.keyWatchers[normKey]
-				if currentList ~= nil then
-					local idx = table.find(currentList, entry)
-					if idx ~= nil then
-						table.remove(currentList, idx)
-					end
-					if #currentList == 0 then
-						view.keyWatchers[normKey] = nil
-					end
-				end
-			end,
-		})
+		return conn
 	end
 
 	function proxy.watchAll(fn: (key: any, value: any, previous: any?) -> ()): StateConnection
@@ -1387,13 +1399,7 @@ function Maps.createClientMapProxy(
 		end
 		assert(type(fn) == "function", "RoGrid: map.watchAll expects a callback function")
 		local view = getOrCreateClientMapView(scope, key, keyKind)
-
-		local entry: MapWatcherEntry = {
-			fn = fn,
-			active = true,
-		}
-		table.insert(view.allWatchers, entry)
-
+		local entry, conn = addListConnection(view.allWatchers, fn, nil)
 		if view.syncIfHydrated() then
 			local snap = view.getAllFrozen()
 			local t = Env.getTask()
@@ -1404,19 +1410,7 @@ function Maps.createClientMapProxy(
 				t.spawn(runMapWatcher, entry, watchKey, extKey, row, nil)
 			end
 		end
-
-		return table.freeze({
-			Disconnect = function(_self: any)
-				if not entry.active then
-					return
-				end
-				entry.active = false
-				local idx = table.find(view.allWatchers, entry)
-				if idx ~= nil then
-					table.remove(view.allWatchers, idx)
-				end
-			end,
-		})
+		return conn
 	end
 
 	function proxy.subscribe(fn: (all: any, ready: boolean) -> ()): StateConnection
@@ -1429,25 +1423,8 @@ function Maps.createClientMapProxy(
 		assert(type(fn) == "function", "RoGrid: map.subscribe expects a callback function")
 		local view = getOrCreateClientMapView(scope, key, keyKind)
 		view.syncIfHydrated()
-
-		local entry: MapSubscriberEntry = {
-			fn = fn,
-			active = true,
-		}
-		table.insert(view.allSubscribers, entry)
-
-		return table.freeze({
-			Disconnect = function(_self: any)
-				if not entry.active then
-					return
-				end
-				entry.active = false
-				local idx = table.find(view.allSubscribers, entry)
-				if idx ~= nil then
-					table.remove(view.allSubscribers, idx)
-				end
-			end,
-		})
+		local _entry, conn = addListConnection(view.allSubscribers, fn, nil)
+		return conn
 	end
 
 	function proxy.subscribeKey(k: any, fn: (value: any, ready: boolean) -> ()): StateConnection
@@ -1458,36 +1435,8 @@ function Maps.createClientMapProxy(
 		assert(type(fn) == "function", "RoGrid: map.subscribeKey expects a callback function")
 		local view = getOrCreateClientMapView(scope, key, keyKind)
 		view.syncIfHydrated()
-
-		local list = view.keySubscribers[normKey]
-		if list == nil then
-			list = {}
-			view.keySubscribers[normKey] = list
-		end
-		local entry: MapSubscriberEntry = {
-			fn = fn,
-			active = true,
-		}
-		table.insert(list, entry)
-
-		return table.freeze({
-			Disconnect = function(_self: any)
-				if not entry.active then
-					return
-				end
-				entry.active = false
-				local currentList = view.keySubscribers[normKey]
-				if currentList ~= nil then
-					local idx = table.find(currentList, entry)
-					if idx ~= nil then
-						table.remove(currentList, idx)
-					end
-					if #currentList == 0 then
-						view.keySubscribers[normKey] = nil
-					end
-				end
-			end,
-		})
+		local _entry, conn = addKeyedConnection(view.keySubscribers, normKey, fn)
+		return conn
 	end
 
 	return table.freeze(proxy) :: ClientMapProxy<any, any>

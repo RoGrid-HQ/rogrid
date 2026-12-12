@@ -130,7 +130,7 @@ pub enum PropertyAccess {
     Write,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RecordField {
     pub name: String,
     pub ty: TypeIR,
@@ -221,7 +221,7 @@ impl CompactNumberKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
 pub enum TypeIR {
     Boolean,
@@ -251,60 +251,34 @@ pub enum TypeIR {
 }
 
 impl TypeIR {
-    /// Renders a human-readable Luau type expression (for stubs and endpoint audit summaries).
-    pub fn to_luau_type(&self) -> String {
+    /// Returns true if this type is or may be a table value (`Record`/`Array`/`Map`),
+    /// which cannot be used as a map key in binary buffer wire mode.
+    pub fn is_unusable_buffer_map_key(&self) -> bool {
         match self {
-            TypeIR::Boolean => "boolean".to_string(),
-            TypeIR::Number | TypeIR::CompactNumber(_) => "number".to_string(),
-            TypeIR::String => "string".to_string(),
-            TypeIR::Buffer => "buffer".to_string(),
-            TypeIR::Nil => "nil".to_string(),
-            TypeIR::LiteralBool(b) => b.to_string(),
-            TypeIR::LiteralString(s) => format!("{s:?}"),
-            TypeIR::LiteralNumber(n) => n.clone(),
-            TypeIR::RobloxDataType(dt) => dt.clone(),
-            TypeIR::RobloxInstance(cls) => cls.clone(),
-            TypeIR::RobloxEnum(e) => format!("Enum.{e}"),
-            TypeIR::RobloxEnumItem {
-                enum_name,
-                item_name,
-            } => format!("Enum.{enum_name}.{item_name}"),
-            TypeIR::Optional(inner) => match inner.as_ref() {
-                TypeIR::Union(_) => format!("({})?", inner.to_luau_type()),
-                _ => format!("{}?", inner.to_luau_type()),
-            },
-            TypeIR::Array(elem) => format!("{{ {} }}", elem.to_luau_type()),
-            TypeIR::Map { key, value } => {
-                format!("{{ [{}]: {} }}", key.to_luau_type(), value.to_luau_type())
-            }
-            TypeIR::Record(fields) => {
-                if fields.is_empty() {
-                    return "{}".to_string();
-                }
-                let parts: Vec<String> = fields
-                    .iter()
-                    .map(|f| {
-                        let prefix = match f.access {
-                            PropertyAccess::ReadWrite => "",
-                            PropertyAccess::Read => "read ",
-                            PropertyAccess::Write => "write ",
-                        };
-                        format!("{prefix}{}: {}", f.name, f.ty.to_luau_type())
-                    })
-                    .collect();
-                format!("{{ {} }}", parts.join(", "))
-            }
-            TypeIR::Union(variants) => variants
-                .iter()
-                .map(TypeIR::to_luau_type)
-                .collect::<Vec<_>>()
-                .join(" | "),
+            TypeIR::Record(_) | TypeIR::Array(_) | TypeIR::Map { .. } => true,
+            TypeIR::Optional(inner) => inner.is_unusable_buffer_map_key(),
+            TypeIR::Union(variants) => variants.iter().any(TypeIR::is_unusable_buffer_map_key),
+            _ => false,
         }
     }
 
-    /// Renders a Luau type expression compatible with both old and new `luau-lsp` type solvers
-    /// (omits `read`/`write` property modifiers so default `luau-lsp` works without solver FFlags).
-    pub fn to_stub_luau_type(&self) -> String {
+    /// Returns true if `self` contains any `Map` with a table-valued key (including
+    /// via `Optional` or `Union`), which binary buffer wire mode does not support.
+    pub fn has_unsupported_buffer_key(&self) -> bool {
+        match self {
+            TypeIR::Optional(inner) | TypeIR::Array(inner) => inner.has_unsupported_buffer_key(),
+            TypeIR::Map { key, value } => {
+                key.is_unusable_buffer_map_key()
+                    || key.has_unsupported_buffer_key()
+                    || value.has_unsupported_buffer_key()
+            }
+            TypeIR::Record(fields) => fields.iter().any(|f| f.ty.has_unsupported_buffer_key()),
+            TypeIR::Union(variants) => variants.iter().any(TypeIR::has_unsupported_buffer_key),
+            _ => false,
+        }
+    }
+
+    fn render_luau_type(&self, include_access: bool) -> String {
         match self {
             TypeIR::Boolean => "boolean".to_string(),
             TypeIR::Number | TypeIR::CompactNumber(_) => "number".to_string(),
@@ -322,14 +296,14 @@ impl TypeIR {
                 item_name,
             } => format!("Enum.{enum_name}.{item_name}"),
             TypeIR::Optional(inner) => match inner.as_ref() {
-                TypeIR::Union(_) => format!("({})?", inner.to_stub_luau_type()),
-                _ => format!("{}?", inner.to_stub_luau_type()),
+                TypeIR::Union(_) => format!("({})?", inner.render_luau_type(include_access)),
+                _ => format!("{}?", inner.render_luau_type(include_access)),
             },
-            TypeIR::Array(elem) => format!("{{ {} }}", elem.to_stub_luau_type()),
+            TypeIR::Array(elem) => format!("{{ {} }}", elem.render_luau_type(include_access)),
             TypeIR::Map { key, value } => format!(
                 "{{ [{}]: {} }}",
-                key.to_stub_luau_type(),
-                value.to_stub_luau_type()
+                key.render_luau_type(include_access),
+                value.render_luau_type(include_access)
             ),
             TypeIR::Record(fields) => {
                 if fields.is_empty() {
@@ -337,16 +311,42 @@ impl TypeIR {
                 }
                 let parts: Vec<String> = fields
                     .iter()
-                    .map(|f| format!("{}: {}", f.name, f.ty.to_stub_luau_type()))
+                    .map(|f| {
+                        let prefix = if include_access {
+                            match f.access {
+                                PropertyAccess::ReadWrite => "",
+                                PropertyAccess::Read => "read ",
+                                PropertyAccess::Write => "write ",
+                            }
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "{prefix}{}: {}",
+                            f.name,
+                            f.ty.render_luau_type(include_access)
+                        )
+                    })
                     .collect();
                 format!("{{ {} }}", parts.join(", "))
             }
             TypeIR::Union(variants) => variants
                 .iter()
-                .map(TypeIR::to_stub_luau_type)
+                .map(|v| v.render_luau_type(include_access))
                 .collect::<Vec<_>>()
                 .join(" | "),
         }
+    }
+
+    /// Renders a human-readable Luau type expression (for stubs and endpoint audit summaries).
+    pub fn to_luau_type(&self) -> String {
+        self.render_luau_type(true)
+    }
+
+    /// Renders a Luau type expression compatible with both old and new `luau-lsp` type solvers
+    /// (omits `read`/`write` property modifiers so default `luau-lsp` works without solver FFlags).
+    pub fn to_stub_luau_type(&self) -> String {
+        self.render_luau_type(false)
     }
 }
 

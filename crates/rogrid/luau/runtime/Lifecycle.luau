@@ -65,6 +65,10 @@ function Lifecycle.setServerOwnsPlayerListeners(owns: boolean)
 	serverOwnsPlayerListeners = owns
 end
 
+local function getField(obj: any, field: string): any
+	return obj[field]
+end
+
 function Lifecycle.isCleanable(resource: any): boolean
 	local t = type(resource)
 	if t == "function" or t == "thread" then
@@ -75,15 +79,11 @@ function Lifecycle.isCleanable(resource: any): boolean
 		return true
 	end
 	if t == "table" then
-		local okDisc, disc = pcall(function()
-			return resource.Disconnect
-		end)
+		local okDisc, disc = pcall(getField, resource, "Disconnect")
 		if okDisc and type(disc) == "function" then
 			return true
 		end
-		local okDest, dest = pcall(function()
-			return resource.Destroy
-		end)
+		local okDest, dest = pcall(getField, resource, "Destroy")
 		if okDest and type(dest) == "function" then
 			return true
 		end
@@ -97,9 +97,7 @@ local function isResourceDeadForCompaction(resource: any): boolean
 		return coroutine.status(resource) == "dead"
 	end
 	if Env.getTypeof(resource) == "RBXScriptConnection" then
-		local ok, connected = pcall(function()
-			return resource.Connected
-		end)
+		local ok, connected = pcall(getField, resource, "Connected")
 		return ok and connected == false
 	end
 	return false
@@ -148,16 +146,12 @@ local function runCleanable(resource: any, contextLabel: string)
 		elseif Env.getTypeof(resource) == "Instance" then
 			resource:Destroy()
 		elseif t == "table" then
-			local okDisc, disc = pcall(function()
-				return resource.Disconnect
-			end)
+			local okDisc, disc = pcall(getField, resource, "Disconnect")
 			if okDisc and type(disc) == "function" then
 				disc(resource)
 				return
 			end
-			local okDest, dest = pcall(function()
-				return resource.Destroy
-			end)
+			local okDest, dest = pcall(getField, resource, "Destroy")
 			if okDest and type(dest) == "function" then
 				dest(resource)
 				return

@@ -52,17 +52,28 @@ function State.deepClone(value: any, seen: { [any]: any }?): any
 		return value
 	end
 
-	local visited = seen or {}
-	if visited[value] ~= nil then
+	if seen ~= nil and seen[value] ~= nil then
 		error("RoGrid: circular table references are not allowed in replicated state", 2)
 	end
 
 	local copy: { [any]: any } = {}
-	visited[value] = copy
-	for k, v in value do
-		copy[k] = State.deepClone(v, visited)
+	local visited = seen
+	if visited ~= nil then
+		visited[value] = copy
 	end
-	visited[value] = nil
+	for k, v in value do
+		if type(v) == "table" and isPlainTable(v) then
+			if visited == nil then
+				visited = { [value] = copy }
+			end
+			copy[k] = State.deepClone(v, visited)
+		else
+			copy[k] = v
+		end
+	end
+	if visited ~= nil then
+		visited[value] = nil
+	end
 	return copy
 end
 
@@ -79,6 +90,34 @@ function State.deepFreeze(value: any): any
 	return value
 end
 
+function State.buffersEqual(a: any, b: any): boolean
+	if a == b then
+		return true
+	end
+	if type(a) ~= "buffer" or type(b) ~= "buffer" then
+		return false
+	end
+	local len = buffer.len(a)
+	if len ~= buffer.len(b) then
+		return false
+	end
+	local i = 0
+	local limit = len - 3
+	while i < limit do
+		if buffer.readu32(a, i) ~= buffer.readu32(b, i) then
+			return false
+		end
+		i += 4
+	end
+	while i < len do
+		if buffer.readu8(a, i) ~= buffer.readu8(b, i) then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
 function State.deepEqual(a: any, b: any): boolean
 	if a == b then
 		return true
@@ -90,10 +129,7 @@ function State.deepEqual(a: any, b: any): boolean
 		return true
 	end
 	if type(a) == "buffer" then
-		if buffer.len(a) ~= buffer.len(b) then
-			return false
-		end
-		return buffer.tostring(a) == buffer.tostring(b)
+		return State.buffersEqual(a, b)
 	end
 	if not isPlainTable(a) or not isPlainTable(b) then
 		return false

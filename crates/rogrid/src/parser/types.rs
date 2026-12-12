@@ -111,6 +111,29 @@ pub fn resolve_type_info(
     })
 }
 
+fn try_resolve_roblox_datatype(
+    name: &str,
+    make_err: &impl Fn(&'static str, String, Option<&str>) -> Diagnostic,
+) -> Option<Result<TypeIR, Diagnostic>> {
+    if is_unreplicable_datatype(name) {
+        return Some(Err(make_err(
+            codes::TYPE_UNSUPPORTED,
+            format!("Roblox datatype `{name}` cannot be replicated across Roblox remotes"),
+            Some("replace it with a serializable Luau or Roblox datatype"),
+        )));
+    }
+    if roblox_api::is_datatype(name) {
+        // Roblox's `typeof(CFrame.new())` returns `"CFrame"`, never `"CoordinateFrame"`.
+        let canonical = if name == "CoordinateFrame" {
+            "CFrame".to_string()
+        } else {
+            name.to_string()
+        };
+        return Some(Ok(TypeIR::RobloxDataType(canonical)));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_inner(
     index: &TypeIndex,
@@ -191,23 +214,8 @@ fn resolve_inner(
                     }
 
                     // 2. Roblox DataType (Vector3, CFrame, Color3, Content, UDim2, etc.)
-                    if is_unreplicable_datatype(&name) {
-                        return Err(make_err(
-                            codes::TYPE_UNSUPPORTED,
-                            format!(
-                                "Roblox datatype `{name}` cannot be replicated across Roblox remotes"
-                            ),
-                            Some("replace it with a serializable Luau or Roblox datatype"),
-                        ));
-                    }
-                    if roblox_api::is_datatype(&name) {
-                        // Roblox's `typeof(CFrame.new())` returns `"CFrame"`, never `"CoordinateFrame"`.
-                        let canonical = if name == "CoordinateFrame" {
-                            "CFrame".to_string()
-                        } else {
-                            name
-                        };
-                        return Ok(TypeIR::RobloxDataType(canonical));
+                    if let Some(res) = try_resolve_roblox_datatype(&name, &make_err) {
+                        return res;
                     }
 
                     // 3. Roblox Instance class (Player, BasePart, Model, Instance, etc.)
@@ -814,22 +822,8 @@ fn infer_literal_inner(
                 if cls == "buffer" && matches!(method.as_str(), "create" | "fromstring") {
                     return Ok(TypeIR::Buffer);
                 }
-                if roblox_api::is_datatype(&cls) {
-                    if is_unreplicable_datatype(&cls) {
-                        return Err(make_err(
-                            codes::TYPE_UNSUPPORTED,
-                            format!(
-                                "Roblox datatype `{cls}` cannot be replicated across Roblox remotes"
-                            ),
-                            Some("replace it with a serializable Luau or Roblox datatype"),
-                        ));
-                    }
-                    let canonical = if cls == "CoordinateFrame" {
-                        "CFrame".to_string()
-                    } else {
-                        cls
-                    };
-                    return Ok(TypeIR::RobloxDataType(canonical));
+                if let Some(res) = try_resolve_roblox_datatype(&cls, &make_err) {
+                    return res;
                 }
             }
             Err(make_err(
@@ -868,23 +862,9 @@ fn infer_literal_inner(
                     }
                     if dots.len() == 1
                         && is_known_datatype_constant(&base, &dots[0])
-                        && roblox_api::is_datatype(&base)
+                        && let Some(res) = try_resolve_roblox_datatype(&base, &make_err)
                     {
-                        if is_unreplicable_datatype(&base) {
-                            return Err(make_err(
-                                codes::TYPE_UNSUPPORTED,
-                                format!(
-                                    "Roblox datatype `{base}` cannot be replicated across Roblox remotes"
-                                ),
-                                Some("replace it with a serializable Luau or Roblox datatype"),
-                            ));
-                        }
-                        let canonical = if base == "CoordinateFrame" {
-                            "CFrame".to_string()
-                        } else {
-                            base
-                        };
-                        return Ok(TypeIR::RobloxDataType(canonical));
+                        return res;
                     }
                 }
             }

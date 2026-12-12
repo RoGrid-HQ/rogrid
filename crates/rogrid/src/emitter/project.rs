@@ -57,11 +57,12 @@ fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<(), Di
             format!("failed to serialize `.luaurc`: {e}"),
         )
     })?;
-    fs_util::safe_write_file(
+    fs_util::safe_write_file_if_changed(
         project_root,
         &project_root.join(".luaurc"),
         format!("{pretty}\n"),
-    )
+    )?;
+    Ok(())
 }
 
 pub fn build_rojo_project_json_value(
@@ -180,11 +181,12 @@ pub fn emit_rojo_project_json_to(
             format!("failed to serialize `.rogrid/{filename}`: {e}"),
         )
     })?;
-    fs_util::safe_write_file(
+    fs_util::safe_write_file_if_changed(
         &ir.project_root,
         &rogrid_dir.join(filename),
         format!("{pretty}\n"),
-    )
+    )?;
+    Ok(())
 }
 
 fn rebase_relative_tree_path(raw: &str, parent_prefix: &str) -> String {
@@ -417,11 +419,12 @@ pub fn emit_sourcemap_json(ir: &ProjectIR, rogrid_dir: &Path) -> Result<(), Diag
             format!("failed to serialize `.rogrid/sourcemap.json`: {e}"),
         )
     })?;
-    fs_util::safe_write_file(
+    fs_util::safe_write_file_if_changed(
         &ir.project_root,
         &rogrid_dir.join("sourcemap.json"),
         format!("{pretty}\n"),
-    )
+    )?;
+    Ok(())
 }
 
 fn merge_world_node_into_children(

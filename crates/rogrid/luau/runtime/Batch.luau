@@ -445,8 +445,10 @@ local function appendEncodedToBatch(
 		local payloadStart = s.off
 		local ok, bOrErr, newOff, newRc = writeFn(s.buf, payloadStart, s.refs, savedRc, maxBytes, ...)
 		if ok and newRc <= BATCH_MAX_REFS_PER_PACKET then
-			s.buf = bOrErr :: buffer
-			s.cap = buffer.len(s.buf)
+			if bOrErr ~= s.buf then
+				s.buf = bOrErr :: buffer
+				s.cap = buffer.len(s.buf)
+			end
 			s.off = newOff
 			s.rc = newRc
 			s.msgCount += 1

@@ -111,13 +111,9 @@ local function mapMessageType(messageType: Enum.MessageType): string
 end
 
 local function isSkippedReplicatedStorageDescendant(inst: Instance): boolean
-	local repStorage = game:FindService("ReplicatedStorage")
-	if not repStorage then
-		return false
-	end
 	local current: Instance? = inst
-	while current and current ~= repStorage do
-		if current.Parent == repStorage then
+	while current and current ~= ReplicatedStorage do
+		if current.Parent == ReplicatedStorage then
 			return SKIPPED_REPLICATED_STORAGE_CHILDREN[current.Name] == true
 		end
 		current = current.Parent
@@ -125,11 +121,7 @@ local function isSkippedReplicatedStorageDescendant(inst: Instance): boolean
 	return false
 end
 
-local function postJsonWithResponse(url: string, payload: any): (boolean, any, number?)
-	local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
-	if not encodeOk then
-		return false, nil, 400
-	end
+local function postRawJsonWithResponse(url: string, encoded: string): (boolean, any, number?)
 	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
 		Url = url,
 		Method = "POST",
@@ -144,6 +136,14 @@ local function postJsonWithResponse(url: string, payload: any): (boolean, any, n
 	end
 	local decOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
 	return true, if decOk then data else nil, res.StatusCode
+end
+
+local function postJsonWithResponse(url: string, payload: any): (boolean, any, number?)
+	local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, payload)
+	if not encodeOk then
+		return false, nil, 400
+	end
+	return postRawJsonWithResponse(url, encoded)
 end
 
 local function isTransientPostError(statusCode: number?): boolean
@@ -720,6 +720,8 @@ local worldConnections: { RBXScriptConnection } = {}
 local nameWatchers: { [Instance]: RBXScriptConnection } = {}
 local nameWatcherCount = 0
 local worldSyncGeneration = 0
+local worldSyncTimer: thread? = nil
+local lastWorldJson: string? = nil
 
 local lastNodeCount: number? = nil
 local lastTagCount: number? = nil
@@ -1667,6 +1669,7 @@ local function resetTelemetry()
 	lastNodeCount = nil
 	lastTagCount = nil
 	lastSyncAt = nil
+	lastWorldJson = nil
 	syncInFlight = false
 	syncPending = false
 end
@@ -1688,6 +1691,10 @@ local function disconnect(markFailed: boolean?)
 	end
 	connectedProject = nil
 	worldSyncGeneration += 1
+	if worldSyncTimer ~= nil then
+		pcall(task.cancel, worldSyncTimer)
+		worldSyncTimer = nil
+	end
 	tickerGeneration += 1
 	clearWorldConnections()
 	logStreamer.stop()
@@ -1713,11 +1720,18 @@ local function pushWorldSnapshot()
 	repeat
 		syncPending = false
 		local snapshot, nodeCount = buildWorldSnapshot()
-		local ok = postJson(`{baseUrl(activeHost, activePort)}/v1/world`, snapshot)
+		local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, snapshot)
+		if encodeOk and encoded == lastWorldJson then
+			break
+		end
+		local ok = if encodeOk
+			then (postRawJsonWithResponse(`{baseUrl(activeHost, activePort)}/v1/world`, encoded))
+			else false
 		if connectionState ~= "connected" or unloading then
 			break
 		end
 		if ok then
+			lastWorldJson = encoded
 			lastNodeCount = nodeCount
 			lastTagCount = #snapshot.tags
 			lastSyncAt = os.clock()
@@ -1740,7 +1754,11 @@ local function scheduleWorldSync()
 	end
 	worldSyncGeneration += 1
 	local gen = worldSyncGeneration
-	task.delay(WORLD_DEBOUNCE_SECONDS, function()
+	if worldSyncTimer ~= nil then
+		pcall(task.cancel, worldSyncTimer)
+	end
+	worldSyncTimer = task.delay(WORLD_DEBOUNCE_SECONDS, function()
+		worldSyncTimer = nil
 		if connectionState == "connected" and gen == worldSyncGeneration then
 			pushWorldSnapshot()
 		end
@@ -1764,6 +1782,21 @@ local function unwatchInstanceName(inst: Instance)
 	end
 end
 
+local function watchTreeBounded(parent: Instance, skipRoGridChildren: boolean)
+	for _, child in parent:GetChildren() do
+		if nameWatcherCount >= MAX_NAME_WATCHERS then
+			return
+		end
+		if skipRoGridChildren and SKIPPED_REPLICATED_STORAGE_CHILDREN[child.Name] then
+			continue
+		end
+		watchInstanceName(child)
+		if nameWatcherCount < MAX_NAME_WATCHERS then
+			watchTreeBounded(child, false)
+		end
+	end
+end
+
 local function attachWorldWatchers()
 	clearWorldConnections()
 
@@ -1771,13 +1804,8 @@ local function attachWorldWatchers()
 		local service = game:FindService(serviceName)
 		if service then
 			local isRepStorage = serviceName == "ReplicatedStorage"
-			for _, desc in service:GetDescendants() do
-				if nameWatcherCount >= MAX_NAME_WATCHERS then
-					break
-				end
-				if not (isRepStorage and isSkippedReplicatedStorageDescendant(desc)) then
-					watchInstanceName(desc)
-				end
+			if nameWatcherCount < MAX_NAME_WATCHERS then
+				watchTreeBounded(service, isRepStorage)
 			end
 
 			table.insert(
@@ -1843,7 +1871,7 @@ local function commitPort(raw: string): boolean
 	return changed
 end
 
-local function connect(silent: boolean)
+local function connect(silent: boolean, preVerifiedProject: string?)
 	if connectionState == "connecting" or unloading then
 		return
 	end
@@ -1858,9 +1886,14 @@ local function connect(silent: boolean)
 	layoutPage()
 	applyState(true)
 
-	local ok, projectName = pingServer(host, port)
-	if attempt ~= connectAttempt or connectionState ~= "connecting" or unloading then
-		return
+	local ok, projectName
+	if preVerifiedProject ~= nil then
+		ok, projectName = true, preVerifiedProject
+	else
+		ok, projectName = pingServer(host, port)
+		if attempt ~= connectAttempt or connectionState ~= "connecting" or unloading then
+			return
+		end
 	end
 
 	if not ok then
@@ -1962,7 +1995,7 @@ local function startAutoReconnectLoop()
 			then
 				continue
 			end
-			local ok = pingServer(currentHost, currentPort)
+			local ok, projectName = pingServer(currentHost, currentPort)
 			if
 				ok
 				and not unloading
@@ -1970,7 +2003,7 @@ local function startAutoReconnectLoop()
 				and not manualDisconnect
 				and connectionState == "disconnected"
 			then
-				connect(true)
+				connect(true, projectName or "RoGrid")
 			end
 		end
 	end)

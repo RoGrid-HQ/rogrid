@@ -46,39 +46,10 @@ fn sync_dir_incremental(
 ) -> Result<(), Diagnostic> {
     fs_util::safe_create_dir_all(project_root, target_dir)?;
 
-    // Reject symlinks/junctions anywhere inside the existing target tree before mutating anything.
-    for entry in WalkDir::new(target_dir).follow_links(false) {
-        let entry = entry.map_err(|e| {
-            Diagnostic::error(
-                codes::FS_UNSAFE_PATH,
-                format!("failed to walk `{}`: {e}", fs_util::to_posix(target_dir)),
-            )
-        })?;
-        let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
-            Diagnostic::error(
-                codes::FS_UNSAFE_PATH,
-                format!(
-                    "failed to inspect `{}`: {e}",
-                    fs_util::to_posix(entry.path())
-                ),
-            )
-        })?;
-        if fs_util::is_symlink_or_reparse(&meta) {
-            return Err(Diagnostic::error(
-                codes::FS_UNSAFE_PATH,
-                format!(
-                    "refusing to sync across symlink/junction `{}`",
-                    fs_util::to_posix(entry.path())
-                ),
-            ));
-        }
-    }
-
     let mut expected_files: HashSet<PathBuf> = HashSet::new();
     let mut expected_dirs: HashSet<PathBuf> = HashSet::new();
     for rel in preserved_rel_dirs {
         let p = PathBuf::from(rel);
-        fs_util::safe_create_dir_all(project_root, &target_dir.join(&p))?;
         let mut cursor = PathBuf::new();
         for comp in p.components() {
             cursor.push(comp);
@@ -123,9 +94,8 @@ fn sync_dir_incremental(
         }
     }
 
-    // 2. Delete stale files and empty non-expected subdirectories BEFORE copying so case-only
-    //    renames on case-insensitive filesystems (Windows/macOS) and file<->dir flips replace
-    //    cleanly instead of matching unchanged bytes on the old-case entry and then deleting it.
+    // 2. Walk `target_dir` once: reject any symlink/junction before any mutation, and collect
+    //    stale files and empty non-expected subdirectories to delete before copying.
     let mut existing_files: Vec<PathBuf> = Vec::new();
     let mut existing_dirs: Vec<PathBuf> = Vec::new();
     for entry in WalkDir::new(target_dir).follow_links(false) {
@@ -135,19 +105,41 @@ fn sync_dir_incremental(
                 format!("failed to walk `{}`: {e}", fs_util::to_posix(target_dir)),
             )
         })?;
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+            Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!(
+                    "failed to inspect `{}`: {e}",
+                    fs_util::to_posix(entry.path())
+                ),
+            )
+        })?;
+        if fs_util::is_symlink_or_reparse(&meta) {
+            return Err(Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!(
+                    "refusing to sync across symlink/junction `{}`",
+                    fs_util::to_posix(entry.path())
+                ),
+            ));
+        }
         let Ok(rel) = entry.path().strip_prefix(target_dir) else {
             continue;
         };
         if rel.as_os_str().is_empty() {
             continue;
         }
-        if entry.file_type().is_file() {
+        if meta.is_file() {
             if !expected_files.contains(rel) {
                 existing_files.push(entry.path().to_path_buf());
             }
-        } else if entry.file_type().is_dir() && !expected_dirs.contains(rel) {
+        } else if meta.is_dir() && !expected_dirs.contains(rel) {
             existing_dirs.push(entry.path().to_path_buf());
         }
+    }
+
+    for rel in preserved_rel_dirs {
+        fs_util::safe_create_dir_all(project_root, &target_dir.join(rel))?;
     }
 
     for stale_file in existing_files {
@@ -176,10 +168,7 @@ fn sync_dir_incremental(
                 ),
             )
         })?;
-        let unchanged = fs::read(&dest).map(|old| old == new_bytes).unwrap_or(false);
-        if !unchanged {
-            fs_util::safe_write_file(project_root, &dest, &new_bytes)?;
-        }
+        fs_util::safe_write_file_if_changed(project_root, &dest, &new_bytes)?;
     }
 
     Ok(())

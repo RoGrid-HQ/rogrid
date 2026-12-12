@@ -139,6 +139,90 @@ pub fn parse_semver_triple(version_output: &str) -> Option<(u32, u32, u32)> {
 // Rojo Adapter
 // -----------------------------------------------------------------------------
 
+// -----------------------------------------------------------------------------
+// Shared CLI Sync Helper (Rojo & Argon)
+// -----------------------------------------------------------------------------
+
+fn run_cli_sync_build(
+    bin: &str,
+    install_help: &str,
+    project_json: &Path,
+    output_path: &Path,
+) -> Result<(), Diagnostic> {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!(
+                    "failed to create output directory {}: {e}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+
+    let output = Command::new(bin)
+        .arg("build")
+        .arg(project_json)
+        .arg("-o")
+        .arg(output_path)
+        .output()
+        .map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!("failed to invoke `{bin} build`: {e}"),
+            )
+            .with_help(install_help)
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!("`{bin} build` failed: {detail}"),
+        ));
+    }
+
+    Ok(())
+}
+
+fn spawn_cli_sync_serve(
+    bin: &'static str,
+    install_help: &str,
+    project_json: &Path,
+    sync_port: Option<u16>,
+) -> Result<(SyncProcess, String), Diagnostic> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("serve").arg(project_json);
+    if let Some(port) = sync_port {
+        cmd.arg("--port").arg(port.to_string());
+    }
+    let child = cmd
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!("failed to start `{bin} serve`: {e}"),
+            )
+            .with_help(install_help)
+        })?;
+    let port_note = match sync_port {
+        Some(p) => format!(" --port {p}"),
+        None => String::new(),
+    };
+    Ok((SyncProcess::from_child(bin, child), port_note))
+}
+
+// -----------------------------------------------------------------------------
+// Rojo Adapter (Default)
+// -----------------------------------------------------------------------------
+
 pub struct RojoAdapter;
 
 impl RojoAdapter {
@@ -166,48 +250,17 @@ impl SyncBackend for RojoAdapter {
             && ver < (7, 7, 1)
         {
             notices.push(format!(
-                        "note: detected Rojo {}.{}.{}; Rojo 7.7.1+ is recommended when serializing Roblox `Content` types",
-                        ver.0, ver.1, ver.2
-                    ));
-        }
-
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Diagnostic::error(
-                    codes::BUILD_FAILED,
-                    format!(
-                        "failed to create output directory {}: {e}",
-                        parent.display()
-                    ),
-                )
-            })?;
-        }
-
-        let output = Command::new("rojo")
-            .arg("build")
-            .arg(project_json)
-            .arg("-o")
-            .arg(output_path)
-            .output()
-            .map_err(|e| {
-                Diagnostic::error(codes::BUILD_FAILED, format!("failed to invoke `rojo build`: {e}"))
-                    .with_help(
-                        "install Rojo 7.7.1+ (e.g. `rokit add rojo-rbx/rojo`) and ensure `rojo` is on PATH",
-                    )
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(Diagnostic::error(
-                codes::BUILD_FAILED,
-                format!("`rojo build` failed: {detail}"),
+                "note: detected Rojo {}.{}.{}; Rojo 7.7.1+ is recommended when serializing Roblox `Content` types",
+                ver.0, ver.1, ver.2
             ));
         }
 
+        run_cli_sync_build(
+            "rojo",
+            "install Rojo 7.7.1+ (e.g. `rokit add rojo-rbx/rojo`) and ensure `rojo` is on PATH",
+            project_json,
+            output_path,
+        )?;
         Ok(notices)
     }
 
@@ -217,31 +270,17 @@ impl SyncBackend for RojoAdapter {
         _out_dir: &Path,
         sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic> {
-        let mut cmd = Command::new("rojo");
-        cmd.arg("serve").arg(project_json);
-        if let Some(port) = sync_port {
-            cmd.arg("--port").arg(port.to_string());
-        }
-        let child = cmd
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| {
-                Diagnostic::error(codes::BUILD_FAILED, format!("failed to start `rojo serve`: {e}"))
-                    .with_help(
-                        "install Rojo 7.7.1+ (`rokit add rojo-rbx/rojo`) or pass `--no-sync` to run the watcher without Rojo",
-                    )
-            })?;
-
-        let port_note = match sync_port {
-            Some(p) => format!(" --port {p}"),
-            None => String::new(),
-        };
+        let (proc_handle, port_note) = spawn_cli_sync_serve(
+            "rojo",
+            "install Rojo 7.7.1+ (`rokit add rojo-rbx/rojo`) or pass `--no-sync` to run the watcher without Rojo",
+            project_json,
+            sync_port,
+        )?;
         let banner = format!(
             "Sync: Rojo (`rojo serve {}{port_note}`) — connect the Rojo plugin in Roblox Studio.",
             project_json.display()
         );
-        Ok((SyncProcess::from_child("rojo", child), banner))
+        Ok((proc_handle, banner))
     }
 }
 
@@ -262,43 +301,12 @@ impl SyncBackend for ArgonAdapter {
         output_path: &Path,
         _ir: &ProjectIR,
     ) -> Result<Vec<String>, Diagnostic> {
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Diagnostic::error(
-                    codes::BUILD_FAILED,
-                    format!(
-                        "failed to create output directory {}: {e}",
-                        parent.display()
-                    ),
-                )
-            })?;
-        }
-
-        let output = Command::new("argon")
-            .arg("build")
-            .arg(project_json)
-            .arg("-o")
-            .arg(output_path)
-            .output()
-            .map_err(|e| {
-                Diagnostic::error(codes::BUILD_FAILED, format!("failed to invoke `argon build`: {e}"))
-                    .with_help(
-                        "install Argon CLI (`rokit add DervexHero/Argon`) and ensure `argon` is on PATH",
-                    )
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(Diagnostic::error(
-                codes::BUILD_FAILED,
-                format!("`argon build` failed: {detail}"),
-            ));
-        }
-
+        run_cli_sync_build(
+            "argon",
+            "install Argon CLI (`rokit add DervexHero/Argon`) and ensure `argon` is on PATH",
+            project_json,
+            output_path,
+        )?;
         Ok(Vec::new())
     }
 
@@ -308,31 +316,17 @@ impl SyncBackend for ArgonAdapter {
         _out_dir: &Path,
         sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic> {
-        let mut cmd = Command::new("argon");
-        cmd.arg("serve").arg(project_json);
-        if let Some(port) = sync_port {
-            cmd.arg("--port").arg(port.to_string());
-        }
-        let child = cmd
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| {
-                Diagnostic::error(codes::BUILD_FAILED, format!("failed to start `argon serve`: {e}"))
-                    .with_help(
-                        "install Argon CLI (`rokit add DervexHero/Argon`) or pass `--no-sync` to run the watcher without Argon",
-                    )
-            })?;
-
-        let port_note = match sync_port {
-            Some(p) => format!(" --port {p}"),
-            None => String::new(),
-        };
+        let (proc_handle, port_note) = spawn_cli_sync_serve(
+            "argon",
+            "install Argon CLI (`rokit add DervexHero/Argon`) or pass `--no-sync` to run the watcher without Argon",
+            project_json,
+            sync_port,
+        )?;
         let banner = format!(
             "Sync: Argon one-way (`argon serve {}{port_note}`) — keep Two-Way Sync OFF in the Argon Studio plugin so Studio never overwrites `.rogrid/out/`.",
             project_json.display()
         );
-        Ok((SyncProcess::from_child("argon", child), banner))
+        Ok((proc_handle, banner))
     }
 }
 

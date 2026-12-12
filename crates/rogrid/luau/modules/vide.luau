@@ -45,17 +45,19 @@ local function applySourceUpdate(
 	end
 end
 
-local function toSource<T>(
+local function createSource<T>(
 	Vide: any,
-	proxy: RoGrid.ClientStateProxy<T>
+	proxy: any,
+	readValue: () -> T?,
+	subscribeFn: ((T?, boolean) -> ()) -> RoGrid.StateConnection
 ): (() -> T?, () -> (), () -> boolean)
 	assertVide(Vide)
-	local lastVal: any = proxy.peek()
+	local lastVal: any = readValue()
 	local lastReady: boolean = proxy.isReady()
 	local valSrc = Vide.source(lastVal)
 	local readySrc = Vide.source(lastReady)
 
-	local conn = proxy.subscribe(function(nextVal: T?, nextReady: boolean)
+	local conn = subscribeFn(function(nextVal: T?, nextReady: boolean)
 		local valChanged = nextVal ~= lastVal
 		local readyChanged = nextReady ~= lastReady
 		lastVal = nextVal
@@ -81,82 +83,27 @@ local function toSource<T>(
 	end
 
 	return getValue, disconnect, getReady
+end
+
+local function toSource<T>(
+	Vide: any,
+	proxy: RoGrid.ClientStateProxy<T>
+): (() -> T?, () -> (), () -> boolean)
+	return createSource(Vide, proxy, proxy.peek, proxy.subscribe)
 end
 
 local function toManagedSource<T>(
 	Vide: any,
 	proxy: RoGrid.ClientManagedStateProxy<T>
 ): (() -> T?, () -> (), () -> boolean)
-	assertVide(Vide)
-	local lastVal: any = proxy.peek()
-	local lastReady: boolean = proxy.isReady()
-	local valSrc = Vide.source(lastVal)
-	local readySrc = Vide.source(lastReady)
-
-	local conn = proxy.subscribe(function(nextVal: T?, nextReady: boolean)
-		local valChanged = nextVal ~= lastVal
-		local readyChanged = nextReady ~= lastReady
-		lastVal = nextVal
-		lastReady = nextReady
-		applySourceUpdate(Vide, valSrc, readySrc, nextVal, nextReady, valChanged, readyChanged)
-	end)
-
-	local disconnected = false
-	local function disconnect()
-		if disconnected then
-			return
-		end
-		disconnected = true
-		conn:Disconnect()
-	end
-
-	local function getValue(): T?
-		return valSrc()
-	end
-
-	local function getReady(): boolean
-		return readySrc()
-	end
-
-	return getValue, disconnect, getReady
+	return createSource(Vide, proxy, proxy.peek, proxy.subscribe)
 end
 
 local function toMapSource<K, T>(
 	Vide: any,
 	map: RoGrid.ClientMapProxy<K, T>
 ): (() -> { [K]: T }?, () -> (), () -> boolean)
-	assertVide(Vide)
-	local lastVal: any = map.peekAll()
-	local lastReady: boolean = map.isReady()
-	local valSrc = Vide.source(lastVal)
-	local readySrc = Vide.source(lastReady)
-
-	local conn = map.subscribe(function(nextVal: { [K]: T }?, nextReady: boolean)
-		local valChanged = nextVal ~= lastVal
-		local readyChanged = nextReady ~= lastReady
-		lastVal = nextVal
-		lastReady = nextReady
-		applySourceUpdate(Vide, valSrc, readySrc, nextVal, nextReady, valChanged, readyChanged)
-	end)
-
-	local disconnected = false
-	local function disconnect()
-		if disconnected then
-			return
-		end
-		disconnected = true
-		conn:Disconnect()
-	end
-
-	local function getValue(): { [K]: T }?
-		return valSrc()
-	end
-
-	local function getReady(): boolean
-		return readySrc()
-	end
-
-	return getValue, disconnect, getReady
+	return createSource(Vide, map, map.peekAll, map.subscribe)
 end
 
 local function toMapEntrySource<K, T>(
@@ -164,38 +111,11 @@ local function toMapEntrySource<K, T>(
 	map: RoGrid.ClientMapProxy<K, T>,
 	key: K
 ): (() -> T?, () -> (), () -> boolean)
-	assertVide(Vide)
-	local lastVal: any = map.peek(key)
-	local lastReady: boolean = map.isReady()
-	local valSrc = Vide.source(lastVal)
-	local readySrc = Vide.source(lastReady)
-
-	local conn = map.subscribeKey(key, function(nextVal: T?, nextReady: boolean)
-		local valChanged = nextVal ~= lastVal
-		local readyChanged = nextReady ~= lastReady
-		lastVal = nextVal
-		lastReady = nextReady
-		applySourceUpdate(Vide, valSrc, readySrc, nextVal, nextReady, valChanged, readyChanged)
+	return createSource(Vide, map, function(): T?
+		return map.peek(key)
+	end, function(cb: (T?, boolean) -> ())
+		return map.subscribeKey(key, cb)
 	end)
-
-	local disconnected = false
-	local function disconnect()
-		if disconnected then
-			return
-		end
-		disconnected = true
-		conn:Disconnect()
-	end
-
-	local function getValue(): T?
-		return valSrc()
-	end
-
-	local function getReady(): boolean
-		return readySrc()
-	end
-
-	return getValue, disconnect, getReady
 end
 
 return table.freeze({

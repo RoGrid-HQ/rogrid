@@ -36,6 +36,10 @@ local bufWriteU16 = buffer.writeu16
 local bufReadU16 = buffer.readu16
 local bufWriteU32 = buffer.writeu32
 local bufReadU32 = buffer.readu32
+local bufWriteI16 = buffer.writei16
+local bufReadI16 = buffer.readi16
+local bufWriteI32 = buffer.writei32
+local bufReadI32 = buffer.readi32
 local bufWriteF32 = buffer.writef32
 local bufReadF32 = buffer.readf32
 local bufWriteStr = buffer.writestring
@@ -233,24 +237,10 @@ function Codec.ensure(buf: buffer, off: number, needed: number, maxBytes: number
 	if target > maxBytes then
 		error("packet exceeds maximum wire size", 0)
 	end
-	local cap = bufEnsureLen(buf)
-	if target <= cap then
+	if target <= bufEnsureLen(buf) then
 		return buf
 	end
-	local nextCap = cap
-	if nextCap < 32 then
-		nextCap = 32
-	end
-	while nextCap < target do
-		nextCap *= 2
-	end
-	if nextCap > maxBytes then
-		nextCap = maxBytes
-	end
-	local grown = bufCreate(nextCap)
-	if off > 0 then
-		bufCopy(grown, 0, buf, 0, off)
-	end
+	local grown = Codec.grow(buf, off, needed, maxBytes)
 	return grown
 end
 
@@ -299,13 +289,30 @@ function Codec.encodeFixed(
 	writerFn: (buffer, { any }?, ...any) -> number?,
 	...: any
 ): (boolean, any, { any }?, number)
-	local out = buffer.create(fixedBytes)
+	local out = bufCreate(fixedBytes)
 	local refs: { any }? = if hasRefs then {} else nil
 	local ok, refCount = pcall(writerFn, out, refs, ...)
 	if not ok then
 		return false, tostring(refCount), nil, 0
 	end
 	return true, out, refs, if type(refCount) == "number" then refCount else 0
+end
+
+local function writeCompactVarint(buf: buffer, off: number, n: number, maxBytes: number): (buffer, number)
+	if n < 254 then
+		buf = Codec.ensure(buf, off, 1, maxBytes)
+		bufWriteU8(buf, off, n)
+		return buf, off + 1
+	elseif n < 65536 then
+		buf = Codec.ensure(buf, off, 3, maxBytes)
+		bufWriteU8(buf, off, 254)
+		bufWriteU16(buf, off + 1, n)
+		return buf, off + 3
+	end
+	buf = Codec.ensure(buf, off, 5, maxBytes)
+	bufWriteU8(buf, off, 255)
+	bufWriteU32(buf, off + 1, n)
+	return buf, off + 5
 end
 
 -- Compact length prefix (supports values up to 1 MiB+ for configurable max_packet_bytes):
@@ -316,30 +323,17 @@ function Codec.writeLen(buf: buffer, off: number, n: number, maxBytes: number): 
 	if n < 0 or n > maxBytes then
 		error("length out of range", 0)
 	end
-	if n < 254 then
-		buf = Codec.ensure(buf, off, 1, maxBytes)
-		buffer.writeu8(buf, off, n)
-		return buf, off + 1
-	elseif n < 65536 then
-		buf = Codec.ensure(buf, off, 3, maxBytes)
-		buffer.writeu8(buf, off, 254)
-		buffer.writeu16(buf, off + 1, n)
-		return buf, off + 3
-	end
-	buf = Codec.ensure(buf, off, 5, maxBytes)
-	buffer.writeu8(buf, off, 255)
-	buffer.writeu32(buf, off + 1, n)
-	return buf, off + 5
+	return writeCompactVarint(buf, off, n, maxBytes)
 end
 
 function Codec.readLen(buf: buffer, off: number): (number, number)
-	local first = buffer.readu8(buf, off)
+	local first = bufReadU8(buf, off)
 	if first < 254 then
 		return first, off + 1
 	elseif first == 254 then
-		return buffer.readu16(buf, off + 1), off + 3
+		return bufReadU16(buf, off + 1), off + 3
 	end
-	return buffer.readu32(buf, off + 1), off + 5
+	return bufReadU32(buf, off + 1), off + 5
 end
 
 function Codec.readLenAt(buf: buffer, off: number, len: number): (boolean, number, number)
@@ -372,20 +366,7 @@ function Codec.writeU32Compact(buf: buffer, off: number, n: number, maxBytes: nu
 	if type(n) ~= "number" or n ~= n or n < 0 or n > 4294967295 or n % 1 ~= 0 then
 		error("expected unsigned integer", 0)
 	end
-	if n < 254 then
-		buf = Codec.ensure(buf, off, 1, maxBytes)
-		buffer.writeu8(buf, off, n)
-		return buf, off + 1
-	elseif n < 65536 then
-		buf = Codec.ensure(buf, off, 3, maxBytes)
-		buffer.writeu8(buf, off, 254)
-		buffer.writeu16(buf, off + 1, n)
-		return buf, off + 3
-	end
-	buf = Codec.ensure(buf, off, 5, maxBytes)
-	buffer.writeu8(buf, off, 255)
-	buffer.writeu32(buf, off + 1, n)
-	return buf, off + 5
+	return writeCompactVarint(buf, off, n, maxBytes)
 end
 
 Codec.readU32Compact = Codec.readLen
@@ -634,15 +615,31 @@ end
 
 -- Primitive & Roblox datatype codecs
 
+local function ensureAndWriteLen(buf: buffer, off: number, len: number, maxBytes: number): (buffer, number)
+	if len < 254 then
+		buf = Codec.ensure(buf, off, 1 + len, maxBytes)
+		bufWriteU8(buf, off, len)
+		return buf, off + 1
+	elseif len < 65536 then
+		buf = Codec.ensure(buf, off, 3 + len, maxBytes)
+		bufWriteU8(buf, off, 254)
+		bufWriteU16(buf, off + 1, len)
+		return buf, off + 3
+	end
+	buf = Codec.ensure(buf, off, 5 + len, maxBytes)
+	bufWriteU8(buf, off, 255)
+	bufWriteU32(buf, off + 1, len)
+	return buf, off + 5
+end
+
 function Codec.writeString(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
 	if type(v) ~= "string" then
 		error("expected string", 0)
 	end
 	local len = #v
-	buf, off = Codec.writeLen(buf, off, len, maxBytes)
+	buf, off = ensureAndWriteLen(buf, off, len, maxBytes)
 	if len > 0 then
-		buf = Codec.ensure(buf, off, len, maxBytes)
-		buffer.writestring(buf, off, v, len)
+		bufWriteStr(buf, off, v, len)
 		off += len
 	end
 	return buf, off
@@ -653,19 +650,17 @@ function Codec.readString(buf: buffer, off: number): (string, number)
 	if len == 0 then
 		return "", nextOff
 	end
-	local s = buffer.readstring(buf, nextOff, len)
-	return s, nextOff + len
+	return bufReadStr(buf, nextOff, len), nextOff + len
 end
 
 function Codec.writeBuffer(buf: buffer, off: number, v: any, maxBytes: number): (buffer, number)
 	if type(v) ~= "buffer" then
 		error("expected buffer", 0)
 	end
-	local len = buffer.len(v)
-	buf, off = Codec.writeLen(buf, off, len, maxBytes)
+	local len = bufEnsureLen(v)
+	buf, off = ensureAndWriteLen(buf, off, len, maxBytes)
 	if len > 0 then
-		buf = Codec.ensure(buf, off, len, maxBytes)
-		buffer.copy(buf, off, v, 0, len)
+		bufCopy(buf, off, v, 0, len)
 		off += len
 	end
 	return buf, off
@@ -673,12 +668,12 @@ end
 
 function Codec.readBuffer(buf: buffer, off: number): (buffer, number)
 	local len, nextOff = Codec.readLen(buf, off)
-	local out = buffer.create(len)
+	local out = bufCreate(len)
 	if len > 0 then
-		if nextOff + len > buffer.len(buf) then
+		if nextOff + len > bufEnsureLen(buf) then
 			error("truncated buffer", 0)
 		end
-		buffer.copy(out, 0, buf, nextOff, len)
+		bufCopy(out, 0, buf, nextOff, len)
 	end
 	return out, nextOff + len
 end
@@ -717,14 +712,14 @@ function Codec.writeVector2(buf: buffer, off: number, v: any, maxBytes: number):
 		error("Vector2 contains non-finite component", 0)
 	end
 	buf = Codec.ensure(buf, off, 8, maxBytes)
-	buffer.writef32(buf, off, x)
-	buffer.writef32(buf, off + 4, y)
+	bufWriteF32(buf, off, x)
+	bufWriteF32(buf, off + 4, y)
 	return buf, off + 8
 end
 
 function Codec.readVector2(buf: buffer, off: number): (any, number)
-	local x = buffer.readf32(buf, off)
-	local y = buffer.readf32(buf, off + 4)
+	local x = bufReadF32(buf, off)
+	local y = bufReadF32(buf, off + 4)
 	if not (isFinite(x) and isFinite(y)) then
 		error("non-finite Vector2", 0)
 	end
@@ -737,16 +732,16 @@ function Codec.writeVector3int16(buf: buffer, off: number, v: any, maxBytes: num
 		error("expected Vector3int16", 0)
 	end
 	buf = Codec.ensure(buf, off, 6, maxBytes)
-	buffer.writei16(buf, off, v.X)
-	buffer.writei16(buf, off + 2, v.Y)
-	buffer.writei16(buf, off + 4, v.Z)
+	bufWriteI16(buf, off, v.X)
+	bufWriteI16(buf, off + 2, v.Y)
+	bufWriteI16(buf, off + 4, v.Z)
 	return buf, off + 6
 end
 
 function Codec.readVector3int16(buf: buffer, off: number): (any, number)
-	local x = buffer.readi16(buf, off)
-	local y = buffer.readi16(buf, off + 2)
-	local z = buffer.readi16(buf, off + 4)
+	local x = bufReadI16(buf, off)
+	local y = bufReadI16(buf, off + 2)
+	local z = bufReadI16(buf, off + 4)
 	local ctor = getCtor("Vector3int16", Vector3int16)
 	return ctor.new(x, y, z), off + 6
 end
@@ -756,14 +751,14 @@ function Codec.writeVector2int16(buf: buffer, off: number, v: any, maxBytes: num
 		error("expected Vector2int16", 0)
 	end
 	buf = Codec.ensure(buf, off, 4, maxBytes)
-	buffer.writei16(buf, off, v.X)
-	buffer.writei16(buf, off + 2, v.Y)
+	bufWriteI16(buf, off, v.X)
+	bufWriteI16(buf, off + 2, v.Y)
 	return buf, off + 4
 end
 
 function Codec.readVector2int16(buf: buffer, off: number): (any, number)
-	local x = buffer.readi16(buf, off)
-	local y = buffer.readi16(buf, off + 2)
+	local x = bufReadI16(buf, off)
+	local y = bufReadI16(buf, off + 2)
 	local ctor = getCtor("Vector2int16", Vector2int16)
 	return ctor.new(x, y), off + 4
 end
@@ -777,16 +772,16 @@ function Codec.writeColor3(buf: buffer, off: number, v: any, maxBytes: number): 
 		error("Color3 contains non-finite component", 0)
 	end
 	buf = Codec.ensure(buf, off, 12, maxBytes)
-	buffer.writef32(buf, off, r)
-	buffer.writef32(buf, off + 4, g)
-	buffer.writef32(buf, off + 8, b)
+	bufWriteF32(buf, off, r)
+	bufWriteF32(buf, off + 4, g)
+	bufWriteF32(buf, off + 8, b)
 	return buf, off + 12
 end
 
 function Codec.readColor3(buf: buffer, off: number): (any, number)
-	local r = buffer.readf32(buf, off)
-	local g = buffer.readf32(buf, off + 4)
-	local b = buffer.readf32(buf, off + 8)
+	local r = bufReadF32(buf, off)
+	local g = bufReadF32(buf, off + 4)
+	local b = bufReadF32(buf, off + 8)
 	if not (isFinite(r) and isFinite(g) and isFinite(b)) then
 		error("non-finite Color3", 0)
 	end
@@ -803,12 +798,12 @@ function Codec.writeBrickColor(buf: buffer, off: number, v: any, maxBytes: numbe
 		error("invalid BrickColor number", 0)
 	end
 	buf = Codec.ensure(buf, off, 2, maxBytes)
-	buffer.writeu16(buf, off, num)
+	bufWriteU16(buf, off, num)
 	return buf, off + 2
 end
 
 function Codec.readBrickColor(buf: buffer, off: number): (any, number)
-	local num = buffer.readu16(buf, off)
+	local num = bufReadU16(buf, off)
 	local ctor = getCtor("BrickColor", BrickColor)
 	local bc = ctor.new(num)
 	if bc.Number ~= num then
@@ -826,14 +821,14 @@ function Codec.writeUDim(buf: buffer, off: number, v: any, maxBytes: number): (b
 		error("UDim contains non-finite component", 0)
 	end
 	buf = Codec.ensure(buf, off, 8, maxBytes)
-	buffer.writef32(buf, off, scale)
-	buffer.writei32(buf, off + 4, offsetVal)
+	bufWriteF32(buf, off, scale)
+	bufWriteI32(buf, off + 4, offsetVal)
 	return buf, off + 8
 end
 
 function Codec.readUDim(buf: buffer, off: number): (any, number)
-	local scale = buffer.readf32(buf, off)
-	local offsetVal = buffer.readi32(buf, off + 4)
+	local scale = bufReadF32(buf, off)
+	local offsetVal = bufReadI32(buf, off + 4)
 	if not isFinite(scale) then
 		error("non-finite UDim", 0)
 	end
@@ -854,18 +849,18 @@ function Codec.writeUDim2(buf: buffer, off: number, v: any, maxBytes: number): (
 		error("UDim2 contains non-finite component", 0)
 	end
 	buf = Codec.ensure(buf, off, 16, maxBytes)
-	buffer.writef32(buf, off, x.Scale)
-	buffer.writei32(buf, off + 4, x.Offset)
-	buffer.writef32(buf, off + 8, y.Scale)
-	buffer.writei32(buf, off + 12, y.Offset)
+	bufWriteF32(buf, off, x.Scale)
+	bufWriteI32(buf, off + 4, x.Offset)
+	bufWriteF32(buf, off + 8, y.Scale)
+	bufWriteI32(buf, off + 12, y.Offset)
 	return buf, off + 16
 end
 
 function Codec.readUDim2(buf: buffer, off: number): (any, number)
-	local xs = buffer.readf32(buf, off)
-	local xo = buffer.readi32(buf, off + 4)
-	local ys = buffer.readf32(buf, off + 8)
-	local yo = buffer.readi32(buf, off + 12)
+	local xs = bufReadF32(buf, off)
+	local xo = bufReadI32(buf, off + 4)
+	local ys = bufReadF32(buf, off + 8)
+	local yo = bufReadI32(buf, off + 12)
 	if not (isFinite(xs) and isFinite(ys)) then
 		error("non-finite UDim2", 0)
 	end
@@ -1236,27 +1231,11 @@ function Codec.writeCFrameArray(buf: buffer, off: number, arr: any, maxBytes: nu
 end
 
 function Codec.readCFrameArray(buf: buffer, off: number, len: number): ({ any }, number)
-	if off >= len then
+	local okLen, count, nextOff = Codec.readLenAt(buf, off, len)
+	if not okLen then
 		error("truncated CFrame array", 0)
 	end
-	local b0 = bufReadU8(buf, off)
-	local count: number
-	if b0 < 254 then
-		count = b0
-		off += 1
-	elseif b0 == 254 then
-		if off + 3 > len then
-			error("truncated CFrame array length", 0)
-		end
-		count = bufReadU16(buf, off + 1)
-		off += 3
-	else
-		if off + 5 > len then
-			error("truncated CFrame array length", 0)
-		end
-		count = bufReadU32(buf, off + 1)
-		off += 5
-	end
+	off = nextOff
 	if count == 0 then
 		return {}, off
 	end
@@ -1318,11 +1297,13 @@ function Codec.readCFrameArray(buf: buffer, off: number, len: number): ({ any },
 	error("invalid CFrame array mode", 0)
 end
 
+local function writeCFrameArrayPacketWriter(buf: buffer, off: number, _refs: { any }?, arr: any, maxBytes: number): (buffer, number)
+	return Codec.writeCFrameArray(buf, off, arr, maxBytes)
+end
+
 --- Packet encoder for top-level single `Array<CFrame>` endpoints.
 function Codec.encodeCFrameArrayPacket(arr: any, maxBytes: number): (boolean, any, { any }?, number)
-	return Codec.encodeDynamic(maxBytes, false, function(buf, off)
-		return Codec.writeCFrameArray(buf, off, arr, maxBytes)
-	end)
+	return Codec.encodeDynamic(maxBytes, false, writeCFrameArrayPacketWriter, arr, maxBytes)
 end
 
 --- Exact-bounds packet decoder for top-level single `Array<CFrame>` endpoints.
@@ -1526,18 +1507,6 @@ end
 
 Codec.deepFreeze = State.deepFreeze
 Codec.deepEqual = State.deepEqual
-
-function Codec.buffersEqual(a: any, b: any): boolean
-	if a == b then
-		return true
-	end
-	if type(a) ~= "buffer" or type(b) ~= "buffer" then
-		return false
-	end
-	if bufEnsureLen(a) ~= bufEnsureLen(b) then
-		return false
-	end
-	return buffer.tostring(a) == buffer.tostring(b)
-end
+Codec.buffersEqual = State.buffersEqual
 
 return table.freeze(Codec)

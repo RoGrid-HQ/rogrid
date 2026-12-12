@@ -513,4 +513,95 @@ function Env.createRemoteResolver(
 	end
 end
 
+local function findChildCaseInsensitive(container: any, name: string): any?
+	if container == nil then
+		return nil
+	end
+	local okExact, exact = pcall(function()
+		return container:FindFirstChild(name)
+	end)
+	if okExact and exact ~= nil then
+		return exact
+	end
+	local okChildren, children = pcall(function()
+		return container:GetChildren()
+	end)
+	if okChildren and type(children) == "table" then
+		local lower = string.lower(name)
+		for _, child in ipairs(children) do
+			if string.lower(tostring(child.Name)) == lower then
+				return child
+			end
+		end
+	end
+	return nil
+end
+
+function Env.resolveServerLib(tag: string, libName: string, optsLib: any, defaultLoader: (() -> any)?): any
+	if optsLib ~= nil then
+		return optsLib
+	end
+	if defaultLoader ~= nil then
+		return defaultLoader()
+	end
+	local serverStorage = Env.getServerStorage()
+	if serverStorage ~= nil then
+		local sp = findChildCaseInsensitive(serverStorage, "ServerPackages")
+		local found = findChildCaseInsensitive(sp, libName) or findChildCaseInsensitive(serverStorage, libName)
+		if found ~= nil then
+			return (require :: any)(found)
+		end
+	end
+	local repStorage = Env.getReplicatedStorage()
+	if repStorage ~= nil then
+		local pkgs = findChildCaseInsensitive(repStorage, "Packages")
+		if findChildCaseInsensitive(pkgs, libName) ~= nil then
+			error(
+				string.format(
+					"RoGrid (%s): found %s in ReplicatedStorage.Packages; move it to ServerPackages so server DataStore code is not replicated to clients, or pass { lib = ... }",
+					tag,
+					libName
+				),
+				3
+			)
+		end
+	end
+	error(
+		string.format(
+			"RoGrid (%s): could not find %s in ServerStorage.ServerPackages; install it via Wally/Pesde, place it in ServerPackages/, or pass { lib = require(...) }",
+			tag,
+			libName
+		),
+		3
+	)
+end
+
+function Env.resolveMockOption(tag: string, storeName: string, mockOpt: any): boolean
+	if mockOpt ~= nil and type(mockOpt) ~= "boolean" and mockOpt ~= "studio" then
+		error(string.format("RoGrid (%s): options.mock must be a boolean or \"studio\"", tag), 3)
+	end
+	local inStudio = Env.isStudioEnv()
+	if mockOpt == true and not inStudio then
+		error(
+			string.format(
+				"RoGrid (%s): store '%s' has mock = true outside Studio; use mock = \"studio\" or mock = RunService:IsStudio() instead so live player data is never silently dropped",
+				tag,
+				storeName
+			),
+			3
+		)
+	end
+	return if mockOpt == "studio" then inStudio else mockOpt == true
+end
+
+function Env.isPlayerConnected(player: any, left: boolean): boolean
+	return not left and player.Parent == Env.getPlayers()
+end
+
+function Env.assertOptionalFn(tag: string, name: string, value: any)
+	if value ~= nil and type(value) ~= "function" then
+		error(string.format("RoGrid (%s): options.%s must be a function", tag, name), 3)
+	end
+end
+
 return table.freeze(Env)

@@ -280,8 +280,11 @@ function Server.initServer(
 		activeInspector.attachNetRoot(root)
 	end
 
-	if schema.server ~= nil then
-		for modulePath, endpoints in pairs(schema.server) do
+	local function ensureEndpointRemotes(folder: any, moduleMap: { [string]: { [string]: any } }?, sinkServerEvent: boolean)
+		if moduleMap == nil then
+			return
+		end
+		for modulePath, endpoints in pairs(moduleMap) do
 			for endpointName, epSchema in pairs(endpoints) do
 				local isBatched = reliableBatchEnabled
 					and epSchema.batchId ~= nil
@@ -293,32 +296,18 @@ function Server.initServer(
 						else "RemoteEvent"
 					local remote = Env.createInstance(className)
 					remote.Name = Env.makeRemoteName(modulePath, endpointName)
-					remote.Parent = serverFolder
+					if sinkServerEvent then
+						-- Sink client->server sends on client-bound remotes so exploiters cannot queue payloads
+						remote.OnServerEvent:Connect(Env.noop)
+					end
+					remote.Parent = folder
 				end
 			end
 		end
 	end
 
-	if schema.client ~= nil then
-		for modulePath, endpoints in pairs(schema.client) do
-			for endpointName, epSchema in pairs(endpoints) do
-				local isBatched = reliableBatchEnabled
-					and epSchema.batchId ~= nil
-					and epSchema.readArgs ~= nil
-					and (epSchema.kind ~= "request" or epSchema.replyBatchId ~= nil)
-				if not isBatched then
-					local className = if epSchema.kind == "unreliable"
-						then "UnreliableRemoteEvent"
-						else "RemoteEvent"
-					local remote = Env.createInstance(className)
-					remote.Name = Env.makeRemoteName(modulePath, endpointName)
-					-- Sink client->server sends on client-bound remotes so exploiters cannot queue payloads
-					remote.OnServerEvent:Connect(Env.noop)
-					remote.Parent = clientFolder
-				end
-			end
-		end
-	end
+	ensureEndpointRemotes(serverFolder, schema.server, false)
+	ensureEndpointRemotes(clientFolder, schema.client, true)
 
 	local stateRemote = Env.createInstance("RemoteEvent")
 	stateRemote.Name = Env.STATE_REMOTE_NAME
@@ -655,6 +644,41 @@ local function recordCheckStep(
 	end
 end
 
+local function runChecksSyncBody(
+	checks: { Check },
+	endpointInfo: Endpoint,
+	player: any,
+	trace: any?,
+	checkLabels: { string }?,
+	stateBox: { number },
+	...: any
+): (boolean, number, string, string, string?)
+	for i = 1, #checks do
+		stateBox[1] = i
+		local stepStart = if trace ~= nil then Env.getClock() else 0
+		local ok, allowed, reason = pcall(checks[i], player, endpointInfo, ...)
+		if not ok then
+			local detail = Env.sanitizeControlText(Env.safeToString(allowed))
+			recordCheckStep(trace, checkLabels, i, "error", stepStart, detail)
+			return false, i, "error", detail, nil
+		end
+		if type(allowed) ~= "boolean" then
+			local gotType = typeof(allowed)
+			recordCheckStep(trace, checkLabels, i, "non-bool", stepStart, gotType)
+			return false, i, "non-bool", gotType, nil
+		end
+		if not allowed then
+			local rsn = if type(reason) == "string" then reason else nil
+			recordCheckStep(trace, checkLabels, i, "reject", stepStart, rsn)
+			return false, i, "reject", "", rsn
+		end
+		recordCheckStep(trace, checkLabels, i, "pass", stepStart, nil)
+	end
+	return true, 0, "ok", "", nil
+end
+
+local checkSyncIndexBox = { 0 }
+
 local function runChecksSync(
 	checks: { Check },
 	remoteName: string,
@@ -664,33 +688,11 @@ local function runChecksSync(
 	checkLabels: { string }?,
 	...: any
 ): (boolean, string?, string?)
-	local failedIndex = 0
-	local co = coroutine.create(function(...: any): (boolean, number, string, string, string?)
-		for i = 1, #checks do
-			failedIndex = i
-			local stepStart = if trace ~= nil then Env.getClock() else 0
-			local ok, allowed, reason = pcall(checks[i], player, endpointInfo, ...)
-			if not ok then
-				local detail = Env.sanitizeControlText(Env.safeToString(allowed))
-				recordCheckStep(trace, checkLabels, i, "error", stepStart, detail)
-				return false, i, "error", detail, nil
-			end
-			if type(allowed) ~= "boolean" then
-				local gotType = typeof(allowed)
-				recordCheckStep(trace, checkLabels, i, "non-bool", stepStart, gotType)
-				return false, i, "non-bool", gotType, nil
-			end
-			if not allowed then
-				local rsn = if type(reason) == "string" then reason else nil
-				recordCheckStep(trace, checkLabels, i, "reject", stepStart, rsn)
-				return false, i, "reject", "", rsn
-			end
-			recordCheckStep(trace, checkLabels, i, "pass", stepStart, nil)
-		end
-		return true, 0, "ok", "", nil
-	end)
-
-	local resumeOk, result, fIdx, fKind, fDetail, fReason = coroutine.resume(co, ...)
+	checkSyncIndexBox[1] = 0
+	local co = coroutine.create(runChecksSyncBody)
+	local resumeOk, result, fIdx, fKind, fDetail, fReason =
+		coroutine.resume(co, checks, endpointInfo, player, trace, checkLabels, checkSyncIndexBox, ...)
+	local failedIndex = checkSyncIndexBox[1]
 	if not resumeOk then
 		pcall(coroutine.close, co)
 		local detail = Env.sanitizeControlText(Env.safeToString(result))

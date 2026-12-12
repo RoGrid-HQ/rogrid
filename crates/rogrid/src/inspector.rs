@@ -1996,13 +1996,24 @@ impl InspectorStore {
 
     /// Looks up a single event by `(session_id, seq)` across both the general and failure rings.
     pub fn query_event_by_seq_json(&self, session_id: Option<&str>, seq: u64) -> Option<Vec<u8>> {
+        fn find_by_seq(
+            ring: &VecDeque<Arc<InspectorEvent>>,
+            seq: u64,
+        ) -> Option<&Arc<InspectorEvent>> {
+            let (front, back) = ring.as_slices();
+            front
+                .binary_search_by_key(&seq, |e| e.seq)
+                .ok()
+                .map(|i| &front[i])
+                .or_else(|| {
+                    back.binary_search_by_key(&seq, |e| e.seq)
+                        .ok()
+                        .map(|i| &back[i])
+                })
+        }
         let sess = self.resolve_session(session_id)?;
-        let ev_arc = sess
-            .events
-            .iter()
-            .rev()
-            .find(|e| e.seq == seq)
-            .or_else(|| sess.failure_events.iter().rev().find(|e| e.seq == seq))?;
+        let ev_arc =
+            find_by_seq(&sess.events, seq).or_else(|| find_by_seq(&sess.failure_events, seq))?;
         let ev = ev_arc.as_ref();
         let decl = self.index.endpoints.get(&ev.endpoint);
         let enriched = DirectEnrichedEvent {
