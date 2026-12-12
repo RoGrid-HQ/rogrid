@@ -63,18 +63,20 @@ rogrid plugin install
 As you rename parts or add `CollectionService` tags in Studio, the plugin streams changes straight into `rogrid dev` in real time with no `.rbxl` saves needed.
 
 </TabItem>
-<TabItem label="Saved Place File (.rbxl)">
+<TabItem label="Saved Place File (.rbxl / .rbx)">
 
-Point `project.place` in `rogrid.toml` at your saved Studio place file:
+Point `[world] file` in `rogrid.toml` at your saved Studio place or Roblox Archive file:
 
 ```toml title="rogrid.toml"
 [project]
 name = "my-game"
-place = "map.rbxl"
+
+[world]
+file = "maps/main.rbxl" # .rbxl, .rbxlx, or .rbx
 extra_tags = ["RuntimeSpawned", "BossEnemy"]
 ```
 
-RoGrid merges `Workspace` and Studio services into `.rogrid/sourcemap.json`, turns `RoGrid.tag(...)`'s first argument into a strict union of your real tag names, and watches `map.rbxl` during `rogrid dev`. Use `extra_tags` for tags added only by scripts at runtime.
+RoGrid merges `Workspace` and Studio services into `.rogrid/sourcemap.json`, turns `RoGrid.tag(...)`'s first argument into a strict union of your real tag names, and watches `maps/main.rbxl` during `rogrid dev`. Use `extra_tags` for tags added only by scripts at runtime.
 
 </TabItem>
 </Tabs>

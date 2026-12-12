@@ -4,9 +4,130 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    BatchMode, DEFAULT_MAX_BATCH_MESSAGES, DEFAULT_MAX_PACKET_BYTES, WireEncoding,
+    BatchMode, DEFAULT_MAX_BATCH_MESSAGES, DEFAULT_MAX_PACKET_BYTES, ResolvedPlaceConfig,
+    RoGridConfig, WireEncoding,
 };
 use crate::world::WorldData;
+
+/// Compilation scope for a Luau module: global (`src/`), shared group (`src/groups/<g>/`),
+/// or single place (`src/places/<p>/`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "lowercase")]
+pub enum Scope {
+    #[default]
+    Global,
+    Group(String),
+    Place(String),
+}
+
+impl Scope {
+    pub fn is_global(&self) -> bool {
+        matches!(self, Scope::Global)
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Scope::Global => "global".to_string(),
+            Scope::Group(g) => format!("group `{g}`"),
+            Scope::Place(p) => format!("place `{p}`"),
+        }
+    }
+
+    /// Collision-proof canonical key combining scope and module path.
+    /// Avoids `:` (reserved for `module::endpoint`) and `.` (split by stack-trace parser).
+    pub fn canonical_module_key(&self, module_path: &str) -> String {
+        match self {
+            Scope::Global => module_path.to_string(),
+            Scope::Group(g) => format!("@groups/{g}/{module_path}"),
+            Scope::Place(p) => format!("@places/{p}/{module_path}"),
+        }
+    }
+
+    /// Returns true if modules in `self` ship to `place`.
+    pub fn included_in_place(&self, place: &ResolvedPlaceConfig) -> bool {
+        match self {
+            Scope::Global => true,
+            Scope::Group(g) => place.groups.iter().any(|pg| pg == g),
+            Scope::Place(p) => place.is_multi_place && place.id == *p,
+        }
+    }
+
+    /// Returns true if a module in `self` is statically allowed to import a module in `target`.
+    /// Rule: every place that includes `self` must also include `target`.
+    pub fn can_import(&self, target: &Scope, config: &RoGridConfig) -> bool {
+        match (self, target) {
+            (_, Scope::Global) => true,
+            (Scope::Global, _) => false,
+            (Scope::Group(a), Scope::Group(b)) => a == b,
+            (Scope::Group(_), Scope::Place(_)) => false,
+            (Scope::Place(a), Scope::Place(b)) => a == b,
+            (Scope::Place(p), Scope::Group(g)) => config
+                .places
+                .get(p)
+                .is_some_and(|pcfg| pcfg.groups.iter().any(|pg| pg == g)),
+        }
+    }
+
+    /// Relative path inside `<Service>/RoGrid/` for compiled Luau output (without `.luau` extension).
+    pub fn emitted_rel_path(&self, realm: Realm, module_path: &str) -> String {
+        let realm_dir = match realm {
+            Realm::Server => "Server",
+            Realm::Client => "Client",
+            Realm::Shared => "Shared",
+            Realm::First => "First",
+        };
+        match self {
+            Scope::Global => format!("{realm_dir}/{module_path}"),
+            Scope::Group(g) => format!("Groups/{g}/{realm_dir}/{module_path}"),
+            Scope::Place(p) => format!("Places/{p}/{realm_dir}/{module_path}"),
+        }
+    }
+
+    /// Relative path inside `.rogrid/stubs/net/` (lowercase segments, without `.luau`).
+    pub fn net_stub_rel_path(&self, realm: Realm, module_path: &str) -> String {
+        let realm_dir = realm.as_str();
+        match self {
+            Scope::Global => format!("{realm_dir}/{module_path}"),
+            Scope::Group(g) => format!("groups/{g}/{realm_dir}/{module_path}"),
+            Scope::Place(p) => format!("places/{p}/{realm_dir}/{module_path}"),
+        }
+    }
+
+    /// Relative path inside `ReplicatedStorage/RoGrid/Net/` (PascalCase containers, without `.luau`).
+    pub fn net_runtime_rel_path(&self, realm: Realm, module_path: &str) -> String {
+        let realm_dir = match realm {
+            Realm::Server => "Server",
+            Realm::Client => "Client",
+            Realm::Shared => "Shared",
+            Realm::First => "First",
+        };
+        match self {
+            Scope::Global => format!("{realm_dir}/{module_path}"),
+            Scope::Group(g) => format!("Groups/{g}/{realm_dir}/{module_path}"),
+            Scope::Place(p) => format!("Places/{p}/{realm_dir}/{module_path}"),
+        }
+    }
+
+    /// Original user alias string for a module in this scope (e.g. `@places/trench/server/Boss`).
+    pub fn alias_path(&self, realm: Realm, module_path: &str) -> String {
+        let r = realm.as_str();
+        match self {
+            Scope::Global => format!("@{r}/{module_path}"),
+            Scope::Group(g) => format!("@groups/{g}/{r}/{module_path}"),
+            Scope::Place(p) => format!("@places/{p}/{r}/{module_path}"),
+        }
+    }
+
+    /// Original user `@net/*` alias string for a module in this scope.
+    pub fn net_alias_path(&self, realm: Realm, module_path: &str) -> String {
+        let r = realm.as_str();
+        match self {
+            Scope::Global => format!("@net/{r}/{module_path}"),
+            Scope::Group(g) => format!("@net/groups/{g}/{r}/{module_path}"),
+            Scope::Place(p) => format!("@net/places/{p}/{r}/{module_path}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -417,6 +538,8 @@ pub struct TagBindingDef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleIR {
+    #[serde(default)]
+    pub scope: Scope,
     pub realm: Realm,
     /// POSIX-style module path without extension (e.g. `"Lobby"`, `"ui/Notifications"`, `"main"`).
     pub module_path: String,
@@ -452,6 +575,16 @@ pub struct ModuleIR {
 }
 
 impl ModuleIR {
+    /// Collision-proof canonical module key (`Shop`, `@groups/<g>/Shop`, or `@places/<p>/Shop`).
+    pub fn canonical_key(&self) -> String {
+        self.scope.canonical_module_key(&self.module_path)
+    }
+
+    /// Relative path inside `<Service>/RoGrid/` (without `.luau`).
+    pub fn emitted_rel_path(&self) -> String {
+        self.scope.emitted_rel_path(self.realm, &self.module_path)
+    }
+
     /// Returns true if this module must be auto-required by `RoGridBoot.{server,client}`:
     /// declares `RoGrid.tag(...)`, `RoGrid.onPlayer(...)`, or imports an `auto_boot` `@rogrid/*` submodule.
     pub fn is_auto_booted(&self) -> bool {
@@ -468,6 +601,9 @@ impl ModuleIR {
 pub struct ProjectIR {
     pub project_name: String,
     pub project_root: PathBuf,
+    /// Active place ID when filtered for a multi-place target (`None` for single-place or project-wide IR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place_id: Option<String>,
     pub modules: Vec<ModuleIR>,
     /// Project-level wire serialization setting (`auto`, `standard`, or `buffer`) from `rogrid.toml`.
     #[serde(default)]
@@ -483,7 +619,7 @@ pub struct ProjectIR {
     pub max_batch_messages: usize,
     /// Deterministic schema revision hash shared by server and client.
     pub revision: String,
-    /// World DataModel tree and CollectionService tags extracted from `project.place` + `project.extra_tags`.
+    /// World DataModel tree and CollectionService tags extracted from `[world] file` + `extra_tags`.
     pub world: WorldData,
 }
 
@@ -506,7 +642,7 @@ impl ProjectIR {
         #[derive(Serialize)]
         struct CanonicalEndpoint<'a> {
             realm: Realm,
-            module_path: &'a str,
+            module_path: String,
             name: &'a str,
             kind: EndpointKind,
             params: &'a [ParamDef],
@@ -520,7 +656,7 @@ impl ProjectIR {
         #[derive(Serialize)]
         struct CanonicalState<'a> {
             realm: Realm,
-            module_path: &'a str,
+            module_path: String,
             name: &'a str,
             kind: StateKind,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -530,6 +666,8 @@ impl ProjectIR {
 
         #[derive(Serialize)]
         struct CanonicalSchema<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            place_id: Option<&'a str>,
             endpoints: Vec<CanonicalEndpoint<'a>>,
             states: Vec<CanonicalState<'a>>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -546,6 +684,7 @@ impl ProjectIR {
         let mut states: Vec<CanonicalState<'_>> = Vec::new();
         let mut any_batched = false;
         for m in modules {
+            let key = m.canonical_key();
             for ep in &m.endpoints {
                 let ep_wire = match ep.wire {
                     EndpointWire::Standard => None,
@@ -559,7 +698,7 @@ impl ProjectIR {
                 };
                 endpoints.push(CanonicalEndpoint {
                     realm: m.realm,
-                    module_path: &m.module_path,
+                    module_path: key.clone(),
                     name: &ep.name,
                     kind: ep.kind,
                     params: &ep.params,
@@ -571,7 +710,7 @@ impl ProjectIR {
             for st in &m.states {
                 states.push(CanonicalState {
                     realm: m.realm,
-                    module_path: &m.module_path,
+                    module_path: key.clone(),
                     name: &st.name,
                     kind: st.kind,
                     key_kind: st.key_kind,
@@ -582,13 +721,13 @@ impl ProjectIR {
         endpoints.sort_by(|a, b| {
             a.realm
                 .cmp(&b.realm)
-                .then_with(|| a.module_path.cmp(b.module_path))
+                .then_with(|| a.module_path.cmp(&b.module_path))
                 .then_with(|| a.name.cmp(b.name))
         });
         states.sort_by(|a, b| {
             a.realm
                 .cmp(&b.realm)
-                .then_with(|| a.module_path.cmp(b.module_path))
+                .then_with(|| a.module_path.cmp(&b.module_path))
                 .then_with(|| a.name.cmp(b.name))
         });
 
@@ -613,6 +752,7 @@ impl ProjectIR {
             Some(max_batch_messages)
         };
         let canonical_json = serde_json::to_string(&CanonicalSchema {
+            place_id: None,
             endpoints,
             states,
             state_wire: state_wire_tag,
@@ -723,6 +863,111 @@ impl ProjectIR {
         self.modules
             .iter()
             .any(|m| m.rogrid_submodules.iter().any(|s| s == "boot"))
+    }
+
+    /// Returns a place-scoped `ProjectIR` containing ONLY modules active in `place`,
+    /// recomputing `revision` and adjusting `@rogrid/boot` target path if `place` has no `first/` modules.
+    pub fn filter_for_place(&self, place: &ResolvedPlaceConfig, place_world: WorldData) -> Self {
+        let mut modules: Vec<ModuleIR> = self
+            .modules
+            .iter()
+            .filter(|m| m.scope.included_in_place(place))
+            .cloned()
+            .collect();
+
+        let place_has_first = modules.iter().any(|m| m.realm == Realm::First);
+        if !place_has_first {
+            // If another place had `first/` modules during project-wide parse, ensure this place
+            // keeps `@rogrid/boot` in `ReplicatedStorage/RoGrid/Modules/boot` so ReplicatedFirst stays empty!
+            for m in &mut modules {
+                if m.rogrid_submodules.iter().any(|s| s == "boot") {
+                    m.rewritten_source = m
+                        .rewritten_source
+                        .replace(
+                            "\"@game/ReplicatedFirst/RoGrid/boot\"",
+                            "\"@game/ReplicatedStorage/RoGrid/Modules/boot\"",
+                        )
+                        .replace(
+                            "'@game/ReplicatedFirst/RoGrid/boot'",
+                            "'@game/ReplicatedStorage/RoGrid/Modules/boot'",
+                        );
+                }
+            }
+        }
+
+        let total_states: usize = modules.iter().map(|m| m.states.len()).sum();
+        let binary_state_wire = self.wire != WireEncoding::Standard && total_states > 0;
+        let reliable_batch = self.wire != WireEncoding::Standard && self.batch == BatchMode::Auto;
+        let revision = Self::compute_revision_v2(
+            &modules,
+            self.max_packet_bytes,
+            binary_state_wire,
+            reliable_batch,
+            self.max_batch_messages,
+        );
+
+        Self {
+            project_name: self.project_name.clone(),
+            project_root: self.project_root.clone(),
+            place_id: if place.is_multi_place {
+                Some(place.id.clone())
+            } else {
+                None
+            },
+            modules,
+            wire: self.wire,
+            batch: self.batch,
+            max_packet_bytes: self.max_packet_bytes,
+            max_batch_messages: self.max_batch_messages,
+            revision,
+            world: place_world,
+        }
+    }
+
+    pub fn uses_place_submodule(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.rogrid_submodules.iter().any(|s| s == "place"))
+    }
+
+    pub fn place_in_replicated_first(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.realm == Realm::First && m.rogrid_submodules.iter().any(|s| s == "place"))
+    }
+
+    pub fn place_in_replicated_storage(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.realm != Realm::First && m.rogrid_submodules.iter().any(|s| s == "place"))
+    }
+
+    /// Returns ordered `main.luau` modules for `realm` in deterministic boot order:
+    /// Global `main`, then attached Group `main`s in `groups_order`, then Place `main`.
+    pub fn ordered_main_modules(&self, realm: Realm, groups_order: &[String]) -> Vec<&ModuleIR> {
+        let mut out = Vec::new();
+        if let Some(global_main) = self
+            .modules
+            .iter()
+            .find(|m| m.realm == realm && m.scope == Scope::Global && m.module_path == "main")
+        {
+            out.push(global_main);
+        }
+        for g in groups_order {
+            if let Some(group_main) = self.modules.iter().find(|m| {
+                m.realm == realm
+                    && matches!(&m.scope, Scope::Group(name) if name == g)
+                    && m.module_path == "main"
+            }) {
+                out.push(group_main);
+            }
+        }
+        for place_main in self.modules.iter().filter(|m| {
+            m.realm == realm && matches!(m.scope, Scope::Place(_)) && m.module_path == "main"
+        }) {
+            out.push(place_main);
+        }
+        out
     }
 
     /// True when `@rogrid/boot` must live in `ReplicatedFirst/RoGrid/boot` (shared across

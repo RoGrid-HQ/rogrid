@@ -85,17 +85,22 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
                 direction.to_string(),
                 ep.kind.as_str().to_string(),
                 ep.wire.as_str().to_string(),
-                clean_cell(&format!("{}.{}", m.module_path, ep.name)),
+                clean_cell(&format!("{}.{}", m.canonical_key(), ep.name)),
                 clean_cell(&sig),
             ]);
         }
     }
 
     let mut out = String::new();
+    let place_tag = match &ir.place_id {
+        Some(id) => format!(" [place: {id}]"),
+        None => String::new(),
+    };
     writeln!(
         out,
-        "Public Endpoints ({}) — schema rev {}",
+        "Public Endpoints ({}){} — schema rev {}",
         rows.len(),
+        place_tag,
         ir.revision
     )
     .unwrap();
@@ -144,7 +149,7 @@ fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
             state_rows.push([
                 scope,
                 st.kind.as_str().to_string(),
-                clean_cell(&format!("{}.{}", m.module_path, st.name)),
+                clean_cell(&format!("{}.{}", m.canonical_key(), st.name)),
                 clean_cell(&st.display_type),
             ]);
         }
@@ -169,7 +174,7 @@ fn append_world_tags_summary(ir: &ProjectIR, out: &mut String) {
                 m.realm.as_str().to_string(),
                 clean_cell(&tb.tag),
                 clean_cell(tb.expected_class.as_deref().unwrap_or("Instance")),
-                clean_cell(&m.module_path),
+                clean_cell(&m.canonical_key()),
             ]);
         }
     }

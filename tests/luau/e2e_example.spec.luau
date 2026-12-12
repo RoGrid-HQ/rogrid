@@ -5,8 +5,8 @@ local fs = require("@lune/fs")
 local process = require("@lune/process")
 local roblox = require("@lune/roblox")
 
-local RoGrid = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid")
-local Schema = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid/Schema")
+local RoGrid = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid/Runtime")
+local Schema = require("../../examples/basic/.rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema")
 
 local passed = 0
 local failed = 0
@@ -139,15 +139,18 @@ test("Generated Schema.luau enforces strict runtime rules across auto-selected s
 	expect(okBadToast == false, "expected invalid priority to fail")
 end)
 
-test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataModel tree", function()
-	local raw = fs.readFile("examples/basic/basic.rbxl")
+test("Built examples/basic/dist/basic.rbxl deserializes cleanly with expected DataModel tree", function()
+	local raw = fs.readFile("examples/basic/dist/basic.rbxl")
 	local gameModel = roblox.deserializePlace(raw)
 
 	local repStorage = gameModel:FindFirstChild("ReplicatedStorage")
 	expect(repStorage ~= nil, "missing ReplicatedStorage")
 
-	local rogridMod = repStorage:FindFirstChild("RoGrid")
-	expect(rogridMod ~= nil and rogridMod.ClassName == "ModuleScript", "missing ReplicatedStorage.RoGrid ModuleScript")
+	local repRoGrid = repStorage:FindFirstChild("RoGrid")
+	expect(repRoGrid ~= nil and repRoGrid.ClassName == "Folder", "missing ReplicatedStorage.RoGrid Folder")
+
+	local rogridMod = repRoGrid:FindFirstChild("Runtime")
+	expect(rogridMod ~= nil and rogridMod.ClassName == "ModuleScript", "missing ReplicatedStorage.RoGrid.Runtime ModuleScript")
 	for _, childName in ipairs({
 		"Types",
 		"State",
@@ -164,15 +167,15 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 		"Client",
 		"Schema",
 	}) do
-		expect(rogridMod:FindFirstChild(childName) ~= nil, "missing RoGrid." .. childName)
+		expect(rogridMod:FindFirstChild(childName) ~= nil, "missing RoGrid.Runtime." .. childName)
 	end
-	expect(rogridMod:FindFirstChild("Inspector") == nil, "Inspector must never be emitted under ReplicatedStorage.RoGrid")
+	expect(rogridMod:FindFirstChild("Inspector") == nil, "Inspector must never be emitted under ReplicatedStorage.RoGrid.Runtime")
 
-	local sharedFolder = repStorage:FindFirstChild("Shared")
-	expect(sharedFolder ~= nil and sharedFolder:FindFirstChild("Types") ~= nil, "missing ReplicatedStorage.Shared.Types")
+	local sharedFolder = repRoGrid:FindFirstChild("Shared")
+	expect(sharedFolder ~= nil and sharedFolder:FindFirstChild("Types") ~= nil, "missing ReplicatedStorage.RoGrid.Shared.Types")
 
-	local netFolder = repStorage:FindFirstChild("Net")
-	expect(netFolder ~= nil, "missing ReplicatedStorage.Net")
+	local netFolder = repRoGrid:FindFirstChild("Net")
+	expect(netFolder ~= nil, "missing ReplicatedStorage.RoGrid.Net")
 	local netServerLobby = netFolder:FindFirstChild("Server") and netFolder.Server:FindFirstChild("Lobby")
 	expect(netServerLobby ~= nil and netServerLobby.ClassName == "ModuleScript", "missing Net.Server.Lobby")
 	local netServerMatch = netFolder:FindFirstChild("Server") and netFolder.Server:FindFirstChild("Match")
@@ -186,10 +189,13 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 
 	local sss = gameModel:FindFirstChild("ServerScriptService")
 	expect(sss ~= nil, "missing ServerScriptService")
-	local serverBoot = sss:FindFirstChild("RoGridBoot")
-	expect(serverBoot ~= nil and serverBoot.ClassName == "Script", "missing ServerScriptService.RoGridBoot Script")
-	local serverFolder = sss:FindFirstChild("Server")
-	expect(serverFolder ~= nil, "missing ServerScriptService.Server")
+	local sssRoGrid = sss:FindFirstChild("RoGrid")
+	expect(sssRoGrid ~= nil and sssRoGrid.ClassName == "Folder", "missing ServerScriptService.RoGrid Folder")
+	local serverBoot = sssRoGrid:FindFirstChild("RoGridBoot")
+	expect(serverBoot ~= nil and serverBoot.ClassName == "Script", "missing ServerScriptService.RoGrid.RoGridBoot Script")
+	expect(sssRoGrid:FindFirstChild("RoGridInspector") == nil, "RoGridInspector must never be emitted in release builds")
+	local serverFolder = sssRoGrid:FindFirstChild("Server")
+	expect(serverFolder ~= nil, "missing ServerScriptService.RoGrid.Server")
 	local serverMain = serverFolder:FindFirstChild("main")
 	expect(serverMain ~= nil and serverMain.ClassName == "ModuleScript", "missing Server.main ModuleScript")
 	local serverLobby = serverFolder:FindFirstChild("Lobby")
@@ -201,10 +207,12 @@ test("Built examples/basic/basic.rbxl deserializes cleanly with expected DataMod
 	expect(starterPlayer ~= nil, "missing StarterPlayer")
 	local sps = starterPlayer:FindFirstChild("StarterPlayerScripts")
 	expect(sps ~= nil, "missing StarterPlayerScripts")
-	local clientBoot = sps:FindFirstChild("RoGridBoot")
-	expect(clientBoot ~= nil and clientBoot.ClassName == "LocalScript", "missing StarterPlayerScripts.RoGridBoot LocalScript")
-	local clientFolder = sps:FindFirstChild("Client")
-	expect(clientFolder ~= nil, "missing StarterPlayerScripts.Client")
+	local spsRoGrid = sps:FindFirstChild("RoGrid")
+	expect(spsRoGrid ~= nil and spsRoGrid.ClassName == "Folder", "missing StarterPlayerScripts.RoGrid Folder")
+	local clientBoot = spsRoGrid:FindFirstChild("RoGridBoot")
+	expect(clientBoot ~= nil and clientBoot.ClassName == "LocalScript", "missing StarterPlayerScripts.RoGrid.RoGridBoot LocalScript")
+	local clientFolder = spsRoGrid:FindFirstChild("Client")
+	expect(clientFolder ~= nil, "missing StarterPlayerScripts.RoGrid.Client")
 	expect(clientFolder:FindFirstChild("main") ~= nil, "missing Client.main")
 	expect(
 		clientFolder:FindFirstChild("ui") and clientFolder.ui:FindFirstChild("Notifications") ~= nil,

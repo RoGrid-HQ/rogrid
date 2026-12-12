@@ -22,6 +22,8 @@ pub const MODULE_REACT: &str = include_str!("../luau/modules/react.luau");
 pub const MODULE_FUSION: &str = include_str!("../luau/modules/fusion.luau");
 pub const MODULE_VIDE: &str = include_str!("../luau/modules/vide.luau");
 pub const MODULE_BOOT: &str = include_str!("../luau/modules/boot.luau");
+pub const MODULE_PLACE_DEFAULT: &str =
+    "--!strict\nreturn table.freeze({ id = \"default\", ids = table.freeze({}) })\n";
 pub const MODULE_PROFILESTORE: &str = include_str!("../luau/modules/profilestore.luau");
 pub const MODULE_LAPIS: &str = include_str!("../luau/modules/lapis.luau");
 pub const MODULE_LYRA: &str = include_str!("../luau/modules/lyra.luau");
@@ -31,6 +33,7 @@ pub enum SubmoduleRealm {
     Client,
     ClientAndFirst,
     Server,
+    All,
 }
 
 impl SubmoduleRealm {
@@ -39,6 +42,7 @@ impl SubmoduleRealm {
             Self::Client => "client",
             Self::ClientAndFirst => "client/first",
             Self::Server => "server",
+            Self::All => "server/client/shared/first",
         }
     }
 }
@@ -83,6 +87,13 @@ pub const SUBMODULES: &[SubmoduleDef] = &[
         embedded_source: MODULE_BOOT,
     },
     SubmoduleDef {
+        name: "place",
+        realm: SubmoduleRealm::All,
+        auto_boot: false,
+        uses_runtime: false,
+        embedded_source: MODULE_PLACE_DEFAULT,
+    },
+    SubmoduleDef {
         name: "profilestore",
         realm: SubmoduleRealm::Server,
         auto_boot: true,
@@ -124,7 +135,7 @@ pub fn submodule_names_list() -> String {
 }
 
 /// Rewrites the single-source `require("../runtime")` inside a bundled `@rogrid/*` submodule
-/// to either `"@rogrid"` (editor stubs) or `"@game/ReplicatedStorage/RoGrid"` (emitted output).
+/// to either `"@rogrid"` (editor stubs) or `"@game/ReplicatedStorage/RoGrid/Runtime"` (emitted output).
 pub fn rewrite_submodule_runtime_require(source: &str, target: &str) -> String {
     source.replace("require(\"../runtime\")", &format!("require(\"{target}\")"))
 }
@@ -252,7 +263,7 @@ mod tests {
             });
             let out_src = rewrite_submodule_runtime_require(
                 sub.embedded_source,
-                "@game/ReplicatedStorage/RoGrid",
+                "@game/ReplicatedStorage/RoGrid/Runtime",
             );
             full_moon::parse(&out_src).unwrap_or_else(|errs| {
                 panic!(

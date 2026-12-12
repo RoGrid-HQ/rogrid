@@ -102,12 +102,12 @@ fn release_emit_and_eject_strip_inspector_and_isolate_from_dev_out() {
     let root = tmp.path();
     write_sample_project(root);
 
-    // 1. Dev emit (`check_project`) writes `.rogrid/out/` with ServerScriptService/RoGridInspector.luau
+    // 1. Dev emit (`check_project`) writes `.rogrid/out/` with ServerScriptService/RoGrid/RoGridInspector.luau
     // and server-only SERVER_INSPECTOR_META gated behind RunService:IsStudio().
     let dev_check = check_project(root).expect("dev check should succeed");
     assert_eq!(dev_check.emitted.out_dir, root.join(".rogrid/out"));
 
-    let dev_inspector = root.join(".rogrid/out/ServerScriptService/RoGridInspector.luau");
+    let dev_inspector = root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridInspector.luau");
     assert!(
         dev_inspector.is_file(),
         "Dev emit must place RoGridInspector.luau under ServerScriptService"
@@ -119,9 +119,10 @@ fn release_emit_and_eject_strip_inspector_and_isolate_from_dev_out() {
         "Inspector must NEVER be emitted under ReplicatedStorage"
     );
 
-    let dev_boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let dev_boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     assert!(dev_boot.contains("SERVER_INSPECTOR_META"));
     assert!(dev_boot.contains("IsStudio()"));
     assert!(dev_boot.contains("RoGridInspector"));
@@ -129,7 +130,8 @@ fn release_emit_and_eject_strip_inspector_and_isolate_from_dev_out() {
     assert!(dev_boot.contains("hasGold"));
 
     let schema =
-        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")).unwrap();
+        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"))
+            .unwrap();
     assert!(
         !schema.contains("hasGold") && !schema.contains("RoGridInspector"),
         "Schema.luau must never leak server check labels or inspector metadata"
@@ -141,12 +143,12 @@ fn release_emit_and_eject_strip_inspector_and_isolate_from_dev_out() {
     assert_eq!(rel_check.emitted.out_dir, root.join(".rogrid/release-out"));
     assert!(
         !root
-            .join(".rogrid/release-out/ServerScriptService/RoGridInspector.luau")
+            .join(".rogrid/release-out/ServerScriptService/RoGrid/RoGridInspector.luau")
             .exists(),
         "Release emit must not contain RoGridInspector.luau"
     );
     let rel_boot = fs::read_to_string(
-        root.join(".rogrid/release-out/ServerScriptService/RoGridBoot.server.luau"),
+        root.join(".rogrid/release-out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
     )
     .unwrap();
     assert!(!rel_boot.contains("RoGridInspector"));
@@ -165,16 +167,17 @@ fn release_emit_and_eject_strip_inspector_and_isolate_from_dev_out() {
         EjectOptions {
             force: true,
             wire: None,
+            place: None,
         },
     )
     .expect("eject ok");
     assert!(
         !root
-            .join("ejected/ServerScriptService/RoGridInspector.luau")
+            .join("ejected/ServerScriptService/RoGrid/RoGridInspector.luau")
             .exists()
     );
     let ejected_boot =
-        fs::read_to_string(root.join("ejected/ServerScriptService/RoGridBoot.server.luau"))
+        fs::read_to_string(root.join("ejected/ServerScriptService/RoGrid/RoGridBoot.server.luau"))
             .unwrap();
     assert!(!ejected_boot.contains("RoGridInspector"));
     assert!(!ejected_boot.contains("attachInspector"));
@@ -330,7 +333,7 @@ fn companion_inspector_security_ingest_cli_and_lockfile_lifecycle() {
                 "key": "Shop::profile",
                 "player": { "name": "JustSammyyy", "userId": 1 },
                 "diffs": [{ "path": "gold", "old": 150, "new": 50 }],
-                "source": "ServerScriptService.Server.Shop:22",
+                "source": "ServerScriptService.RoGrid.Server.Shop:22",
                 "via": "Shop::buyItem"
             }
         ],
@@ -348,7 +351,7 @@ fn companion_inspector_security_ingest_cli_and_lockfile_lifecycle() {
             "hydrated": [{ "name": "JustSammyyy", "userId": 1, "hydratedAt": 1.0 }]
         },
         "logs": [
-            { "level": "output", "message": "ServerScriptService.Server.Shop:18 purchase check" }
+            { "level": "output", "message": "ServerScriptService.RoGrid.Server.Shop:18 purchase check" }
         ],
         "sessionEnd": true
     })
@@ -764,6 +767,7 @@ fn companion_http_smuggling_guards_methods_lockfile_ownership_and_cli_binary() {
         port: 39999,
         token: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_string(),
         project_name: "InspectorDemo".to_string(),
+        place: None,
         started_at: 999,
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
@@ -850,7 +854,7 @@ fn inspector_log_dedup_pre_session_stale_heartbeat_and_state_formatting() {
                         "scope": "player",
                         "key": "Shop::profile",
                         "player": { "name": "Alice", "userId": 1 },
-                        "source": "ServerScriptService.Server.Shop:12",
+                        "source": "ServerScriptService.RoGrid.Server.Shop:12",
                         "diffs": [
                             { "path": "inventory[1]", "old": { "t": "nil" }, "new": "StarterSword" }
                         ]
@@ -991,7 +995,7 @@ return Hud
         poll_key: "p".repeat(64),
     };
 
-    // 1. Dev emit stamps keys into ServerScriptService/RoGridBoot.server.luau;
+    // 1. Dev emit stamps keys into ServerScriptService/RoGrid/RoGridBoot.server.luau;
     //    Release emit ignores dev_keys completely and emits zero inspector/key identifiers.
     let dev_check =
         check_project_with_all_options(root, None, EmitMode::Dev, 1, None, Some(&dev_keys))
@@ -1000,7 +1004,7 @@ return Hud
         dev_check
             .emitted
             .out_dir
-            .join("ServerScriptService/RoGridBoot.server.luau"),
+            .join("ServerScriptService/RoGrid/RoGridBoot.server.luau"),
     )
     .unwrap();
     assert!(dev_boot.contains(&dev_keys.command_key));
@@ -1013,7 +1017,7 @@ return Hud
         rel_check
             .emitted
             .out_dir
-            .join("ServerScriptService/RoGridBoot.server.luau"),
+            .join("ServerScriptService/RoGrid/RoGridBoot.server.luau"),
     )
     .unwrap();
     assert!(!rel_boot.contains("SERVER_INSPECTOR_META"));
@@ -1024,7 +1028,7 @@ return Hud
         !rel_check
             .emitted
             .out_dir
-            .join("ServerScriptService/RoGridInspector.luau")
+            .join("ServerScriptService/RoGrid/RoGridInspector.luau")
             .exists()
     );
 
@@ -1307,7 +1311,10 @@ return Hud
 
     // 5. Audit regressions:
     //    - M3: Release ReplicatedStorage/RoGrid/*.luau files have zero `devInjectors` code
-    let rel_rogrid_dir = rel_check.emitted.out_dir.join("ReplicatedStorage/RoGrid");
+    let rel_rogrid_dir = rel_check
+        .emitted
+        .out_dir
+        .join("ReplicatedStorage/RoGrid/Runtime");
     let mut checked_runtime_files = 0usize;
     for entry in fs::read_dir(&rel_rogrid_dir).unwrap() {
         let path = entry.unwrap().path();
@@ -1585,7 +1592,7 @@ return Game
                     ],
                     "clientLogs": [
                         { "level": "warning", "message": "shared studio warning", "player": "Alice" },
-                        { "level": "output", "message": "Players.Alice.PlayerScripts.Client.Hud:2: [Client] hi", "player": "Alice" }
+                        { "level": "output", "message": "Players.Alice.PlayerScripts.RoGrid.Client.Hud:2: [Client] hi", "player": "Alice" }
                     ]
                 }),
                 &config,

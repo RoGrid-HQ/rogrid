@@ -21,11 +21,10 @@ fn client_only_boot_emits_under_replicated_storage_and_keeps_replicated_first_em
         tmp.path(),
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "none"
-
 [project]
 name = "client-only-boot"
+sync = "rojo"
+package_manager = "none"
 "#,
     );
     write_file(
@@ -77,13 +76,14 @@ end)
     );
 
     // Compiled client main & RoGridBoot.client must point at ReplicatedStorage/RoGrid/Modules/boot
-    let compiled_main =
-        fs::read_to_string(out_dir.join("StarterPlayer/StarterPlayerScripts/Client/main.luau"))
-            .unwrap();
+    let compiled_main = fs::read_to_string(
+        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGrid/Client/main.luau"),
+    )
+    .unwrap();
     assert!(compiled_main.contains("require(\"@game/ReplicatedStorage/RoGrid/Modules/boot\")"));
 
     let client_boot = fs::read_to_string(
-        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau"),
     )
     .unwrap();
     assert!(client_boot.contains("\"@game/ReplicatedStorage/RoGrid/Modules/boot\""));
@@ -113,11 +113,10 @@ fn first_realm_without_boot_emits_launcher_and_helpers_without_boot_module() {
         tmp.path(),
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "none"
-
 [project]
 name = "first-no-boot"
+sync = "rojo"
+package_manager = "none"
 "#,
     );
     write_file(
@@ -149,12 +148,20 @@ local _ = Theme.Accent
 
     assert!(
         out_dir
-            .join("ReplicatedFirst/RoGridFirst.client.luau")
+            .join("ReplicatedFirst/RoGrid/RoGridFirst.client.luau")
             .is_file()
     );
-    assert!(out_dir.join("ReplicatedFirst/First/main.luau").is_file());
-    assert!(out_dir.join("ReplicatedFirst/First/Theme.luau").is_file());
-    assert!(!out_dir.join("ReplicatedFirst/RoGrid").exists());
+    assert!(
+        out_dir
+            .join("ReplicatedFirst/RoGrid/First/main.luau")
+            .is_file()
+    );
+    assert!(
+        out_dir
+            .join("ReplicatedFirst/RoGrid/First/Theme.luau")
+            .is_file()
+    );
+    assert!(!out_dir.join("ReplicatedFirst/RoGrid/boot.luau").exists());
     assert!(
         !out_dir
             .join("ReplicatedStorage/RoGrid/Modules/boot.luau")
@@ -163,39 +170,38 @@ local _ = Theme.Accent
 
     // RoGridBoot.client.luau stays lightweight when @rogrid/boot is unused
     let client_boot = fs::read_to_string(
-        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau"),
     )
     .unwrap();
     assert!(!client_boot.contains("__Boot"));
 
-    // Both src/first and src/client rewrite @first/Theme -> @game/ReplicatedFirst/First/Theme
-    let first_main = fs::read_to_string(out_dir.join("ReplicatedFirst/First/main.luau")).unwrap();
-    assert!(first_main.contains("require(\"@game/ReplicatedFirst/First/Theme\")"));
+    // Both src/first and src/client rewrite @first/Theme -> @game/ReplicatedFirst/RoGrid/First/Theme
+    let first_main =
+        fs::read_to_string(out_dir.join("ReplicatedFirst/RoGrid/First/main.luau")).unwrap();
+    assert!(first_main.contains("require(\"@game/ReplicatedFirst/RoGrid/First/Theme\")"));
     assert!(first_main.trim_end().ends_with("return nil"));
 
-    let client_main =
-        fs::read_to_string(out_dir.join("StarterPlayer/StarterPlayerScripts/Client/main.luau"))
-            .unwrap();
-    assert!(client_main.contains("require(\"@game/ReplicatedFirst/First/Theme\")"));
+    let client_main = fs::read_to_string(
+        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGrid/Client/main.luau"),
+    )
+    .unwrap();
+    assert!(client_main.contains("require(\"@game/ReplicatedFirst/RoGrid/First/Theme\")"));
 
     let first_launcher =
-        fs::read_to_string(out_dir.join("ReplicatedFirst/RoGridFirst.client.luau")).unwrap();
-    assert!(first_launcher.contains("#__first:GetDescendants() < 2"));
-    assert!(!first_launcher.contains("WaitForChild(\"RoGrid\")"));
+        fs::read_to_string(out_dir.join("ReplicatedFirst/RoGrid/RoGridFirst.client.luau")).unwrap();
+    // Descendants under ReplicatedFirst/RoGrid: RoGridFirst, First, First/main, First/Theme = 4
+    assert!(first_launcher.contains("#__parent:GetDescendants() < 4"));
+    assert!(!first_launcher.contains("WaitForChild(\"boot\")"));
     assert!(first_launcher.contains("require(\"./First/main\")"));
 
-    // ReplicatedFirst in default.project.json uses named children (never service-root $path)
+    // ReplicatedFirst in default.project.json mounts only the dedicated RoGrid folder (never service-root $path)
     let proj: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&res.emitted.project_json).unwrap()).unwrap();
     let rf = &proj["tree"]["ReplicatedFirst"];
     assert_eq!(rf["$className"], "ReplicatedFirst");
+    assert_eq!(rf["$ignoreUnknownInstances"], true);
     assert!(rf.get("$path").is_none());
-    assert_eq!(rf["First"]["$path"], "out/ReplicatedFirst/First");
-    assert_eq!(
-        rf["RoGridFirst"]["$path"],
-        "out/ReplicatedFirst/RoGridFirst.client.luau"
-    );
-    assert!(rf.get("RoGrid").is_none());
+    assert_eq!(rf["RoGrid"]["$path"], "out/ReplicatedFirst/RoGrid");
 
     let luaurc: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(tmp.path().join(".luaurc")).unwrap()).unwrap();
@@ -212,11 +218,10 @@ fn first_realm_with_boot_shares_singleton_preserves_tree_assets_builds_and_eject
         tmp.path(),
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "none"
-
 [project]
 name = "first-with-boot"
+sync = "rojo"
+package_manager = "none"
 
 [tree.ReplicatedFirst.LoadingGui]
 "$path" = "assets/LoadingGui"
@@ -279,33 +284,35 @@ end)
     );
 
     // All 3 scripts require the exact same singleton path
-    let first_main = fs::read_to_string(out_dir.join("ReplicatedFirst/First/main.luau")).unwrap();
-    let client_main =
-        fs::read_to_string(out_dir.join("StarterPlayer/StarterPlayerScripts/Client/main.luau"))
-            .unwrap();
+    let first_main =
+        fs::read_to_string(out_dir.join("ReplicatedFirst/RoGrid/First/main.luau")).unwrap();
+    let client_main = fs::read_to_string(
+        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGrid/Client/main.luau"),
+    )
+    .unwrap();
     let client_boot = fs::read_to_string(
-        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+        out_dir.join("StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau"),
     )
     .unwrap();
     for src in [&first_main, &client_main, &client_boot] {
         assert!(src.contains("\"@game/ReplicatedFirst/RoGrid/boot\""));
     }
 
-    // Descendant count includes intermediate `ui` folder + `ui/Splash` + `main` = 3
+    // Descendant count under ReplicatedFirst/RoGrid: RoGridFirst, boot, First, First/ui, First/ui/Splash, First/main = 6
     let first_launcher =
-        fs::read_to_string(out_dir.join("ReplicatedFirst/RoGridFirst.client.luau")).unwrap();
-    assert!(first_launcher.contains("#__first:GetDescendants() < 3"));
-    assert!(first_launcher.contains("__parent:WaitForChild(\"RoGrid\")"));
+        fs::read_to_string(out_dir.join("ReplicatedFirst/RoGrid/RoGridFirst.client.luau")).unwrap();
+    assert!(first_launcher.contains("#__parent:GetDescendants() < 6"));
+    assert!(first_launcher.contains("__parent:WaitForChild(\"boot\")"));
 
-    // default.project.json merges LoadingGui cleanly alongside First, RoGridFirst, RoGrid
+    // default.project.json merges LoadingGui cleanly alongside RoGrid
     let proj: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&res.emitted.project_json).unwrap()).unwrap();
     let rf = &proj["tree"]["ReplicatedFirst"];
-    assert_eq!(rf["First"]["$path"], "out/ReplicatedFirst/First");
+    assert_eq!(rf["$ignoreUnknownInstances"], true);
     assert_eq!(rf["RoGrid"]["$path"], "out/ReplicatedFirst/RoGrid");
     assert_eq!(rf["LoadingGui"]["$path"], "../assets/LoadingGui");
 
-    // sourcemap.json includes ReplicatedFirst/{First, RoGrid, LoadingGui}
+    // sourcemap.json includes ReplicatedFirst/{RoGrid/{First, boot}, LoadingGui}
     let sm: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&res.emitted.sourcemap_json).unwrap()).unwrap();
     let rf_sm = sm["children"]
@@ -320,9 +327,22 @@ end)
         .iter()
         .filter_map(|n| n["name"].as_str())
         .collect();
-    assert!(rf_names.contains(&"First"));
     assert!(rf_names.contains(&"RoGrid"));
     assert!(rf_names.contains(&"LoadingGui"));
+    let rf_rogrid = rf_sm["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "RoGrid")
+        .unwrap();
+    let rf_rogrid_names: Vec<&str> = rf_rogrid["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["name"].as_str())
+        .collect();
+    assert!(rf_rogrid_names.contains(&"First"));
+    assert!(rf_rogrid_names.contains(&"boot"));
 
     // Real Rojo build & standalone eject both succeed
     let built = build_project(tmp.path(), None).expect("project with src/first should build .rbxl");
@@ -333,6 +353,7 @@ end)
         EjectOptions {
             force: false,
             wire: None,
+            place: None,
         },
     )
     .expect("project with src/first + @rogrid/boot should eject cleanly");
@@ -357,7 +378,7 @@ fn first_realm_enforces_compile_time_boundaries_and_deadlock_checks() {
     write_file(
         tmp.path(),
         "rogrid.toml",
-        "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"first-rules\"\n",
+        "[project]\nname = \"first-rules\"\nsync = \"rojo\"\npackage_manager = \"none\"\n",
     );
     write_file(tmp.path(), "src/shared/Types.luau", "return {}\n");
     write_file(tmp.path(), "src/server/Secret.luau", "return {}\n");
@@ -395,7 +416,7 @@ local _Net = require("@net/server/Secret")
     write_file(
         tmp2.path(),
         "rogrid.toml",
-        "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"first-deadlocks\"\n",
+        "[project]\nname = \"first-deadlocks\"\nsync = \"rojo\"\npackage_manager = \"none\"\n",
     );
     write_file(
         tmp2.path(),
@@ -472,7 +493,7 @@ fn first_realm_tree_conflict_diagnostics_and_dev_overlay_pause() {
     write_file(
         helper_only.path(),
         "rogrid.toml",
-        "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"helper-only-first\"\n",
+        "[project]\nname = \"helper-only-first\"\nsync = \"rojo\"\npackage_manager = \"none\"\n",
     );
     write_file(
         helper_only.path(),
@@ -490,14 +511,14 @@ fn first_realm_tree_conflict_diagnostics_and_dev_overlay_pause() {
         helper_res
             .emitted
             .out_dir
-            .join("ReplicatedFirst/First/Theme.luau")
+            .join("ReplicatedFirst/RoGrid/First/Theme.luau")
             .is_file()
     );
     assert!(
         !helper_res
             .emitted
             .out_dir
-            .join("ReplicatedFirst/RoGridFirst.client.luau")
+            .join("ReplicatedFirst/RoGrid/RoGridFirst.client.luau")
             .exists(),
         "no RoGridFirst launcher should be emitted without src/first/main.luau"
     );
@@ -508,10 +529,10 @@ fn first_realm_tree_conflict_diagnostics_and_dev_overlay_pause() {
         conflict.path(),
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "none"
 [project]
 name = "conflict-tree-first"
+sync = "rojo"
+package_manager = "none"
 [tree.ReplicatedFirst]
 "$path" = "src/first"
 "#,
@@ -532,10 +553,10 @@ name = "conflict-tree-first"
         empty_first.path(),
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "none"
 [project]
 name = "empty-custom-first"
+sync = "rojo"
+package_manager = "none"
 [paths]
 first = "src/ReplicatedFirst"
 "#,
@@ -552,16 +573,16 @@ first = "src/ReplicatedFirst"
         "empty paths.first must emit nothing into ReplicatedFirst"
     );
 
-    // 3. Dev error overlay pauses ReplicatedFirst/RoGridFirst.client.luau too, and custom paths.first triggers watcher
+    // 3. Dev error overlay pauses ReplicatedFirst/RoGrid/RoGridFirst.client.luau too, and custom paths.first triggers watcher
     let dev_tmp = TempDir::new().unwrap();
     write_file(
         dev_tmp.path(),
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "none"
 [project]
 name = "dev-first"
+sync = "rojo"
+package_manager = "none"
 [paths]
 first = "custom_first"
 "#,
@@ -582,7 +603,7 @@ first = "custom_first"
     assert!(matches!(first_cycle, BuildCycleOutcome::Ok { .. }));
     let rf_boot = dev_tmp
         .path()
-        .join(".rogrid/out/ReplicatedFirst/RoGridFirst.client.luau");
+        .join(".rogrid/out/ReplicatedFirst/RoGrid/RoGridFirst.client.luau");
     assert!(rf_boot.is_file());
     assert!(
         fs::read_to_string(&rf_boot)
@@ -602,25 +623,25 @@ first = "custom_first"
     let paused = fs::read_to_string(&rf_boot).unwrap();
     assert!(
         paused.contains("boot paused while build has compile errors"),
-        "dev error overlay must pause ReplicatedFirst/RoGridFirst.client.luau"
+        "dev error overlay must pause ReplicatedFirst/RoGrid/RoGridFirst.client.luau"
     );
 }
 
 #[test]
 fn security_audit_regressions_m1_m2_m4_l3_l6_l7() {
-    // M1: [tree] cannot hijack managed ReplicatedFirst children or map server/ServerPackages/.rogrid to clients
+    // M1: [tree] cannot hijack managed RoGrid containers or map server/ServerPackages/.rogrid to clients
     for (label, extra_toml) in [
         (
-            "hijack First",
-            "[tree.ReplicatedFirst.First]\n\"$path\" = \"assets/evil\"\n",
-        ),
-        (
-            "hijack RoGridFirst",
-            "[tree.ReplicatedFirst.RoGridFirst]\n\"$path\" = \"assets/evil\"\n",
-        ),
-        (
-            "hijack RoGrid",
+            "hijack ReplicatedFirst.RoGrid",
             "[tree.ReplicatedFirst.RoGrid]\n\"$path\" = \"assets/evil\"\n",
+        ),
+        (
+            "hijack ReplicatedStorage.RoGrid",
+            "[tree.ReplicatedStorage.RoGrid]\n\"$path\" = \"assets/evil\"\n",
+        ),
+        (
+            "hijack ServerScriptService.RoGrid",
+            "[tree.ServerScriptService.RoGrid]\n\"$path\" = \"assets/evil\"\n",
         ),
         (
             "leak server via ReplicatedFirst.Assets",
@@ -640,7 +661,7 @@ fn security_audit_regressions_m1_m2_m4_l3_l6_l7() {
             tmp.path(),
             "rogrid.toml",
             &format!(
-                "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"m1\"\n{extra_toml}"
+                "[project]\nname = \"m1\"\nsync = \"rojo\"\npackage_manager = \"none\"\n{extra_toml}"
             ),
         );
         write_file(tmp.path(), "src/first/main.luau", "--!strict\nprint(1)\n");
@@ -653,7 +674,7 @@ fn security_audit_regressions_m1_m2_m4_l3_l6_l7() {
     for bad_first in [
         "ServerPackages",
         "Packages",
-        ".rogrid/out/ServerScriptService/Server",
+        ".rogrid/out/ServerScriptService/RoGrid/Server",
         "ejected/ServerScriptService",
     ] {
         let tmp = TempDir::new().unwrap();
@@ -661,7 +682,7 @@ fn security_audit_regressions_m1_m2_m4_l3_l6_l7() {
             tmp.path(),
             "rogrid.toml",
             &format!(
-                "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"m2\"\n[paths]\nfirst = \"{bad_first}\"\n"
+                "[project]\nname = \"m2\"\nsync = \"rojo\"\npackage_manager = \"none\"\n[paths]\nfirst = \"{bad_first}\"\n"
             ),
         );
         let err = RoGridConfig::load_from_dir(tmp.path())
@@ -675,13 +696,13 @@ fn security_audit_regressions_m1_m2_m4_l3_l6_l7() {
     write_file(
         tmp.path(),
         "rogrid.toml",
-        "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"m4-l6-l7\"\n",
+        "[project]\nname = \"m4-l6-l7\"\nsync = \"rojo\"\npackage_manager = \"none\"\n",
     );
     write_file(
         tmp.path(),
         "src/first/main.luau",
         r#"--!strict
-local _Bad = require("@game/ReplicatedStorage/Shared/Types")
+local _Bad = require("@game/ReplicatedStorage/RoGrid/Shared/Types")
 "#,
     );
     write_file(
@@ -737,16 +758,16 @@ pcall(Boot.waitUntilReady)
     write_file(
         l3.path(),
         "rogrid.toml",
-        "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"l3\"\n",
+        "[project]\nname = \"l3\"\nsync = \"rojo\"\npackage_manager = \"none\"\n",
     );
     write_file(l3.path(), "src/first/main.luau", "--!strict\nprint(1)\n");
     let res = check_project(l3.path()).expect("clean first project compiles");
     let launcher = fs::read_to_string(
         res.emitted
             .out_dir
-            .join("ReplicatedFirst/RoGridFirst.client.luau"),
+            .join("ReplicatedFirst/RoGrid/RoGridFirst.client.luau"),
     )
     .unwrap();
     assert!(launcher.contains("__deadline = os.clock() + 5"));
-    assert!(launcher.contains("Timed out waiting for ReplicatedFirst/First descendants"));
+    assert!(launcher.contains("Timed out waiting for ReplicatedFirst/RoGrid descendants"));
 }

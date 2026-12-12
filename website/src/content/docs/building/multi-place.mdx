@@ -1,0 +1,192 @@
+---
+title: Multi-Place Experiences
+description: Build lobby, match, and sub-place Roblox experiences in one repository with scoped code, shared groups, @rogrid/place, and safe per-place dev sync and builds.
+slug: building/multi-place
+---
+
+Single-place games need zero extra configuration. To start a multi-place repo (or grow an existing project), scaffold with `rogrid init` first so `.gitignore` and `.vscode/settings.json` are wired up, then add `[places.<id>]` tables to `rogrid.toml` and put place-specific code under `src/places/<id>/`.
+
+Each place compiles to its own isolated output tree, schema revision, and sync project. Code that belongs to another place is never compiled into or replicated to the wrong place, and RoGrid blocks cross-place imports at compile time.
+
+## Folder layout
+
+A multi-place repository combines up to three scopes:
+
+- **Global (`src/{server,client,shared,first}/`):** Included in every place.
+- **Groups (`src/groups/<group>/{server,client,shared,first}/`):** Included only in places that list `<group>` in `groups = [...]`.
+- **Places (`src/places/<place>/{server,client,shared,first}/`):** Included only in `<place>`.
+
+```text
+rogrid.toml
+src/
+  shared/
+    Items.luau                 # @shared/Items (available everywhere)
+  server/
+    Profile.luau               # @server/Profile (runs in every place)
+  groups/
+    combat/
+      shared/Weapons.luau      # @groups/combat/shared/Weapons
+      server/HitReg.luau       # @groups/combat/server/HitReg
+      client/Crosshair.luau    # @groups/combat/client/Crosshair
+  places/
+    lobby/
+      server/Matchmaker.luau   # @places/lobby/server/Matchmaker
+      client/QueueUI.luau      # @places/lobby/client/QueueUI
+      server/main.luau         # Runs after global & group mains in lobby
+    game/
+      server/RoundLoop.luau    # @places/game/server/RoundLoop
+      client/Hud.luau          # @places/game/client/Hud
+```
+
+All realm subfolders (`server/`, `client/`, `shared/`, `first/`) are optional inside each group and place.
+
+## Configuring `rogrid.toml`
+
+Define your places under `[places.<id>]` and optional shared groups under `[groups.<id>]`. Each place can set its own `place_id`, `serve_place_ids`, `groups`, `world`, `extra_tags`, `[places.<id>.tree]`, `out`, `sync_port`, and `plugin_port`:
+
+```toml title="rogrid.toml"
+[project]
+name = "my-experience"
+sync = "rojo"
+default_place = "lobby"
+
+[groups.combat]
+
+[places.lobby]
+place_id = 111111111
+world = "maps/lobby.rbxl"
+extra_tags = ["Portal"]
+sync_port = 34872
+plugin_port = 34873
+
+[places.game]
+place_id = 222222222
+groups = ["combat"]
+world = "maps/arena.rbx"
+sync_port = 34874
+plugin_port = 34875
+```
+
+Notes:
+- Place and group IDs must be lowercase `[a-z0-9_]` starting with a letter (`lobby`, `game`, `boss_raid`, etc.). Reserved realm/runtime names (`server`, `client`, `shared`, `first`, `places`, `groups`, `net`, `rogrid`, `packages`, `serverpackages`, `self`) are rejected, while `game` is allowed because places live under `@places/<id>/...`.
+- Setting `default_place` makes bare `rogrid dev` and `rogrid inspect` target that place automatically when `--place` is omitted. Bare `rogrid check` and `rogrid build` target all configured places unless you pass `--place <id>` (note that `rogrid check` always validates all places so cross-place errors are never missed).
+- `world` is read-only for editor sourcemap and `WorldTag` autocomplete; `rogrid build` compiles your scripts and `[tree]` assets into `dist/<id>.rbxl` without modifying or bundling your Studio map file.
+- Every folder under `src/places/` or `src/groups/` must be declared in `rogrid.toml` so orphaned folders fail fast with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
+
+## Scoped imports and isolation
+
+Inside any module, RoGrid resolves scoped aliases alongside global `@shared/*`, `@server/*`, `@client/*`, and `@first/*`:
+
+| Alias | Allowed in |
+| :--- | :--- |
+| `@groups/<group>/<realm>/<Path>` | Global? No. Allowed inside `<group>` itself and in any place that attaches `<group>`. |
+| `@places/<place>/<realm>/<Path>` | Only inside `<place>` (same realm rules apply). |
+| `@net/groups/<group>/server/<Path>` | Client modules inside `<group>` or a place attaching `<group>`. |
+| `@net/groups/<group>/client/<Path>` | Server modules inside `<group>` or a place attaching `<group>`. |
+| `@net/places/<place>/server/<Path>` | Client modules inside `<place>`. |
+| `@net/places/<place>/client/<Path>` | Server modules inside `<place>`. |
+
+Violating scope boundaries (for example `lobby` importing `@places/game/...`, global code importing a place or group module, or a place importing a group it did not attach) fails at compile time with [`import/cross-place`](/docs/reference/error-codes/#import-cross-place).
+
+### Deterministic `main.luau` boot order
+
+When multiple scopes define `main.luau` in the same realm, RoGrid runs them in deterministic order:
+
+1. Global `src/<realm>/main.luau`
+2. Attached groups `src/groups/<group>/<realm>/main.luau` (in the exact order listed in `places.<id>.groups`)
+3. Place `src/places/<place>/<realm>/main.luau`
+
+On server and client, `main.luau` files run sequentially so place startup can rely on global and group setup finishing first. Wrap any long-running background loop inside a global or group `main.luau` in `task.spawn` so later scopes are never blocked. In `first/` (`ReplicatedFirst`), earlier `main.luau` files are automatically started with `task.spawn` so a loading screen waiting on `Boot.waitUntilReady()` never blocks a place-specific `first/main.luau`.
+
+## Typed place metadata with `@rogrid/place`
+
+Import `@rogrid/place` from any realm (`server`, `client`, `shared`, or `first`) to inspect the current place and teleport safely using typed place IDs from `rogrid.toml`:
+
+```luau title="src/places/lobby/server/Matchmaker.luau"
+--!strict
+local TeleportService = game:GetService("TeleportService")
+local RoGrid = require("@rogrid")
+local Place = require("@rogrid/place")
+
+local Matchmaker = {}
+
+Matchmaker.queueForGame = RoGrid.event(function(player: Player)
+	local targetPlaceId = Place.ids.game
+	if targetPlaceId then
+		TeleportService:TeleportAsync(targetPlaceId, { player })
+	end
+end)
+
+return Matchmaker
+```
+
+`@rogrid/place` exposes:
+
+- **`Place.id`**: The compiled place ID string (typed as the union of configured place IDs in multi-place projects, for example `"lobby" | "game"`, or `project.name` in single-place projects).
+- **`Place.ids`**: A frozen dictionary mapping every configured place ID to its numeric `place_id` (or `nil` if `place_id` is unset in `rogrid.toml`).
+
+Like other `@rogrid/*` submodules, `@rogrid/place` is tree-shaken and omitted completely if no module imports it.
+
+## Developing places safely (`rogrid dev`)
+
+Target a specific place with `-p` / `--place`:
+
+```sh
+rogrid dev --place lobby
+rogrid dev --place game
+```
+
+You can run both terminals side by side against two Roblox Studio windows when each place has its own `sync_port` and `plugin_port` in `rogrid.toml`.
+
+### Preventing accidental sync to the wrong place
+
+When `place_id` is configured (or `serve_place_ids` is set), RoGrid enables three layers of protection automatically:
+
+1. **Sync backend guard:** For Rojo, RoGrid emits `servePlaceIds` (and `blockedPlaceIds` for all sibling places). For Argon, RoGrid emits `placeIds`. Connecting Rojo/Argon from the wrong Studio place is blocked before anything syncs.
+2. **Local `.rbxl` / `.rbx` unsaved files (`PlaceId == 0`):** Because local unpublished files have `game.PlaceId == 0`, Rojo blocks them when `servePlaceIds` is active. Pass `--allow-local` during local map editing (`rogrid dev --place lobby --allow-local`) to allow `PlaceId == 0` while keeping sibling places blocked via `blockedPlaceIds`.
+3. **Studio Companion & Inspector guard:** The companion server validates the Studio session's `PlaceId` and rejects mismatched requests with `409 Conflict`, while the Studio plugin shows a warning banner instead of streaming world edits or logs into the wrong place.
+
+### Live Inspector per place
+
+Each running `rogrid dev --place <id>` writes its own companion lockfile under `.rogrid/places/<id>/companion.json`. Pass `--place <id>` (or set `default_place`) when querying with the CLI:
+
+```sh
+rogrid inspect events --place game
+rogrid inspect state --place lobby
+```
+
+The Inspector web UI displays the active place badge in the header and includes `--place <id>` automatically when copying CLI commands.
+
+## Building & Roblox Archive (`.rbx`) support
+
+Build a single place or every place in one command:
+
+```sh
+rogrid build --place lobby          # Writes dist/lobby.rbxl (or places.lobby.out)
+rogrid build                        # Builds all configured places (alias: `rogrid build --all`)
+```
+
+RoGrid supports `.rbxl`, `.rbxlx`, and Roblox Archive (`.rbx`) files for both `[world] file` inputs and `rogrid build` outputs:
+
+```sh
+rogrid build --place game -o dist/game.rbx
+```
+
+### Overwrite protection
+
+To prevent `rogrid build` from accidentally overwriting a Studio-authored map file:
+
+- Default build outputs live under `dist/` (`dist/<name>.rbxl` or `dist/<place>.rbxl`), separate from your maps.
+- RoGrid rejects any `out` path that matches any configured `[world] file` path.
+- RoGrid records SHA-256 hashes of files it writes in `.rogrid/build-manifest.json`. If an existing output file was edited outside RoGrid (or was never written by RoGrid), `rogrid build` refuses to overwrite it unless you pass `--force`.
+
+## Ejecting multi-place projects
+
+`rogrid eject` works for both single-place and multi-place repos:
+
+```sh
+rogrid eject                 # Ejects all places -> ejected/<id>/ and <id>.project.json
+rogrid eject --place lobby   # Ejects only lobby -> ejected/lobby/ and lobby.project.json
+```
+
+See [Ejecting to Plain Luau](/docs/workflow/ejecting/) for details on running the ejected Rojo projects standalone.

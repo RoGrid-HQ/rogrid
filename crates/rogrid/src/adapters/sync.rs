@@ -1,10 +1,21 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::SyncBackendKind;
 use crate::diagnostics::{Diagnostic, codes};
 use crate::ir::{ProjectIR, TypeIR};
+
+static BUILD_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// Managed child process for live sync backends (`rojo serve`, `argon serve`).
 /// Automatically terminates the child process cleanly when dropped or stopped.
@@ -143,31 +154,93 @@ pub fn parse_semver_triple(version_output: &str) -> Option<(u32, u32, u32)> {
 // Shared CLI Sync Helper (Rojo & Argon)
 // -----------------------------------------------------------------------------
 
+fn atomic_replace_file(tmp_path: &Path, dest_path: &Path) -> Result<(), Diagnostic> {
+    if let Err(err) = std::fs::rename(tmp_path, dest_path) {
+        // On Windows, `rename` fails if destination exists; move the previous artifact aside first
+        // so it can be restored if moving the new artifact in fails.
+        #[cfg(windows)]
+        if dest_path.exists() {
+            let backup_path = dest_path.with_extension(format!(
+                "{}.rogrid-bak.{}",
+                dest_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("tmp"),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&backup_path);
+            std::fs::rename(dest_path, &backup_path).map_err(|bak_err| {
+                Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!(
+                        "failed to stage backup while replacing `{}`: {bak_err} (rename error: {err})",
+                        dest_path.display()
+                    ),
+                )
+            })?;
+            if let Err(ren_err) = std::fs::rename(tmp_path, dest_path) {
+                let _ = std::fs::rename(&backup_path, dest_path);
+                return Err(Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!(
+                        "failed to move built artifact into `{}`: {ren_err}",
+                        dest_path.display()
+                    ),
+                ));
+            }
+            let _ = std::fs::remove_file(&backup_path);
+            return Ok(());
+        }
+        return Err(Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!(
+                "failed to move built artifact into `{}`: {err}",
+                dest_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn run_cli_sync_build(
     bin: &str,
     install_help: &str,
     project_json: &Path,
     output_path: &Path,
 ) -> Result<(), Diagnostic> {
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            Diagnostic::error(
-                codes::BUILD_FAILED,
-                format!(
-                    "failed to create output directory {}: {e}",
-                    parent.display()
-                ),
-            )
-        })?;
-    }
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!(
+                "failed to create output directory {}: {e}",
+                parent.display()
+            ),
+        )
+    })?;
+
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "rbxl".to_string());
+    let is_rbx_archive = ext == "rbx";
+    let build_ext = if is_rbx_archive { "rbxl" } else { ext.as_str() };
+
+    let pid = std::process::id();
+    let nonce = BUILD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Preserve exact `.rbxl` / `.rbxlx` extension so Rojo/Argon infer binary vs XML format.
+    let tmp_build_path = parent.join(format!(".rogrid-tmp-{pid}-{nonce}.{build_ext}"));
+    let _tmp_build_guard = TempFileGuard(tmp_build_path.clone());
 
     let output = Command::new(bin)
         .arg("build")
         .arg(project_json)
         .arg("-o")
-        .arg(output_path)
+        .arg(&tmp_build_path)
         .output()
         .map_err(|e| {
             Diagnostic::error(
@@ -185,6 +258,36 @@ fn run_cli_sync_build(
             codes::BUILD_FAILED,
             format!("`{bin} build` failed: {detail}"),
         ));
+    }
+
+    if is_rbx_archive {
+        let rbxl_bytes = std::fs::read(&tmp_build_path).map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!("failed to read temporary `.rbxl` before packing `.rbx`: {e}"),
+            )
+        })?;
+        let rbx_bytes = crate::rbx_archive::pack_place_to_rbx_bytes(&rbxl_bytes, "Place.rbxl")
+            .map_err(|e| {
+                Diagnostic::error(
+                    codes::BUILD_FAILED,
+                    format!("failed to pack Roblox Archive `.rbx`: {e}"),
+                )
+            })?;
+        let tmp_rbx_path = parent.join(format!(".rogrid-tmp-{pid}-{nonce}.rbx"));
+        let _tmp_rbx_guard = TempFileGuard(tmp_rbx_path.clone());
+        std::fs::write(&tmp_rbx_path, rbx_bytes).map_err(|e| {
+            Diagnostic::error(
+                codes::BUILD_FAILED,
+                format!(
+                    "failed to write temporary `.rbx` `{}`: {e}",
+                    tmp_rbx_path.display()
+                ),
+            )
+        })?;
+        atomic_replace_file(&tmp_rbx_path, output_path)?;
+    } else {
+        atomic_replace_file(&tmp_build_path, output_path)?;
     }
 
     Ok(())
@@ -338,22 +441,28 @@ pub struct StudioScriptSyncAdapter;
 
 impl StudioScriptSyncAdapter {
     pub fn instructions(out_dir: &Path) -> String {
-        let rep = out_dir.join("ReplicatedStorage");
-        let rf = out_dir.join("ReplicatedFirst");
-        let sss = out_dir.join("ServerScriptService");
-        let sps = out_dir.join("StarterPlayer").join("StarterPlayerScripts");
+        let rep = out_dir.join("ReplicatedStorage").join("RoGrid");
+        let rf = out_dir.join("ReplicatedFirst").join("RoGrid");
+        let sss = out_dir.join("ServerScriptService").join("RoGrid");
+        let sps = out_dir
+            .join("StarterPlayer")
+            .join("StarterPlayerScripts")
+            .join("RoGrid");
         let mut msg = format!(
             "Sync: Native Roblox Studio Script Sync (zero plugins required)\n\
-             In Roblox Studio Explorer, right-click each service -> Script Sync -> Sync with Directory...:\n\
-               - ReplicatedStorage      -> {}\n\
-               - ServerScriptService    -> {}\n\
-               - StarterPlayerScripts   -> {}",
+             In Roblox Studio Explorer, create a `RoGrid` Folder inside each service, then right-click each `RoGrid` Folder -> Script Sync -> Sync with Directory...:\n\
+               - ReplicatedStorage/RoGrid      -> {}\n\
+               - ServerScriptService/RoGrid    -> {}\n\
+               - StarterPlayerScripts/RoGrid   -> {}",
             rep.display(),
             sss.display(),
             sps.display()
         );
         if rf.exists() {
-            msg.push_str(&format!("\n  - ReplicatedFirst        -> {}", rf.display()));
+            msg.push_str(&format!(
+                "\n               - ReplicatedFirst/RoGrid        -> {}",
+                rf.display()
+            ));
         }
         msg
     }
@@ -372,10 +481,10 @@ impl SyncBackend for StudioScriptSyncAdapter {
     ) -> Result<Vec<String>, Diagnostic> {
         Err(Diagnostic::error(
             codes::BUILD_FAILED,
-            "native Studio Script Sync does not produce `.rbxl` files directly (your compiled scripts are ready in `.rogrid/out/`)",
+            "native Studio Script Sync does not produce `.rbxl` files directly (your compiled scripts are ready in `.rogrid/release-out/`)",
         )
         .with_help(format!(
-            "save your place from Roblox Studio, or build a `.rbxl` via `rojo build {}` / setting `sync = \"rojo\"`",
+            "save your place from Roblox Studio, or build a `.rbxl` via `rojo build {}` / setting `sync = \"rojo\"` under `[project]`",
             project_json.display()
         )))
     }
@@ -386,10 +495,15 @@ impl SyncBackend for StudioScriptSyncAdapter {
         out_dir: &Path,
         _sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic> {
-        // Ensure all three target service directories exist cleanly on disk.
-        let _ = std::fs::create_dir_all(out_dir.join("ReplicatedStorage"));
-        let _ = std::fs::create_dir_all(out_dir.join("ServerScriptService"));
-        let _ = std::fs::create_dir_all(out_dir.join("StarterPlayer").join("StarterPlayerScripts"));
+        // Ensure all three target `RoGrid` container directories exist cleanly on disk.
+        let _ = std::fs::create_dir_all(out_dir.join("ReplicatedStorage").join("RoGrid"));
+        let _ = std::fs::create_dir_all(out_dir.join("ServerScriptService").join("RoGrid"));
+        let _ = std::fs::create_dir_all(
+            out_dir
+                .join("StarterPlayer")
+                .join("StarterPlayerScripts")
+                .join("RoGrid"),
+        );
 
         Ok((SyncProcess::none("studio"), Self::instructions(out_dir)))
     }

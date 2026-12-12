@@ -44,7 +44,7 @@ local _ = Data.round.peek()
 
     // 1. With ZERO submodule imports:
     //    - All 6 stubs are STILL emitted under `.rogrid/stubs/rogrid/<name>.luau`
-    //    - Neither `ReplicatedStorage/RoGrid/Modules` nor `ServerScriptService/RoGridModules` exists in `.rogrid/out/`
+    //    - Neither `ReplicatedStorage/RoGrid/Modules` nor `ServerScriptService/RoGrid/Modules` exists in `.rogrid/out/`
     let res0 = check_project(root).expect("project with zero submodule imports should compile");
     assert!(
         !root
@@ -54,9 +54,9 @@ local _ = Data.round.peek()
     );
     assert!(
         !root
-            .join(".rogrid/out/ServerScriptService/RoGridModules")
+            .join(".rogrid/out/ServerScriptService/RoGrid/Modules")
             .exists(),
-        "unused server RoGridModules dir must not be emitted"
+        "unused server RoGrid/Modules dir must not be emitted"
     );
 
     for name in ALL_SUBMODULES {
@@ -138,7 +138,7 @@ return { PS = PS.bind, Lapis = Lapis.bind, Lyra = Lyra.createPlayerStore }
     check_project(root).expect("all 6 valid submodule imports must compile");
 
     let client_out = fs::read_to_string(
-        root.join(".rogrid/out/StarterPlayer/StarterPlayerScripts/Client/UiBindings.luau"),
+        root.join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/Client/UiBindings.luau"),
     )
     .unwrap();
     assert!(client_out.contains("\"@game/ReplicatedStorage/RoGrid/Modules/react\""));
@@ -146,11 +146,11 @@ return { PS = PS.bind, Lapis = Lapis.bind, Lyra = Lyra.createPlayerStore }
     assert!(client_out.contains("\"@game/ReplicatedStorage/RoGrid/Modules/vide\""));
 
     let server_out =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/Server/Stores.luau"))
+        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGrid/Server/Stores.luau"))
             .unwrap();
-    assert!(server_out.contains("\"@game/ServerScriptService/RoGridModules/profilestore\""));
-    assert!(server_out.contains("\"@game/ServerScriptService/RoGridModules/lapis\""));
-    assert!(server_out.contains("\"@game/ServerScriptService/RoGridModules/lyra\""));
+    assert!(server_out.contains("\"@game/ServerScriptService/RoGrid/Modules/profilestore\""));
+    assert!(server_out.contains("\"@game/ServerScriptService/RoGrid/Modules/lapis\""));
+    assert!(server_out.contains("\"@game/ServerScriptService/RoGrid/Modules/lyra\""));
 
     for name in ["react", "fusion", "vide"] {
         let p = root.join(format!(
@@ -158,13 +158,13 @@ return { PS = PS.bind, Lapis = Lapis.bind, Lyra = Lyra.createPlayerStore }
         ));
         assert!(p.exists(), "client submodule {name} must be emitted");
         let content = fs::read_to_string(&p).unwrap();
-        assert!(content.contains("require(\"@game/ReplicatedStorage/RoGrid\")"));
+        assert!(content.contains("require(\"@game/ReplicatedStorage/RoGrid/Runtime\")"));
         assert!(!content.contains("require(\"../runtime\")"));
         assert!(full_moon::parse(&content).is_ok());
     }
     for name in ["profilestore", "lapis", "lyra"] {
         let p = root.join(format!(
-            ".rogrid/out/ServerScriptService/RoGridModules/{name}.luau"
+            ".rogrid/out/ServerScriptService/RoGrid/Modules/{name}.luau"
         ));
         assert!(p.exists(), "server submodule {name} must be emitted");
         assert!(
@@ -176,7 +176,7 @@ return { PS = PS.bind, Lapis = Lapis.bind, Lyra = Lyra.createPlayerStore }
             "server submodule {name} must NEVER be emitted under ReplicatedStorage"
         );
         let content = fs::read_to_string(&p).unwrap();
-        assert!(content.contains("require(\"@game/ReplicatedStorage/RoGrid\")"));
+        assert!(content.contains("require(\"@game/ReplicatedStorage/RoGrid/Runtime\")"));
         assert!(!content.contains("require(\"../runtime\")"));
         assert!(full_moon::parse(&content).is_ok());
     }
@@ -220,17 +220,17 @@ return { PS = PS.bind }
             .exists()
     );
     assert!(
-        root.join(".rogrid/out/ServerScriptService/RoGridModules/profilestore.luau")
+        root.join(".rogrid/out/ServerScriptService/RoGrid/Modules/profilestore.luau")
             .exists()
     );
     assert!(
         !root
-            .join(".rogrid/out/ServerScriptService/RoGridModules/lapis.luau")
+            .join(".rogrid/out/ServerScriptService/RoGrid/Modules/lapis.luau")
             .exists()
     );
     assert!(
         !root
-            .join(".rogrid/out/ServerScriptService/RoGridModules/lyra.luau")
+            .join(".rogrid/out/ServerScriptService/RoGrid/Modules/lyra.luau")
             .exists()
     );
 
@@ -247,9 +247,9 @@ return { PS = PS.bind }
     );
     assert!(
         !root
-            .join(".rogrid/out/ServerScriptService/RoGridModules")
+            .join(".rogrid/out/ServerScriptService/RoGrid/Modules")
             .exists(),
-        "empty RoGridModules/ dir must be pruned on incremental dev rebuild"
+        "empty ServerScriptService/RoGrid/Modules/ dir must be pruned on incremental dev rebuild"
     );
 }
 
@@ -392,32 +392,35 @@ return Data
         assert!(!hud_mod.is_auto_booted());
 
         // Emitted DataStore.luau gets `return nil` appended cleanly
-        let ds_out =
-            fs::read_to_string(root.join(".rogrid/out/ServerScriptService/Server/DataStore.luau"))
-                .unwrap();
+        let ds_out = fs::read_to_string(
+            root.join(".rogrid/out/ServerScriptService/RoGrid/Server/DataStore.luau"),
+        )
+        .unwrap();
         assert!(
             ds_out.ends_with("return nil\n"),
             "auto-booted DataStore.luau without return must get trailing return nil:\n{ds_out}"
         );
 
         // RoGridBoot.server.luau requires DataStore AFTER markServerReady() and BEFORE main
-        let server_boot =
-            fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-                .unwrap();
+        let server_boot = fs::read_to_string(
+            root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+        )
+        .unwrap();
         let ready_pos = server_boot.find("markServerReady()").unwrap();
         let ds_pos = server_boot
-            .find("require(\"@game/ServerScriptService/Server/DataStore\")")
+            .find("require(\"@game/ServerScriptService/RoGrid/Server/DataStore\")")
             .expect("DataStore must be auto-required in RoGridBoot.server.luau");
         let main_pos = server_boot
-            .find("require(\"@game/ServerScriptService/Server/main\")")
+            .find("require(\"@game/ServerScriptService/RoGrid/Server/main\")")
             .unwrap();
         assert!(ready_pos < ds_pos && ds_pos < main_pos);
 
         // RoGridBoot.client.luau must NOT auto-require Hud.luau
-        let client_boot = fs::read_to_string(
-            root.join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
-        )
-        .unwrap();
+        let client_boot =
+            fs::read_to_string(root.join(
+                ".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau",
+            ))
+            .unwrap();
         assert!(!client_boot.contains("./Client/Hud"));
     }
 }
@@ -468,6 +471,7 @@ local _ = Data
         EjectOptions {
             force: false,
             wire: None,
+            place: None,
         },
     )
     .expect("eject with submodules must succeed");
@@ -489,23 +493,23 @@ local _ = Data
             .exists()
     );
     assert!(
-        root.join("ejected/ServerScriptService/RoGridModules/profilestore.luau")
+        root.join("ejected/ServerScriptService/RoGrid/Modules/profilestore.luau")
             .exists()
     );
     assert!(
         !root
-            .join("ejected/ServerScriptService/RoGridModules/lapis.luau")
+            .join("ejected/ServerScriptService/RoGrid/Modules/lapis.luau")
             .exists()
     );
     assert!(
         !root
-            .join("ejected/ServerScriptService/RoGridModules/lyra.luau")
+            .join("ejected/ServerScriptService/RoGrid/Modules/lyra.luau")
             .exists()
     );
     // Strict release isolation: Inspector.luau never in ejected/
     assert!(
         !root
-            .join("ejected/ServerScriptService/RoGridInspector.luau")
+            .join("ejected/ServerScriptService/RoGrid/RoGridInspector.luau")
             .exists()
     );
     assert!(
@@ -635,7 +639,7 @@ local _ = { Data, LapisData, LyraData }
 
     // Emitted submodules receive exact-casing compile-time lazy requires
     let emitted_ps = fs::read_to_string(
-        root.join(".rogrid/out/ServerScriptService/RoGridModules/profilestore.luau"),
+        root.join(".rogrid/out/ServerScriptService/RoGrid/Modules/profilestore.luau"),
     )
     .unwrap();
     assert!(
@@ -643,14 +647,14 @@ local _ = { Data, LapisData, LyraData }
         "expected ProfileStore loader injection, got:\n{emitted_ps}"
     );
     let emitted_lapis =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridModules/lapis.luau"))
+        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGrid/Modules/lapis.luau"))
             .unwrap();
     assert!(
         emitted_lapis.contains("require(\"@game/ServerStorage/ServerPackages/lapis\")"),
         "expected exact lowercase lapis loader injection"
     );
     let emitted_lyra =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridModules/lyra.luau"))
+        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGrid/Modules/lyra.luau"))
             .unwrap();
     assert!(
         emitted_lyra.contains("require(\"@game/ServerStorage/ServerPackages/Lyra\")"),
@@ -884,12 +888,13 @@ local _ = Data
         EjectOptions {
             force: false,
             wire: None,
+            place: None,
         },
     )
     .expect("eject with ProfileStore.store() must succeed");
 
     let ejected_ps = fs::read_to_string(
-        root.join("ejected/ServerScriptService/RoGridModules/profilestore.luau"),
+        root.join("ejected/ServerScriptService/RoGrid/Modules/profilestore.luau"),
     )
     .unwrap();
     assert!(

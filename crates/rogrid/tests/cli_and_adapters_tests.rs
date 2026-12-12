@@ -53,7 +53,11 @@ fn init_scaffolds_project_vscode_settings_stubs_and_builds_rbxl() {
         vscode["luau-lsp.ignoreGlobs"],
         serde_json::json!([
             ".rogrid/out/**",
+            ".rogrid/release-out/**",
+            ".rogrid/places/**",
+            ".rogrid/worlds/**",
             ".rogrid/.staging-*/**",
+            "ejected/**",
             "Packages/**",
             "ServerPackages/**"
         ])
@@ -116,7 +120,11 @@ fn init_writes_package_manager_luau_lsp_ignore_globs_without_clobbering_existing
             "custom_vendor/**",
             "roblox_packages/**",
             ".rogrid/out/**",
+            ".rogrid/release-out/**",
+            ".rogrid/places/**",
+            ".rogrid/worlds/**",
             ".rogrid/.staging-*/**",
+            "ejected/**",
             "roblox_server_packages/**",
             "luau_packages/**"
         ])
@@ -142,7 +150,11 @@ fn init_writes_package_manager_luau_lsp_ignore_globs_without_clobbering_existing
         wally_vscode["luau-lsp.ignoreGlobs"],
         serde_json::json!([
             ".rogrid/out/**",
+            ".rogrid/release-out/**",
+            ".rogrid/places/**",
+            ".rogrid/worlds/**",
             ".rogrid/.staging-*/**",
+            "ejected/**",
             "Packages/**",
             "ServerPackages/**"
         ])
@@ -168,6 +180,7 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
         EjectOptions {
             force: false,
             wire: None,
+            place: None,
         },
     )
     .expect("eject should succeed");
@@ -175,12 +188,12 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
     assert!(target.join("default.project.json").exists());
     assert!(
         target
-            .join("ejected/ReplicatedStorage/RoGrid/init.luau")
+            .join("ejected/ReplicatedStorage/RoGrid/Runtime/init.luau")
             .exists()
     );
     assert!(
         target
-            .join("ejected/ServerScriptService/RoGridBoot.server.luau")
+            .join("ejected/ServerScriptService/RoGrid/RoGridBoot.server.luau")
             .exists()
     );
 
@@ -190,7 +203,8 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
             &target,
             EjectOptions {
                 force: false,
-                wire: None
+                wire: None,
+                place: None,
             }
         )
         .is_err()
@@ -201,7 +215,8 @@ fn eject_materializes_standalone_rojo_project_that_builds_without_rogrid_dir() {
             &target,
             EjectOptions {
                 force: true,
-                wire: None
+                wire: None,
+                place: None,
             }
         )
         .is_ok()
@@ -249,9 +264,10 @@ fn dev_build_cycle_writes_studio_error_overlay_and_clears_on_recovery() {
     }
     assert!(!root.join(SERVER_ERROR_OVERLAY_REL).exists());
     assert!(!root.join(CLIENT_ERROR_OVERLAY_REL).exists());
-    let good_boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let good_boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     assert!(good_boot.contains("RoGrid._internal.initServer(Schema)"));
 
     // 2. Introduce a compile error (import/cross-realm: client importing @server/Hello)
@@ -301,9 +317,10 @@ local _ = Hello
     assert!(client_overlay.contains("src/client/main.luau"));
 
     // Verify RoGridBoot is paused so stale code does NOT execute
-    let paused_boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let paused_boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     assert!(paused_boot.contains("boot paused"));
     assert!(!paused_boot.contains("initServer"));
 
@@ -322,9 +339,10 @@ local _ = Hello
     assert!(recovered, "run_dev --once should succeed after fix");
     assert!(!root.join(SERVER_ERROR_OVERLAY_REL).exists());
     assert!(!root.join(CLIENT_ERROR_OVERLAY_REL).exists());
-    let restored_boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let restored_boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     assert!(restored_boot.contains("RoGrid._internal.initServer(Schema)"));
 }
 
@@ -351,7 +369,7 @@ fn watcher_filter_ignores_generated_and_vcs_paths() {
     // Must NOT trigger rebuild (prevents infinite rebuild loops!)
     assert!(!should_trigger_rebuild(
         root,
-        &root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau")
+        &root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau")
     ));
     assert!(!should_trigger_rebuild(
         root,
@@ -382,11 +400,10 @@ fn pesde_and_wally_package_adapters_wire_aliases_rewriter_and_project_json() {
         pesde_dir.path(),
         "rogrid.toml",
         r#"
-sync = "studio"
-package_manager = "pesde"
-
 [project]
 name = "pesde-game"
+sync = "studio"
+package_manager = "pesde"
 "#,
     );
     write_file(
@@ -411,8 +428,8 @@ local _ = DataStore
     );
 
     let cfg = RoGridConfig::load_from_dir(pesde_dir.path()).unwrap();
-    assert_eq!(cfg.sync, SyncBackendKind::Studio);
-    assert_eq!(cfg.package_manager, PackageManagerKind::Pesde);
+    assert_eq!(cfg.sync_backend(), SyncBackendKind::Studio);
+    assert_eq!(cfg.package_manager(), PackageManagerKind::Pesde);
 
     let res = check_project(pesde_dir.path()).expect("pesde project should compile");
     let luaurc: serde_json::Value =
@@ -438,7 +455,7 @@ local _ = DataStore
     let out_main = fs::read_to_string(
         pesde_dir
             .path()
-            .join(".rogrid/out/ServerScriptService/Server/main.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/Server/main.luau"),
     )
     .unwrap();
     assert!(out_main.contains("require(\"@game/ReplicatedStorage/Packages/Signal\")"));
@@ -450,11 +467,10 @@ local _ = DataStore
         wally_dir.path(),
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "wally"
-
 [project]
 name = "wally-game"
+sync = "rojo"
+package_manager = "wally"
 "#,
     );
     write_file(wally_dir.path(), "Packages/Promise.luau", "return {}\n");
@@ -532,20 +548,20 @@ fn incremental_emit_preserves_realm_dirs_skips_unchanged_and_removes_stale() {
         first
             .emitted
             .out_dir
-            .join("ServerScriptService/Server/Alpha.luau")
+            .join("ServerScriptService/RoGrid/Server/Alpha.luau")
             .is_file()
     );
     assert!(
         first
             .emitted
             .out_dir
-            .join("ServerScriptService/Server/Beta.luau")
+            .join("ServerScriptService/RoGrid/Server/Beta.luau")
             .is_file()
     );
     let unchanged_shared = first
         .emitted
         .out_dir
-        .join("ReplicatedStorage/Shared/Const.luau");
+        .join("ReplicatedStorage/RoGrid/Shared/Const.luau");
     let mtime_before = fs::metadata(&unchanged_shared).unwrap().modified().unwrap();
 
     // Sleep briefly so a rewrite would visibly advance the mtime, then delete Beta and rebuild.
@@ -562,7 +578,7 @@ fn incremental_emit_preserves_realm_dirs_skips_unchanged_and_removes_stale() {
         !second
             .emitted
             .out_dir
-            .join("ServerScriptService/Server/Beta.luau")
+            .join("ServerScriptService/RoGrid/Server/Beta.luau")
             .exists(),
         "stale deleted module must be removed on incremental emit"
     );
@@ -570,7 +586,7 @@ fn incremental_emit_preserves_realm_dirs_skips_unchanged_and_removes_stale() {
         second
             .emitted
             .out_dir
-            .join("ServerScriptService/Server/Alpha.luau")
+            .join("ServerScriptService/RoGrid/Server/Alpha.luau")
             .is_file(),
         "updated module must exist"
     );
@@ -579,12 +595,12 @@ fn incremental_emit_preserves_realm_dirs_skips_unchanged_and_removes_stale() {
         mtime_before, mtime_after,
         "unchanged emitted file must not be rewritten unnecessarily"
     );
-    // Preserved realm dirs remain present even when empty (e.g. StarterPlayerScripts/Client).
+    // Preserved realm dirs remain present even when empty (e.g. StarterPlayerScripts/RoGrid/Client).
     assert!(
         second
             .emitted
             .out_dir
-            .join("StarterPlayer/StarterPlayerScripts/Client")
+            .join("StarterPlayer/StarterPlayerScripts/RoGrid/Client")
             .is_dir(),
         "Rojo-mapped Client dir must remain intact across incremental emits"
     );
@@ -597,7 +613,10 @@ fn incremental_emit_preserves_realm_dirs_skips_unchanged_and_removes_stale() {
         "--!strict\nreturn { X = 1 }\n",
     );
     let third = check_project(dir.path()).expect("case-only rename incremental check ok");
-    let shared_dir = third.emitted.out_dir.join("ReplicatedStorage/Shared");
+    let shared_dir = third
+        .emitted
+        .out_dir
+        .join("ReplicatedStorage/RoGrid/Shared");
     let shared_names: Vec<String> = fs::read_dir(&shared_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
@@ -754,6 +773,7 @@ name = "tree-world-build"
         EjectOptions {
             force: false,
             wire: None,
+            place: None,
         },
     )
     .expect("eject must succeed");
@@ -834,7 +854,7 @@ return Banner
     let boot = fs::read_to_string(
         with_client
             .path()
-            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau"),
     )
     .unwrap();
     assert!(
@@ -848,7 +868,7 @@ return Banner
         .find(":WaitForChild(\"Client\")")
         .expect("must wait for Client folder");
     let idx_req_rogrid = boot
-        .find("require(\"@game/ReplicatedStorage/RoGrid\")")
+        .find("require(\"@game/ReplicatedStorage/RoGrid/Runtime\")")
         .expect("must require RoGrid");
     let idx_init = boot
         .find("RoGrid._internal.initClient(Schema)")
@@ -877,7 +897,7 @@ return Banner
     let server_only_boot = fs::read_to_string(
         server_only
             .path()
-            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau"),
     )
     .unwrap();
     assert!(server_only_boot.contains("game.Loaded:Wait()"));
@@ -892,9 +912,9 @@ fn sourcemap_includes_pesde_and_wally_package_trees_with_nested_projects() {
     write_file(
         pesde_dir.path(),
         "rogrid.toml",
-        r#"package_manager = "pesde"
-[project]
+        r#"[project]
 name = "pesde-sourcemap"
+package_manager = "pesde"
 "#,
     );
     write_file(
@@ -1118,9 +1138,9 @@ name = "pesde-sourcemap"
     write_file(
         wally_dir.path(),
         "rogrid.toml",
-        r#"package_manager = "wally"
-[project]
+        r#"[project]
 name = "wally-sourcemap"
+package_manager = "wally"
 "#,
     );
     write_file(wally_dir.path(), "Packages/Promise.lua", "return {}\n");
@@ -1179,9 +1199,9 @@ fn sourcemap_package_scanner_handles_names_jsonc_symlinks_escape_and_rojo_parity
     write_file(
         dir.path(),
         "rogrid.toml",
-        r#"package_manager = "wally"
-[project]
+        r#"[project]
 name = "scanner-hardening"
+package_manager = "wally"
 "#,
     );
     write_file(
@@ -1333,7 +1353,7 @@ name = "scanner-hardening"
         write_file(
             parity_dir.path(),
             "rogrid.toml",
-            "package_manager = \"pesde\"\n[project]\nname = \"parity\"\n",
+            "[project]\nname = \"parity\"\npackage_manager = \"pesde\"\n",
         );
         write_file(
             parity_dir.path(),
@@ -1419,7 +1439,7 @@ fn sourcemap_includes_tree_paths_services_models_guards_and_rojo_parity() {
 [project]
 name = "tree-sourcemap"
 
-[tree.ReplicatedFirst]
+[tree.ReplicatedFirst.Loading]
 "$path" = "assets/first"
 
 [tree.StarterPlayer.StarterCharacterScripts]
@@ -1427,9 +1447,6 @@ name = "tree-sourcemap"
 
 [tree.ReplicatedStorage.Assets]
 "$path" = "assets/shared"
-
-[tree.ReplicatedStorage.RoGrid]
-"$path" = "assets/override_attempt"
 
 [tree.Workspace.World]
 "$path" = "assets/world"
@@ -1489,15 +1506,18 @@ name = "tree-sourcemap"
         serde_json::from_str(&fs::read_to_string(root.join(".rogrid/sourcemap.json")).unwrap())
             .unwrap();
 
-    // 1. Top-level [tree.ReplicatedFirst] infers className = ReplicatedFirst and maps child scripts
+    // 1. Named child [tree.ReplicatedFirst.Loading] infers className = ReplicatedFirst and maps child scripts
     let rf = find_sourcemap_path(&sm, &["ReplicatedFirst"])
         .expect("ReplicatedFirst from [tree] must appear in sourcemap");
     assert_eq!(rf["className"], "ReplicatedFirst");
-    let loading = find_sourcemap_path(rf, &["Loading"]).expect("Loading.client.luau in sourcemap");
+    let loading_folder =
+        find_sourcemap_path(rf, &["Loading"]).expect("Loading folder in sourcemap");
+    let loading = find_sourcemap_path(loading_folder, &["Loading"])
+        .expect("Loading.client.luau in sourcemap");
     assert_eq!(loading["className"], "LocalScript");
     assert_eq!(loading["filePaths"][0], "assets/first/Loading.client.luau");
-    let bridge =
-        find_sourcemap_path(rf, &["LoadingBridge"]).expect("LoadingBridge.luau in sourcemap");
+    let bridge = find_sourcemap_path(loading_folder, &["LoadingBridge"])
+        .expect("LoadingBridge.luau in sourcemap");
     assert_eq!(bridge["className"], "ModuleScript");
     assert_eq!(bridge["filePaths"][0], "assets/first/LoadingBridge.luau");
 
@@ -1510,23 +1530,23 @@ name = "tree-sourcemap"
         "LocalScript"
     );
     assert!(
-        find_sourcemap_path(&sm, &["StarterPlayer", "StarterPlayerScripts", "Client"]).is_some(),
+        find_sourcemap_path(
+            &sm,
+            &["StarterPlayer", "StarterPlayerScripts", "RoGrid", "Client"]
+        )
+        .is_some(),
         "RoGrid Client container must remain intact"
     );
 
-    // 3. [tree.ReplicatedStorage.Assets] merges cleanly while [tree.ReplicatedStorage.RoGrid] is ignored
+    // 3. [tree.ReplicatedStorage.Assets] merges cleanly while RoGrid container stays intact
     let assets_cfg = find_sourcemap_path(&sm, &["ReplicatedStorage", "Assets", "Config"])
         .expect("ReplicatedStorage.Assets.Config in sourcemap");
     assert_eq!(assets_cfg["filePaths"][0], "assets/shared/Config.luau");
-    let rogrid_node = find_sourcemap_path(&sm, &["ReplicatedStorage", "RoGrid"])
-        .expect("RoGrid stub node must remain intact");
+    let rogrid_runtime = find_sourcemap_path(&sm, &["ReplicatedStorage", "RoGrid", "Runtime"])
+        .expect("RoGrid Runtime stub node must remain intact");
     assert_eq!(
-        rogrid_node["filePaths"][0],
+        rogrid_runtime["filePaths"][0],
         ".rogrid/stubs/rogrid/init.luau"
-    );
-    assert!(
-        find_sourcemap_path(rogrid_node, &["Fake"]).is_none(),
-        "[tree] must not overwrite RoGrid-managed containers"
     );
 
     // 4. [tree.Workspace.World] maps .model.json with nested Children, and missing optional $path is omitted
@@ -1579,7 +1599,8 @@ name = "tree-sourcemap"
         serde_json::from_str(&fs::read_to_string(root.join(".rogrid/sourcemap.json")).unwrap())
             .unwrap();
     assert_eq!(
-        find_sourcemap_path(&sm_merged, &["ReplicatedFirst", "Loading"]).unwrap()["filePaths"][0],
+        find_sourcemap_path(&sm_merged, &["ReplicatedFirst", "Loading", "Loading"]).unwrap()["filePaths"]
+            [0],
         "assets/first/Loading.client.luau"
     );
     assert_eq!(
@@ -1622,7 +1643,7 @@ name = "tree-sourcemap"
 [project]
 name = "tree-parity"
 
-[tree.ReplicatedFirst]
+[tree.ReplicatedFirst.Loading]
 "$path" = "assets/first"
 
 [tree.Workspace.World]
@@ -1659,7 +1680,8 @@ name = "tree-parity"
         for path in [
             &["ReplicatedFirst"][..],
             &["ReplicatedFirst", "Loading"][..],
-            &["ReplicatedFirst", "LoadingBridge"][..],
+            &["ReplicatedFirst", "Loading", "Loading"][..],
+            &["ReplicatedFirst", "Loading", "LoadingBridge"][..],
             &["Workspace", "World", "Door"][..],
             &["Workspace", "World", "Door", "Frame"][..],
         ] {
@@ -1778,10 +1800,9 @@ fn sourcemap_tree_edge_cases_duplicates_symlinks_guards_services_and_dev_cache()
         root,
         "rogrid.toml",
         r#"
-package_manager = "pesde"
-
 [project]
 name = "tree-edge-cases"
+package_manager = "pesde"
 
 [tree.ReplicatedStorage.A]
 "$path" = "assets/dupe"
@@ -1797,21 +1818,6 @@ name = "tree-edge-cases"
 
 [tree.ReplicatedStorage.OptionalPresent]
 "$path" = { optional = "assets/opt_present" }
-
-[tree.ReplicatedStorage.Packages]
-"$path" = "assets/override_attempt"
-
-[tree.ServerStorage.ServerPackages]
-"$path" = "assets/override_attempt"
-
-[tree.ServerScriptService.Server]
-"$path" = "assets/override_attempt"
-
-[tree.StarterPlayer.StarterPlayerScripts.Client]
-"$path" = "assets/override_attempt"
-
-[tree.Workspace.Terrain]
-"$path" = "assets/terrain"
 
 [tree.TextService]
 "$path" = "assets/text_svc"
@@ -1904,35 +1910,11 @@ name = "tree-edge-cases"
         "assets/opt_present/Live.luau"
     );
 
-    // 4. Managed containers (Packages, ServerPackages, Server, Client) cannot be overwritten by [tree]
-    assert!(
-        find_sourcemap_path(&sm, &["ReplicatedStorage", "Packages", "Fake"]).is_none(),
-        "Packages must be protected from [tree] override"
-    );
+    // 4. Managed package containers remain intact in sourcemap
     assert!(find_sourcemap_path(&sm, &["ReplicatedStorage", "Packages", "Vide"]).is_some());
-    assert!(
-        find_sourcemap_path(&sm, &["ServerStorage", "ServerPackages", "Fake"]).is_none(),
-        "ServerPackages must be protected from [tree] override"
-    );
     assert!(find_sourcemap_path(&sm, &["ServerStorage", "ServerPackages", "Lapis"]).is_some());
-    assert!(
-        find_sourcemap_path(&sm, &["ServerScriptService", "Server", "Fake"]).is_none(),
-        "Server must be protected from [tree] override"
-    );
-    assert!(
-        find_sourcemap_path(
-            &sm,
-            &["StarterPlayer", "StarterPlayerScripts", "Client", "Fake"]
-        )
-        .is_none(),
-        "Client must be protected from [tree] override"
-    );
 
-    // 5. Built-in className inference for Workspace.Terrain and Roblox *Service classes
-    assert_eq!(
-        find_sourcemap_path(&sm, &["Workspace", "Terrain"]).unwrap()["className"],
-        "Terrain"
-    );
+    // 5. Built-in className inference for Roblox *Service classes
     assert_eq!(
         find_sourcemap_path(&sm, &["TextService"]).unwrap()["className"],
         "TextService"

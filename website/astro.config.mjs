@@ -78,7 +78,7 @@ function realmBadgePlugin() {
     hooks: {
       postprocessRenderedBlock: ({ codeBlock, renderData }) => {
         const title = String(codeBlock.props?.title ?? '');
-        const match = /^src\/(server|client|shared|first)\//.exec(title);
+        const match = /^src\/(?:(?:places|groups)\/[^/]+\/)?(server|client|shared|first)\//.exec(title);
         if (match) {
           renderData.blockAst.properties = {
             ...renderData.blockAst.properties,
@@ -226,6 +226,7 @@ export default defineConfig({
           items: [
             { label: 'Tagged World Objects', slug: 'building/world-tags' },
             { label: 'Client Startup & ReplicatedFirst', slug: 'building/client-startup' },
+            { label: 'Multi-Place Experiences', slug: 'building/multi-place' },
           ],
         },
         {

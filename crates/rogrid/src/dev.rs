@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -13,12 +13,13 @@ use crate::assets;
 use crate::companion::{
     CompanionServer, CompanionSharedState, DEFAULT_COMPANION_PORT, default_log_emitter,
 };
-use crate::config::RoGridConfig;
+use crate::config::{ResolvedPlaceConfig, RoGridConfig};
 use crate::diagnostics::{Diagnostic, render_diagnostics, render_diagnostics_client_safe};
 use crate::emitter::EmitMode;
+use crate::emitter::bootstrap::DevBootMeta;
 use crate::emitter::project::{
-    CachedPackageNodes, build_rojo_project_json_value, emit_sourcemap_json_with_packages,
-    scan_package_sourcemap_nodes, scan_tree_sourcemap_nodes,
+    CachedPackageNodes, build_rojo_project_json_value, emit_sourcemap_json_to,
+    scan_package_sourcemap_nodes_for_place, scan_tree_sourcemap_nodes_from_value,
 };
 use crate::fs_util;
 use crate::inspector::{EndpointIndex, InspectorStore, generate_session_token};
@@ -26,20 +27,37 @@ use crate::inspector_commands::DevInspectorKeys;
 use crate::plugin;
 use crate::summary::format_endpoint_summary;
 use crate::world::WorldData;
-use crate::{CheckResult, check_project_with_packages};
+use crate::{CheckResult, check_place_with_packages};
 
 pub const SERVER_ERROR_OVERLAY_REL: &str =
-    ".rogrid/out/ServerScriptService/RoGridDevError.server.luau";
+    ".rogrid/out/ServerScriptService/RoGrid/RoGridDevError.server.luau";
 pub const CLIENT_ERROR_OVERLAY_REL: &str =
-    ".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridDevError.client.luau";
+    ".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/RoGridDevError.client.luau";
+
+pub fn server_error_overlay_path(out_dir: &Path) -> PathBuf {
+    out_dir
+        .join("ServerScriptService")
+        .join("RoGrid")
+        .join("RoGridDevError.server.luau")
+}
+
+pub fn client_error_overlay_path(out_dir: &Path) -> PathBuf {
+    out_dir
+        .join("StarterPlayer")
+        .join("StarterPlayerScripts")
+        .join("RoGrid")
+        .join("RoGridDevError.client.luau")
+}
 
 #[derive(Debug, Clone)]
 pub struct DevOptions {
+    pub place: Option<String>,
+    pub allow_local: bool,
     pub no_sync: bool,
     pub once: bool,
     pub debounce_ms: u64,
     pub sync_port: Option<u16>,
-    pub plugin_port: u16,
+    pub plugin_port: Option<u16>,
     pub no_plugin: bool,
     pub read_only: bool,
 }
@@ -47,11 +65,13 @@ pub struct DevOptions {
 impl Default for DevOptions {
     fn default() -> Self {
         Self {
+            place: None,
+            allow_local: false,
             no_sync: false,
             once: false,
             debounce_ms: 150,
             sync_port: None,
-            plugin_port: DEFAULT_COMPANION_PORT,
+            plugin_port: None,
             no_plugin: false,
             read_only: false,
         }
@@ -83,27 +103,29 @@ fn luau_long_string(text: &str) -> String {
     }
 }
 
-/// Writes Studio Error Overlay scripts into `.rogrid/out/` and pauses `RoGridBoot.*`
-/// so broken builds immediately surface formatted diagnostics in Roblox Studio Output
-/// instead of silently running stale code.
-/// Server overlay gets full sanitized diagnostics; client overlay receives redacted relative paths
-/// and error messages without local absolute paths or server source snippets.
-pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic]) -> Result<()> {
-    let rogrid_dir = project_root.join(".rogrid");
-    let out_dir = rogrid_dir.join("out");
-    let sss_dir = out_dir.join("ServerScriptService");
-    let sps_dir = out_dir.join("StarterPlayer").join("StarterPlayerScripts");
-    let rep_dir = out_dir.join("ReplicatedStorage");
+/// Writes Studio Error Overlay scripts into `place.dev_out_dir()` and pauses `RoGridBoot.*`
+/// while preserving the last-known-good `config` and `place` (so a broken `rogrid.toml` edit
+/// NEVER wipes `servePlaceIds`, `blockedPlaceIds`, `sync`, or target `out_dir`).
+pub fn write_studio_error_overlay_for_place(
+    project_root: &Path,
+    config: &RoGridConfig,
+    place: &ResolvedPlaceConfig,
+    allow_local: bool,
+    diagnostics: &[Diagnostic],
+) -> Result<()> {
+    let out_dir = place.dev_out_dir(project_root);
+    let sss_rogrid_dir = out_dir.join("ServerScriptService").join("RoGrid");
+    let sps_rogrid_dir = out_dir
+        .join("StarterPlayer")
+        .join("StarterPlayerScripts")
+        .join("RoGrid");
+    let rep_rogrid_dir = out_dir.join("ReplicatedStorage").join("RoGrid");
 
-    fs_util::safe_create_dir_all(project_root, &sss_dir)
+    fs_util::safe_create_dir_all(project_root, &sss_rogrid_dir)
         .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
-    fs_util::safe_create_dir_all(project_root, &sps_dir)
+    fs_util::safe_create_dir_all(project_root, &sps_rogrid_dir)
         .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
-    fs_util::safe_create_dir_all(project_root, &rep_dir.join("RoGrid"))
-        .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
-    fs_util::safe_create_dir_all(project_root, &rep_dir.join("Shared"))
-        .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
-    fs_util::safe_create_dir_all(project_root, &rep_dir.join("Net"))
+    fs_util::safe_create_dir_all(project_root, &rep_rogrid_dir)
         .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
 
     let server_rendered = render_diagnostics(diagnostics);
@@ -122,13 +144,13 @@ pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic
 
     fs_util::safe_write_file(
         project_root,
-        &project_root.join(SERVER_ERROR_OVERLAY_REL),
+        &server_error_overlay_path(&out_dir),
         &server_overlay_script,
     )
     .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
     fs_util::safe_write_file(
         project_root,
-        &project_root.join(CLIENT_ERROR_OVERLAY_REL),
+        &client_error_overlay_path(&out_dir),
         &client_overlay_script,
     )
     .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
@@ -138,35 +160,38 @@ pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic
     let paused_boot = "-- @generated by RoGrid dev: boot paused while build has compile errors.\n-- See RoGridDevError in Studio Output.\n";
     fs_util::safe_write_file(
         project_root,
-        &sss_dir.join("RoGridBoot.server.luau"),
+        &sss_rogrid_dir.join("RoGridBoot.server.luau"),
         paused_boot,
     )
     .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
     fs_util::safe_write_file(
         project_root,
-        &sps_dir.join("RoGridBoot.client.luau"),
+        &sps_rogrid_dir.join("RoGridBoot.client.luau"),
         paused_boot,
     )
     .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
     let rf_first_boot = out_dir
         .join("ReplicatedFirst")
+        .join("RoGrid")
         .join("RoGridFirst.client.luau");
     if rf_first_boot.exists() {
         fs_util::safe_write_file(project_root, &rf_first_boot, paused_boot)
             .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
     }
 
-    // Always regenerate `.rogrid/default.project.json` so sync tools serve the error overlay
-    // and never reuse a stale or untrusted pre-existing project file.
-    let project_json_path = rogrid_dir.join("default.project.json");
-    let cfg = RoGridConfig::load_from_dir(project_root).unwrap_or_default();
+    // Regenerate this place's `dev.project.json` using the last-known-good config/place
+    // so sync tools keep serving the error overlay with `servePlaceIds` / `blockedPlaceIds` intact.
+    let project_json_path = place.dev_project_json_path(project_root);
     let proj = build_rojo_project_json_value(
-        &cfg.project.name,
+        &config.project.name,
         project_root,
-        &cfg,
-        "out",
-        "../",
+        config,
+        place,
+        &place.dev_out_rel_from_project_json(),
+        place.project_json_parent_prefix(),
         crate::emitter::project::ReplicatedFirstLayout::from_out_dir(&out_dir),
+        allow_local,
+        false,
     );
     let pretty = serde_json::to_string_pretty(&proj)?;
     fs_util::safe_write_file(project_root, &project_json_path, format!("{pretty}\n"))
@@ -175,14 +200,28 @@ pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic
     Ok(())
 }
 
-/// Removes any active Studio Error Overlay scripts (also automatically cleared on clean emit).
+/// Convenience single-place wrapper for tests.
+pub fn write_studio_error_overlay(project_root: &Path, diagnostics: &[Diagnostic]) -> Result<()> {
+    let cfg = RoGridConfig::load_from_dir(project_root).unwrap_or_default();
+    let place = cfg
+        .default_or_single_place()
+        .unwrap_or_else(|_| RoGridConfig::default().all_resolved_places().remove(0));
+    write_studio_error_overlay_for_place(project_root, &cfg, &place, false, diagnostics)
+}
+
+pub fn clear_studio_error_overlay_for_place(project_root: &Path, place: &ResolvedPlaceConfig) {
+    let out_dir = place.dev_out_dir(project_root);
+    let _ = fs_util::safe_remove_file(project_root, &server_error_overlay_path(&out_dir));
+    let _ = fs_util::safe_remove_file(project_root, &client_error_overlay_path(&out_dir));
+}
+
+/// Removes any active Studio Error Overlay scripts (single-place convenience wrapper).
 pub fn clear_studio_error_overlay(project_root: &Path) {
     let _ = fs_util::safe_remove_file(project_root, &project_root.join(SERVER_ERROR_OVERLAY_REL));
     let _ = fs_util::safe_remove_file(project_root, &project_root.join(CLIENT_ERROR_OVERLAY_REL));
 }
 
-/// Executes one build cycle: compiles & emits on success (clearing any Studio error overlay
-/// and running package typegen), or writes the Studio error overlay on failure.
+/// Executes one build cycle for a single-place project.
 pub fn run_build_cycle(project_root: &Path) -> BuildCycleOutcome {
     run_build_cycle_with_live_world(project_root, None)
 }
@@ -201,28 +240,51 @@ pub fn run_build_cycle_with_keys(
     dev_build_id: u64,
     dev_keys: Option<&DevInspectorKeys>,
 ) -> BuildCycleOutcome {
-    run_build_cycle_with_packages(project_root, live_world, dev_build_id, dev_keys, None)
+    let fallback_cfg = RoGridConfig::load_from_dir(project_root).unwrap_or_default();
+    let fallback_place = fallback_cfg
+        .default_or_single_place()
+        .unwrap_or_else(|_| RoGridConfig::default().all_resolved_places().remove(0));
+    run_build_cycle_for_place(
+        project_root,
+        None,
+        &fallback_cfg,
+        &fallback_place,
+        live_world,
+        &DevBootMeta {
+            build_id: dev_build_id,
+            place_name: Some(&fallback_place.id),
+            companion_port: None,
+            keys: dev_keys,
+        },
+        false,
+        None,
+    )
 }
 
-fn run_build_cycle_with_packages(
+#[allow(clippy::too_many_arguments)]
+fn run_build_cycle_for_place(
     project_root: &Path,
+    place_arg: Option<&str>,
+    last_good_config: &RoGridConfig,
+    last_good_place: &ResolvedPlaceConfig,
     live_world: Option<&WorldData>,
-    dev_build_id: u64,
-    dev_keys: Option<&DevInspectorKeys>,
+    dev_meta: &DevBootMeta<'_>,
+    allow_local: bool,
     cached_packages: Option<&CachedPackageNodes>,
 ) -> BuildCycleOutcome {
     let start = Instant::now();
-    match check_project_with_packages(
+    match check_place_with_packages(
         project_root,
+        place_arg,
         live_world,
         EmitMode::Dev,
-        dev_build_id,
+        dev_meta,
         None,
-        dev_keys,
+        allow_local,
         cached_packages,
     ) {
         Ok(check) => {
-            clear_studio_error_overlay(project_root);
+            clear_studio_error_overlay_for_place(project_root, &check.place);
             let pkg_report = check.package_report.clone();
             let duration_ms = start.elapsed().as_millis();
             BuildCycleOutcome::Ok {
@@ -232,7 +294,13 @@ fn run_build_cycle_with_packages(
             }
         }
         Err(diagnostics) => {
-            if let Err(e) = write_studio_error_overlay(project_root, &diagnostics) {
+            if let Err(e) = write_studio_error_overlay_for_place(
+                project_root,
+                last_good_config,
+                last_good_place,
+                allow_local,
+                &diagnostics,
+            ) {
                 eprintln!("[rogrid] warning: failed to write Studio error overlay: {e}");
             }
             let duration_ms = start.elapsed().as_millis();
@@ -245,9 +313,6 @@ fn run_build_cycle_with_packages(
 }
 
 /// Determines whether a filesystem event at `changed_path` should trigger a rebuild.
-/// Watches `src/`, `rogrid.toml`, package directories, and the configured `project.place`
-/// `.rbxl`/`.rbxlx` file (if any), while ignoring `.rogrid/`, `.git/`, `target/`, `.vscode/`,
-/// `ejected/`, `.luaurc`, and RoGrid's own output `.rbxl`.
 pub fn should_trigger_rebuild(project_root: &Path, changed_path: &Path) -> bool {
     let config = RoGridConfig::load_from_dir(project_root).ok();
     should_trigger_rebuild_with_config(project_root, changed_path, config.as_ref())
@@ -257,6 +322,20 @@ pub fn should_trigger_rebuild_with_config(
     project_root: &Path,
     changed_path: &Path,
     config: Option<&RoGridConfig>,
+) -> bool {
+    let place = config.and_then(|c| c.default_or_single_place().ok());
+    should_trigger_rebuild_for_place(project_root, changed_path, config, place.as_ref())
+}
+
+/// Determines whether a filesystem event at `changed_path` should trigger a rebuild for `place`.
+/// Watches global realms, attached `[groups]`, active `src/places/<id>/`, `rogrid.toml`, packages,
+/// active `[tree]` paths, and the active place's `world` snapshot file, while ignoring unrelated
+/// places, unattached groups, `.rogrid/`, `dist/`, `ejected/`, and build outputs.
+pub fn should_trigger_rebuild_for_place(
+    project_root: &Path,
+    changed_path: &Path,
+    config: Option<&RoGridConfig>,
+    place: Option<&ResolvedPlaceConfig>,
 ) -> bool {
     let rel_buf = match changed_path.strip_prefix(project_root) {
         Ok(r) => r.to_path_buf(),
@@ -270,24 +349,48 @@ pub fn should_trigger_rebuild_with_config(
         }
     };
 
-    // Check configured `project.place` first (allowing `.rbxl`/`.rbxlx` ONLY when it matches
-    // `project.place` and is NOT RoGrid's own `project.out` build output!).
-    if let Some(cfg) = config
-        && let Some(place_path) = cfg.place_path(project_root)
+    let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
+
+    // Check configured world snapshot file first (allowing `.rbxl`/`.rbxlx`/`.rbx` ONLY when
+    // it matches this place's `world` file and is NOT a build output).
+    if let Some(p) = place
+        && let Some(world_path) = p.world_path(project_root)
     {
-        let out_path = cfg.output_rbxl_path(project_root);
-        let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
-        let norm_place = crate::fs_util::normalize_lexical(&place_path);
+        let out_path = p.out_path(project_root);
+        let norm_world = crate::fs_util::normalize_lexical(&world_path);
         let norm_out = crate::fs_util::normalize_lexical(&out_path);
-        if norm_changed == norm_place && norm_changed != norm_out {
+        if norm_changed == norm_world && norm_changed != norm_out {
             return true;
         }
     }
 
-    // Trigger rebuild if a configured realm directory (including custom paths outside `src/`)
-    // or a non-optional `[tree]` `$path` target is modified.
     if let Some(cfg) = config {
-        let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
+        // Ignore changes inside `src/places/<other>/` or `src/groups/<unattached>/` in multi-place mode.
+        if let Some(p) = place
+            && p.is_multi_place
+        {
+            let norm_places_root =
+                crate::fs_util::normalize_lexical(&project_root.join(&cfg.paths.places));
+            if norm_changed.starts_with(&norm_places_root) && norm_changed != norm_places_root {
+                let active_place_dir = norm_places_root.join(&p.id);
+                if norm_changed == active_place_dir || norm_changed.starts_with(&active_place_dir) {
+                    return !is_ignored_temp_file(&rel_buf);
+                }
+                return false;
+            }
+            let norm_groups_root =
+                crate::fs_util::normalize_lexical(&project_root.join(&cfg.paths.groups));
+            if norm_changed.starts_with(&norm_groups_root) && norm_changed != norm_groups_root {
+                for g in &p.groups {
+                    let g_dir = norm_groups_root.join(g);
+                    if norm_changed == g_dir || norm_changed.starts_with(&g_dir) {
+                        return !is_ignored_temp_file(&rel_buf);
+                    }
+                }
+                return false;
+            }
+        }
+
         let realm_paths = [
             cfg.paths.server.as_str(),
             cfg.paths.client.as_str(),
@@ -315,7 +418,7 @@ fn is_ignored_temp_file(rel: &Path) -> bool {
     if let Some(ext) = rel.extension().and_then(|e| e.to_str())
         && matches!(
             ext,
-            "rbxl" | "rbxlx" | "rbxm" | "rbxmx" | "tmp" | "swp" | "bak"
+            "rbxl" | "rbxlx" | "rbx" | "rbxm" | "rbxmx" | "tmp" | "swp" | "bak"
         )
     {
         return true;
@@ -376,11 +479,21 @@ fn event_touches_packages(
 }
 
 /// Returns true when a filesystem event touches `rogrid.toml` or any configured `[tree]` `$path`
-/// target (including nested files/folders) so `rogrid dev` keeps `.rogrid/sourcemap.json` in sync.
+/// target for the active place so `rogrid dev` keeps `sourcemap.json` in sync.
 pub fn event_touches_tree(
     project_root: &Path,
     changed_path: &Path,
     config: Option<&RoGridConfig>,
+) -> bool {
+    let place = config.and_then(|c| c.default_or_single_place().ok());
+    event_touches_tree_for_place(project_root, changed_path, config, place.as_ref())
+}
+
+pub fn event_touches_tree_for_place(
+    project_root: &Path,
+    changed_path: &Path,
+    config: Option<&RoGridConfig>,
+    place: Option<&ResolvedPlaceConfig>,
 ) -> bool {
     let rel_buf = match changed_path.strip_prefix(project_root) {
         Ok(r) => r.to_path_buf(),
@@ -399,7 +512,7 @@ pub fn event_touches_tree(
     let first_str = first.as_os_str().to_string_lossy();
     if matches!(
         first_str.as_ref(),
-        ".rogrid" | ".git" | "target" | ".vscode" | "ejected" | "node_modules"
+        ".rogrid" | ".git" | "target" | ".vscode" | "ejected" | "dist" | "node_modules"
     ) {
         return false;
     }
@@ -416,24 +529,28 @@ pub fn event_touches_tree(
     {
         return false;
     }
-    if let Some(cfg) = config {
-        let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
-        for rel_tree in cfg.all_tree_paths() {
-            let norm_tree = crate::fs_util::normalize_lexical(&project_root.join(&rel_tree));
-            if norm_changed == norm_tree
-                || norm_changed.starts_with(&norm_tree)
-                || norm_tree.starts_with(&norm_changed)
-            {
-                return true;
-            }
+    let tree_paths: Vec<String> = if let Some(p) = place {
+        p.all_tree_paths()
+    } else if let Some(cfg) = config {
+        cfg.all_tree_paths()
+    } else {
+        Vec::new()
+    };
+    let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
+    for rel_tree in tree_paths {
+        let norm_tree = crate::fs_util::normalize_lexical(&project_root.join(&rel_tree));
+        if norm_changed == norm_tree
+            || norm_changed.starts_with(&norm_tree)
+            || norm_tree.starts_with(&norm_changed)
+        {
+            return true;
         }
     }
     false
 }
 
-/// Refreshes `[tree.*]` nodes in `shared_state` and re-emits `.rogrid/sourcemap.json` when a
-/// `[tree]` file changes outside a full compiler rebuild. Clears `cached_packages` if no valid IR
-/// is loaded yet or if re-emitting fails so the next rebuild never reuses stale `tree_nodes`.
+/// Refreshes `[tree.*]` nodes in `shared_state` and re-emits `sourcemap.json` when a `[tree]`
+/// file changes outside a full compiler rebuild.
 pub fn refresh_tree_sourcemap_cache(
     project_root: &Path,
     shared_state: &Mutex<CompanionSharedState>,
@@ -443,33 +560,62 @@ pub fn refresh_tree_sourcemap_cache(
         match state.latest_ir.as_ref() {
             Some(ir) => Some((
                 Arc::clone(ir),
+                state.full_ir.clone(),
                 Arc::clone(&state.config),
+                state.place.clone(),
                 state.cached_packages.clone(),
             )),
             None => {
-                // Build is currently failing (`latest_ir == None`), so invalidate any seeded cache
-                // so the next successful rebuild rescans `[tree.*]` fresh.
                 state.cached_packages = None;
                 None
             }
         }
     };
 
-    let Some((ir, cfg, existing_packages)) = snapshot else {
+    let Some((ir, full_ir, cfg, place, existing_packages)) = snapshot else {
         return Ok(());
     };
 
     let next_arc = match existing_packages.as_deref() {
         Some(existing) => {
             let mut next = existing.clone();
-            next.tree_nodes = Arc::new(scan_tree_sourcemap_nodes(project_root, &cfg));
+            next.tree_nodes = Arc::new(scan_tree_sourcemap_nodes_from_value(
+                project_root,
+                place.tree.as_ref(),
+            ));
             Arc::new(next)
         }
-        None => Arc::new(scan_package_sourcemap_nodes(project_root, &cfg)),
+        None => Arc::new(scan_package_sourcemap_nodes_for_place(
+            project_root,
+            &cfg,
+            &place,
+        )),
     };
 
     let rogrid_dir = project_root.join(".rogrid");
-    match emit_sourcemap_json_with_packages(&ir, &cfg, &rogrid_dir, Some(&next_arc)) {
+    let root_ir = full_ir.as_deref().unwrap_or(&ir);
+    let res = emit_sourcemap_json_to(
+        root_ir,
+        &cfg,
+        &place,
+        &rogrid_dir.join("sourcemap.json"),
+        Some(&next_arc),
+    )
+    .and_then(|()| {
+        if place.is_multi_place {
+            emit_sourcemap_json_to(
+                &ir,
+                &cfg,
+                &place,
+                &place.place_sourcemap_path(project_root),
+                Some(&next_arc),
+            )
+        } else {
+            Ok(())
+        }
+    });
+
+    match res {
         Ok(()) => {
             if let Ok(mut state) = shared_state.lock() {
                 state.cached_packages = Some(next_arc);
@@ -495,7 +641,7 @@ fn should_trigger_rel(rel: &Path) -> bool {
     // Ignore generated, VCS, editor, and build output directories
     if matches!(
         first_str.as_ref(),
-        ".rogrid" | ".git" | "target" | ".vscode" | "ejected" | "node_modules"
+        ".rogrid" | ".git" | "target" | ".vscode" | "ejected" | "dist" | "node_modules"
     ) {
         return false;
     }
@@ -508,7 +654,7 @@ fn should_trigger_rel(rel: &Path) -> bool {
     if let Some(ext) = rel.extension().and_then(|e| e.to_str())
         && matches!(
             ext,
-            "rbxl" | "rbxlx" | "rbxm" | "rbxmx" | "tmp" | "swp" | "bak"
+            "rbxl" | "rbxlx" | "rbx" | "rbxm" | "rbxmx" | "tmp" | "swp" | "bak"
         )
     {
         return false;
@@ -546,8 +692,13 @@ fn print_cycle_outcome(
             duration_ms,
             pkg_report,
         } => {
+            let place_label = if check.place.is_multi_place {
+                format!(" [place: {}]", check.place.id)
+            } else {
+                String::new()
+            };
             println!(
-                "[rogrid] OK in {}ms — {} module(s), {} endpoint(s) (rev {})",
+                "[rogrid] OK{place_label} in {}ms — {} module(s), {} endpoint(s) (rev {})",
                 duration_ms,
                 check.ir.modules.len(),
                 check.ir.total_endpoints(),
@@ -583,13 +734,51 @@ fn print_cycle_outcome(
 /// Runs the live `rogrid dev` loop (debounced watcher, Studio error overlay, companion server, and sync backend).
 /// Returns `Ok(true)` if the initial build succeeded (or clean shutdown after dev loop).
 pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
+    // 0. Fail fast at startup if `rogrid.toml` is missing/invalid or `--place` cannot be resolved
+    // so we NEVER start a watcher or write an error overlay without knowing the target place & safety guards.
+    let startup_config =
+        RoGridConfig::load_from_dir(project_root).map_err(|d| anyhow::anyhow!("{}", d.render()))?;
+    let startup_place = startup_config
+        .resolve_place(options.place.as_deref(), project_root)
+        .map_err(|d| anyhow::anyhow!("{}", d.render()))?;
+    // Pin the resolved place ID in multi-place mode so editing `project.default_place` while
+    // `rogrid dev` is running never silently drifts this session onto a different place.
+    let pinned_place_id: Option<String> = if startup_place.is_multi_place {
+        Some(startup_place.id.clone())
+    } else {
+        None
+    };
+
+    // Refuse to start a duplicate `rogrid dev` for the same place BEFORE emitting to `.rogrid/out/`
+    // so we never clobber a live session's `RoGridBoot.server.luau` keys.
+    if !options.once && crate::is_dev_lock_live(&startup_place.companion_lock_path(project_root)) {
+        anyhow::bail!(
+            "another `rogrid dev` session is already running for `{}`; stop it first or pass a different `--place`",
+            startup_place.id
+        );
+    }
+
+    let effective_plugin_port: u16 = options
+        .plugin_port
+        .or(startup_place.plugin_port)
+        .unwrap_or(DEFAULT_COMPANION_PORT);
+    let effective_sync_port: Option<u16> = options.sync_port.or(startup_place.sync_port);
+
+    if startup_place.is_multi_place {
+        println!(
+            "[rogrid] Active place: `{}` (project `{}`)",
+            startup_place.id, startup_config.project.name
+        );
+    }
+
     let mut last_revision: Option<String> = None;
     let mut dev_build_id: u64 = 1;
     let mut rescan_pending = false;
+    let mut last_good_config = startup_config.clone();
+    let mut last_good_place = startup_place.clone();
 
     // Generate per-run Studio <-> Companion command/poll keys BEFORE the first dev build
     // so `RoGridBoot.server.luau` stamps them into dev-only `SERVER_INSPECTOR_META`.
-    // In `--read-only` mode, never emit keys so Studio's `exec` path remains completely disarmed.
     let dev_keys: Option<DevInspectorKeys> =
         if options.no_plugin || options.once || options.read_only {
             None
@@ -603,8 +792,83 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
             }
         };
 
+    let initial_index = Arc::new(EndpointIndex::empty(
+        last_good_config.project.name.clone(),
+        dev_build_id,
+    ));
+    let inspector_store = Arc::new(Mutex::new(InspectorStore::new(initial_index)));
+
+    let mut initial_shared = CompanionSharedState::new_for_place(
+        project_root.to_path_buf(),
+        last_good_config.clone(),
+        last_good_place.clone(),
+        options.allow_local,
+        None,
+    );
+    initial_shared.cached_packages = Some(Arc::new(scan_package_sourcemap_nodes_for_place(
+        project_root,
+        &last_good_config,
+        &last_good_place,
+    )));
+    let shared_state = Arc::new(Mutex::new(initial_shared));
+    let emit_lock = Arc::new(Mutex::new(()));
+
+    // Bind the localhost Studio Companion server BEFORE the initial build cycle (when live)
+    // so a port conflict fails fast without clobbering `.rogrid/out/` and ephemeral port `0`
+    // stamps the real bound port into `SERVER_INSPECTOR_META`.
+    let mut companion_server: Option<CompanionServer> = if options.no_plugin || options.once {
+        None
+    } else {
+        match CompanionServer::start_with_inspector_options(
+            effective_plugin_port,
+            Arc::clone(&shared_state),
+            Arc::clone(&inspector_store),
+            Arc::clone(&emit_lock),
+            default_log_emitter(),
+            true,
+            options.read_only,
+            dev_keys.clone(),
+        ) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                if last_good_place.is_multi_place {
+                    anyhow::bail!(
+                        "could not bind Studio companion for place `{}` on 127.0.0.1:{} ({e}); set a distinct `plugin_port` under `[places.{}]` or pass `--plugin-port <port>`",
+                        last_good_place.id,
+                        effective_plugin_port,
+                        last_good_place.id
+                    );
+                }
+                eprintln!(
+                    "[rogrid] warning: could not bind Studio companion on 127.0.0.1:{} ({e}) — continuing without live companion",
+                    effective_plugin_port
+                );
+                None
+            }
+        }
+    };
+
+    let stamped_companion_port = companion_server.as_ref().map(CompanionServer::port);
+
     // 1. Initial build cycle
-    let initial = run_build_cycle_with_keys(project_root, None, dev_build_id, dev_keys.as_ref());
+    let initial = {
+        let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        run_build_cycle_for_place(
+            project_root,
+            pinned_place_id.as_deref(),
+            &last_good_config,
+            &last_good_place,
+            None,
+            &DevBootMeta {
+                build_id: dev_build_id,
+                place_name: Some(&last_good_place.id),
+                companion_port: stamped_companion_port,
+                keys: dev_keys.as_ref(),
+            },
+            options.allow_local,
+            None,
+        )
+    };
     let initial_ok = matches!(initial, BuildCycleOutcome::Ok { .. });
     if !initial_ok {
         rescan_pending = true;
@@ -634,81 +898,48 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         return Ok(initial_ok);
     }
 
-    let (initial_config, initial_ir) = match initial {
-        BuildCycleOutcome::Ok { check, .. } => (check.config, Some(check.ir)),
-        BuildCycleOutcome::Err { .. } => (
-            RoGridConfig::load_from_dir(project_root).unwrap_or_default(),
-            None,
-        ),
-    };
-
-    let initial_index = match initial_ir.as_ref() {
-        Some(ir) => Arc::new(EndpointIndex::from_ir(ir, &initial_config, dev_build_id)),
-        None => Arc::new(EndpointIndex::empty(
-            initial_config.project.name.clone(),
-            dev_build_id,
-        )),
-    };
-    let inspector_store = Arc::new(Mutex::new(InspectorStore::new(initial_index)));
-
-    let mut initial_shared = CompanionSharedState::new(
-        project_root.to_path_buf(),
-        initial_config.clone(),
-        initial_ir,
-    );
-    initial_shared.cached_packages = Some(Arc::new(scan_package_sourcemap_nodes(
-        project_root,
-        &initial_config,
-    )));
-    let shared_state = Arc::new(Mutex::new(initial_shared));
-    let emit_lock = Arc::new(Mutex::new(()));
-
-    // 2. Start localhost Studio Companion server (unless --no-plugin)
-    let mut companion_server: Option<CompanionServer> = if options.no_plugin {
-        None
-    } else {
-        match CompanionServer::start_with_inspector_options(
-            options.plugin_port,
-            Arc::clone(&shared_state),
-            Arc::clone(&inspector_store),
-            Arc::clone(&emit_lock),
-            default_log_emitter(),
-            true,
-            options.read_only,
-            dev_keys.clone(),
-        ) {
-            Ok(server) => {
-                println!(
-                    "[rogrid] Studio companion listening on http://127.0.0.1:{}",
-                    server.port()
-                );
-                println!("[rogrid] Inspector UI -> {}", server.inspector_url());
-                if options.read_only {
-                    println!("[rogrid] Inspector write commands disabled (--read-only)");
-                }
-                Some(server)
-            }
-            Err(e) => {
-                eprintln!(
-                    "[rogrid] warning: could not bind Studio companion on 127.0.0.1:{} ({e}) — continuing without live companion",
-                    options.plugin_port
-                );
-                None
-            }
+    if let BuildCycleOutcome::Ok { check, .. } = initial {
+        last_good_config = check.config.clone();
+        last_good_place = check.place.clone();
+        if let Ok(mut state) = shared_state.lock() {
+            state.config = Arc::new(check.config.clone());
+            state.place = check.place.clone();
+            state.project_name = check.ir.project_name.clone();
+            state.latest_ir = Some(Arc::new(check.ir.clone()));
+            state.full_ir = check.full_ir.map(Arc::new);
         }
-    };
+        let next_index = Arc::new(EndpointIndex::from_ir(
+            &check.ir,
+            &check.config,
+            dev_build_id,
+        ));
+        if let Ok(mut store) = inspector_store.lock() {
+            store.update_index(next_index);
+        }
+    }
+
+    if let Some(ref server) = companion_server {
+        println!(
+            "[rogrid] Studio companion listening on http://127.0.0.1:{}",
+            server.port()
+        );
+        println!("[rogrid] Inspector UI -> {}", server.inspector_url());
+        if options.read_only {
+            println!("[rogrid] Inspector write commands disabled (--read-only)");
+        }
+    }
 
     // 3. Start configured SyncBackend (unless --no-sync)
-    let project_json = project_root.join(".rogrid").join("default.project.json");
-    let out_dir = project_root.join(".rogrid").join("out");
+    let project_json = last_good_place.dev_project_json_path(project_root);
+    let out_dir = last_good_place.dev_out_dir(project_root);
 
-    let sync_kind = initial_config.sync;
+    let sync_kind = last_good_config.sync_backend();
     let mut sync_proc: SyncProcess = if options.no_sync {
         println!("[rogrid] Sync disabled (`--no-sync`). Watching for changes...");
         SyncProcess::none("none")
     } else {
         let backend = create_sync_backend(sync_kind);
-        match backend.start_dev(&project_json, &out_dir, options.sync_port) {
+        match backend.start_dev(&project_json, &out_dir, effective_sync_port) {
             Ok((proc_handle, banner)) => {
                 println!("\n{banner}\n");
                 proc_handle
@@ -757,8 +988,6 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     );
 
     while running.load(Ordering::SeqCst) {
-        // Supervise managed child sync process (`rojo serve` / `argon serve`): reap if it exits
-        // unexpectedly and auto-restart safely (only if it survived >1s, max 3 restarts in 30s).
         if let Some((exit_status, uptime)) = sync_proc.poll_exit() {
             let label = sync_proc.label();
             let now = Instant::now();
@@ -769,7 +998,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                     "[rogrid] warning: `{label}` exited unexpectedly ({exit_status}); restarting..."
                 );
                 let backend = create_sync_backend(sync_kind);
-                match backend.start_dev(&project_json, &out_dir, options.sync_port) {
+                match backend.start_dev(&project_json, &out_dir, effective_sync_port) {
                     Ok((new_proc, banner)) => {
                         sync_proc = new_proc;
                         sync_restart_times.push(now);
@@ -814,6 +1043,13 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                             .ok()
                             .map(Arc::new)
                             .or_else(|| shared_state.lock().ok().map(|s| s.config.clone()));
+                        let batch_place = batch_config
+                            .as_deref()
+                            .and_then(|c| {
+                                c.resolve_place(pinned_place_id.as_deref(), project_root)
+                                    .ok()
+                            })
+                            .unwrap_or_else(|| last_good_place.clone());
                         for ev in &events {
                             if let Some(ref luau_dir) = dev_luau_dir {
                                 let clean = fs_util::canonicalize_clean(&ev.path);
@@ -841,13 +1077,19 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                             ) {
                                 packages_dirty = true;
                             }
-                            if event_touches_tree(project_root, &ev.path, batch_config.as_deref()) {
-                                tree_dirty = true;
-                            }
-                            if should_trigger_rebuild_with_config(
+                            if event_touches_tree_for_place(
                                 project_root,
                                 &ev.path,
                                 batch_config.as_deref(),
+                                Some(&batch_place),
+                            ) {
+                                tree_dirty = true;
+                            }
+                            if should_trigger_rebuild_for_place(
+                                project_root,
+                                &ev.path,
+                                batch_config.as_deref(),
+                                Some(&batch_place),
                             ) {
                                 rebuild_project = true;
                             }
@@ -885,6 +1127,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
 
                 if rebuild_project {
                     dev_build_id += 1;
+                    let bound_port = companion_server.as_ref().map(CompanionServer::port);
                     let (outcome, next_packages) = {
                         let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let (live_world, existing_packages) = shared_state
@@ -893,41 +1136,72 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                             .map(|s| (s.live_world.clone(), s.cached_packages.clone()))
                             .unwrap_or((None, None));
                         let packages_for_build = if packages_dirty || rescan_pending {
-                            RoGridConfig::load_from_dir(project_root).ok().map(|cfg| {
-                                Arc::new(scan_package_sourcemap_nodes(project_root, &cfg))
-                            })
+                            RoGridConfig::load_from_dir(project_root)
+                                .ok()
+                                .and_then(|cfg| {
+                                    let p = cfg
+                                        .resolve_place(pinned_place_id.as_deref(), project_root)
+                                        .ok()?;
+                                    Some(Arc::new(scan_package_sourcemap_nodes_for_place(
+                                        project_root,
+                                        &cfg,
+                                        &p,
+                                    )))
+                                })
                         } else if tree_dirty {
-                            RoGridConfig::load_from_dir(project_root).ok().map(|cfg| {
-                                match existing_packages.as_deref() {
-                                    Some(existing) => {
-                                        let mut next = existing.clone();
-                                        next.tree_nodes =
-                                            Arc::new(scan_tree_sourcemap_nodes(project_root, &cfg));
-                                        Arc::new(next)
-                                    }
-                                    None => {
-                                        Arc::new(scan_package_sourcemap_nodes(project_root, &cfg))
-                                    }
-                                }
-                            })
+                            RoGridConfig::load_from_dir(project_root)
+                                .ok()
+                                .and_then(|cfg| {
+                                    let p = cfg
+                                        .resolve_place(pinned_place_id.as_deref(), project_root)
+                                        .ok()?;
+                                    Some(match existing_packages.as_deref() {
+                                        Some(existing) => {
+                                            let mut next = existing.clone();
+                                            next.tree_nodes =
+                                                Arc::new(scan_tree_sourcemap_nodes_from_value(
+                                                    project_root,
+                                                    p.tree.as_ref(),
+                                                ));
+                                            Arc::new(next)
+                                        }
+                                        None => Arc::new(scan_package_sourcemap_nodes_for_place(
+                                            project_root,
+                                            &cfg,
+                                            &p,
+                                        )),
+                                    })
+                                })
                         } else {
                             existing_packages
                         };
-                        let res = run_build_cycle_with_packages(
+                        let res = run_build_cycle_for_place(
                             project_root,
+                            pinned_place_id.as_deref(),
+                            &last_good_config,
+                            &last_good_place,
                             live_world.as_ref(),
-                            dev_build_id,
-                            dev_keys.as_ref(),
+                            &DevBootMeta {
+                                build_id: dev_build_id,
+                                place_name: Some(&last_good_place.id),
+                                companion_port: bound_port.or(stamped_companion_port),
+                                keys: dev_keys.as_ref(),
+                            },
+                            options.allow_local,
                             packages_for_build.as_deref(),
                         );
                         (res, packages_for_build)
                     };
                     if let BuildCycleOutcome::Ok { ref check, .. } = outcome {
                         rescan_pending = false;
+                        last_good_config = check.config.clone();
+                        last_good_place = check.place.clone();
                         if let Ok(mut state) = shared_state.lock() {
                             state.config = Arc::new(check.config.clone());
+                            state.place = check.place.clone();
                             state.project_name = check.ir.project_name.clone();
                             state.latest_ir = Some(Arc::new(check.ir.clone()));
+                            state.full_ir = check.full_ir.clone().map(Arc::new);
                             state.cached_packages = next_packages;
                         }
                         let next_index = Arc::new(EndpointIndex::from_ir(

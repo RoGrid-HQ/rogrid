@@ -12,11 +12,11 @@ This page documents RoGrid's compiler architecture, generated runtime artifacts,
 
 ## Source compilation
 
-For every `.luau` file under `src/server/`, `src/client/`, `src/shared/`, and (when present) `src/first/`, the compiler:
+For every `.luau` file under `src/server/`, `src/client/`, `src/shared/`, (when present) `src/first/`, and any configured `src/groups/<id>/` and `src/places/<id>/` trees, the compiler:
 
 1. Parses the file with `full_moon`.
 2. Extracts top-level `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.onPlayer`, and `RoGrid.tag` declarations, plus `ProfileStore.store(...)` / `Lapis.store(...)` / `Lyra.store(...)` adapter calls and local `type` / `export type` aliases.
-3. Validates every `require("...")` target for valid aliases (`import/unknown-alias`), realm isolation (`import/cross-realm`), existence (`import/not-found`), valid `@net/*` target (`import/invalid-net-target`), and exact on-disk filename casing (`import/case-mismatch`).
+3. Validates every `require("...")` target for valid aliases (`import/unknown-alias`), realm isolation (`import/cross-realm`), place/group scope isolation (`import/cross-place`), existence (`import/not-found`), valid `@net/*` target (`import/invalid-net-target`), and exact on-disk filename casing (`import/case-mismatch`).
 4. Rewrites `@alias` string literals inside `require("...")` calls in place, leaving your formatting and comments intact.
 
 For `main.luau` and any auto-booted module (`RoGrid.tag`, `RoGrid.onPlayer`, or modules importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra`) that omits a top-level `return`, RoGrid appends `return nil` at the end of the compiled file so `RoGridBoot` can `require(...)` it cleanly while preserving source line numbers 1:1.
@@ -37,51 +37,65 @@ Inside `checks`, either an inline list literal `{ fn1, fn2 }`, an immutable same
 
 ### Generated `.rogrid/` and `.luaurc` layout
 
-Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageMode: "strict"`) and the dev `.rogrid/` directory (`rogrid build` and `rogrid eject` emit to isolated `.rogrid/release-out/` and `.rogrid/release.project.json` with no Inspector files):
+Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageMode: "strict"`) and the dev `.rogrid/` directory (`rogrid build` and `rogrid eject` emit to isolated `.rogrid/release-out/` and `.rogrid/release.project.json` with no Inspector files; in multi-place projects, compiled code emits under `.rogrid/out/<id>/` and `.rogrid/release-out/<id>/` with per-place project/sourcemap/companion files under `.rogrid/places/<id>/`, while editor stubs and `.luaurc` cover the full project union):
 
 ```text
 .luaurc                              # Root Luau alias map (src/, .rogrid/stubs/, plus @packages / @serverpackages when configured)
 .rogrid/
-  default.project.json               # Rojo/Argon dev project mapping .rogrid/out/ (plus Packages / ServerPackages when configured)
-  release.project.json               # Rojo/Argon release project mapping .rogrid/release-out/ (emitted by build/eject)
+  default.project.json               # Rojo/Argon dev project (places/<id>/dev.project.json in multi-place projects)
+  release.project.json               # Rojo/Argon release project (places/<id>/release.project.json in multi-place)
   sourcemap.json                     # Sourcemap pointing at src/ and stubs/ (NOT out/)
+  build-manifest.json                # SHA-256 provenance of files written by rogrid build
   stubs/
     rogrid/init.luau                 # Typed RoGridApi + WorldTag union (or `string` when no tags are known)
-    rogrid/<submodule>.luau          # Always-emitted @rogrid/* submodule stubs
+    rogrid/<submodule>.luau          # Always-emitted @rogrid/* submodule stubs (including place.luau)
     net/server/<Module>.luau         # Client-facing read-only network stubs
     net/client/<Module>.luau         # Server-facing read-only network stubs
-  out/                               # Dev emit (release-out/ uses the same layout minus RoGridInspector.luau)
-    ReplicatedFirst/                 # Only emitted when src/first/ contains .luau files
-      RoGridFirst.client.luau        # Auto-runs src/first/main.luau (if present)
-      RoGrid/boot.luau               # Shared @rogrid/boot singleton (when src/first/ is active and boot is imported)
+    net/groups/<group>/...           # Scoped group network stubs (multi-place)
+    net/places/<place>/...           # Scoped place network stubs (multi-place)
+  out/                               # Dev emit (out/<id>/ in multi-place; release-out/ omits RoGridInspector.luau)
+    ReplicatedFirst/RoGrid/          # Only emitted when first/ is active (or @rogrid/place is used in first/)
+      RoGridFirst.client.luau        # Auto-runs first/main.luau files in deterministic scope order
+      boot.luau                      # Shared @rogrid/boot singleton (when first/ is active and boot is imported)
+      place.luau                     # @rogrid/place module (when imported in first/)
       First/                         # Compiled src/first/
-    ReplicatedStorage/
-      RoGrid/                        # Bundled runtime modules + Schema.luau
-        Modules/                     # Tree-shaken client @rogrid/* submodules (only if imported; includes boot when src/first/ is unused)
+      Groups/<group>/                # Compiled attached group first/ modules
+      Places/<place>/                # Compiled place first/ modules
+    ReplicatedStorage/RoGrid/        # Dedicated plain Folder container (service roots never use $path)
+      Runtime/                       # Bundled runtime modules (init.luau, Validators.luau, Codec.luau, Schema.luau, ...)
+      Modules/                       # Tree-shaken client/shared @rogrid/* submodules (only if imported)
       Shared/                        # Compiled src/shared/
       Net/Server/                    # Runtime client->server proxies
       Net/Client/                    # Runtime server->client proxies
-    ServerScriptService/
+      Groups/<group>/                # Compiled attached group shared/ & net modules
+      Places/<place>/                # Compiled place shared/ & net modules
+    ServerScriptService/RoGrid/      # Dedicated plain Folder container
       RoGridBoot.server.luau         # Server bootstrapper + SERVER_TAGS and SERVER_CHECKS metadata
       RoGridInspector.luau           # Studio Live Inspector server runtime (rogrid dev only; never in build or eject)
-      RoGridModules/                 # Tree-shaken server @rogrid/* submodules (only if imported)
+      Modules/                       # Tree-shaken server @rogrid/* submodules (only if imported)
       Server/                        # Compiled src/server/
-    StarterPlayer/StarterPlayerScripts/
+      Groups/<group>/                # Compiled attached group server/ modules
+      Places/<place>/                # Compiled place server/ modules
+    StarterPlayer/StarterPlayerScripts/RoGrid/
       RoGridBoot.client.luau         # Client bootstrapper
       Client/                        # Compiled src/client/
+      Groups/<group>/                # Compiled attached group client/ modules
+      Places/<place>/                # Compiled place client/ modules
 ```
 
 Alias rewriting targets in `.rogrid/out/` (and `.rogrid/release-out/`):
-- `@rogrid` -> `@game/ReplicatedStorage/RoGrid`
-- `@rogrid/boot` -> `@game/ReplicatedFirst/RoGrid/boot` (when `src/first/` is active) or `@game/ReplicatedStorage/RoGrid/Modules/boot` (client-only)
+- `@rogrid` -> `@game/ReplicatedStorage/RoGrid/Runtime`
+- `@rogrid/boot` -> `@game/ReplicatedFirst/RoGrid/boot` (when `first/` is active) or `@game/ReplicatedStorage/RoGrid/Modules/boot` (client-only)
+- `@rogrid/place` -> `@game/ReplicatedFirst/RoGrid/place` (when `first/` imports it) or `@game/ReplicatedStorage/RoGrid/Modules/place`
 - `@rogrid/<client-submodule>` -> `@game/ReplicatedStorage/RoGrid/Modules/<name>`
-- `@rogrid/<server-submodule>` -> `@game/ServerScriptService/RoGridModules/<name>`
-- `@shared/<Path>` -> `@game/ReplicatedStorage/Shared/<Path>`
-- `@first/<Path>` -> `@game/ReplicatedFirst/First/<Path>`
-- `@server/<Path>` -> `@game/ServerScriptService/Server/<Path>`
-- `@client/<Path>` -> Relative path inside `Client/` (`./...`, `../...`, or `@self/...`) so modules always resolve inside `Players.<Name>.PlayerScripts`
-- `@net/server/<Path>` -> `@game/ReplicatedStorage/Net/Server/<Path>`
-- `@net/client/<Path>` -> `@game/ReplicatedStorage/Net/Client/<Path>`
+- `@rogrid/<server-submodule>` -> `@game/ServerScriptService/RoGrid/Modules/<name>`
+- `@shared/<Path>` -> `@game/ReplicatedStorage/RoGrid/Shared/<Path>`
+- `@first/<Path>` -> `@game/ReplicatedFirst/RoGrid/First/<Path>`
+- `@server/<Path>` -> `@game/ServerScriptService/RoGrid/Server/<Path>`
+- `@client/<Path>` -> Relative path inside `RoGrid/Client/` (`./...`, `../...`, or `@self/...`) so modules always resolve inside `Players.<Name>.PlayerScripts`
+- `@net/server/<Path>` -> `@game/ReplicatedStorage/RoGrid/Net/Server/<Path>`
+- `@net/client/<Path>` -> `@game/ReplicatedStorage/RoGrid/Net/Client/<Path>`
+- `@groups/<group>/<realm>/<Path>` and `@places/<place>/<realm>/<Path>` -> Scoped subfolders under the matching `RoGrid/Groups/<group>/` or `RoGrid/Places/<place>/` container
 - `@packages/<Path>` -> `@game/ReplicatedStorage/Packages/<Path>`
 - `@serverpackages/<Path>` -> `@game/ServerStorage/ServerPackages/<Path>`
 
@@ -110,23 +124,23 @@ ReplicatedStorage/
 
 ### Startup order
 
-**`ServerScriptService/RoGridBoot.server.luau`:**
+**`ServerScriptService/RoGrid/RoGridBoot.server.luau`:**
 1. Calls `RoGrid._internal.initServer(Schema[, SERVER_TAGS][, SERVER_CHECKS])`.
-2. In `rogrid dev` builds only, attaches `ServerScriptService/RoGridInspector` gated behind `RunService:IsStudio()`.
+2. In `rogrid dev` builds only, attaches `ServerScriptService/RoGrid/RoGridInspector` gated behind `RunService:IsStudio()`.
 3. Registers every server module declaring endpoints or replicated state.
 4. Sets `Ready = true` on `ReplicatedStorage.__RoGridNet`.
 5. Auto-requires every server module containing `RoGrid.tag(...)`, `RoGrid.onPlayer(...)`, or importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` (excluding `main.luau` and already-registered modules).
-6. Requires `src/server/main.luau` last (if present).
+6. Requires `main.luau` files in deterministic scope order: global `src/server/main.luau`, then attached group mains (in `places.<id>.groups` order), then `src/places/<id>/server/main.luau`.
 
-**`ReplicatedFirst/RoGridFirst.client.luau`** (only emitted when `src/first/main.luau` exists):
-1. Waits briefly for compiled sibling modules under `ReplicatedFirst/First` to replicate.
-2. Requires `src/first/main.luau` immediately, before `game:IsLoaded()` and `StarterPlayerScripts`.
+**`ReplicatedFirst/RoGrid/RoGridFirst.client.luau`** (only emitted when any active `first/main.luau` exists):
+1. Waits briefly for compiled sibling modules under `ReplicatedFirst/RoGrid` to replicate.
+2. Runs `first/main.luau` files in deterministic scope order (using `task.spawn` for earlier mains so a loading screen waiting on `Boot.waitUntilReady()` never blocks a place-specific `first/main.luau`).
 
-**`StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau`:**
+**`StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau`:**
 1. Calls `RoGrid._internal.initClient(Schema)`, waits for `Ready == true`, verifies `Revision`, waits for `__RoGridReliable` when batching is enabled, and hydrates replicated state. When `@rogrid/boot` is imported, advances Boot phases across `"connecting"` -> `"hydrating"` -> `"starting"` -> `"ready"` (or `"failed"` on error).
 2. Registers every client module declaring endpoints.
 3. Auto-requires every client module containing `RoGrid.tag(...)` or `RoGrid.onPlayer(...)` (excluding `main.luau` and already-registered modules).
-4. Requires `src/client/main.luau` last (if present), then waits for any `Boot.hold(...)` tasks before transitioning to `"ready"`.
+4. Requires `main.luau` files in deterministic scope order (global -> attached groups -> place), then waits for any `Boot.hold(...)` tasks before transitioning to `"ready"`.
 
 ## Wire encoding and batching
 
@@ -139,7 +153,7 @@ Network transport behavior is configured under `[network]` in `rogrid.toml` and 
 
 ## `Schema.luau` validators and DataType checks
 
-RoGrid compiles every endpoint parameter type, request return type, and replicated state type into `ReplicatedStorage/RoGrid/Schema.luau` using the primitives in `Validators.luau` and (when binary wire is active) `Codec.luau`.
+RoGrid compiles every endpoint parameter type, request return type, and replicated state type into `ReplicatedStorage/RoGrid/Runtime/Schema.luau` using the primitives in `Validators.luau` and (when binary wire is active) `Codec.luau`.
 
 ### Runtime checks
 
@@ -187,7 +201,7 @@ Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__c
 
 ## Server checks execution and isolation
 
-- **Server-only metadata:** Like `SERVER_TAGS`, server check expectations are emitted into `SERVER_CHECKS` inside `ServerScriptService/RoGridBoot.server.luau` and are never included in client-visible `Schema.luau`. Adding or removing server checks does not change `Schema.revision`.
+- **Server-only metadata:** Like `SERVER_TAGS`, server check expectations are emitted into `SERVER_CHECKS` inside `ServerScriptService/RoGrid/RoGridBoot.server.luau` and are never included in client-visible `Schema.luau`. Adding or removing server checks does not change `Schema.revision`.
 - **Fail-closed boot verification:** For inline check lists (`{ fn1, fn2 }`) and immutable same-file local check lists (`local ADMIN = { fn1, fn2 }`), the compiler records the expected element count in `SERVER_CHECKS`. At boot, `registerServerModule` asserts that the runtime list matches the expected count so a typo that evaluates to `nil` (for example `{ isAlive, Checks.isAdmn }`) fails loudly on startup instead of silently weakening security.
 - **Execution order:**
   - `RoGrid.event`: argument validation -> module checks (`RoGrid.checks`) -> endpoint checks -> handler.
@@ -210,17 +224,17 @@ Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__c
 
 - **Server primitives:** `RoGrid.savedState` (write-through mutable sessions with `attach`, `beforeDetach`, `canWrite`, and two-phase `detach`) and `RoGrid.mirrorState` (immutable snapshot replication via `sync` / `detach` for external transaction engines such as Lyra) enforce DataStore-safe types at compile time (`state/invalid-type`).
 - **One-call adapters:** Importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` exposes `ProfileStore.store(...)`, `Lapis.store(...)`, and `Lyra.store(...)`, which declare a managed player state slice and auto-boot the module during `RoGridBoot.server.luau`.
-- **Tree-shaken emission & `ServerPackages` resolution:** Unused `@rogrid/*` submodules are never emitted. Imported server adapters emit under `ServerScriptService/RoGridModules/`. When no explicit `{ lib = ... }` option is passed, the compiler locates `ProfileStore`, `Lapis`, or `Lyra` inside `ServerPackages/` at compile time and injects a static require to `@game/ServerStorage/ServerPackages/<name>` so projects eject cleanly. If the library is accidentally installed in client `Packages/` instead of `ServerPackages/`, the compiler fails with `import/cross-realm` so DataStore code is never replicated to clients.
+- **Tree-shaken emission & `ServerPackages` resolution:** Unused `@rogrid/*` submodules are never emitted. Imported server adapters emit under `ServerScriptService/RoGrid/Modules/`. When no explicit `{ lib = ... }` option is passed, the compiler locates `ProfileStore`, `Lapis`, or `Lyra` inside `ServerPackages/` at compile time and injects a static require to `@game/ServerStorage/ServerPackages/<name>` so projects eject cleanly. If the library is accidentally installed in client `Packages/` instead of `ServerPackages/`, the compiler fails with `import/cross-realm` so DataStore code is never replicated to clients.
 
 ## Release builds and eject
 
-- **Isolated release emits:** `rogrid build` and `rogrid eject` compile with `EmitMode::Release` into `.rogrid/release-out/` and `.rogrid/release.project.json`, leaving any running `rogrid dev` session's `.rogrid/out/` untouched.
-- **Zero dev tooling in production:** Release emits omit `ServerScriptService/RoGridInspector.luau`, `SERVER_INSPECTOR_META`, and the `attachInspector` call completely.
-- **Standalone eject (`rogrid eject`):** Copies `.rogrid/release-out/` into `ejected/` and writes a root `default.project.json` referencing `ejected/` (plus any configured packages and `[tree]` entries) with zero RoGrid CLI dependency. Pass `--wire standard` to emit human-editable `Validators.luau` checks instead of binary codecs.
+- **Isolated release emits:** `rogrid build` and `rogrid eject` compile with `EmitMode::Release` into `.rogrid/release-out/` and `.rogrid/release.project.json` (or `.rogrid/release-out/<id>/` and `.rogrid/places/<id>/release.project.json` in multi-place projects), leaving any running `rogrid dev` session's dev output untouched.
+- **Zero dev tooling in production:** Release emits omit `ServerScriptService/RoGrid/RoGridInspector.luau`, `SERVER_INSPECTOR_META`, and the `attachInspector` call completely.
+- **Standalone eject (`rogrid eject`):** Copies release output into `ejected/` and writes a root `default.project.json` (or `ejected/<id>/` plus `<id>.project.json` for multi-place repos) referencing `ejected/` (plus any configured packages and `[tree]` entries) with zero RoGrid CLI dependency. Pass `--wire standard` to emit human-editable `Validators.luau` checks instead of binary codecs.
 
 ## World tag runtime metadata
 
-- **Server vs. client isolation:** Expected `Instance` class names for server tags are emitted into `SERVER_TAGS` inside `ServerScriptService/RoGridBoot.server.luau` and never exposed to clients in `Schema.luau`. Client tag guards are emitted into `Schema.clientTags`.
+- **Server vs. client isolation:** Expected `Instance` class names for server tags are emitted into `SERVER_TAGS` inside `ServerScriptService/RoGrid/RoGridBoot.server.luau` and never exposed to clients in `Schema.luau`. Client tag guards are emitted into `Schema.clientTags`.
 - **Multi-handler relaxation:** If two handlers in the same realm bind the same tag with different class annotations (for example `Part` and `Model`), RoGrid relaxes that realm's class guard for the tag to `"Instance"` so neither handler is falsely blocked.
 - **Async mount race handling:** If a tag handler yields (for example on `WaitForChild`) and `CollectionService:GetInstanceRemovedSignal(tag)` fires before the handler returns, RoGrid marks the mount as `"removed"` and runs the returned cleanup function immediately once the handler finishes.
 
@@ -233,9 +247,9 @@ Same-realm marker calls (`Lobby.setReady(...)`) work through a frozen table `__c
 
 ## Studio Companion and place file limits
 
-### Place file (`project.place`) extraction
+### Place file (`[world] file`) extraction
 
-When reading a `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx` file, RoGrid extracts top-level instances from up to 14 default Roblox services (`Workspace`, `ReplicatedStorage`, `ReplicatedFirst`, `ServerStorage`, `ServerScriptService`, `StarterGui`, `StarterPack`, `StarterPlayer`, `Lighting`, `SoundService`, `Teams`, `TextChatService`, `MaterialService`, `Chat`), or the custom list configured in `[world] services`, while preserving its own script nodes (`RoGrid`, `Shared`, `Net`, `Server`, `Client`).
+When reading a `.rbxl`, `.rbxlx`, `.rbx` (Roblox Archive), `.rbxm`, or `.rbxmx` file, RoGrid extracts top-level instances from up to 14 default Roblox services (`Workspace`, `ReplicatedStorage`, `ReplicatedFirst`, `ServerStorage`, `ServerScriptService`, `StarterGui`, `StarterPack`, `StarterPlayer`, `Lighting`, `SoundService`, `Teams`, `TextChatService`, `MaterialService`, `Chat`), or the custom list configured in `[world] services`, while preserving its own `RoGrid/` script containers (`ReplicatedStorage/RoGrid`, `ServerScriptService/RoGrid`, `StarterPlayerScripts/RoGrid`, `ReplicatedFirst/RoGrid`, and `__RoGridNet`).
 
 Exceeding the nesting depth guard fails with [`world/invalid-place`](/docs/reference/error-codes/#world-invalid-place):
 
@@ -270,6 +284,6 @@ Resource limits enforced on the companion server and plugin:
 When a build fails during `rogrid dev`:
 
 1. RoGrid pauses `RoGridBoot.server.luau`, `RoGridBoot.client.luau`, and (when present) `RoGridFirst.client.luau` so stale gameplay or loading scripts do not execute.
-2. RoGrid writes `.rogrid/out/ServerScriptService/RoGridDevError.server.luau` with full sanitized diagnostics (including `= docs:` links).
-3. RoGrid writes `.rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridDevError.client.luau` using client-safe redaction (`render_client_safe`): project-relative paths only (stripping local machine absolute paths), no server source code snippets, and all ANSI CSI/OSC escape sequences and Unicode bidirectional override characters stripped.
+2. RoGrid writes `.rogrid/out/ServerScriptService/RoGrid/RoGridDevError.server.luau` (or under `.rogrid/out/<id>/...`) with full sanitized diagnostics (including `= docs:` links).
+3. RoGrid writes `.rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/RoGridDevError.client.luau` using client-safe redaction (`render_client_safe`): project-relative paths only (stripping local machine absolute paths), no server source code snippets, and all ANSI CSI/OSC escape sequences and Unicode bidirectional override characters stripped.
 4. On the next clean compile, both `RoGridDevError` scripts are removed and normal boot scripts are restored.

@@ -9,14 +9,14 @@ A RoGrid project splits cleanly into three folders: server code that owns game r
 ```text
 src/
   server/
-    Shop.luau          # ServerScriptService/Server/Shop
+    Shop.luau          # ServerScriptService/RoGrid/Server/Shop
     main.luau          # Runs automatically once server handlers & tags load
   client/
     ui/
-      ShopUI.luau      # StarterPlayerScripts/Client/ui/ShopUI
+      ShopUI.luau      # StarterPlayerScripts/RoGrid/Client/ui/ShopUI
     main.luau          # Runs automatically once initial state & tags load
   shared/
-    Items.luau         # ReplicatedStorage/Shared/Items
+    Items.luau         # ReplicatedStorage/RoGrid/Shared/Items
 ```
 
 Inside each folder, nest modules however you like. Both `ShopUI.luau` and `ShopUI/init.luau` import as `@client/ui/ShopUI`.
@@ -25,12 +25,14 @@ Inside each folder, nest modules however you like. Both `ShopUI.luau` and `ShopU
 
 | Folder | Roblox destination | Put this here |
 | :--- | :--- | :--- |
-| `src/server/` | `ServerScriptService/Server` | Game rules, DataStores, server events/requests, synced state, server world tags |
-| `src/client/` | `StarterPlayer/StarterPlayerScripts/Client` | UI, input, camera, audio, client events, client world tags |
-| `src/shared/` | `ReplicatedStorage/Shared` | Shared `export type` definitions, item tables, constants, pure math helpers |
-| `src/first/` *(optional)* | `ReplicatedFirst/First` | Early pre-`game.Loaded` scripts (`main.luau` auto-runs), loading screens, teleport handoffs. See [Client Startup & ReplicatedFirst](/docs/building/client-startup/). |
+| `src/server/` | `ServerScriptService/RoGrid/Server` | Game rules, DataStores, server events/requests, synced state, server world tags |
+| `src/client/` | `StarterPlayer/StarterPlayerScripts/RoGrid/Client` | UI, input, camera, audio, client events, client world tags |
+| `src/shared/` | `ReplicatedStorage/RoGrid/Shared` | Shared `export type` definitions, item tables, constants, pure math helpers |
+| `src/first/` *(optional)* | `ReplicatedFirst/RoGrid/First` | Early pre-`game.Loaded` scripts (`main.luau` auto-runs), loading screens, teleport handoffs. See [Client Startup & ReplicatedFirst](/docs/building/client-startup/). |
+| `src/places/<id>/` *(multi-place)* | Place-scoped `RoGrid/Places/<id>/` | Code compiled only into a specific sub-place. See [Multi-Place Experiences](/docs/building/multi-place/). |
+| `src/groups/<id>/` *(multi-place)* | Group-scoped `RoGrid/Groups/<id>/` | Shared code compiled into places that attach `<id>`. See [Multi-Place Experiences](/docs/building/multi-place/). |
 
-You can rename these folders under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths).
+You can rename these folders under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths). Because every RoGrid realm lives inside its own `RoGrid/` folder, Studio-authored scripts and instances outside `RoGrid/` stay untouched when syncing.
 
 ## Startup order
 
@@ -48,7 +50,7 @@ Instead of long `script.Parent.Parent` chains, import modules using `@` aliases 
 | Alias | Allowed in | What it imports |
 | :--- | :--- | :--- |
 | `@rogrid` | Anywhere | Core RoGrid API (`event`, `request`, `state`, `tag`, etc.) |
-| `@rogrid/<name>` | Client, First (`boot`), or Server | Bundled, tree-shaken submodules (`boot`, `react`, `fusion`, `vide`, `profilestore`, `lapis`, `lyra`) |
+| `@rogrid/<name>` | Client, First (`boot`, `place`), Shared (`place`), or Server | Bundled, tree-shaken submodules (`boot`, `place`, `react`, `fusion`, `vide`, `profilestore`, `lapis`, `lyra`) |
 | `@shared/<Path>` | Server, Client, Shared | Modules in `src/shared/` |
 | `@server/<Path>` | Server only | Modules in `src/server/` (direct calls, no network) |
 | `@client/<Path>` | Client only | Modules in `src/client/` (direct calls, no network) |

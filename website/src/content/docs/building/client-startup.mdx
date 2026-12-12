@@ -105,7 +105,7 @@ end)
 
 ### Non-script `ReplicatedFirst` assets
 
-RoGrid maps `ReplicatedFirst` using named children (`First`, `RoGridFirst`, `RoGrid`), never a service-root `$path`. Studio-authored `ScreenGui` prefabs in your place file and `[tree.ReplicatedFirst.<Asset>]` entries in `rogrid.toml` stay untouched:
+RoGrid isolates its compiled `ReplicatedFirst` scripts inside `ReplicatedFirst/RoGrid` (never a service-root `$path`). Studio-authored `ScreenGui` prefabs in your place file and `[tree.ReplicatedFirst.<Asset>]` entries in `rogrid.toml` stay untouched:
 
 ```toml title="rogrid.toml"
 [tree.ReplicatedFirst.LoadingGui]
@@ -116,7 +116,7 @@ RoGrid maps `ReplicatedFirst` using named children (`First`, `RoGridFirst`, `RoG
 
 Because `ReplicatedFirst` executes before `ReplicatedStorage` and `StarterPlayerScripts` finish replicating on live Roblox servers, `rogrid check` enforces:
 
-- **Allowed in `src/first/`:** `@first/*` (except `@first/main`), `@rogrid/boot`, and relative `./` / `../` imports inside `src/first/`.
+- **Allowed in `src/first/`:** `@first/*` (except `@first/main`), `@rogrid/boot`, `@rogrid/place`, and relative `./` / `../` imports inside `src/first/`.
 - **Rejected in `src/first/`:** `@rogrid`, `@rogrid/{react,fusion,vide,...}`, `@shared/*`, `@packages/*`, `@server/*`, `@serverpackages/*`, `@client/*`, `@net/*`, and Rojo script suffixes (`*.client.luau` / `*.server.luau`).
 - **Deadlock protection:** Importing `@first/main` from any module is rejected, and calling `Boot.waitUntilReady()` at the top level of a `src/client/` module is a compile error (use `Boot.onReady(fn)` instead).
 

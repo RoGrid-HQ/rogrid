@@ -5,58 +5,64 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::assets;
+use crate::config::{ResolvedPlaceConfig, RoGridConfig};
 use crate::emitter::validators::luau_string_literal;
 use crate::fs_util;
 use crate::ir::{EndpointKind, ModuleIR, ProjectIR, StateKind};
 
 /// Emits both:
-/// 1. Editor type stubs under `.rogrid/stubs/` (`@rogrid`, `read`-only `@net/server/*`, `@net/client/*`).
-/// 2. Runtime proxy modules under `.rogrid/out/ReplicatedStorage/Net/{Server,Client}/`.
-pub fn emit_stubs_and_proxies(ir: &ProjectIR, stubs_dir: &Path, out_dir: &Path) -> Result<()> {
-    emit_rogrid_stub(ir, stubs_dir).map_err(|d| anyhow::anyhow!("{}", d.render()))?;
+/// 1. Editor type stubs under `.rogrid/stubs/` (`@rogrid`, `read`-only `@net/*`).
+/// 2. Runtime proxy modules under `<out_dir>/ReplicatedStorage/RoGrid/Net/`.
+pub fn emit_stubs_and_proxies(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    stubs_dir: &Path,
+    out_dir: &Path,
+) -> Result<()> {
+    emit_editor_stubs(ir, config, stubs_dir)?;
+    emit_proxies_only(ir, out_dir)?;
+    Ok(())
+}
 
-    let net_server_out = out_dir.join("ReplicatedStorage").join("Net").join("Server");
-    let net_client_out = out_dir.join("ReplicatedStorage").join("Net").join("Client");
-    let net_server_stubs = stubs_dir.join("net").join("server");
-    let net_client_stubs = stubs_dir.join("net").join("client");
+/// Emits editor type stubs under `.rogrid/stubs/` for ALL scopes present in `ir`
+/// (global, groups, and places) so single-place `rogrid dev` never deletes sibling stubs.
+pub fn emit_editor_stubs(ir: &ProjectIR, config: &RoGridConfig, stubs_dir: &Path) -> Result<()> {
+    emit_rogrid_stub(ir, config, stubs_dir).map_err(|d| anyhow::anyhow!("{}", d.render()))?;
 
-    fs::create_dir_all(&net_server_out)?;
-    fs::create_dir_all(&net_client_out)?;
-    fs::create_dir_all(&net_server_stubs)?;
-    fs::create_dir_all(&net_client_stubs)?;
+    let net_stubs_root = stubs_dir.join("net");
+    fs::create_dir_all(net_stubs_root.join("server"))?;
+    fs::create_dir_all(net_stubs_root.join("client"))?;
 
     for m in ir.server_net_modules() {
-        emit_server_net_stub(m, &net_server_stubs)?;
-        emit_server_net_proxy(m, &net_server_out)?;
+        emit_server_net_stub(m, &net_stubs_root)?;
     }
 
     for m in ir.client_endpoint_modules() {
-        emit_client_net_stub(m, &net_client_stubs)?;
-        emit_client_net_proxy(m, &net_client_out)?;
+        emit_client_net_stub(m, &net_stubs_root)?;
     }
 
     Ok(())
 }
 
-/// Emits only the runtime Net proxy modules into `out_dir/ReplicatedStorage/Net/{Server,Client}/`
-/// without touching editor `.rogrid/stubs/` (used by isolated Release builds).
+/// Emits only the runtime Net proxy modules into `<out_dir>/ReplicatedStorage/RoGrid/Net/`
+/// without touching editor `.rogrid/stubs/`.
 pub fn emit_proxies_only(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
-    let net_server_out = out_dir.join("ReplicatedStorage").join("Net").join("Server");
-    let net_client_out = out_dir.join("ReplicatedStorage").join("Net").join("Client");
-    fs::create_dir_all(&net_server_out)?;
-    fs::create_dir_all(&net_client_out)?;
+    let net_out_root = out_dir.join("ReplicatedStorage").join("RoGrid").join("Net");
+    fs::create_dir_all(net_out_root.join("Server"))?;
+    fs::create_dir_all(net_out_root.join("Client"))?;
 
     for m in ir.server_net_modules() {
-        emit_server_net_proxy(m, &net_server_out)?;
+        emit_server_net_proxy(m, &net_out_root)?;
     }
     for m in ir.client_endpoint_modules() {
-        emit_client_net_proxy(m, &net_client_out)?;
+        emit_client_net_proxy(m, &net_out_root)?;
     }
     Ok(())
 }
 
 pub fn emit_rogrid_stub(
     ir: &ProjectIR,
+    config: &RoGridConfig,
     stubs_dir: &Path,
 ) -> std::result::Result<(), crate::diagnostics::Diagnostic> {
     let dir = stubs_dir.join("rogrid");
@@ -389,6 +395,8 @@ return (nil :: any) :: RoGridApi
     for sub in assets::SUBMODULES {
         let stub_content = if sub.name == "boot" {
             BOOT_SUBMODULE_STUB.to_string()
+        } else if sub.name == "place" {
+            generate_place_stub(config)
         } else {
             let raw = assets::submodule_source(sub);
             if sub.uses_runtime {
@@ -404,6 +412,83 @@ return (nil :: any) :: RoGridApi
     }
 
     Ok(())
+}
+
+fn format_place_type_defs(config: &RoGridConfig) -> String {
+    let mut buf = String::new();
+    if config.is_multi_place() {
+        let place_union = config
+            .places
+            .keys()
+            .map(|id| luau_string_literal(id))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        writeln!(buf, "export type PlaceId = {place_union}\n").unwrap();
+        writeln!(buf, "export type PlaceIds = {{").unwrap();
+        for (id, place) in &config.places {
+            let ty = if place.place_id.is_some() {
+                "number"
+            } else {
+                "number?"
+            };
+            writeln!(buf, "\t{id}: {ty},").unwrap();
+        }
+        writeln!(buf, "}}\n").unwrap();
+    } else {
+        writeln!(buf, "export type PlaceId = string\n").unwrap();
+        writeln!(buf, "export type PlaceIds = {{ [string]: number }}\n").unwrap();
+    }
+    writeln!(buf, "export type Place = {{").unwrap();
+    writeln!(buf, "\tid: PlaceId,").unwrap();
+    writeln!(buf, "\tids: PlaceIds,").unwrap();
+    writeln!(buf, "}}").unwrap();
+    buf
+}
+
+pub fn generate_place_stub(config: &RoGridConfig) -> String {
+    let mut buf = String::new();
+    writeln!(buf, "--!strict").unwrap();
+    writeln!(buf, "-- @generated by RoGrid. Do not edit by hand.\n").unwrap();
+    buf.push_str(&format_place_type_defs(config));
+    writeln!(buf, "\nreturn (nil :: any) :: Place").unwrap();
+    buf
+}
+
+pub fn generate_place_runtime_module(config: &RoGridConfig, place: &ResolvedPlaceConfig) -> String {
+    let mut buf = String::new();
+    writeln!(buf, "--!strict").unwrap();
+    writeln!(buf, "-- @generated by RoGrid. Do not edit by hand.\n").unwrap();
+    buf.push_str(&format_place_type_defs(config));
+    writeln!(buf).unwrap();
+
+    let id_lit = luau_string_literal(&place.id);
+    if config.is_multi_place() {
+        writeln!(buf, "local Place: Place = table.freeze({{").unwrap();
+        writeln!(buf, "\tid = {id_lit} :: PlaceId,").unwrap();
+        writeln!(buf, "\tids = table.freeze({{").unwrap();
+        for (id, p) in &config.places {
+            if let Some(pid) = p.place_id {
+                writeln!(buf, "\t\t{id} = {pid},").unwrap();
+            } else {
+                writeln!(buf, "\t\t{id} = nil,").unwrap();
+            }
+        }
+        writeln!(buf, "\t}}) :: PlaceIds,").unwrap();
+        writeln!(buf, "}})").unwrap();
+    } else {
+        writeln!(buf, "local Place: Place = table.freeze({{").unwrap();
+        writeln!(buf, "\tid = {id_lit},").unwrap();
+        if let Some(pid) = place.place_id {
+            writeln!(buf, "\tids = table.freeze({{").unwrap();
+            writeln!(buf, "\t\t[{id_lit}] = {pid},").unwrap();
+            writeln!(buf, "\t}}) :: PlaceIds,").unwrap();
+        } else {
+            writeln!(buf, "\tids = table.freeze({{}}) :: PlaceIds,").unwrap();
+        }
+        writeln!(buf, "}})").unwrap();
+    }
+    writeln!(buf, "\nreturn Place").unwrap();
+    buf
 }
 
 const BOOT_SUBMODULE_STUB: &str = r#"--!strict
@@ -443,13 +528,13 @@ fn format_param_list(m_params: &[crate::ir::ParamDef]) -> String {
         .join(", ")
 }
 
-fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
+fn emit_server_net_stub(m: &ModuleIR, net_stubs_root: &Path) -> Result<()> {
     let mut buf = String::new();
     writeln!(buf, "--!strict").unwrap();
     writeln!(
         buf,
         "-- @generated by RoGrid from server module `{}`. Do not edit by hand.",
-        m.module_path
+        m.canonical_key()
     )
     .unwrap();
 
@@ -537,7 +622,8 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     writeln!(buf, "}}\n").unwrap();
     writeln!(buf, "return (nil :: any) :: NetView").unwrap();
 
-    let out_path = module_file_path(base_dir, &m.module_path, m.is_init);
+    let rel = m.scope.net_stub_rel_path(m.realm, &m.module_path);
+    let out_path = module_file_path(net_stubs_root, &rel, m.is_init);
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -545,13 +631,13 @@ fn emit_server_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn emit_client_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
+fn emit_client_net_stub(m: &ModuleIR, net_stubs_root: &Path) -> Result<()> {
     let mut buf = String::new();
     writeln!(buf, "--!strict").unwrap();
     writeln!(
         buf,
         "-- @generated by RoGrid from client module `{}`. Do not edit by hand.",
-        m.module_path
+        m.canonical_key()
     )
     .unwrap();
 
@@ -596,7 +682,8 @@ fn emit_client_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     writeln!(buf, "}}\n").unwrap();
     writeln!(buf, "return (nil :: any) :: NetView").unwrap();
 
-    let out_path = module_file_path(base_dir, &m.module_path, m.is_init);
+    let rel = m.scope.net_stub_rel_path(m.realm, &m.module_path);
+    let out_path = module_file_path(net_stubs_root, &rel, m.is_init);
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -604,20 +691,21 @@ fn emit_client_net_stub(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn emit_server_net_proxy(m: &ModuleIR, base_dir: &Path) -> Result<()> {
+fn emit_server_net_proxy(m: &ModuleIR, net_out_root: &Path) -> Result<()> {
     let mut buf = String::new();
     writeln!(buf, "--!strict").unwrap();
     writeln!(buf, "-- @generated by RoGrid. Do not edit by hand.").unwrap();
     writeln!(
         buf,
-        "local RoGrid = require(\"@game/ReplicatedStorage/RoGrid\")"
+        "local RoGrid = require(\"@game/ReplicatedStorage/RoGrid/Runtime\")"
     )
     .unwrap();
-    let mod_lit = luau_string_literal(&m.module_path);
+    let canonical = m.canonical_key();
+    let mod_lit = luau_string_literal(&canonical);
     if !m.endpoints.is_empty() {
         writeln!(
             buf,
-            "local Schema = require(\"@game/ReplicatedStorage/RoGrid/Schema\")"
+            "local Schema = require(\"@game/ReplicatedStorage/RoGrid/Runtime/Schema\")"
         )
         .unwrap();
         writeln!(buf, "local _modSchema = Schema.server[{mod_lit}]").unwrap();
@@ -701,7 +789,8 @@ fn emit_server_net_proxy(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     }
     writeln!(buf, "}})").unwrap();
 
-    let out_path = module_file_path(base_dir, &m.module_path, m.is_init);
+    let rel = m.scope.net_runtime_rel_path(m.realm, &m.module_path);
+    let out_path = module_file_path(net_out_root, &rel, m.is_init);
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -709,20 +798,21 @@ fn emit_server_net_proxy(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn emit_client_net_proxy(m: &ModuleIR, base_dir: &Path) -> Result<()> {
+fn emit_client_net_proxy(m: &ModuleIR, net_out_root: &Path) -> Result<()> {
     let mut buf = String::new();
     writeln!(buf, "--!strict").unwrap();
     writeln!(buf, "-- @generated by RoGrid. Do not edit by hand.").unwrap();
     writeln!(
         buf,
-        "local RoGrid = require(\"@game/ReplicatedStorage/RoGrid\")"
+        "local RoGrid = require(\"@game/ReplicatedStorage/RoGrid/Runtime\")"
     )
     .unwrap();
-    let mod_lit = luau_string_literal(&m.module_path);
+    let canonical = m.canonical_key();
+    let mod_lit = luau_string_literal(&canonical);
     if !m.endpoints.is_empty() {
         writeln!(
             buf,
-            "local Schema = require(\"@game/ReplicatedStorage/RoGrid/Schema\")"
+            "local Schema = require(\"@game/ReplicatedStorage/RoGrid/Runtime/Schema\")"
         )
         .unwrap();
         writeln!(buf, "local _modSchema = Schema.client[{mod_lit}]").unwrap();
@@ -741,7 +831,8 @@ fn emit_client_net_proxy(m: &ModuleIR, base_dir: &Path) -> Result<()> {
     }
     writeln!(buf, "}})").unwrap();
 
-    let out_path = module_file_path(base_dir, &m.module_path, m.is_init);
+    let rel = m.scope.net_runtime_rel_path(m.realm, &m.module_path);
+    let out_path = module_file_path(net_out_root, &rel, m.is_init);
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }

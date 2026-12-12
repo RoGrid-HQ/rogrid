@@ -3,7 +3,6 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use rogrid::companion::DEFAULT_COMPANION_PORT;
 use rogrid::config::{PackageManagerKind, SyncBackendKind};
 use rogrid::dev::{DevOptions, run_dev};
 use rogrid::diagnostics::render_diagnostics;
@@ -61,6 +60,12 @@ enum Command {
         /// Path to the RoGrid project directory (defaults to current directory)
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Target place ID in multi-place projects (overrides `project.default_place`)
+        #[arg(short = 'p', long)]
+        place: Option<String>,
+        /// Allow syncing into an unsaved local Studio file (`game.PlaceId == 0`) when `place_id` / `serve_place_ids` is set
+        #[arg(long)]
+        allow_local: bool,
         /// Run the watcher without spawning Rojo/Argon sync
         #[arg(long)]
         no_sync: bool,
@@ -93,27 +98,45 @@ enum Command {
         /// Path to the RoGrid project directory (defaults to current directory)
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Optional place ID to focus summary output on (always validates all places)
+        #[arg(short = 'p', long)]
+        place: Option<String>,
     },
-    /// Compile and build a Roblox `.rbxl` place file via the configured sync backend
+    /// Compile and build Roblox `.rbxl` / `.rbxlx` / `.rbx` place files via the configured sync backend
     Build {
         /// Path to the RoGrid project directory (defaults to current directory)
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Optional output `.rbxl` path (overrides `project.out` in `rogrid.toml`)
+        /// Build a specific place ID in multi-place projects (defaults to all places)
+        #[arg(short = 'p', long)]
+        place: Option<String>,
+        /// Explicitly build all places (default when `--place` is omitted)
+        #[arg(long, conflicts_with = "place")]
+        all: bool,
+        /// Optional output path (`.rbxl`, `.rbxlx`, or `.rbx`; single place only)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Overwrite an existing output artifact even if it was modified outside RoGrid
+        #[arg(short = 'f', long)]
+        force: bool,
     },
     /// Inspect live network traffic, replicated state, endpoints, and logs from a running `rogrid dev` session
     Inspect {
+        /// Target place ID when multiple `rogrid dev` sessions are running
+        #[arg(short = 'p', long, global = true)]
+        place: Option<String>,
         #[command(subcommand)]
         action: InspectCommand,
     },
-    /// Materialize a standalone Rojo project (`ejected/` + `default.project.json`) with zero RoGrid dependency
+    /// Materialize a standalone Rojo/Argon project (`ejected/` + `*.project.json`) with zero RoGrid dependency
     Eject {
         /// Path to the RoGrid project directory (defaults to current directory)
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Overwrite existing `ejected/` directory or `default.project.json`
+        /// Eject only a specific place ID in multi-place projects (defaults to all places)
+        #[arg(short = 'p', long)]
+        place: Option<String>,
+        /// Overwrite existing `ejected/` directory or `.project.json`
         #[arg(short = 'f', long)]
         force: bool,
         /// Override wire encoding for the ejected project (`standard` emits readable validators)
@@ -431,6 +454,8 @@ fn main() -> ExitCode {
 
         Command::Dev {
             path,
+            place,
+            allow_local,
             no_sync,
             once,
             debounce_ms,
@@ -456,8 +481,7 @@ fn main() -> ExitCode {
                 }
             };
             let resolved_plugin_port =
-                match resolve_env_u16(plugin_port, "ROGRID_COMPANION_PORT", DEFAULT_COMPANION_PORT)
-                {
+                match resolve_optional_env_u16(plugin_port, "ROGRID_COMPANION_PORT") {
                     Ok(v) => v,
                     Err(msg) => {
                         eprintln!("error: {msg}");
@@ -465,6 +489,8 @@ fn main() -> ExitCode {
                     }
                 };
             let options = DevOptions {
+                place,
+                allow_local,
                 no_sync,
                 once,
                 debounce_ms: resolved_debounce_ms,
@@ -569,12 +595,19 @@ fn main() -> ExitCode {
             },
         },
 
-        Command::Check { path } => {
+        Command::Check { path, place } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
-            match rogrid::check_project(&root) {
+            match rogrid::check_project_for_place(&root, place.as_deref()) {
                 Ok(res) => {
+                    let place_note = if let Some(p) = place.as_deref() {
+                        format!(" [place: {p}]")
+                    } else if res.config.is_multi_place() {
+                        format!(" ({} places)", res.config.places.len())
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "RoGrid check passed for `{}` ({} modules).",
+                        "RoGrid check passed for `{}`{place_note} ({} modules).",
                         res.ir.project_name,
                         res.ir.modules.len()
                     );
@@ -598,25 +631,32 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Build { path, output } => {
+        Command::Build {
+            path,
+            place,
+            all: _,
+            output,
+            force,
+        } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
-            match rogrid::build_project(&root, output) {
-                Ok(res) => {
-                    println!(
-                        "RoGrid built `{}` -> {}",
-                        res.check.ir.project_name,
-                        res.output_path.display()
-                    );
-                    for notice in &res.notices {
-                        eprintln!("  {notice}");
+            match rogrid::build_places(&root, place.as_deref(), output, force) {
+                Ok(multi) => {
+                    for built in &multi.built {
+                        let label = if built.place.is_multi_place {
+                            format!("{} [{}]", multi.config.project.name, built.place.id)
+                        } else {
+                            multi.config.project.name.clone()
+                        };
+                        println!("RoGrid built `{label}` -> {}", built.output_path.display());
+                        for notice in &built.notices {
+                            eprintln!("  {notice}");
+                        }
                     }
-                    for notice in &res.check.package_report.notices {
-                        println!("  {notice}");
+                    if multi.built.len() == 1 {
+                        print!("\n{}", format_endpoint_summary(&multi.built[0].ir));
+                    } else {
+                        print!("\n{}", format_endpoint_summary(&multi.full_ir));
                     }
-                    for warn in &res.check.package_report.warnings {
-                        eprintln!("  {warn}");
-                    }
-                    print!("\n{}", format_endpoint_summary(&res.check.ir));
                     ExitCode::SUCCESS
                 }
                 Err(diags) => {
@@ -627,7 +667,7 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Inspect { action } => match action {
+        Command::Inspect { place, action } => match action {
             InspectCommand::Events {
                 path,
                 endpoint,
@@ -642,6 +682,7 @@ fn main() -> ExitCode {
                 ndjson,
             } => run_inspect_query(
                 &path,
+                place.as_deref(),
                 "/v1/inspect/events",
                 &[
                     ("since", (since > 0).then(|| since.to_string())),
@@ -665,6 +706,7 @@ fn main() -> ExitCode {
                 json,
             } => run_inspect_query(
                 &path,
+                place.as_deref(),
                 "/v1/inspect/state",
                 &[("store", store), ("player", player), ("session", session)],
                 json,
@@ -678,6 +720,7 @@ fn main() -> ExitCode {
                 json,
             } => run_inspect_query(
                 &path,
+                place.as_deref(),
                 "/v1/inspect/endpoints",
                 &[
                     ("unused", unused.then(|| "1".to_string())),
@@ -693,6 +736,7 @@ fn main() -> ExitCode {
                 json,
             } => run_inspect_query(
                 &path,
+                place.as_deref(),
                 "/v1/inspect/summary",
                 &[("session", session)],
                 json,
@@ -707,6 +751,7 @@ fn main() -> ExitCode {
                 json,
             } => run_inspect_query(
                 &path,
+                place.as_deref(),
                 "/v1/inspect/logs",
                 &[
                     ("level", level.map(|lv| lv.as_str().to_string())),
@@ -719,7 +764,7 @@ fn main() -> ExitCode {
             ),
             InspectCommand::Url { path } => {
                 let root = rogrid::fs_util::canonicalize_clean(&path);
-                match InspectClient::connect(&root) {
+                match InspectClient::connect_place(&root, place.as_deref()) {
                     Ok(client) => {
                         println!("{}", client.inspector_url());
                         ExitCode::SUCCESS
@@ -745,6 +790,7 @@ fn main() -> ExitCode {
                 json,
             } => run_inspect_set_state(
                 &path,
+                place.as_deref(),
                 &store,
                 value.as_deref(),
                 player.as_deref(),
@@ -767,6 +813,7 @@ fn main() -> ExitCode {
                 json,
             } => run_inspect_call(
                 &path,
+                place.as_deref(),
                 &endpoint,
                 &player,
                 &args,
@@ -784,6 +831,7 @@ fn main() -> ExitCode {
                 json,
             } => run_inspect_replay(
                 &path,
+                place.as_deref(),
                 seq,
                 session.as_deref(),
                 player.as_deref(),
@@ -793,29 +841,63 @@ fn main() -> ExitCode {
             ),
         },
 
-        Command::Eject { path, force, wire } => {
+        Command::Eject {
+            path,
+            place,
+            force,
+            wire,
+        } => {
             let root = rogrid::fs_util::canonicalize_clean(&path);
-            match eject_project(&root, EjectOptions { force, wire }) {
+            match eject_project(&root, EjectOptions { force, wire, place }) {
                 Ok(res) => {
+                    let sync_tool = if res.sync == SyncBackendKind::Argon {
+                        "argon"
+                    } else {
+                        "rojo"
+                    };
+                    let sync_label = if res.sync == SyncBackendKind::Argon {
+                        "Argon"
+                    } else {
+                        "Rojo"
+                    };
                     println!(
-                        "Ejected standalone Rojo project `{}` ({} files):",
+                        "Ejected standalone {sync_label} project `{}` ({} files):",
                         res.project_name, res.files_copied
                     );
-                    println!("  output directory : {}", res.ejected_dir.display());
-                    println!("  Rojo project file: {}", res.project_json.display());
+                    if res.is_multi_place {
+                        for p in &res.places {
+                            println!(
+                                "  [{}] {} + {} ({} files)",
+                                p.place_id,
+                                p.ejected_dir.display(),
+                                p.project_json.display(),
+                                p.files_copied
+                            );
+                        }
+                    } else {
+                        println!("  output directory : {}", res.ejected_dir.display());
+                        println!("  project file     : {}", res.project_json.display());
+                    }
                     if res.has_buffer_endpoints {
                         println!(
                             "  note: ejected with binary buffer codecs on packed endpoints; re-run with `--wire standard` for hand-editable validators"
                         );
                     }
                     println!(
-                        "\nYou can now build or serve directly with Rojo (zero RoGrid dependency):"
+                        "\nYou can now build or serve directly with {sync_label} (zero RoGrid dependency):"
                     );
-                    println!("  rojo serve default.project.json");
-                    println!(
-                        "  rojo build default.project.json -o {}.rbxl",
-                        res.project_name
-                    );
+                    for p in &res.places {
+                        let json_name = p
+                            .project_json
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("default.project.json");
+                        println!("  {sync_tool} serve {json_name}");
+                        println!(
+                            "  {sync_tool} build {json_name} -o dist/{}.rbxl",
+                            p.place_id
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(diags) => {
@@ -849,16 +931,13 @@ fn resolve_env_u64(cli: Option<u64>, var: &str, default: u64) -> Result<u64, Str
     Ok(resolve_optional_env(cli, var, "positive integer")?.unwrap_or(default))
 }
 
-fn resolve_env_u16(cli: Option<u16>, var: &str, default: u16) -> Result<u16, String> {
-    Ok(resolve_optional_env(cli, var, "port 1..=65535")?.unwrap_or(default))
-}
-
 fn resolve_optional_env_u16(cli: Option<u16>, var: &str) -> Result<Option<u16>, String> {
     resolve_optional_env(cli, var, "port 1..=65535")
 }
 
 fn run_inspect_query(
     path: &std::path::Path,
+    place: Option<&str>,
     route: &str,
     params: &[(&str, Option<String>)],
     json: bool,
@@ -866,7 +945,7 @@ fn run_inspect_query(
     format_fn: fn(&serde_json::Value) -> String,
 ) -> ExitCode {
     let root = rogrid::fs_util::canonicalize_clean(path);
-    let client = match InspectClient::connect(&root) {
+    let client = match InspectClient::connect_place(&root, place) {
         Ok(c) => c,
         Err(d) => {
             eprint!("{}", d.render());
@@ -926,6 +1005,7 @@ fn print_command_outcome(resp: &serde_json::Value, json: bool) -> ExitCode {
 #[allow(clippy::too_many_arguments)]
 fn run_inspect_set_state(
     path: &std::path::Path,
+    place: Option<&str>,
     store: &str,
     value_raw: Option<&str>,
     player: Option<&str>,
@@ -939,7 +1019,7 @@ fn run_inspect_set_state(
     json: bool,
 ) -> ExitCode {
     let root = rogrid::fs_util::canonicalize_clean(path);
-    let client = match InspectClient::connect(&root) {
+    let client = match InspectClient::connect_place(&root, place) {
         Ok(c) => c,
         Err(d) => {
             eprint!("{}", d.render());
@@ -1052,8 +1132,10 @@ fn run_inspect_set_state(
     ExitCode::FAILURE
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inspect_call(
     path: &std::path::Path,
+    place: Option<&str>,
     endpoint: &str,
     player: &str,
     args_raw: &str,
@@ -1062,7 +1144,7 @@ fn run_inspect_call(
     json: bool,
 ) -> ExitCode {
     let root = rogrid::fs_util::canonicalize_clean(path);
-    let client = match InspectClient::connect(&root) {
+    let client = match InspectClient::connect_place(&root, place) {
         Ok(c) => c,
         Err(d) => {
             eprint!("{}", d.render());
@@ -1100,8 +1182,10 @@ fn run_inspect_call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inspect_replay(
     path: &std::path::Path,
+    place: Option<&str>,
     seq: u64,
     session: Option<&str>,
     player_override: Option<&str>,
@@ -1110,7 +1194,7 @@ fn run_inspect_replay(
     json: bool,
 ) -> ExitCode {
     let root = rogrid::fs_util::canonicalize_clean(path);
-    let client = match InspectClient::connect(&root) {
+    let client = match InspectClient::connect_place(&root, place) {
         Ok(c) => c,
         Err(d) => {
             eprint!("{}", d.render());

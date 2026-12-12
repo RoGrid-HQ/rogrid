@@ -17,38 +17,140 @@ pub struct InspectClient {
 
 impl InspectClient {
     /// Connects to the running `rogrid dev` companion server by reading `.rogrid/companion.json`
-    /// and verifying liveness via authenticated `GET /v1/inspect/ping`.
+    /// (or `.rogrid/places/<id>/companion.json` in multi-place projects) and verifying liveness via
+    /// authenticated `GET /v1/inspect/ping`.
     pub fn connect(project_root: &Path) -> Result<Self, Diagnostic> {
-        let lock = CompanionLockfile::read(project_root).ok_or_else(|| {
+        Self::connect_place(project_root, None)
+    }
+
+    pub fn connect_place(project_root: &Path, place: Option<&str>) -> Result<Self, Diagnostic> {
+        let candidates: Vec<(Option<String>, std::path::PathBuf, CompanionLockfile)> = if let Some(
+            place_id,
+        ) = place
+        {
+            if place_id.is_empty()
+                || place_id.contains('/')
+                || place_id.contains('\\')
+                || place_id.contains("..")
+                || !place_id
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            {
+                return Err(Diagnostic::error(
+                    codes::INSPECT_ERROR,
+                    format!("invalid `--place` value `{place_id}`"),
+                )
+                .with_help("use a valid lowercase place ID declared under `[places.<id>]` in `rogrid.toml`"));
+            }
+            let lock_path = CompanionLockfile::path_for_place(project_root, Some(place_id));
+            crate::fs_util::ensure_no_symlink_or_escape(project_root, &lock_path)?;
+            match CompanionLockfile::read_from(&lock_path) {
+                Some(lock) => vec![(Some(place_id.to_string()), lock_path, lock)],
+                None => {
+                    return Err(Diagnostic::error(
+                            codes::INSPECT_ERROR,
+                            format!(
+                                "no active `rogrid dev --place {place_id}` companion server found (missing `{}`)",
+                                lock_path.display()
+                            ),
+                        )
+                        .with_help(format!(
+                            "start `rogrid dev --place {place_id}` first (or omit `--place` if only one dev session is running)"
+                        )));
+                }
+            }
+        } else {
+            CompanionLockfile::list_active_place_lockfiles(project_root)
+        };
+
+        if candidates.is_empty() {
+            if let Ok(cfg) = crate::config::RoGridConfig::load_from_dir(project_root)
+                && cfg.is_multi_place()
+            {
+                let target_id = cfg
+                    .project
+                    .default_place
+                    .as_deref()
+                    .or_else(|| cfg.places.keys().next().map(String::as_str))
+                    .unwrap_or("<id>");
+                let expected = CompanionLockfile::path_for_place(project_root, Some(target_id));
+                return Err(Diagnostic::error(
+                    codes::INSPECT_ERROR,
+                    format!(
+                        "no active `rogrid dev` companion server found (missing `{}`)",
+                        expected.display()
+                    ),
+                )
+                .with_help(format!(
+                    "start `rogrid dev --place {target_id}` first (or pass `--path <dir>`)"
+                )));
+            }
             let expected = project_root.join(".rogrid").join("companion.json");
-            Diagnostic::error(
+            return Err(Diagnostic::error(
                 codes::INSPECT_ERROR,
                 format!(
                     "no active `rogrid dev` companion server found (missing `{}`)",
                     expected.display()
                 ),
             )
-            .with_help("start `rogrid dev` in this project first (or pass `--path <dir>`)")
-        })?;
+            .with_help("start `rogrid dev` in this project first (or pass `--path <dir>`)"));
+        }
 
-        let client = Self {
-            base_url: format!("http://127.0.0.1:{}", lock.port),
-            token: lock.token,
-            port: lock.port,
-        };
+        let mut live: Vec<(Option<String>, Self)> = Vec::new();
+        let mut last_port = 0u16;
+        for (place_id, _path, lock) in candidates {
+            last_port = lock.port;
+            let client = Self {
+                base_url: format!("http://127.0.0.1:{}", lock.port),
+                token: lock.token,
+                port: lock.port,
+            };
+            if client.get_json("/v1/inspect/ping").is_ok() {
+                live.push((place_id.or(lock.place), client));
+            }
+        }
 
-        client.get_json("/v1/inspect/ping").map_err(|_| {
-            Diagnostic::error(
+        match live.len() {
+            0 => Err(Diagnostic::error(
                 codes::INSPECT_ERROR,
                 format!(
-                    "`rogrid dev` companion server on 127.0.0.1:{} is not responding (stale `.rogrid/companion.json`)",
-                    lock.port
+                    "`rogrid dev` companion server on 127.0.0.1:{last_port} is not responding (stale companion lockfile)"
                 ),
             )
-            .with_help("start `rogrid dev` in this project first")
-        })?;
-
-        Ok(client)
+            .with_help("start `rogrid dev` in this project first")),
+            1 => Ok(live.remove(0).1),
+            _ => {
+                // If `--place` was omitted and `project.default_place` matches one of the live
+                // sessions, target that default place automatically.
+                if place.is_none()
+                    && let Ok(cfg) = crate::config::RoGridConfig::load_from_dir(project_root)
+                    && let Some(default_place) = cfg.project.default_place.as_deref()
+                    && let Some(pos) = live
+                        .iter()
+                        .position(|(p, _)| p.as_deref() == Some(default_place))
+                {
+                    return Ok(live.remove(pos).1);
+                }
+                let names: Vec<String> = live
+                    .iter()
+                    .map(|(p, c)| {
+                        format!(
+                            "{} (port {})",
+                            p.as_deref().unwrap_or("default"),
+                            c.port()
+                        )
+                    })
+                    .collect();
+                Err(Diagnostic::error(
+                    codes::INSPECT_ERROR,
+                    format!(
+                        "multiple `rogrid dev` sessions are running: {}",
+                        names.join(", ")
+                    ),
+                )
+                .with_help("pass `--place <id>` to select which session to inspect"))
+            }
+        }
     }
 
     pub fn inspector_url(&self) -> String {

@@ -1,6 +1,6 @@
 ---
 title: Error Codes
-description: Complete catalog of all 21 RoGrid compiler and CLI diagnostic codes with causes and fixes.
+description: Complete catalog of all 22 RoGrid compiler and CLI diagnostic codes with causes and fixes.
 slug: reference/error-codes
 ---
 
@@ -13,10 +13,10 @@ RoGrid emits structured `error[category/name]` diagnostics with source spans, no
 **Configuration or initialization error.**
 
 Common causes:
-- `rogrid.toml` is missing, unreadable, or contains invalid TOML syntax.
+- `rogrid.toml` is missing, unreadable, contains invalid TOML syntax, or includes unknown fields.
 - `project.name` is empty, longer than 128 characters, or contains `/`, `\`, `..`, or control characters.
-- Any path in `[paths]`, `project.out`, `project.place`, or `[tree]` `$path` is empty, absolute, contains `..`, or uses an unsupported key inside a `$path` object (only `optional` is allowed).
-- `paths.server`, `paths.client`, `paths.shared`, and `paths.first` overlap each other, overlap package/generated directories (`Packages`, `ServerPackages`, `.rogrid`, `ejected`), or a `[tree]` entry overwrites a RoGrid-managed container or exposes server files under a replicated service.
+- Any path in `[paths]`, `project.out`, `places.*.out`, `world.file`, or `[tree]` `$path` is empty, absolute, contains `..`, or uses an unsupported key inside a `$path` object (only `optional` is allowed).
+- Realm, group, place, or package directories overlap each other, a build `out` path collides with `[world] file`, an undeclared folder exists under `src/places/` or `src/groups/`, a place references an unknown group or duplicate `place_id`, or a `[tree]` entry overwrites a RoGrid-managed `RoGrid/` container, sets `$path` on a service root, or exposes server files under a replicated service.
 - `rogrid init` was run in a directory that already has `rogrid.toml`, received an invalid backend/package manager choice, or failed to create/write starter files.
 
 **Fix:** Run `rogrid init` if starting a new project, or fix the reported field in [`rogrid.toml`](/docs/reference/config/).
@@ -50,11 +50,11 @@ Common causes:
 
 Common causes:
 - Unknown `@alias` prefix (for example `require("@utils/Math")`).
-- Unknown or nested `@rogrid/*` submodule path (for example `require("@rogrid/foo")` or `require("@rogrid/react/extra")`). Valid submodules are `@rogrid/boot`, `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`, `@rogrid/profilestore`, `@rogrid/lapis`, and `@rogrid/lyra`.
-- Missing module path after `@shared/`, `@server/`, `@client/`, `@first/`, `@packages/`, or `@serverpackages/`.
-- Invalid `@net` path that does not start with `@net/server/` or `@net/client/`.
+- Unknown or nested `@rogrid/*` submodule path (for example `require("@rogrid/foo")` or `require("@rogrid/react/extra")`). Valid submodules are `@rogrid/boot`, `@rogrid/place`, `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`, `@rogrid/profilestore`, `@rogrid/lapis`, and `@rogrid/lyra`.
+- Missing module path after `@shared/`, `@server/`, `@client/`, `@first/`, `@groups/`, `@places/`, `@packages/`, or `@serverpackages/`.
+- Invalid `@net` path that does not start with `@net/server/`, `@net/client/`, `@net/groups/<group>/{server,client}/`, or `@net/places/<place>/{server,client}/`.
 
-**Fix:** Use one of the supported aliases: `@rogrid`, `@rogrid/<submodule>`, `@shared/*`, `@server/*`, `@client/*`, `@first/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
+**Fix:** Use one of the supported aliases: `@rogrid`, `@rogrid/<submodule>`, `@shared/*`, `@server/*`, `@client/*`, `@first/*`, `@groups/<group>/<realm>/*`, `@places/<place>/<realm>/*`, `@net/server/*`, `@net/client/*`, `@net/groups/<group>/{server,client}/*`, `@net/places/<place>/{server,client}/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
 
 ### `import/not-found`
 
@@ -83,6 +83,18 @@ Common causes:
 - From server code firing client endpoints, use `@net/client/<Module>`.
 - From same-realm code, use `@server/<Module>` or `@client/<Module>` directly instead of `@net/*`.
 - Move shared types and utilities into `src/shared/` and import them via `@shared/<Module>`.
+
+### `import/cross-place`
+
+**Cross-place or unattached-group scope boundary violation.**
+
+Common causes:
+- A module in `src/places/<placeA>/` imports from `@places/<placeB>/...` or `@net/places/<placeB>/...`.
+- A module in a global realm (`src/{server,client,shared,first}/`) imports a place-scoped (`@places/...`) or group-scoped (`@groups/...`) module.
+- A module in a group (`src/groups/<groupA>/`) imports from another group (`@groups/<groupB>/...`) or a place (`@places/...`).
+- A module in a place imports from `@groups/<group>/...` when `<group>` is not listed in `places.<place>.groups` in `rogrid.toml`.
+
+**Fix:** Move code shared by every place into `src/{shared,server,client,first}/`, move code shared by a subset of places into a `[groups.<id>]` attached to those places in `rogrid.toml`, or add the missing group to `places.<place>.groups`. See [Multi-Place Experiences](/docs/building/multi-place/).
 
 ### `import/case-mismatch`
 
@@ -220,21 +232,22 @@ Common causes:
 Common causes:
 - Emitting `.rogrid/` runtime, schema, stubs, boot scripts, `.luaurc`, `default.project.json`, or `sourcemap.json` failed.
 - Invoking `rojo build`, `rojo serve`, `argon build`, or `argon serve` failed (tool missing from `PATH` or returned a non-zero exit status).
-- Running `rogrid build` when `sync = "studio"` (Native Studio Script Sync does not build `.rbxl` files directly).
-- Running `rogrid eject` when `ejected/` or root `default.project.json` already exists without `--force`.
+- Running `rogrid build` when `project.sync = "studio"` (Native Studio Script Sync does not build place files directly).
+- `rogrid build` refused to overwrite an existing output file that was edited outside RoGrid or not tracked in `.rogrid/build-manifest.json` (pass `--force` to overwrite intentionally).
+- Running `rogrid eject` when `ejected/` or generated `*.project.json` files already exist without `--force`.
 
-**Fix:** Check that your configured sync tool (`rojo` or `argon`) is installed on `PATH`, save directly from Studio (or switch to Rojo) for `.rbxl` builds, or pass `rogrid eject --force` when intentionally overwriting an existing eject.
+**Fix:** Check that your configured sync tool (`rojo` or `argon`) is installed on `PATH`, save directly from Studio (or switch to Rojo) for place builds, or pass `--force` when intentionally overwriting an existing build output or eject.
 
 ### `world/invalid-place`
 
-**Studio place file (`project.place`) error.**
+**Studio place file (`[world] file`) error.**
 
 Common causes:
-- Unsupported file extension on `project.place` (expected `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx`).
-- Place file could not be opened, is corrupt, or failed binary/XML parsing.
+- Unsupported file extension on `[world] file` (expected `.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, or `.rbxmx`).
+- Place file or `.rbx` archive could not be opened, is corrupt, failed manifest/checksum verification, or failed binary/XML parsing.
 - Place file exceeds the 64-level instance nesting depth guard.
 
-**Fix:** Re-save the place from Roblox Studio as `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx`, ensure instance nesting stays within 64 levels, or use the [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for live syncing.
+**Fix:** Re-save the place from Roblox Studio as `.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, or `.rbxmx`, ensure instance nesting stays within 64 levels, or use the [Roblox Studio Plugin](/docs/workflow/studio-plugin/) for live syncing.
 
 ### `plugin/error`
 

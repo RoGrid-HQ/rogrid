@@ -15,6 +15,7 @@ pub mod codes {
     pub const IMPORT_UNKNOWN_ALIAS: &str = "import/unknown-alias";
     pub const IMPORT_NOT_FOUND: &str = "import/not-found";
     pub const IMPORT_CROSS_REALM: &str = "import/cross-realm";
+    pub const IMPORT_CROSS_PLACE: &str = "import/cross-place";
     pub const IMPORT_CASE_MISMATCH: &str = "import/case-mismatch";
     pub const IMPORT_INVALID_NET_TARGET: &str = "import/invalid-net-target";
 
@@ -44,6 +45,7 @@ pub mod codes {
         IMPORT_UNKNOWN_ALIAS,
         IMPORT_NOT_FOUND,
         IMPORT_CROSS_REALM,
+        IMPORT_CROSS_PLACE,
         IMPORT_CASE_MISMATCH,
         IMPORT_INVALID_NET_TARGET,
         API_DISALLOWED_REALM,
