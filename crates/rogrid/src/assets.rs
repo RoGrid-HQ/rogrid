@@ -131,8 +131,18 @@ pub const REPLICATED_RUNTIME_FILES: &[(&str, &str)] = &[
     ("Client.luau", RUNTIME_CLIENT),
 ];
 pub const INSPECTOR_HTML: &str = include_str!("../web/inspector/index.html");
-pub const INSPECTOR_CSS: &str = include_str!("../web/inspector/app.css");
+// Keep the font notices with the embedded UI, including in standalone CLI builds.
+pub const INSPECTOR_CSS: &str = concat!(
+    include_str!("../web/inspector/app.css"),
+    "\n/*\n",
+    include_str!("../web/inspector/fonts/inter-LICENSE.txt"),
+    "\n",
+    include_str!("../web/inspector/fonts/jetbrains-mono-LICENSE.txt"),
+    "\n*/\n",
+);
 pub const INSPECTOR_JS: &str = include_str!("../web/inspector/app.js");
+pub const INTER: &[u8] = include_bytes!("../web/inspector/fonts/inter.woff2");
+pub const JETBRAINS_MONO: &[u8] = include_bytes!("../web/inspector/fonts/jetbrains-mono.woff2");
 
 pub const DEV_ASSETS_ENV: &str = "ROGRID_DEV_ASSETS";
 

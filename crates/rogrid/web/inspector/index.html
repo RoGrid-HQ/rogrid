@@ -1,186 +1,195 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RoGrid Inspector</title>
-  <link rel="stylesheet" href="/inspector/app.css" />
+  <link rel="stylesheet" href="/inspector/app.css">
+  <script defer src="/inspector/app.js"></script>
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <!-- 52px Top Bar -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand">
-          <svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <rect x="1.5" y="1.5" width="6.25" height="6.25" rx="1.6" fill="#3B82F6"/>
-            <rect x="10.25" y="1.5" width="6.25" height="6.25" rx="1.6" fill="#3B82F6" fill-opacity="0.45"/>
-            <rect x="1.5" y="10.25" width="6.25" height="6.25" rx="1.6" fill="#3B82F6" fill-opacity="0.45"/>
-            <rect x="10.25" y="10.25" width="6.25" height="6.25" rx="1.6" fill="#3B82F6"/>
-          </svg>
-          <span class="brand-name" id="project-name">RoGrid</span>
-        </div>
+  <svg width="0" height="0" aria-hidden="true" class="sprite">
+    <defs>
+      <symbol id="i-network" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4.5 18 2.8-9H22"/></symbol>
+      <symbol id="i-state" viewBox="0 0 24 24"><path d="M3 7l9-4.5L21 7l-9 4.5L3 7Zm0 5 9 4.5 9-4.5M3 17l9 4.5 9-4.5"/></symbol>
+      <symbol id="i-endpoints" viewBox="0 0 24 24"><path d="M8 3H3v5h5V3Zm13 13h-5v5h5v-5ZM8 5.5h6a4.5 4.5 0 0 1 4.5 4.5v6M5.5 8v6a4.5 4.5 0 0 0 4.5 4.5h6"/></symbol>
+      <symbol id="i-cube" viewBox="0 0 24 24"><path d="M3 7 12 2l9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5m-9 5v10M7.5 4.5l9 5"/></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m14 5 7 7-7 7M21 12H3"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></symbol>
+      <symbol id="i-clear" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM5.7 18.3 18.3 5.7"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2zM5 16a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12 5 5 10-10"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7.5v5m0 3.8v.1"/></symbol>
+      <symbol id="i-warn" viewBox="0 0 24 24"><path d="M10.6 4.3 2 19c-.48.9.06 2 1.15 2h17.7c1.1 0 1.64-1.1 1.15-2L13.4 4.3a1.6 1.6 0 0 0-2.8 0ZM12 9v5m0 3v.1"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></symbol>
+      <symbol id="i-source" viewBox="0 0 24 24"><path d="M13.5 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Zm0 0v6H20M10 12l-2.5 2.5L10 17m4-5 2.5 2.5L14 17"/></symbol>
+      <symbol id="i-person" viewBox="0 0 24 24"><path d="M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"/></symbol>
+      <symbol id="i-sort" viewBox="0 0 24 24"><path d="M4 5h16M4 12h11M4 19h6"/></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M2.5 11A9 9 0 1 1 5 18M2.5 5v6h6M12 7v5l3 2"/></symbol>
+      <symbol id="i-server" viewBox="0 0 24 24"><path d="M3 3h18v7H3zM3 14h18v7H3zM7 6.5h.2M7 17.5h.2"/></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><path d="M6 10V8a6 6 0 0 1 12 0v2m-13 0h14a1 1 0 0 1 1 1v10H4V11a1 1 0 0 1 1-1ZM12 14v3"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12q10-15 20 0-10 15-20 0ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"/></symbol>
+      <symbol id="i-descending" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6"/></symbol>
+    </defs>
+  </svg>
+  <header>
+    <div class="brand"><svg width="31" height="31" viewBox="0 0 32 32" fill="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><path d="M16 0 30 7.7 23.8 11.1 16 6.9 8.2 11.1 2 7.7Z" fill="var(--blue)"/><path d="M16 9.2 22 12.45 16 15.8 10 12.45Z" fill="#3B6CF2"/><path d="M2 10.1 14.95 17.25V32L2 24.7V18L8.95 21.85V20.1L2 16.25Z" fill="#3B6CF2"/><path d="M30 10.1 17.05 17.25V32L30 24.7V18L23.05 21.85V20.1L30 16.25Z" fill="var(--blue)"/></svg><strong>RoGrid</strong><span>Inspector</span></div>
+    <nav id="tabs" aria-label="Inspector views" hidden>
+      <button class="nav-tab active" data-tab="network" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="#i-network"/></svg>Network</button>
+      <button class="nav-tab" data-tab="state" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-state"/></svg>State</button>
+      <button class="nav-tab" data-tab="endpoints" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-endpoints"/></svg>Endpoints</button>
+    </nav>
+    <div class="line mono muted" id="server"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg><span id="host"></span></div>
+    <div id="session-picker" class="line" hidden>
+      <span class="line badge hidden" id="readonly-pill"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>Read-only</span>
+      <svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg><span id="project-name"></span>
+      <button id="session-btn" aria-expanded="false" aria-controls="session-menu">
+        <span class="dot" id="live-dot"></span><span id="session-label">Sessions</span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+      </button>
+      <div id="session-menu" hidden></div>
+    </div>
+  </header>
 
-        <div class="session-picker" id="session-picker">
-          <button type="button" class="session-pill" id="session-btn" aria-haspopup="listbox" aria-expanded="false">
-            <span class="status-dot" id="live-dot"></span>
-            <span id="session-label">Waiting for Studio</span>
-            <span class="chevron" aria-hidden="true">&#9662;</span>
-          </button>
-          <div class="session-menu hidden" id="session-menu" role="listbox"></div>
-        </div>
-
-        <span class="stale-pill hidden" id="stale-pill" title="Roblox Studio is running an older dev build than disk"></span>
-        <span class="stale-pill hidden" id="readonly-pill" title="Inspector write commands are disabled (--read-only)">Read-Only</span>
+  <main id="auth-gate" class="center hidden">
+    <form id="auth-form">
+      <div class="line blue"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>Local session</div>
+      <h1>Connect to Inspector</h1>
+      <p>Open the link printed by rogrid dev, or paste the session<br> token from your project’s .rogrid/companion.json file.</p>
+      <label for="auth-input">Session token</label>
+      <div class="token">
+        <input id="auth-input" type="password" placeholder="64-character token" autocomplete="off" spellcheck="false" required>
+        <button id="reveal" type="button" aria-label="Show token" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
       </div>
+      <div id="auth-error" class="negative" role="alert"></div>
+      <button class="btn primary" type="submit">Connect<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+      <div class="muted">Print a fresh link in your terminal</div>
+      <button class="cli" type="button" data-copy="rogrid inspect url"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span>rogrid inspect url</span><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button>
+    </form>
+  </main>
 
-      <nav class="nav-tabs" role="tablist" aria-label="Inspector sections">
-        <button type="button" class="nav-tab active" data-tab="network" role="tab" aria-selected="true">Network</button>
-        <button type="button" class="nav-tab" data-tab="state" role="tab" aria-selected="false">State</button>
-        <button type="button" class="nav-tab" data-tab="endpoints" role="tab" aria-selected="false">Endpoints</button>
-      </nav>
-
-      <div class="topbar-right">
-        <button type="button" class="top-btn" id="pause-btn">Pause</button>
-        <button type="button" class="top-btn" id="clear-btn">Clear</button>
-      </div>
-    </header>
-
-    <!-- Auth Gate (only shown when no bearer token is present) -->
-    <section id="auth-gate" class="auth-gate hidden">
-      <div class="auth-card">
-        <h1 class="auth-title">Inspector Token Required</h1>
-        <p class="auth-desc">Open the tokenized URL printed by <code>rogrid dev</code>, or paste the session token from <code>.rogrid/companion.json</code> below.</p>
-        <form id="auth-form" class="auth-form">
-          <input id="auth-input" class="search-input" type="password" placeholder="64-char hex bearer token" autocomplete="off" />
-          <button type="submit" class="primary-btn">Connect</button>
-        </form>
-        <p id="auth-error" class="auth-error hidden"></p>
+  <main id="workspace" class="hidden">
+    <div id="stale" class="line warning" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-warn"/></svg><strong id="stale-current"></strong><span id="stale-next"></span>
+      <button id="dismiss" class="push" aria-label="Dismiss build warning"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <section class="center" id="waiting" hidden>
+      <div>
+        <div class="connection"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><svg class="icon" aria-hidden="true"><use href="#i-network"/></svg><svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg></div>
+        <h1>Waiting for Studio</h1>
+        <p>Connect the RoGrid companion, then press <b>Play</b> in Roblox Studio.<br> Network calls and state changes will appear here.</p>
+        <div class="line muted">Need the plugin? <button class="cli" type="button" data-copy="rogrid plugin install"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span>rogrid plugin install</span><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
+        <div id="recent" hidden>
+          <h2><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg>Recent sessions<span id="recent-project" class="push muted"></span></h2>
+          <div id="recent-list"></div>
+        </div>
       </div>
     </section>
-
-    <!-- Main Workspace -->
-    <main id="workspace" class="workspace">
-      <!-- NETWORK TAB -->
-      <section id="view-network" class="view-section network-layout">
-        <div class="net-left">
-          <div class="filter-strip">
-            <div class="search-wrap">
-              <input id="net-search" class="search-input" type="text" placeholder="Search endpoints, players, payloads..." autocomplete="off" />
-              <kbd class="kbd-hint">/</kbd>
-            </div>
-            <div class="segmented" id="net-filter-group" role="group" aria-label="Filter network events">
-              <button type="button" class="seg-btn active" data-filter="all">All</button>
-              <button type="button" class="seg-btn" data-filter="request">Requests</button>
-              <button type="button" class="seg-btn" data-filter="event">Events</button>
-              <button type="button" class="seg-btn" data-filter="errors">Errors <span class="seg-count" id="err-count">0</span></button>
-            </div>
-          </div>
-
-          <div class="table-card">
-            <div class="table-head net-grid">
-              <span>Time</span>
-              <span>Endpoint</span>
-              <span>Player</span>
-              <span>Status</span>
-              <span class="align-right">Duration</span>
-            </div>
-            <div id="net-rows" class="table-body"></div>
-            <div class="table-footer">
-              <span id="net-footer-status">Waiting for Play Solo...</span>
-              <span class="footer-hints">/ search · ↑↓ navigate</span>
-            </div>
+    <section id="view-network">
+      <div class="activity">
+        <div class="totals">
+          Last 60 seconds
+          <div><strong id="calls">0</strong> calls</div>
+          <div class="line"><span class="negative" id="errors"></span><span class="warning" id="warnings"></span></div>
+        </div>
+        <div class="chart">
+          <svg viewBox="0 0 1040 80" preserveAspectRatio="none" role="img" aria-label="Calls per half second">
+            <path d="M0 10H1040M0 32H1040M0 54H1040" stroke="#323843" stroke-dasharray="3 4"/>
+            <path d="M0 76H1040" stroke="#323843"/>
+            <g id="bars"></g>
+          </svg>
+          <div class="mono"><span>−60 s</span><span>−50 s</span><span>−40 s</span><span>−30 s</span><span>−20 s</span><span>−10 s</span><span>Now</span></div>
+        </div>
+        <div id="network-actions">
+          <div id="actions" class="line">
+            <button class="btn" id="pause-btn"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg>Pause</button>
+            <button class="btn" id="clear-btn"><svg class="icon" aria-hidden="true"><use href="#i-clear"/></svg>Clear</button>
           </div>
         </div>
-
-        <aside class="net-right">
-          <div class="detail-card" id="net-detail">
-            <div class="empty-state">Select a network event to inspect its checks pipeline, decoded payload, and outcome.</div>
+      </div>
+      <div class="split">
+        <div class="list">
+          <div class="toolbar">
+            <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="net-search" aria-label="Search endpoints, players, payloads" placeholder="Search endpoints, players, payloads"><kbd>/</kbd></label>
+            <div class="segments" id="net-filter-group">
+              <button class="seg-btn active" data-filter="all">All</button>
+              <button class="seg-btn" data-filter="request">Requests</button>
+              <button class="seg-btn" data-filter="event">Events</button>
+              <button class="seg-btn" data-filter="errors">Issues <span id="err-count"></span></button>
+            </div>
           </div>
-        </aside>
-      </section>
-
-      <!-- STATE TAB -->
-      <section id="view-state" class="view-section state-layout hidden">
-        <aside class="state-rail">
-          <div class="rail-search-wrap">
-            <input id="state-rail-search" class="search-input rail-search" type="text" placeholder="Filter stores..." autocomplete="off" />
-          </div>
-          <div class="rail-scroll" id="state-rail-list"></div>
-          <div class="rail-footer" id="state-rail-footer">0 stores · 0 players hydrated</div>
-        </aside>
-
-        <div class="state-main">
-          <div class="surface-card">
-            <div class="card-head">
-              <div class="card-head-left">
-                <span class="card-title" id="state-title">Live Snapshot</span>
-                <span class="source-tag" id="state-src"></span>
-              </div>
-              <div class="segmented small" id="state-view-toggle">
-                <button type="button" class="seg-btn active" data-mode="tree">Tree</button>
-                <button type="button" class="seg-btn" data-mode="json">JSON</button>
-              </div>
-            </div>
-            <div id="state-entry-bar" class="state-entry-bar hidden"></div>
-            <div id="state-snapshot-body" class="snapshot-body">
-              <div class="empty-state">Start Play Solo to inspect live global and per-player replicated state.</div>
-            </div>
-            <div id="state-apply-bar" class="apply-bar hidden"></div>
-          </div>
-
-          <div class="surface-card">
-            <div class="card-head">
-              <span class="card-title">Recent Mutations</span>
-              <span class="muted-meta" id="mutations-count">0 recorded</span>
-            </div>
-            <div class="table-head mut-grid">
-              <span>Field</span>
-              <span>Diff</span>
-              <span>Trigger</span>
-              <span>Source</span>
-              <span class="align-right">When</span>
-            </div>
-            <div id="mutations-rows" class="mutations-body"></div>
+          <div class="scroll">
+            <div class="grid net-grid columns"><span>Time <svg class="icon" aria-hidden="true"><use href="#i-descending"/></svg></span><span>Route</span><span>Endpoint</span><span>Player</span><span>Status</span><span>Duration</span></div>
+            <div id="net-rows"></div>
+            <div id="filter-info" class="empty" hidden><span id="filter-label"></span><button id="reset-filter" class="blue">Show all calls</button></div>
           </div>
         </div>
-      </section>
-
-      <!-- ENDPOINTS TAB -->
-      <section id="view-endpoints" class="view-section endpoints-layout hidden">
-        <div class="endpoints-toolbar">
-          <div class="summary-line" id="endpoints-summary">0 declared · 0 active · 0 rejections · 0 size warnings</div>
-          <div class="endpoints-controls">
-            <input id="ep-search" class="search-input compact" type="text" placeholder="Filter endpoints..." autocomplete="off" />
-            <select id="ep-sort" class="select-input" aria-label="Sort endpoints">
-              <option value="rejections">Sort: Rejections</option>
-              <option value="calls">Sort: Calls</option>
-              <option value="maxMs">Sort: Max Time</option>
-              <option value="name">Sort: Name</option>
-            </select>
+        <aside id="net-detail" hidden></aside>
+      </div>
+    </section>
+    <section id="view-state" hidden>
+      <aside class="rail">
+        <h2>Stores <span class="muted" id="stores-count"></span></h2>
+        <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="state-rail-search" aria-label="Find a store" placeholder="Find a store"></label>
+        <div id="state-rail-list" class="scroll"></div>
+        <div id="state-rail-footer" class="line muted"></div>
+      </aside>
+      <div class="list">
+        <div class="toolbar snapshot">
+          <div><h2 id="state-title"></h2><div class="mono muted" id="state-src"></div></div>
+          <div class="segments push" id="state-view-toggle">
+            <button class="seg-btn active" data-mode="tree">Tree</button>
+            <button class="seg-btn" data-mode="json">JSON</button>
           </div>
+          <div id="state-actions"></div>
         </div>
-
-        <div class="table-card endpoints-card">
-          <div class="table-head ep-grid">
-            <span>Endpoint</span>
-            <span>Kind</span>
-            <span class="align-right">Calls</span>
-            <span>Rejections</span>
-            <span class="align-right">Max Time</span>
-            <span>Source</span>
-          </div>
-          <div id="ep-rows" class="table-body"></div>
-          <div class="table-footer">
-            <span>Joined with RoGrid IR — click any C→S endpoint to invoke it live in Play Solo.</span>
-            <button type="button" class="cli-copy-inline" id="ep-cli-copy">rogrid inspect endpoints --unused</button>
-          </div>
+        <div class="line hidden" id="state-entry-bar"></div>
+        <div class="scroll" id="snapshot">
+          <div class="grid tree-grid columns" id="tree-head"><span>Field</span><span>Value</span><span>Type</span><span>Last changed</span></div>
+          <div id="state-snapshot-body"></div>
         </div>
-        <div id="ep-invoke-card" class="detail-card hidden"></div>
-      </section>
-    </main>
-  </div>
-
-  <script src="/inspector/app.js"></script>
+        <div class="line hidden" id="state-apply-bar" role="status"></div>
+        <h2 class="mutations">Recent mutations <span class="muted" id="mutations-count"></span><span class="push muted"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg>Newest first</span></h2>
+        <div class="scroll" id="mutations">
+          <div class="grid mutation-grid columns"><span>Field</span><span>Change</span><span>Trigger</span><span>Source</span><span>When</span></div>
+          <div id="mutations-rows"></div>
+        </div>
+      </div>
+    </section>
+    <section id="view-endpoints" hidden>
+      <div class="audit">
+        <div><h1>Endpoint audit</h1><div id="audit-project" class="muted"></div></div>
+        <div id="endpoints-summary"></div>
+      </div>
+      <div class="toolbar">
+        <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="ep-search" aria-label="Filter by endpoint or source file" placeholder="Filter by endpoint or source file"><kbd>/</kbd></label>
+        <label class="btn push sort"><svg class="icon" aria-hidden="true"><use href="#i-sort"/></svg>
+          <select id="ep-sort" aria-label="Sort endpoints">
+            <option value="rejections">Most rejections</option>
+            <option value="calls">Most calls</option>
+            <option value="maxMs">Max time</option>
+            <option value="name">Name</option>
+          </select><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+        </label>
+        <div id="endpoints-actions"></div>
+      </div>
+      <div class="scroll">
+        <div class="grid ep-grid columns" id="ep-columns"></div>
+        <div id="ep-rows"></div>
+      </div>
+      <aside class="hidden" id="ep-invoke-card" aria-label="Invoke endpoint"></aside>
+    </section>
+    <footer>
+      <span class="line" id="status" role="status"></span>
+      <span id="address" class="mono"></span>
+      <span id="build"></span>
+      <div class="push line" id="shortcuts"><kbd>/</kbd> Search <kbd>↑</kbd><kbd>↓</kbd> Navigate <kbd>Esc</kbd> Close details</div>
+      <div class="push" id="footer-info"></div>
+    </footer>
+  </main>
 </body>
 </html>

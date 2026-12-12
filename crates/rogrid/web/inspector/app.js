@@ -1,443 +1,182 @@
-"use strict";
+(() => {
+  "use strict";
 
-(function () {
-  const STORAGE_KEY = "rogrid_inspector_token";
-  const POLL_MS = 350;
-  const MAX_CLIENT_EVENTS = 1500;
-
-  const $ = function (id) {
-    return document.getElementById(id);
-  };
-
-  const dom = {
-    authGate: $("auth-gate"),
-    authForm: $("auth-form"),
-    authInput: $("auth-input"),
-    authError: $("auth-error"),
-    workspace: $("workspace"),
-    projectName: $("project-name"),
-    liveDot: $("live-dot"),
-    sessionLabel: $("session-label"),
-    stalePill: $("stale-pill"),
-    readonlyPill: $("readonly-pill"),
-    sessionPicker: $("session-picker"),
-    sessionBtn: $("session-btn"),
-    sessionMenu: $("session-menu"),
-    pauseBtn: $("pause-btn"),
-    clearBtn: $("clear-btn"),
-    viewNetwork: $("view-network"),
-    viewState: $("view-state"),
-    viewEndpoints: $("view-endpoints"),
-    errCount: $("err-count"),
-    netSearch: $("net-search"),
-    netRows: $("net-rows"),
-    netFooterStatus: $("net-footer-status"),
-    netDetail: $("net-detail"),
-    stateRailSearch: $("state-rail-search"),
-    stateRailList: $("state-rail-list"),
-    stateRailFooter: $("state-rail-footer"),
-    stateTitle: $("state-title"),
-    stateSrc: $("state-src"),
-    stateEntryBar: $("state-entry-bar"),
-    stateSnapshotBody: $("state-snapshot-body"),
-    stateApplyBar: $("state-apply-bar"),
-    mutationsCount: $("mutations-count"),
-    mutationsRows: $("mutations-rows"),
-    endpointsSummary: $("endpoints-summary"),
-    epSearch: $("ep-search"),
-    epSort: $("ep-sort"),
-    epRows: $("ep-rows"),
-    epCliCopy: $("ep-cli-copy"),
-    epInvokeCard: $("ep-invoke-card"),
-  };
-
-  const state = {
-    token: "",
-    readOnly: false,
-    tab: "network",
-    paused: false,
-    epoch: 0,
-    sessionId: null,
-    sessions: [],
-    lastSessionsSig: "",
-    latestSeq: 0,
-    clearedBeforeSeq: 0,
-    events: [],
-    eventsBySeq: new Map(),
-    selectedSeq: null,
-    lastDetailSeq: undefined,
-    replayOpenSeq: null,
-    hasRenderedNetwork: false,
-    netFilter: "all",
-    netSearch: "",
-    stateData: null,
-    lastStateRaw: "",
-    selectedStore: null,
-    stateMode: "tree",
-    stateRailFilter: "",
-    entryFilter: "",
-    collapsedGroups: {},
-    editingPath: null,
-    pendingTarget: null,
-    pendingOps: new Map(),
-    pendingJsonText: null,
-    applyStatus: null,
-    commandBusy: false,
-    endpointsData: null,
-    lastEndpointsRaw: "",
-    selectedEndpointKey: null,
-    lastRenderedEpKey: null,
-    lastRenderedEpReadOnly: null,
-    epSearch: "",
-    epSort: "rejections",
-    pollTimer: null,
-    inFlight: false,
-  };
-
-  // --- Safe DOM helpers (textContent-only DOM construction — strict Trusted Types & CSP compliant) ---
-  function el(tag, className, text) {
+  const $ = id => document.getElementById(id);
+  const el = (tag, cls, ...children) => {
     const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (cls) node.className = cls;
+    node.append(...children);
+    return node;
+  };
+  const span = (cls, ...children) => el("span", cls, ...children);
+  const dot = (cls = "") => span("dot " + cls);
+  const empty = text => el("div", "empty", text);
+  const nameOf = key => key.replace(/::/g, ".");
+  const capital = text => text[0].toUpperCase() + text.slice(1);
+  const count = (n, label) => n.toLocaleString("en-US") + " " + label + (n === 1 ? "" : "s");
+  const duration = ms => ms == null ? "–" : ms.toFixed(2) + " ms";
+  const query = id => $(id + "-search").value.trim().toLowerCase();
+  const build = () => "#" + (meta.sessionBuildId ?? meta.latestBuildId);
+  const issue = ev => ev.outcome !== "ok" || ev.sizeWarn;
+  const host = window.location.host;
+  const storageKey = "rogrid_inspector_token";
+  const tabs = ["network", "state", "endpoints"];
+
+  let token, timer, request, meta = {}, session, dismissed, waiting = false, paused = false;
+  let tab = "network", filter = "all", mode = "tree";
+  let latestSeq = 0, selected, closed = false, visible = [], lastBucket;
+  const events = new Map(), buckets = new Map();
+  let snapshot, endpoints, invoked, store, entryId, player, clearedMutation = 0, baseline;
+  let lastState, lastAudit, offline = false;
+  const folded = new Set(), expandedStores = new Set(), collapsedGroups = new Set();
+
+  function svg(tag, attrs) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
     return node;
   }
 
-  function clearNode(node) {
-    while (node.firstChild) {
-      node.removeChild(node.firstChild);
-    }
+  function icon(id, tone = "") {
+    const node = svg("svg", { class: "icon " + tone, "aria-hidden": true });
+    node.append(svg("use", { href: "#i-" + id }));
+    return node;
   }
 
-  function formatClock(ms) {
-    if (!ms) return "--:--:--";
-    return new Date(ms).toTimeString().slice(0, 8);
+  function button(cls, label, action, ...children) {
+    const node = el("button", cls, ...children);
+    node.type = "button";
+    node.setAttribute("aria-label", label);
+    node.addEventListener("click", action);
+    return node;
   }
 
-  function formatAgo(ms) {
-    if (!ms) return "";
-    const secs = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-    if (secs < 2) return "just now";
-    if (secs < 60) return secs + "s ago";
-    const mins = Math.floor(secs / 60);
-    if (mins < 60) return mins + "m ago";
-    return Math.floor(mins / 60) + "h ago";
+  function cell(text, cls = "") {
+    const node = span("truncate " + cls, text);
+    node.title = text;
+    return node;
   }
 
-  function formatDuration(ev) {
-    if (ev.aggregated) return "×" + (ev.count || 1) + " batched";
-    if (ev.direction === "s2c") return "—";
-    const ms = Number(ev.durationMs || 0);
-    return ms < 0.1 ? "<0.1 ms" : ms.toFixed(1) + " ms";
-  }
-
-  function displayEndpoint(key) {
-    return String(key || "").replace(/::/g, ".");
-  }
-
-  function buildEndpointCell(endpointKey, direction, extraBadge) {
-    const cell = el("div", "cell-endpoint");
-    cell.appendChild(el("span", "dir-arrow" + (direction === "s2c" ? " s2c" : ""), direction === "s2c" ? "S\u2192C" : "C\u2192S"));
-    const epText = el("span", "");
-    const str = displayEndpoint(endpointKey);
-    const idx = str.lastIndexOf(".");
-    if (idx !== -1) epText.appendChild(el("span", "ep-ns", str.slice(0, idx + 1)));
-    epText.appendChild(el("span", "ep-fn", idx === -1 ? str : str.slice(idx + 1)));
-    cell.appendChild(epText);
-    if (extraBadge) cell.appendChild(extraBadge);
-    return cell;
-  }
-
-  function indexEvent(ev) {
-    ev._search = (
-      displayEndpoint(ev.endpoint) + "\n" +
-      (ev.player && ev.player.name ? ev.player.name : "") + "\n" +
-      (ev.detail || "") + "\n" +
-      (ev.args !== undefined ? JSON.stringify(ev.args) : "")
-    ).toLowerCase();
-    return ev;
-  }
-
-  function formatPreviewInline(val) {
-    if (val === null || val === undefined) return "nil";
-    if (typeof val === "string") return JSON.stringify(val);
-    if (typeof val === "number" || typeof val === "boolean") return String(val);
-    if (Array.isArray(val)) return "[" + val.length + " items]";
-    if (typeof val === "object") {
-      if (val.t === "nil") return "nil";
-      if (val.t === "Instance") return "Instance<" + (val.class || "Instance") + ">(" + (val.path || "") + ")";
-      if (val.t === "buffer" || val.t === "bytes") return val.t + "(" + (val.len || 0) + "B)";
-      if (val.t && val.v !== undefined) return val.t + "(" + val.v + ")";
-      if (val.t) return "<" + val.t + ">";
-      return "{...}";
-    }
-    return String(val);
-  }
-
-  function renderSyntaxValue(container, val, indent) {
-    const pad = "  ".repeat(indent);
-    if (val === null || val === undefined) {
-      container.appendChild(el("span", "tok-muted", "nil"));
-      return;
-    }
-    if (typeof val === "boolean") {
-      container.appendChild(el("span", "tok-bool", String(val)));
-      return;
-    }
-    if (typeof val === "number") {
-      container.appendChild(el("span", "tok-num", String(val)));
-      return;
-    }
-    if (typeof val === "string") {
-      container.appendChild(el("span", "tok-str", JSON.stringify(val)));
-      return;
-    }
-    if (Array.isArray(val)) {
-      if (val.length === 0) {
-        container.appendChild(el("span", "tok-muted", "[]"));
-        return;
-      }
-      container.appendChild(document.createTextNode("[\n"));
-      val.forEach(function (item, idx) {
-        container.appendChild(document.createTextNode(pad + "  "));
-        renderSyntaxValue(container, item, indent + 1);
-        container.appendChild(document.createTextNode(idx + 1 < val.length ? ",\n" : "\n"));
-      });
-      container.appendChild(document.createTextNode(pad + "]"));
-      return;
-    }
-    if (typeof val === "object") {
-      if (val.t === "nil") {
-        container.appendChild(el("span", "tok-muted", "nil"));
-        return;
-      }
-      if (val.t === "Instance") {
-        container.appendChild(el("span", "tok-type", "Instance<" + (val.class || "Instance") + ">"));
-        container.appendChild(el("span", "tok-muted", " " + (val.path || "")));
-        return;
-      }
-      if (val.t === "buffer" || val.t === "bytes") {
-        container.appendChild(el("span", "tok-type", val.t + "(" + (val.len || 0) + "B)"));
-        if (val.hex) {
-          container.appendChild(el("span", "tok-muted", " 0x" + val.hex + (val.truncated ? "..." : "")));
-        }
-        return;
-      }
-      const keys = Object.keys(val);
-      if (val.t && val.v !== undefined && keys.length <= 4) {
-        container.appendChild(el("span", "tok-type", String(val.t)));
-        container.appendChild(document.createTextNode("("));
-        container.appendChild(el("span", "tok-num", String(val.v)));
-        container.appendChild(document.createTextNode(")"));
-        return;
-      }
-      if (keys.length === 0) {
-        container.appendChild(el("span", "tok-muted", "{}"));
-        return;
-      }
-      container.appendChild(document.createTextNode("{\n"));
-      keys.forEach(function (k, idx) {
-        container.appendChild(document.createTextNode(pad + "  "));
-        container.appendChild(el("span", "tok-key", k));
-        container.appendChild(document.createTextNode(" = "));
-        renderSyntaxValue(container, val[k], indent + 1);
-        container.appendChild(document.createTextNode(idx + 1 < keys.length ? ",\n" : "\n"));
-      });
-      container.appendChild(document.createTextNode(pad + "}"));
-    }
-  }
-
-  function copyText(text, btn) {
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(text).then(function () {
-      if (!btn) return;
-      const prev = btn.textContent;
-      btn.textContent = "Copied";
-      setTimeout(function () {
-        btn.textContent = prev;
-      }, 1100);
-    }).catch(function () {});
-  }
-
-  // --- Auth & Token Bootstrap ---
-  function loadToken() {
-    const match = (window.location.hash || "").match(/(?:^#|&)t=([a-fA-F0-9]{16,128})/);
-    if (match && match[1]) {
-      state.token = match[1];
-      try { sessionStorage.setItem(STORAGE_KEY, state.token); } catch (_) {}
-      try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch (_) {}
-      return true;
-    }
+  async function copy(btn, value) {
     try {
-      const saved = sessionStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        state.token = saved;
-        return true;
-      }
-    } catch (_) {}
-    return false;
+      await navigator.clipboard.writeText(value);
+      btn.classList.add("copied");
+      setTimeout(() => btn.classList.remove("copied"), 1200);
+    } catch {
+      btn.title = "Clipboard unavailable. Select and copy the text manually.";
+    }
   }
 
-  function apiGetText(path) {
-    return fetch(path, {
-      method: "GET",
-      headers: { Authorization: "Bearer " + state.token },
-      cache: "no-store",
-    }).then(function (res) {
-      if (res.status === 401) {
-        showAuthGate("Invalid or expired session token. Paste the token from .rogrid/companion.json.");
-        throw new Error("unauthorized");
+  function copyButton(value, label, cls, ...children) {
+    const btn = button(cls, label, () => copy(btn, value), ...children);
+    btn.title = label;
+    return btn;
+  }
+
+  function cli(text) {
+    return copyButton(text, "Copy command", "cli", icon("terminal"), span("", text), icon("copy"));
+  }
+
+  function route(dir, full = false) {
+    const back = dir === "s2c";
+    const [client, server] = full ? ["Client", "Server"] : ["C", "S"];
+    return span(full ? "line" : "line route mono" + (back ? " reverse" : ""),
+      back ? server : client, icon("arrow"), back ? client : server);
+  }
+
+  function bar(value, max) {
+    const fill = span();
+    fill.style.width = Math.min(100, 100 * value / (max || 1)) + "%";
+    if (value) fill.style.minWidth = "3px";
+    return span("track", fill);
+  }
+
+  // Tagged values come from the runtime preview encoder.
+  function preview(value) {
+    if (value == null || value.t === "nil") return "nil";
+    if (value.t === "Instance") return "Instance<" + value.class + ">(" + value.path + ")";
+    if (value.t === "buffer" || value.t === "bytes") return value.t + "(" + value.len + " bytes)";
+    if (typeof value.t === "string") return value.t + "(" + (value.v ?? "…") + ")";
+    if (typeof value === "object") return count(Object.keys(value).length, "item");
+    return JSON.stringify(value);
+  }
+
+  function syntax(pre, value, params, indent = "") {
+    if (value == null || typeof value !== "object" || typeof value.t === "string") {
+      pre.append(span(value?.t ? "typed" : typeof value, preview(value)));
+      if (value?.hex) pre.append(span("muted", " 0x" + value.hex + (value.truncated ? "…" : "")));
+      return;
+    }
+    const keys = Object.keys(value);
+    const named = Array.isArray(value) && params?.length === keys.length;
+    pre.append("{");
+    keys.forEach((key, i) => {
+      pre.append(i ? ",\n" : "\n", indent + "  ");
+      if (named || !Array.isArray(value)) {
+        pre.append(span("key", named ? params[i].name : key));
+        if (named && params[i].type) pre.append(span("muted", " : " + params[i].type));
+        pre.append(" = ");
       }
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      return res.text();
+      syntax(pre, value[key], null, indent + "  ");
     });
+    pre.append(keys.length ? "\n" + indent + "}" : "}");
   }
 
-  function apiGet(path) {
-    return apiGetText(path).then(JSON.parse);
-  }
+  const writable = () => meta.live && !meta.readOnly;
+  const playerKey = p => p.userId || p.name;
+  const canInvoke = ep => writable() && ep.direction === "c2s" && !ep.aggregated;
+  const authError = "Invalid or expired session token. Paste the token from .rogrid/companion.json.";
 
-  function apiPostJson(path, body) {
-    return fetch(path, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer " + state.token,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-      cache: "no-store",
-    }).then(function (res) {
-      if (res.status === 401) {
-        showAuthGate("Invalid or expired session token. Paste the token from .rogrid/companion.json.");
-        throw new Error("unauthorized");
-      }
-      return res.text().then(function (txt) {
-        let parsed = null;
-        try { parsed = JSON.parse(txt); } catch (_) { parsed = { ok: false, error: txt || ("HTTP " + res.status) }; }
-        return { status: res.status, data: parsed };
-      });
-    });
-  }
-
-  function sleepMs(ms) {
-    return new Promise(function (resolve) { setTimeout(resolve, ms); });
-  }
-
-  function runInspectorCommand(payload) {
-    if (state.readOnly) {
-      return Promise.resolve({ ok: false, status: "failed", error: "Inspector is running in --read-only mode" });
+  async function command(payload) {
+    if (!writable()) throw new Error("This session is read-only.");
+    const { sessionId, epoch } = meta;
+    const url = "/v1/inspect/command";
+    const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
+    async function send(path, options) {
+      const res = await fetch(path, { headers, cache: "no-store", ...options });
+      if (sessionId !== meta.sessionId || epoch !== meta.epoch) throw new Error("The playtest changed.");
+      if (res.status === 401) auth(authError);
+      const text = await res.text();
+      let data;
+      try { data = JSON.parse(text); } catch { throw new Error(text || "HTTP " + res.status); }
+      if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+      return data;
     }
-    const reqBody = Object.assign({}, payload);
-    if (state.sessionId && !reqBody.sessionId) reqBody.sessionId = state.sessionId;
-    return apiPostJson("/v1/inspect/command", reqBody).then(function (submitted) {
-      if (submitted.status !== 202 && submitted.status !== 200) {
-        return {
-          ok: false,
-          status: "failed",
-          error: (submitted.data && submitted.data.error) || ("HTTP " + submitted.status),
-        };
-      }
-      const cmdId = submitted.data && submitted.data.id;
-      if (!cmdId) {
-        return { ok: false, status: "failed", error: "missing command id from companion server" };
-      }
-      const deadline = Date.now() + 16500;
-      function pollCmd() {
-        return apiGet("/v1/inspect/command/" + encodeURIComponent(cmdId)).then(function (res) {
-          if (res.status !== "pending") {
-            return res;
-          }
-          if (Date.now() >= deadline) {
-            return {
-              ok: false,
-              id: cmdId,
-              status: "timeout",
-              error: "timed out waiting for Play Solo (command may still complete)",
-            };
-          }
-          return sleepMs(90).then(pollCmd);
-        });
-      }
-      return pollCmd();
-    });
-  }
-
-  function playerKey(p) {
-    return p.userId ? "id:" + p.userId : "n:" + p.name;
-  }
-
-  function coerceMapKey(meta, rawId) {
-    if (meta.keyKind === "number") return Number(rawId);
-    if (meta.keyKind === "Player") return Number(rawId) || rawId;
-    return rawId;
-  }
-
-  function submitStateCommand(payload, opts) {
-    if (opts.btn) opts.btn.disabled = true;
-    return runInspectorCommand(payload).then(function (resp) {
-      if (opts.onSettled) opts.onSettled();
-      if (resp.status === "completed") {
-        if (opts.btn && !opts.keepDisabledOnSuccess) opts.btn.disabled = false;
-        if (opts.onSuccess) opts.onSuccess(resp);
-        state.applyStatus = { ok: true, msg: opts.successMsg };
-        state.lastStateRaw = "";
-        pollNow();
-      } else {
-        if (opts.btn) opts.btn.disabled = false;
-        state.applyStatus = { ok: false, msg: resp.error || opts.failMsg };
-        renderStateApplyBar(opts.activeMeta, opts.selectedEntry, opts.snapValue);
-      }
-    }).catch(function (err) {
-      if (opts.onSettled) opts.onSettled();
-      if (opts.btn) opts.btn.disabled = false;
-      state.applyStatus = { ok: false, msg: String(err && err.message ? err.message : err) };
-      renderStateApplyBar(opts.activeMeta, opts.selectedEntry, opts.snapValue);
-    });
-  }
-
-  function getKnownPlayers() {
-    const byKey = {};
-    const out = [];
-    function addPlayer(p) {
-      if (!p || !p.name) return;
-      const k = playerKey(p);
-      if (byKey[k]) return;
-      byKey[k] = true;
-      out.push({ name: p.name, userId: p.userId || 0 });
+    const { id } = await send(url, { method: "POST", body: JSON.stringify({ ...payload, sessionId }) });
+    if (!id) throw new Error("The companion returned no command ID.");
+    const deadline = Date.now() + 16500;
+    for (;;) {
+      const data = await send(url + "/" + encodeURIComponent(id), { method: "GET" });
+      if (data.status === "completed") return data.result;
+      if (data.status !== "pending") throw new Error(data.error || "Command failed.");
+      if (Date.now() >= deadline) throw new Error("Play Solo timed out. The command may still complete.");
+      await new Promise(resolve => setTimeout(resolve, 90));
     }
-    if (state.stateData) {
-      (state.stateData.players || []).forEach(addPlayer);
-      (state.stateData.hydrated || []).forEach(addPlayer);
-    }
-    for (let i = state.events.length - 1; i >= 0 && out.length < 32; i--) {
-      if (state.events[i].player) addPlayer(state.events[i].player);
-    }
-    return out;
   }
 
-  function isPreviewTruncatedOrLossy(val) {
-    if (val === null || val === undefined || typeof val !== "object") return false;
-    if (Array.isArray(val)) return val.some(isPreviewTruncatedOrLossy);
-    if (val.truncated === true || val.__truncated === true) return true;
-    const keys = Object.keys(val);
-    if (val.t && keys.length <= 4) {
-      if (val.t === "nil" || val.t === "EnumItem") return false;
-      return true;
+  function knownPlayers() {
+    const players = new Map();
+    function add(p) {
+      if (p?.name) players.set(playerKey(p), p);
     }
-    return keys.some(function (k) { return isPreviewTruncatedOrLossy(val[k]); });
+    (snapshot?.players || []).forEach(add);
+    (snapshot?.hydrated || []).forEach(add);
+    if (!players.size) for (const { ev } of events.values()) add(ev.player);
+    return [...players.values()];
   }
 
-  function unboxPreviewForJson(val) {
-    if (val === null || val === undefined) return null;
-    if (typeof val !== "object") return val;
-    if (Array.isArray(val)) return val.map(unboxPreviewForJson);
-    const keys = Object.keys(val);
-    if (val.t && keys.length <= 4) {
-      if (val.t === "nil") return null;
-      if (val.t === "EnumItem") return val.v;
-    }
-    const out = {};
-    keys.forEach(function (k) { out[k] = unboxPreviewForJson(val[k]); });
-    return out;
+  function lossy(v) {
+    if (!v || typeof v !== "object") return false;
+    if (v.truncated === true || v.__truncated === true) return true;
+    if (typeof v.t === "string" && Object.keys(v).length <= 4) return !["nil", "EnumItem"].includes(v.t);
+    return Object.values(v).some(lossy);
+  }
+
+  function jsonValue(v) {
+    if (v == null || v.t === "nil") return null;
+    if (v.t === "EnumItem") return v.v;
+    if (Array.isArray(v)) return v.map(jsonValue);
+    if (typeof v !== "object") return v;
+    return Object.fromEntries(Object.entries(v).map(([k, value]) => [k, jsonValue(value)]));
   }
 
   function defaultArgForType(typeStr) {
@@ -452,1732 +191,1061 @@
     return "";
   }
 
-  function showAuthGate(errMsg) {
-    dom.authGate.classList.remove("hidden");
-    dom.workspace.classList.add("hidden");
-    if (errMsg) {
-      dom.authError.textContent = errMsg;
-      dom.authError.classList.remove("hidden");
-    } else {
-      dom.authError.classList.add("hidden");
-    }
+  function option(value, label, selected = false) {
+    const node = el("option", "", label);
+    node.value = value;
+    node.selected = selected;
+    return node;
   }
 
-  function hideAuthGate() {
-    dom.authGate.classList.add("hidden");
-    dom.workspace.classList.remove("hidden");
+  function control(tag, cls, label) {
+    const node = el(tag, cls);
+    node.setAttribute("aria-label", label);
+    return node;
   }
 
-  // --- Topbar & Session Chrome ---
-  function updateChrome(meta) {
-    if (meta.projectName && dom.projectName.textContent !== meta.projectName) {
-      dom.projectName.textContent = meta.projectName;
-    }
-    if (Array.isArray(meta.sessions)) {
-      state.sessions = meta.sessions;
-    }
-    if (meta.sessionId && !state.sessionId) {
-      state.sessionId = meta.sessionId;
-    }
-
-    const targetId = state.sessionId || meta.sessionId;
-    const cur = state.sessions.find(function (s) { return s.sessionId === targetId; });
-    dom.liveDot.classList.toggle("live", Boolean(cur && cur.live));
-    dom.liveDot.classList.toggle("ended", Boolean(cur && !cur.live));
-    const nextLabel = cur
-      ? (cur.live ? "Play Solo · " : "Ended · ") + cur.sessionId
-      : "Waiting for Studio";
-    if (dom.sessionLabel.textContent !== nextLabel) {
-      dom.sessionLabel.textContent = nextLabel;
-    }
-
-    if (typeof meta.readOnly === "boolean") {
-      state.readOnly = meta.readOnly;
-      if (dom.readonlyPill) {
-        dom.readonlyPill.classList.toggle("hidden", !state.readOnly);
+  function invokeForm(ep, replay = false) {
+    const title = el("h2", "", replay ? "Replay in Play Solo" : "Invoke");
+    const players = knownPlayers();
+    if (ep.player && !players.some(p => playerKey(p) === playerKey(ep.player))) players.push(ep.player);
+    const who = control(players.length ? "select" : "input", "control", "Player");
+    who.placeholder = "Player name or UserId";
+    players.forEach((p, i) => who.append(option(i, p.name, ep.player && playerKey(p) === playerKey(ep.player))));
+    const raw = el("input");
+    raw.type = "checkbox";
+    raw.disabled = (ep.wire || "standard") !== "standard";
+    const toggle = el("label", "line raw", raw, "Raw",
+      span("muted", raw.disabled ? "(standard wire only)" : "(bypass argument schema)"));
+    const args = control("textarea", "control mono", "Arguments as a JSON array");
+    args.spellcheck = false;
+    const params = ep.params || [];
+    const truncated = replay && lossy(ep.args);
+    const defaults = replay ? jsonValue(ep.args || []) : params.map(p => defaultArgForType(p.type));
+    args.value = truncated ? "" : JSON.stringify(defaults);
+    args.placeholder = "Enter a JSON array";
+    const status = el("div", truncated ? "negative" : "muted",
+      truncated ? "The capture is incomplete. Enter the full arguments before sending." : "Runs validation, checks, and the server handler.");
+    status.setAttribute("role", "status");
+    const send = button("btn primary primary-btn", "Send", async () => {
+      const player = players.length ? playerKey(players[who.value]) : who.value.trim();
+      try {
+        if (!player) throw new Error("Choose a player name or UserId.");
+        const values = JSON.parse(args.value);
+        if (!Array.isArray(values)) throw new Error("Arguments must be a JSON array.");
+        send.disabled = true;
+        status.className = "muted";
+        status.textContent = "Executing in Play Solo…";
+        const result = await command({ kind: "callEndpoint", endpoint: ep.endpoint || ep.key, player,
+          args: values, raw: !!raw.checked && !raw.disabled });
+        const { outcome = "ok", detail, reply } = result;
+        status.className = "line result " + (outcome === "ok" ? "positive" : "negative");
+        status.replaceChildren(icon(outcome === "ok" ? "check" : "alert"), "Outcome: " + outcome);
+        if (detail) status.append(" (" + detail + ")");
+        if (reply != null) status.append(span("mono", "reply: " + JSON.stringify(reply)));
+        lastAudit = undefined;
+        poll();
+      } catch (err) {
+        status.className = "negative";
+        status.textContent = err.message;
+      } finally {
+        send.disabled = false;
       }
-    }
-
-    if (meta.staleBuild && meta.sessionBuildId && meta.latestBuildId) {
-      dom.stalePill.textContent = "Build #" + meta.sessionBuildId + " → #" + meta.latestBuildId;
-      dom.stalePill.classList.remove("hidden");
+    }, icon("play"), "Send");
+    const controls = el("div", "line invoke-controls");
+    if (!replay) controls.append(span("muted", "Player"));
+    controls.append(span("line player-input", icon("person"), who));
+    if (replay) {
+      title.append(toggle);
     } else {
-      dom.stalePill.classList.add("hidden");
+      const signature = "(" + params.map(p => p.name + ": " + p.type).join(", ") + ")" + (ep.returnType ? " → " + ep.returnType : "");
+      title.append(span("mono blue", nameOf(ep.key)), cell(signature, "mono muted"),
+        button("push muted", "Close", () => setInvocation(), icon("close")));
+      controls.append(toggle);
     }
+    controls.append(send);
+    return el("div", "invoke", title, controls, replay ? args : el("label", "muted", "Arguments · JSON array", args), status);
+  }
 
-    if (!dom.sessionMenu.classList.contains("hidden")) {
-      renderSessionMenu();
+  // Only rebuild the form when the target changes, so polling preserves edits and results.
+  function setInvocation(ep) {
+    const card = $("ep-invoke-card");
+    invoked = ep?.key;
+    card.classList.toggle("hidden", !ep);
+    card.replaceChildren(...(ep ? [invokeForm(ep)] : []));
+    for (const row of $("ep-rows").querySelectorAll(".ep-row")) row.classList.toggle("selected", row.dataset.key === invoked);
+  }
+
+  // Network activity uses half-second buckets independent of the bounded row list.
+  function ingest(ev) {
+    const search = [nameOf(ev.endpoint), ev.player?.name, ev.detail, JSON.stringify(ev.args)].join("\n");
+    events.set(ev.seq, { ev, search: search.toLowerCase() });
+    latestSeq = ev.seq;
+    const time = Math.floor(ev.receivedAt / 500);
+    const b = buckets.get(time) || { calls: 0, errors: 0, warnings: 0 };
+    b.calls += ev.count || 1;
+    if (ev.outcome !== "ok") b.errors++;
+    if (ev.sizeWarn) b.warnings++;
+    buckets.set(time, b);
+    if (events.size > 1500) {
+      const oldest = events.keys().next().value;
+      events.get(oldest).row?.remove();
+      events.delete(oldest);
     }
   }
 
-  function renderSessionMenu() {
-    const sig = state.sessionId + "|" + state.sessions.map(function (s) {
-      return s.sessionId + ":" + (s.live ? 1 : 0) + ":" + s.eventCount;
-    }).join(",");
-    if (sig === state.lastSessionsSig) return;
-    state.lastSessionsSig = sig;
-
-    clearNode(dom.sessionMenu);
-    if (state.sessions.length === 0) {
-      dom.sessionMenu.appendChild(el("div", "empty-state", "No Studio Play sessions yet"));
-      return;
+  function activity(force) {
+    const current = meta.sessions?.find(s => s.sessionId === meta.sessionId);
+    const end = meta.live ? Date.now() : current?.endedAt || current?.lastSeen || Date.now();
+    const now = Math.floor(end / 500);
+    if (!force && lastBucket === now) return;
+    lastBucket = now;
+    let calls = 0, errors = 0, warnings = 0, max = 1;
+    for (const [time, b] of buckets) {
+      if (time <= now - 120) {
+        buckets.delete(time);
+        continue;
+      }
+      calls += b.calls;
+      errors += b.errors;
+      warnings += b.warnings;
+      max = Math.max(max, b.calls);
     }
-    const frag = document.createDocumentFragment();
-    state.sessions.forEach(function (s) {
-      const btn = el("button", "session-option" + (s.sessionId === state.sessionId ? " active" : ""));
-      btn.type = "button";
-      btn.appendChild(el("span", "", (s.live ? "● " : "○ ") + s.sessionId));
-      btn.appendChild(el("span", "muted-meta", (s.live ? "live" : "ended") + " · " + s.eventCount + " ev"));
-      btn.addEventListener("click", function () {
-        state.sessionId = s.sessionId;
-        state.latestSeq = 0;
-        state.clearedBeforeSeq = 0;
-        state.events = [];
-        state.eventsBySeq.clear();
-        state.selectedSeq = null;
-        state.lastDetailSeq = undefined;
-        state.hasRenderedNetwork = false;
-        state.lastStateRaw = "";
-        state.lastEndpointsRaw = "";
-        dom.sessionMenu.classList.add("hidden");
-        dom.sessionBtn.setAttribute("aria-expanded", "false");
-        pollNow();
-      });
-      frag.appendChild(btn);
-    });
-    dom.sessionMenu.appendChild(frag);
-  }
-
-  // --- Network Rendering ---
-  function getFilteredEvents() {
-    const q = state.netSearch.trim().toLowerCase();
-    return state.events.filter(function (ev) {
-      if (ev.seq <= state.clearedBeforeSeq) return false;
-      if (state.netFilter === "request" && ev.kind !== "request") return false;
-      if (state.netFilter === "event" && ev.kind !== "event" && ev.kind !== "unreliable") return false;
-      if (state.netFilter === "errors" && ev.outcome === "ok" && !ev.sizeWarn) return false;
-      if (q && (ev._search || "").indexOf(q) === -1) return false;
-      return true;
-    });
-  }
-
-  function eventStatusBadge(ev) {
-    if (ev.outcome === "rejected") {
-      const failedCheck = (ev.checks || []).find(function (c) { return c.outcome === "reject"; });
-      return { cls: "pill pill-rejected", text: failedCheck ? failedCheck.label : "Rejected" };
+    const bars = document.createDocumentFragment();
+    const step = 1040 / 120;
+    for (const [time, b] of buckets) {
+      const height = Math.max(2, 66 * b.calls / max);
+      const x = (119 + time - now) * step + 1;
+      const rect = (y, height, fill) => svg("rect", { x, y, width: step - 2.6, height, rx: 1.25, fill });
+      const column = rect(76 - height, height, b.calls === max ? "#245beb" : "#6894f8");
+      const title = svg("title", {});
+      title.textContent = count(b.calls, "call") + ", " + count(b.errors, "error") + ", " + count(b.warnings, "warning");
+      column.append(title);
+      bars.append(column);
+      if (b.errors || b.warnings) bars.append(rect(67 - height, 7, b.errors ? "#e14956" : "#edb65b"));
     }
-    if (ev.outcome === "invalid") return { cls: "pill pill-invalid", text: "Invalid" };
-    if (ev.outcome === "error") return { cls: "pill pill-rejected", text: "Error" };
-    if (ev.outcome === "left") return { cls: "pill pill-muted", text: "Left" };
-    if (ev.sizeWarn) return { cls: "pill pill-warn", text: (ev.approxBytes || 0) + "B warn" };
-    return { cls: "pill pill-ok", text: ev.direction === "s2c" ? "Sent" : "OK" };
+    $("bars").replaceChildren(bars);
+    $("calls").textContent = calls.toLocaleString("en-US");
+    $("errors").textContent = count(errors, "error");
+    $("warnings").textContent = count(warnings, "warning");
   }
 
-  function buildNetworkRow(ev) {
-    const row = el("div", "net-row net-grid" + (ev.seq === state.selectedSeq ? " selected" : ""));
+  function outcome(ev) {
+    if (ev.outcome !== "ok") return span("outcome line negative", icon("alert"), capital(ev.outcome));
+    if (ev.sizeWarn) return span("outcome line warning", icon("warn"), "Size warning");
+    return ev.direction === "s2c" ? span("outcome line muted", dot(), "Sent") : span("outcome line positive", dot(), "OK");
+  }
+
+  function networkRow(ev) {
+    const date = new Date(ev.receivedAt);
+    const time = date.toTimeString().slice(0, 8) + "." + String(date.getMilliseconds()).padStart(3, "0");
+    const endpoint = span("line endpoint mono", cell(nameOf(ev.endpoint)));
+    if (ev.aggregated) endpoint.append(span("badge", "×" + ev.count));
+    const ms = ev.direction === "s2c" ? null : ev.maxMs ?? ev.durationMs;
+    const row = el("button", "net-row grid net-grid",
+      span("mono muted", time), route(ev.direction), endpoint, cell(ev.player?.name || "Server", "muted"),
+      outcome(ev), span(ms == null ? "mono secondary" : "mono", duration(ms)));
     row.dataset.seq = String(ev.seq);
-    row.appendChild(el("span", "cell-time", formatClock(ev.receivedAt)));
-    row.appendChild(buildEndpointCell(ev.endpoint, ev.direction));
-    row.appendChild(el("span", "cell-player", ev.player && ev.player.name ? ev.player.name : "—"));
-    const st = eventStatusBadge(ev);
-    const stWrap = el("div");
-    stWrap.appendChild(el("span", st.cls, st.text));
-    row.appendChild(stWrap);
-    row.appendChild(el("span", "cell-dur", formatDuration(ev)));
     return row;
   }
 
-  function selectNetworkSeq(nextSeq, scrollIntoView) {
-    if (state.selectedSeq === nextSeq) return;
-    const prevNode = dom.netRows.querySelector(".net-row.selected");
-    if (prevNode) prevNode.classList.remove("selected");
-    state.selectedSeq = nextSeq;
-    const nextNode = dom.netRows.querySelector('.net-row[data-seq="' + nextSeq + '"]');
-    if (nextNode) {
-      nextNode.classList.add("selected");
-      if (scrollIntoView && nextNode.scrollIntoView) {
-        nextNode.scrollIntoView({ block: "nearest" });
-      }
-    }
-    renderDetail(state.eventsBySeq.get(nextSeq) || null);
-  }
-
-  function renderNetwork() {
-    state.hasRenderedNetwork = true;
-    let visibleCount = 0;
-    let errorCount = 0;
-    for (let i = 0; i < state.events.length; i++) {
-      const e = state.events[i];
-      if (e.seq > state.clearedBeforeSeq) {
-        visibleCount++;
-        if (e.outcome !== "ok" || e.sizeWarn) errorCount++;
-      }
-    }
-    dom.errCount.textContent = String(errorCount);
-
-    const list = getFilteredEvents();
-    clearNode(dom.netRows);
-
-    if (list.length === 0) {
-      dom.netRows.appendChild(el("div", "empty-state", visibleCount === 0
-        ? "No network events yet. Press Play in Roblox Studio to start streaming."
-        : "No events match the current filter."));
-      dom.netFooterStatus.textContent =
-        (state.paused ? "Paused · " : "Streaming · ") + visibleCount + " messages";
-      renderDetail(null);
+  function select(seq, scroll = false) {
+    if (seq != null && seq === selected && !scroll) return;
+    const previous = events.get(selected);
+    previous?.row.classList.remove("selected");
+    const current = events.get(seq);
+    $("net-detail").hidden = !current;
+    selected = seq;
+    if (!current) {
+      $("net-detail").replaceChildren();
       return;
     }
+    current.row.classList.add("selected");
+    if (scroll) current.row.scrollIntoView({ block: "nearest" });
+    if (current !== previous) renderDetail(current.ev);
+  }
 
-    let selected = null;
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].seq === state.selectedSeq) {
-        selected = list[i];
-        break;
-      }
+  function renderNetwork(incremental = false) {
+    const q = query("net");
+    const rows = document.createDocumentFragment();
+    let issues = 0;
+    visible = [];
+    for (const record of Array.from(events.values()).reverse()) {
+      const { ev, search } = record;
+      if (issue(ev)) issues++;
+      if ((filter === "errors" && !issue(ev)) ||
+          (filter === "request" && ev.kind !== "request") ||
+          (filter === "event" && ev.kind === "request") || !search.includes(q)) continue;
+      record.row ??= networkRow(ev);
+      visible.push(ev.seq);
+      if (!incremental || !record.row.parentNode) rows.append(record.row);
     }
-    if (!selected) {
-      selected = list[list.length - 1];
-      state.selectedSeq = selected.seq;
-    }
-
-    const frag = document.createDocumentFragment();
-    for (let i = list.length - 1; i >= 0; i--) {
-      frag.appendChild(buildNetworkRow(list[i]));
-    }
-    dom.netRows.appendChild(frag);
-
-    dom.netFooterStatus.textContent =
-      (state.paused ? "Paused · " : "Streaming · ") + list.length + " shown (" + visibleCount + " total)";
-    renderDetail(selected);
+    if (incremental) $("net-rows").prepend(rows);
+    else $("net-rows").replaceChildren(rows);
+    $("err-count").textContent = issues;
+    $("filter-info").hidden = !q && filter === "all" && !!visible.length;
+    $("filter-label").textContent = !events.size ? "Waiting for network calls" :
+      "Showing " + count(visible.length, filter === "errors" ? "issue" : "call");
+    $("reset-filter").hidden = !q && filter === "all";
+    select(closed ? undefined : visible.includes(selected) ? selected : visible[0]);
   }
 
   function renderDetail(ev) {
-    const seqKey = ev ? ev.seq : null;
-    if (seqKey === state.lastDetailSeq) return;
-    state.lastDetailSeq = seqKey;
-
-    clearNode(dom.netDetail);
-    if (!ev) {
-      dom.netDetail.appendChild(el("div", "empty-state", "Select a network event to inspect its checks pipeline, decoded payload, and outcome."));
-      return;
+    const endpoint = nameOf(ev.endpoint);
+    const close = button("push", "Close details", closeDetails, icon("close"));
+    const json = copyButton(JSON.stringify(ev, null, 2), "Copy JSON", "btn push", icon("copy"), "Copy JSON");
+    const head = el("div", "detail-heading",
+      el("div", "line muted", span("blue", capital(ev.kind)), route(ev.direction, true), close),
+      el("div", "line", el("h2", "mono", endpoint), json));
+    if (ev.src) head.append(span("line mono muted", icon("source"), cell(ev.src)));
+    const body = el("div", "scroll", head);
+    const bytes = "~" + (ev.approxBytes || 0) + " B";
+    if (ev.outcome !== "ok") {
+      const failed = ev.checks?.find(c => c.outcome === "reject");
+      const label = failed ? "Rejected by " + failed.label : capital(ev.outcome);
+      const box = el("div", "verdict", el("strong", "line", icon("alert"), label));
+      if (ev.detail || failed?.detail) box.append(el("p", "", ev.detail || failed.detail));
+      body.append(box);
     }
-
-    const head = el("div", "detail-header");
-    const titleGroup = el("div", "detail-title-group");
-    const epRow = el("div", "detail-ep-row");
-    epRow.appendChild(el("span", "detail-ep", displayEndpoint(ev.endpoint)));
-    epRow.appendChild(el("span", "kind-tag", ev.kind + " · " + (ev.direction === "s2c" ? "S→C" : "C→S")));
-    titleGroup.appendChild(epRow);
-
-    const metaRow = el("div", "detail-ep-row");
-    if (ev.src) metaRow.appendChild(el("span", "source-tag", ev.src));
-    const pName = ev.player && ev.player.name ? ev.player.name : "Server";
-    metaRow.appendChild(el("span", "muted-meta", pName + " · " + formatClock(ev.receivedAt) + " · " + formatDuration(ev)));
-    titleGroup.appendChild(metaRow);
-    head.appendChild(titleGroup);
-
-    const actionsWrap = el("div", "detail-header-actions");
-    const canReplay = ev.direction === "c2s" && !ev.aggregated && !state.readOnly;
-    if (canReplay) {
-      const replayBtn = el("button", "top-btn" + (state.replayOpenSeq === ev.seq ? " accent" : ""), "Replay");
-      replayBtn.type = "button";
-      replayBtn.addEventListener("click", function () {
-        state.replayOpenSeq = state.replayOpenSeq === ev.seq ? null : ev.seq;
-        state.lastDetailSeq = undefined;
-        renderDetail(ev);
-      });
-      actionsWrap.appendChild(replayBtn);
+    if (ev.sizeWarn) {
+      body.append(el("div", "verdict warning",
+        el("strong", "line", icon("warn"), "Large unreliable payload", span("push mono", bytes)),
+        bar(ev.approxBytes, 1024), el("p", "", "Near the drop limit. Send fewer samples per update.")));
     }
-
-    const copyBtn = el("button", "top-btn", "Copy JSON");
-    copyBtn.type = "button";
-    copyBtn.addEventListener("click", function () {
-      const clean = Object.assign({}, ev);
-      delete clean._search;
-      copyText(JSON.stringify(clean, null, 2), copyBtn);
-    });
-    actionsWrap.appendChild(copyBtn);
-    head.appendChild(actionsWrap);
-    dom.netDetail.appendChild(head);
-
-    const body = el("div", "detail-body");
-
+    if (canInvoke(ev)) {
+      const holder = el("div");
+      const replay = button("btn blue", "Replay", () => {
+        const open = !holder.firstChild;
+        replay.setAttribute("aria-expanded", open);
+        holder.replaceChildren(...(open ? [invokeForm(ev, true)] : []));
+      }, icon("history"), "Replay");
+      replay.setAttribute("aria-expanded", false);
+      json.parentNode.append(replay);
+      body.append(holder);
+    }
     if (ev.direction === "c2s") {
-      const pipeSec = el("div");
-      pipeSec.appendChild(el("div", "section-label", "Server Validation & Checks"));
-      const track = el("div", "pipeline-wrap");
-
-      const typesPassed = ev.outcome !== "invalid";
-      const typesNode = el("span", "check-step " + (typesPassed ? "pass" : "fail"));
-      typesNode.appendChild(el("span", "", (typesPassed ? "✓ " : "✕ ") + "Types"));
-      track.appendChild(typesNode);
-
-      (ev.checks || []).forEach(function (ch) {
-        track.appendChild(el("span", "pipe-arrow", "→"));
-        const ok = ch.outcome === "pass";
-        const node = el("span", "check-step " + (ok ? "pass" : "fail"));
-        node.appendChild(el("span", "", (ok ? "✓ " : "✕ ") + ch.label));
-        if (typeof ch.durationMs === "number") {
-          node.appendChild(el("span", "check-ms", ch.durationMs.toFixed(2) + "ms"));
-        }
-        track.appendChild(node);
-      });
-      pipeSec.appendChild(track);
-      body.appendChild(pipeSec);
+      const title = el("h2", "", "Server checks");
+      const checks = ev.checks || [];
+      if (checks.length) title.append(span("push mono muted", duration(ev.durationMs)));
+      const list = el("div", "checks", title);
+      const types = { label: "Types", outcome: ev.outcome === "invalid" ? "invalid" : "pass" };
+      for (const check of [types, ...checks]) {
+        const ok = check.outcome === "pass";
+        const text = ok ? "Passed" : check.outcome === "reject" ? "Rejected" : capital(check.outcome);
+        const row = el("div", "line check", ok ? icon("check", "positive") : icon("close", "negative"),
+          cell(check.label, "mono"), span(ok ? "push positive" : "push negative", text));
+        if (checks.length) row.append(span("mono muted", duration(check.durationMs)));
+        list.append(row);
+      }
+      body.append(list);
     }
-
-    if (ev.outcome === "rejected") {
-      body.appendChild(el("div", "verdict-box", "Rejected: " + (ev.detail ? JSON.stringify(ev.detail) : "Request rejected")));
-    } else if (ev.outcome === "invalid") {
-      body.appendChild(el("div", "verdict-box invalid", "Invalid payload: " + (ev.detail || "failed type validation")));
-    } else if (ev.outcome === "error") {
-      body.appendChild(el("div", "verdict-box", "Server error: " + (ev.detail || "handler threw")));
-    } else if (ev.sizeWarn) {
-      body.appendChild(el("div", "verdict-box warn", "Unreliable payload ~" + (ev.approxBytes || 0) + "B approaches Roblox's 1024B UnreliableRemoteEvent limit (warns at 850B+)."));
+    function payload(label, type, value, params) {
+      const pre = el("pre");
+      syntax(pre, value, params);
+      const copyValue = copyButton(JSON.stringify(value, null, 2), "Copy " + label, "push muted", icon("copy"));
+      body.append(el("div", "payload", el("h2", "", label, span("mono muted", type), copyValue), pre));
     }
-
-    if (canReplay && state.replayOpenSeq === ev.seq) {
-      const defPlayer = ev.player
-        ? (ev.player.userId ? String(ev.player.userId) : (ev.player.name || ""))
-        : "";
-      const isLossy = isPreviewTruncatedOrLossy(ev.args);
-      body.appendChild(buildInvokeDrawer({
-        title: "Replay / Invoke in Play Solo",
-        endpointKey: ev.endpoint,
-        wire: ev.wire || "standard",
-        defaultPlayer: defPlayer,
-        defaultArgs: isLossy ? "[]" : JSON.stringify(unboxPreviewForJson(ev.args || [])),
-        lossyWarning: isLossy
-          ? "Captured args contained truncated/non-JSON preview values — enter explicit JSON args below."
-          : "",
-        buttonLabel: "Send",
-      }));
-    }
-
-    const argsSec = el("div");
-    argsSec.appendChild(el("div", "section-label", "Payload (" + (ev.approxBytes || 0) + "B approx)"));
-    const argsCode = el("pre", "code-card");
-    const argsVal = Array.isArray(ev.args) && ev.params && ev.params.length === ev.args.length
-      ? ev.params.reduce(function (acc, p, idx) {
-          acc[p.name + " : " + p.type] = ev.args[idx];
-          return acc;
-        }, {})
-      : ev.args;
-    renderSyntaxValue(argsCode, argsVal, 0);
-    argsSec.appendChild(argsCode);
-    body.appendChild(argsSec);
-
-    if (ev.reply !== undefined && ev.reply !== null) {
-      const repSec = el("div");
-      repSec.appendChild(el("div", "section-label", "Reply" + (ev.returnType ? " (" + ev.returnType + ")" : "")));
-      const repCode = el("pre", "code-card");
-      renderSyntaxValue(repCode, ev.reply, 0);
-      repSec.appendChild(repCode);
-      body.appendChild(repSec);
-    }
-
-    dom.netDetail.appendChild(body);
-
-    const cliText = "rogrid inspect events --endpoint " + displayEndpoint(ev.endpoint) +
-      (ev.outcome !== "ok" ? " --outcome " + ev.outcome : "");
-    const cliBar = el("div", "cli-bar");
-    cliBar.appendChild(el("span", "cli-cmd", cliText));
-    const cliCopy = el("button", "cli-copy-inline", "Copy CLI");
-    cliCopy.type = "button";
-    cliCopy.addEventListener("click", function () { copyText(cliText, cliCopy); });
-    cliBar.appendChild(cliCopy);
-    dom.netDetail.appendChild(cliBar);
+    payload("Payload", bytes, ev.args, ev.params);
+    if (ev.reply != null) payload("Reply", ev.returnType || "", ev.reply);
+    const cmd = "rogrid inspect events --endpoint " + endpoint + (ev.outcome === "ok" ? "" : " --outcome " + ev.outcome);
+    $("net-detail").replaceChildren(body, cli(cmd));
   }
 
-  function buildInvokeDrawer(cfg) {
-    const drawer = el("div", "replay-drawer");
-    const headRow = el("div", "replay-row");
-    headRow.appendChild(el("span", "section-label", cfg.title));
-
-    const isStandardWire = cfg.wire === "standard";
-    const rawLabel = el("label", "raw-toggle");
-    const rawCheck = el("input");
-    rawCheck.type = "checkbox";
-    rawCheck.disabled = !isStandardWire;
-    rawLabel.appendChild(rawCheck);
-    rawLabel.appendChild(el("span", "", isStandardWire ? "--raw (bypass arg schema)" : "--raw (standard wire only)"));
-    headRow.appendChild(rawLabel);
-    drawer.appendChild(headRow);
-
-    if (cfg.lossyWarning) {
-      drawer.appendChild(el("div", "apply-msg err", cfg.lossyWarning));
-    }
-
-    const ctrlRow = el("div", "replay-row");
-    const knownPlayers = getKnownPlayers();
-    const playerInput = knownPlayers.length > 0 ? el("select", "select-input") : el("input", "search-input");
-    if (knownPlayers.length > 0) {
-      playerInput.style.flex = "1";
-      knownPlayers.forEach(function (p) {
-        const opt = el("option", "", p.name + (p.userId ? " (" + p.userId + ")" : ""));
-        opt.value = p.userId ? ("id:" + p.userId) : ("name:" + p.name);
-        if (cfg.defaultPlayer && (String(p.userId) === cfg.defaultPlayer || p.name === cfg.defaultPlayer)) {
-          opt.selected = true;
-        }
-        playerInput.appendChild(opt);
-      });
-      const hasDefault = knownPlayers.some(function (p) {
-        return cfg.defaultPlayer && (String(p.userId) === cfg.defaultPlayer || p.name === cfg.defaultPlayer);
-      });
-      if (cfg.defaultPlayer && !hasDefault) {
-        const opt = el("option", "", cfg.defaultPlayer);
-        opt.value = "raw:" + cfg.defaultPlayer;
-        opt.selected = true;
-        playerInput.appendChild(opt);
-      }
-    } else {
-      playerInput.type = "text";
-      playerInput.placeholder = "Player name or UserId";
-      playerInput.value = cfg.defaultPlayer || "";
-      playerInput.style.flex = "1";
-    }
-    ctrlRow.appendChild(playerInput);
-
-    const sendBtn = el("button", "primary-btn", cfg.buttonLabel || "Send");
-    sendBtn.type = "button";
-    ctrlRow.appendChild(sendBtn);
-    drawer.appendChild(ctrlRow);
-
-    const argsTa = el("textarea", "code-card json-editor");
-    argsTa.style.minHeight = "56px";
-    argsTa.value = cfg.defaultArgs || "[]";
-    drawer.appendChild(argsTa);
-
-    const statusLine = el("div", "apply-msg", "Runs server validation, checks, and handler with reply captured here.");
-    drawer.appendChild(statusLine);
-
-    sendBtn.addEventListener("click", function () {
-      const rawPlayerVal = (playerInput.value || "").trim();
-      if (!rawPlayerVal) {
-        statusLine.className = "apply-msg err";
-        statusLine.textContent = "Choose a live player name or UserId first.";
-        return;
-      }
-      let playerVal = rawPlayerVal;
-      if (rawPlayerVal.indexOf("id:") === 0) {
-        playerVal = Number(rawPlayerVal.slice(3));
-      } else if (rawPlayerVal.indexOf("name:") === 0) {
-        playerVal = rawPlayerVal.slice(5);
-      } else if (rawPlayerVal.indexOf("raw:") === 0) {
-        playerVal = rawPlayerVal.slice(4);
-      }
-      let parsedArgs;
-      try {
-        parsedArgs = JSON.parse(argsTa.value || "[]");
-      } catch (err) {
-        statusLine.className = "apply-msg err";
-        statusLine.textContent = "Invalid JSON args: " + err.message;
-        return;
-      }
-      if (!Array.isArray(parsedArgs)) {
-        statusLine.className = "apply-msg err";
-        statusLine.textContent = "Arguments must be a JSON array, e.g. [\"Sword\", 1].";
-        return;
-      }
-      sendBtn.disabled = true;
-      statusLine.className = "apply-msg";
-      statusLine.textContent = "Executing in Play Solo...";
-      runInspectorCommand({
-        kind: "callEndpoint",
-        endpoint: cfg.endpointKey,
-        player: playerVal,
-        args: parsedArgs,
-        raw: Boolean(rawCheck.checked),
-      }).then(function (resp) {
-        sendBtn.disabled = false;
-        if (resp.status === "completed" && resp.result) {
-          const outcome = resp.result.outcome || "ok";
-          const detail = resp.result.detail ? " (" + resp.result.detail + ")" : "";
-          const reply = resp.result.reply !== undefined && resp.result.reply !== null
-            ? " · reply: " + JSON.stringify(resp.result.reply)
-            : "";
-          statusLine.className = outcome === "ok" ? "apply-msg ok" : "apply-msg err";
-          statusLine.textContent = "Outcome: " + outcome + detail + reply;
-          state.lastEndpointsRaw = "";
-          pollNow();
-        } else {
-          statusLine.className = "apply-msg err";
-          statusLine.textContent = resp.error || "Command failed";
-        }
-      }).catch(function (err) {
-        sendBtn.disabled = false;
-        statusLine.className = "apply-msg err";
-        statusLine.textContent = String(err && err.message ? err.message : err);
-      });
-    });
-
-    return drawer;
+  function closeDetails() {
+    closed = true;
+    select();
   }
 
-  // --- State Rendering (Scalable Rail + Inline/JSON Live Editing) ---
-  function hasPendingStateEdits() {
-    return state.pendingOps.size > 0 || state.pendingJsonText !== null || state.editingPath !== null;
+  // State snapshots and mutations share Luau's one-based array paths.
+  function pathOf(base, field) {
+    if (!field || field === "(root)") return base;
+    return base && !field.startsWith("[") ? base + "." + field : base + field;
   }
 
-  function clearPendingStateEdits() {
-    state.editingPath = null;
-    state.pendingTarget = null;
-    state.pendingOps.clear();
-    state.pendingJsonText = null;
-    state.applyStatus = null;
+  function when(ms) {
+    const time = el("time", "muted", "–");
+    if (ms) {
+      time.dataset.ms = ms;
+      time.title = new Date(ms).toLocaleString();
+      updateAge(time);
+    }
+    return time;
   }
 
-  function bindPendingTarget(activeMeta, selectedEntry) {
-    state.pendingTarget = {
-      key: activeMeta ? activeMeta.key : null,
-      stateKind: activeMeta ? activeMeta.stateKind : null,
-      entry: selectedEntry ? selectedEntry.id : null,
-    };
+  function updateAge(time) {
+    const age = Math.max(0, Math.floor((Date.now() - time.dataset.ms) / 1000));
+    time.textContent = age < 60 ? age + " s ago" : age < 3600 ? Math.floor(age / 60) + " m ago" : Math.floor(age / 3600) + " h ago";
+    time.classList.toggle("recent", age <= 2);
+    if (age > 2) time.parentNode?.classList.remove("changed");
   }
 
-  function resolveFieldSchema(rootSchema, pathSegments) {
-    let cur = rootSchema;
-    let isOptional = false;
-    for (let i = 0; i < pathSegments.length; i++) {
-      if (!cur || typeof cur !== "object") return { schema: null, optional: false };
-      if (cur.kind === "optional") {
-        cur = cur.inner;
-      }
-      if (!cur) return { schema: null, optional: false };
-      const seg = pathSegments[i];
-      if (cur.kind === "record" && Array.isArray(cur.fields)) {
-        const f = cur.fields.find(function (x) { return x.name === seg; });
-        if (!f) return { schema: null, optional: false };
-        isOptional = Boolean(f.optional);
-        cur = f.schema;
-      } else if (cur.kind === "map") {
-        isOptional = true;
-        cur = cur.value;
-      } else {
-        return { schema: null, optional: false };
-      }
-    }
-    if (cur && cur.kind === "optional") {
-      isOptional = true;
-      cur = cur.inner;
-    }
-    return { schema: cur, optional: isOptional };
-  }
+  // A draft belongs to one session, store and entry. Never retarget it on refresh.
+  const newDraft = () => ({ ops: new Map() });
+  let draft = newDraft();
+  const dirty = () => draft.ops.size > 0 || draft.json !== undefined;
 
-  function buildStoreCatalog(data) {
-    const declMap = {};
-    (data.declaredStates || []).forEach(function (d) { declMap[d.key] = d; });
-    const catalog = [];
-    const seen = {};
-
-    Object.keys(data.global || {}).sort().forEach(function (k) {
-      seen[k] = true;
-      const g = data.global[k];
-      const decl = declMap[k] || {};
-      const stateKind = g.stateKind || decl.stateKind || "state";
-      const keyKind = g.keyKind || decl.keyKind || null;
-      const count = stateKind === "publicMap" && g.value && typeof g.value === "object"
-        ? Object.keys(g.value).length
-        : null;
-      catalog.push({
-        key: k,
-        scope: "global",
-        stateKind: stateKind,
-        keyKind: keyKind,
-        src: g.src || decl.src || "",
-        schema: g.schema || decl.schema || null,
-        count: count,
-      });
-    });
-
-    Object.keys(data.player || {}).sort().forEach(function (k) {
-      seen[k] = true;
-      const ps = data.player[k];
-      const decl = declMap[k] || {};
-      const pmRows = data.privateMaps && data.privateMaps[k];
-      const stateKind = ps.stateKind || decl.stateKind || (pmRows ? "privateMap" : "playerState");
-      const keyKind = ps.keyKind || decl.keyKind || null;
-      const count = stateKind === "privateMap" && pmRows
-        ? Object.keys(pmRows).length
-        : Object.keys(ps.players || {}).length;
-      catalog.push({
-        key: k,
-        scope: "player",
-        stateKind: stateKind,
-        keyKind: keyKind,
-        src: ps.src || decl.src || "",
-        schema: ps.schema || decl.schema || null,
-        readOnly: Boolean(ps.readOnly || decl.readOnly || stateKind === "savedState" || stateKind === "mirrorState"),
-        count: count,
-      });
-    });
-
-    Object.keys(data.privateMaps || {}).sort().forEach(function (k) {
-      if (seen[k]) return;
-      seen[k] = true;
-      const decl = declMap[k] || {};
-      const pmRows = data.privateMaps[k] || {};
-      catalog.push({
-        key: k,
-        scope: "player",
-        stateKind: "privateMap",
-        keyKind: decl.keyKind || null,
-        src: decl.src || "",
-        schema: decl.schema || null,
-        count: Object.keys(pmRows).length,
-      });
-    });
-
-    return catalog;
-  }
-
-  function renderState() {
-    const data = state.stateData;
-    clearNode(dom.stateRailList);
-    if (!data) return;
-
-    const catalog = buildStoreCatalog(data);
-    const hydratedSet = {};
-    const playerNameById = {};
-    (data.hydrated || []).forEach(function (h) {
-      hydratedSet[h.name] = true;
-      if (h.userId) playerNameById[String(h.userId)] = h.name;
-    });
-    (data.players || []).forEach(function (p) {
-      if (p.userId) playerNameById[String(p.userId)] = p.name;
-    });
-
-    function isPerPlayerStoreKind(kind) {
-      return kind === "playerState" || kind === "savedState" || kind === "mirrorState";
-    }
-
-    // Preserve or choose default selection
-    let activeMeta = state.selectedStore
-      ? catalog.find(function (c) { return c.key === state.selectedStore.key; })
-      : null;
-    if (!activeMeta && catalog.length > 0) {
-      activeMeta = catalog.find(function (c) { return isPerPlayerStoreKind(c.stateKind); }) || catalog[0];
-      state.selectedStore = { scope: activeMeta.scope, key: activeMeta.key, entry: null };
-    }
-
-    // Build scalable, searchable, collapsible left rail grouped by stateKind
-    const filterQ = (state.stateRailFilter || "").trim().toLowerCase();
-    const groupsDef = [
-      { id: "state", title: "Global · state" },
-      { id: "playerState", title: "Per-player · playerState" },
-      { id: "savedState", title: "Saved · savedState" },
-      { id: "mirrorState", title: "Mirrored · mirrorState" },
-      { id: "publicMap", title: "Public Maps · publicMap" },
-      { id: "privateMap", title: "Private Maps · privateMap" },
-    ];
-
-    const railFrag = document.createDocumentFragment();
-    let shownStores = 0;
-    groupsDef.forEach(function (gd) {
-      const items = catalog.filter(function (c) {
-        if (c.stateKind !== gd.id) return false;
-        if (!filterQ) return true;
-        return displayEndpoint(c.key).toLowerCase().indexOf(filterQ) !== -1 ||
-          c.stateKind.toLowerCase().indexOf(filterQ) !== -1;
-      });
-      if (items.length === 0) return;
-      shownStores += items.length;
-
-      const grp = el("div");
-      const collapsed = Boolean(state.collapsedGroups[gd.id]) && !filterQ;
-      const gBtn = el("button", "rail-group-btn");
-      gBtn.type = "button";
-      gBtn.appendChild(el("span", "", (collapsed ? "▸ " : "▾ ") + gd.title));
-      gBtn.appendChild(el("span", "rail-count-badge", String(items.length)));
-      gBtn.addEventListener("click", function () {
-        state.collapsedGroups[gd.id] = !state.collapsedGroups[gd.id];
-        renderState();
-      });
-      grp.appendChild(gBtn);
-
-      if (!collapsed) {
-        items.forEach(function (item) {
-          const isActive = activeMeta && activeMeta.key === item.key;
-          const btn = el("button", "rail-item" + (isActive ? " active" : ""));
-          btn.type = "button";
-          btn.appendChild(el("span", "rail-item-name", displayEndpoint(item.key)));
-          if (item.count !== null) {
-            btn.appendChild(el("span", "rail-count-badge", String(item.count)));
-          }
-          btn.addEventListener("click", function () {
-            if (!state.selectedStore || state.selectedStore.key !== item.key) {
-              clearPendingStateEdits();
-              state.entryFilter = "";
-              state.selectedStore = { scope: item.scope, key: item.key, entry: null };
-            }
-            renderState();
-          });
-          grp.appendChild(btn);
-        });
-      }
-      railFrag.appendChild(grp);
-    });
-
-    if (shownStores === 0 && catalog.length > 0) {
-      railFrag.appendChild(el("div", "empty-state", "No stores match filter."));
-    }
-    dom.stateRailList.appendChild(railFrag);
-
-    dom.stateRailFooter.textContent =
-      catalog.length + " store" + (catalog.length === 1 ? "" : "s") + " · " + (data.hydrated || []).length + " hydrated";
-
-    // Resolve entries & selected snapshot for activeMeta
-    clearNode(dom.stateSnapshotBody);
-    if (dom.stateEntryBar) clearNode(dom.stateEntryBar);
-    if (dom.stateApplyBar) clearNode(dom.stateApplyBar);
-
-    let snapValue = null;
-    let snapSrc = activeMeta ? activeMeta.src : "";
-    let snapTitle = activeMeta ? displayEndpoint(activeMeta.key) : "Live Snapshot";
-    let entries = []; // { id, label, value, viewers?, playerName?, wireKey? }
-    let selectedEntry = null;
-
-    if (activeMeta) {
-      if (activeMeta.stateKind === "state") {
-        const g = data.global && data.global[activeMeta.key];
-        snapValue = g ? g.value : null;
-      } else if (isPerPlayerStoreKind(activeMeta.stateKind)) {
-        const ps = data.player && data.player[activeMeta.key];
-        const pMap = (ps && ps.players) || {};
-        Object.keys(pMap).sort().forEach(function (pn) {
-          const pInfo = pMap[pn] && pMap[pn].player;
-          const statusTag = pMap[pn] && pMap[pn].status ? " · " + pMap[pn].status : "";
-          entries.push({
-            id: pn,
-            label: pn + (hydratedSet[pn] ? " (Hydrated)" : "") + statusTag,
-            playerName: pn,
-            userId: pInfo && pInfo.userId ? pInfo.userId : null,
-            value: pMap[pn].value,
-          });
-        });
-      } else if (activeMeta.stateKind === "publicMap") {
-        const g = data.global && data.global[activeMeta.key];
-        const mapVal = g && g.value && typeof g.value === "object" ? g.value : {};
-        Object.keys(mapVal).sort().forEach(function (wk) {
-          const pLabel = activeMeta.keyKind === "Player" && playerNameById[wk]
-            ? playerNameById[wk] + " (" + wk + ")"
-            : wk;
-          entries.push({ id: wk, wireKey: wk, label: pLabel, value: mapVal[wk] });
-        });
-      } else if (activeMeta.stateKind === "privateMap") {
-        const pmRows = (data.privateMaps && data.privateMaps[activeMeta.key]) || {};
-        Object.keys(pmRows).sort().forEach(function (wk) {
-          const row = pmRows[wk] || {};
-          let lbl = wk;
-          if (row.key && typeof row.key === "object" && row.key.name) {
-            lbl = row.key.name + (row.key.userId ? " (" + row.key.userId + ")" : "");
-          } else if (activeMeta.keyKind === "Player" && playerNameById[wk]) {
-            lbl = playerNameById[wk] + " (" + wk + ")";
-          }
-          entries.push({
-            id: wk,
-            wireKey: wk,
-            label: lbl,
-            viewers: Array.isArray(row.viewers) ? row.viewers : [],
-            value: row.value,
-          });
-        });
-      }
-
-      const desired = state.selectedStore && (state.selectedStore.entry || state.selectedStore.player);
-      const exactMatch = desired ? entries.find(function (e) { return e.id === desired; }) : null;
-      if (
-        hasPendingStateEdits() &&
-        state.pendingTarget &&
-        state.pendingTarget.key === activeMeta.key &&
-        state.pendingTarget.entry !== null &&
-        (!exactMatch || exactMatch.id !== state.pendingTarget.entry)
-      ) {
-        clearPendingStateEdits();
-        state.applyStatus = {
-          ok: false,
-          msg: "Selected player/row disappeared — unsaved edits were discarded.",
-        };
-      }
-      if (entries.length > 0) {
-        selectedEntry = exactMatch || entries[0];
-        state.selectedStore.entry = selectedEntry.id;
-        if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = selectedEntry.id;
-        snapValue = selectedEntry.value;
-        snapTitle = displayEndpoint(activeMeta.key) + " · " + selectedEntry.label;
-      }
-    }
-
-    dom.stateTitle.textContent = snapTitle;
-    dom.stateSrc.textContent = snapSrc;
-
-    // Render scalable Entry / Player / Map-Row / Viewers Bar above #state-snapshot-body
-    if (dom.stateEntryBar && activeMeta && activeMeta.stateKind !== "state") {
-      dom.stateEntryBar.classList.remove("hidden");
-      const topRow = el("div", "entry-bar-row");
-      const leftGrp = el("div", "entry-bar-group");
-      const selectHost = el("span", "");
-
-      function populateEntrySelect() {
-        clearNode(selectHost);
-        const ef = (state.entryFilter || "").trim().toLowerCase();
-        const filteredEntries = ef
-          ? entries.filter(function (e) {
-              return e.label.toLowerCase().indexOf(ef) !== -1 || e.id.toLowerCase().indexOf(ef) !== -1;
-            })
-          : entries;
-        if (filteredEntries.length > 0) {
-          const sel = el("select", "select-input entry-select");
-          filteredEntries.forEach(function (e, idx) {
-            const opt = el("option", "", e.label + " (" + (idx + 1) + "/" + filteredEntries.length + ")");
-            opt.value = e.id;
-            if (selectedEntry && selectedEntry.id === e.id) opt.selected = true;
-            sel.appendChild(opt);
-          });
-          sel.addEventListener("change", function () {
-            clearPendingStateEdits();
-            state.selectedStore.entry = sel.value;
-            if (isPerPlayerStoreKind(activeMeta.stateKind)) state.selectedStore.player = sel.value;
-            renderState();
-          });
-          selectHost.appendChild(sel);
-        } else {
-          selectHost.appendChild(el("span", "muted-meta", entries.length === 0 ? "No rows yet" : "No matching rows"));
-        }
-      }
-
-      if (entries.length > 6) {
-        const fInput = el("input", "search-input entry-filter-input");
-        fInput.type = "text";
-        fInput.placeholder = "Filter " + entries.length + " entries...";
-        fInput.value = state.entryFilter;
-        fInput.addEventListener("input", function () {
-          state.entryFilter = fInput.value || "";
-          populateEntrySelect();
-        });
-        leftGrp.appendChild(fInput);
-      }
-
-      populateEntrySelect();
-      leftGrp.appendChild(selectHost);
-      topRow.appendChild(leftGrp);
-
-      if (activeMeta.readOnly) {
-        const roLabel = activeMeta.stateKind === "mirrorState"
-          ? "Read-only (mirrored from DataStore)"
-          : "Read-only (DataStore-backed)";
-        topRow.appendChild(el("span", "muted-meta", roLabel));
-      }
-
-      // + Add Row / Remove Row for non-Player maps (when writes enabled)
-      const canAddRemove = !state.readOnly &&
-        (activeMeta.stateKind === "publicMap" || activeMeta.stateKind === "privateMap") &&
-        activeMeta.keyKind !== "Player";
-      if (canAddRemove) {
-        const mapActions = el("div", "apply-actions");
-        const addKeyInput = el("input", "search-input entry-filter-input");
-        addKeyInput.type = activeMeta.keyKind === "number" ? "number" : "text";
-        addKeyInput.placeholder = activeMeta.keyKind === "number" ? "New int key..." : "New key...";
-        addKeyInput.style.width = "120px";
-        mapActions.appendChild(addKeyInput);
-
-        const addBtn = el("button", "top-btn", "+ Add");
-        addBtn.type = "button";
-        addBtn.addEventListener("click", function () {
-          const rawKey = (addKeyInput.value || "").trim();
-          if (!rawKey) return;
-          const kVal = coerceMapKey(activeMeta, rawKey);
-          submitStateCommand({
-            kind: "setState",
-            store: activeMeta.key,
-            action: "add",
-            key: kVal,
-          }, {
-            btn: addBtn,
-            activeMeta: activeMeta,
-            selectedEntry: selectedEntry,
-            snapValue: snapValue,
-            successMsg: "Added row " + JSON.stringify(kVal),
-            failMsg: "Failed to add row",
-            onSuccess: function () {
-              state.selectedStore.entry = String(kVal);
-            },
-          });
-        });
-        mapActions.appendChild(addBtn);
-
-        if (selectedEntry) {
-          const rmBtn = el("button", "top-btn", "Remove");
-          rmBtn.type = "button";
-          rmBtn.addEventListener("click", function () {
-            const kVal = coerceMapKey(activeMeta, selectedEntry.id);
-            submitStateCommand({
-              kind: "setState",
-              store: activeMeta.key,
-              action: "remove",
-              key: kVal,
-            }, {
-              btn: rmBtn,
-              activeMeta: activeMeta,
-              selectedEntry: selectedEntry,
-              snapValue: snapValue,
-              successMsg: "Removed row " + selectedEntry.label,
-              failMsg: "Failed to remove row",
-              onSuccess: function () {
-                clearPendingStateEdits();
-                state.selectedStore.entry = null;
-              },
-            });
-          });
-          mapActions.appendChild(rmBtn);
-        }
-        topRow.appendChild(mapActions);
-      }
-      dom.stateEntryBar.appendChild(topRow);
-
-      // Viewers row for privateMap
-      if (activeMeta.stateKind === "privateMap" && selectedEntry) {
-        const vRow = el("div", "entry-bar-row");
-        vRow.appendChild(el("span", "muted-meta", "Viewers:"));
-        const vPills = el("div", "viewer-pills");
-        const activeViewerIds = {};
-        (selectedEntry.viewers || []).forEach(function (v) {
-          activeViewerIds[playerKey(v)] = true;
-        });
-        const livePlayers = getKnownPlayers();
-        if (livePlayers.length === 0) {
-          vPills.appendChild(el("span", "muted-meta", "No live players"));
-        } else {
-          livePlayers.forEach(function (p) {
-            const pk = playerKey(p);
-            const isOn = Boolean(activeViewerIds[pk]);
-            const vBtn = el("button", "viewer-pill" + (isOn ? " on" : ""), (isOn ? "✓ " : "+ ") + p.name);
-            vBtn.type = "button";
-            vBtn.disabled = state.readOnly;
-            vBtn.addEventListener("click", function () {
-              const nextViewers = livePlayers
-                .filter(function (lp) {
-                  const lpk = playerKey(lp);
-                  return lpk === pk ? !isOn : Boolean(activeViewerIds[lpk]);
-                })
-                .map(function (lp) { return lp.userId || lp.name; });
-              submitStateCommand({
-                kind: "setViewers",
-                store: activeMeta.key,
-                key: coerceMapKey(activeMeta, selectedEntry.id),
-                viewers: nextViewers,
-              }, {
-                btn: vBtn,
-                keepDisabledOnSuccess: true,
-                activeMeta: activeMeta,
-                selectedEntry: selectedEntry,
-                snapValue: snapValue,
-                successMsg: "Updated viewers for " + selectedEntry.label,
-                failMsg: "Failed to update viewers",
-              });
-            });
-            vPills.appendChild(vBtn);
-          });
-        }
-        vRow.appendChild(vPills);
-        dom.stateEntryBar.appendChild(vRow);
-      }
-    } else if (dom.stateEntryBar) {
-      dom.stateEntryBar.classList.add("hidden");
-    }
-
-    const recentPaths = {};
-    (data.mutations || []).slice(0, 12).forEach(function (m) {
-      if (!activeMeta || m.key !== activeMeta.key) return;
-      if (isPerPlayerStoreKind(activeMeta.stateKind) && selectedEntry && m.player && m.player.name !== selectedEntry.id) return;
-      (m.diffs || []).forEach(function (d) {
-        if (!recentPaths[d.path]) recentPaths[d.path] = m.receivedAt;
-      });
-    });
-
-    const canEdit = Boolean(
-      activeMeta &&
-      !state.readOnly &&
-      !activeMeta.readOnly &&
-      (activeMeta.stateKind === "state" || selectedEntry)
-    );
-
-    if (snapValue === null || snapValue === undefined) {
-      dom.stateSnapshotBody.appendChild(el("div", "empty-state", "No state values captured yet."));
-    } else if (state.stateMode === "json") {
-      if (canEdit) {
-        const ta = el("textarea", "code-card json-editor");
-        ta.value = state.pendingJsonText !== null
-          ? state.pendingJsonText
-          : JSON.stringify(unboxPreviewForJson(snapValue), null, 2);
-        ta.addEventListener("input", function () {
-          bindPendingTarget(activeMeta, selectedEntry);
-          state.pendingJsonText = ta.value;
-          renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-        });
-        dom.stateSnapshotBody.appendChild(ta);
-      } else {
-        const pre = el("pre", "code-card");
-        renderSyntaxValue(pre, snapValue, 0);
-        dom.stateSnapshotBody.appendChild(pre);
-      }
-    } else {
-      const treeFrag = document.createDocumentFragment();
-      renderTreeNodes(
-        treeFrag,
-        snapValue,
-        "",
-        [],
-        0,
-        recentPaths,
-        activeMeta ? activeMeta.schema : null,
-        canEdit,
-        activeMeta,
-        selectedEntry
-      );
-      dom.stateSnapshotBody.appendChild(treeFrag);
-    }
-
-    renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-
-    clearNode(dom.mutationsRows);
-    const muts = data.mutations || [];
-    if (muts.length === 0) {
-      dom.mutationsCount.textContent = "0 recorded";
-      dom.mutationsRows.appendChild(el("div", "empty-state", "No state mutations recorded yet."));
+  async function submitState(payload) {
+    if (draft.busy || !draft.target || !writable()) return;
+    if (dirty() && payload.action !== "patch" && payload.action !== "replace") {
+      draft.error = "Apply or cancel the pending changes first.";
+      renderApply();
       return;
     }
-
-    let totalDiffs = 0;
-    const mutFrag = document.createDocumentFragment();
-    muts.slice(0, 40).forEach(function (m) {
-      const diffs = m.diffs || [];
-      totalDiffs += diffs.length;
-      diffs.forEach(function (d) {
-        const row = el("div", "mut-row mut-grid");
-        const baseName = displayEndpoint(m.key) + (m.player ? "[" + m.player.name + "]" : "");
-        const fieldPath = d.path || "";
-        const fieldName = !fieldPath || fieldPath === "(root)"
-          ? baseName
-          : (fieldPath.charAt(0) === "[" ? baseName + fieldPath : baseName + "." + fieldPath);
-        row.appendChild(el("span", "cell-endpoint", fieldName));
-        const diffCell = el("span");
-        diffCell.appendChild(el("span", "diff-old", formatPreviewInline(d.old)));
-        diffCell.appendChild(document.createTextNode(" → "));
-        diffCell.appendChild(el("span", "diff-new", formatPreviewInline(d.new)));
-        row.appendChild(diffCell);
-        const viaCls = m.via === "Inspector" ? "via-inspector" : "muted-meta";
-        row.appendChild(el("span", viaCls, m.via ? "via " + displayEndpoint(m.via) : "direct"));
-        row.appendChild(el("span", "source-tag", m.source || "—"));
-        row.appendChild(el("span", "cell-dur", formatAgo(m.receivedAt)));
-        mutFrag.appendChild(row);
-      });
-    });
-    dom.mutationsCount.textContent =
-      totalDiffs + (totalDiffs === 1 ? " diff" : " diffs") +
-      " (" + muts.length + (muts.length === 1 ? " write)" : " writes)");
-    dom.mutationsRows.appendChild(mutFrag);
+    const pending = draft;
+    pending.busy = true;
+    pending.message = pending.error = "";
+    renderApply();
+    try {
+      await command({ kind: "setState", store, ...payload });
+      if (draft !== pending) return;
+      draft = newDraft();
+      if (payload.action === "add") entryId = String(payload.key);
+      if (payload.action === "remove") entryId = undefined;
+      draft.message = "Updated in Play Solo.";
+      lastState = undefined;
+      if (paused) renderState();
+      else poll();
+    } catch (err) {
+      if (draft !== pending) return;
+      draft.busy = false;
+      draft.error = err.message;
+      renderApply();
+    }
   }
 
-  function renderStateApplyBar(activeMeta, selectedEntry, snapValue) {
-    if (!dom.stateApplyBar) return;
-    clearNode(dom.stateApplyBar);
-    const opsCount = state.pendingOps.size;
-    const hasOps = opsCount > 0;
-    const hasJsonEdit = state.stateMode === "json" && state.pendingJsonText !== null;
-    const showStatus = Boolean(state.applyStatus);
-    if (!hasOps && !hasJsonEdit && !showStatus) {
-      dom.stateApplyBar.classList.add("hidden");
-      return;
+  function renderApply() {
+    const bar = $("state-apply-bar");
+    for (const btn of document.querySelectorAll("#state-view-toggle .seg-btn")) {
+      btn.disabled = dirty() && btn.getAttribute("data-mode") !== mode;
     }
-    dom.stateApplyBar.classList.remove("hidden");
+    const error = draft.invalid || draft.error;
+    const message = draft.busy ? "Applying…" : error || draft.message;
+    bar.classList.toggle("hidden", !dirty() && !message);
+    bar.classList.toggle("error", !!error);
+    const label = draft.json !== undefined ? "Pending JSON replacement" : count(draft.ops.size, "pending change");
+    bar.replaceChildren(error ? icon("alert") : dot(), message || label);
+    if (!dirty()) return;
+    const cancel = button("btn push", "Cancel", () => {
+      draft = newDraft();
+      renderState();
+    }, "Cancel");
+    const apply = button("btn primary primary-btn", "Apply", () => {
+      if (draft.invalid) return;
+      const change = draft.json !== undefined ? { action: "replace", value: JSON.parse(draft.json) }
+        : { action: "patch", ops: [...draft.ops.values()] };
+      submitState({ ...draft.target, ...change });
+    }, "Apply");
+    cancel.disabled = !!draft.busy;
+    apply.disabled = !!(draft.invalid || draft.busy);
+    bar.append(cancel, apply);
+  }
 
-    const msgText = state.applyStatus
-      ? state.applyStatus.msg
-      : hasJsonEdit
-        ? "Unsaved JSON edit — validated on Apply"
-        : opsCount + " unsaved edit" + (opsCount === 1 ? "" : "s") + " — validated on Apply";
-    const msgCls = state.applyStatus
-      ? ("apply-msg " + (state.applyStatus.ok ? "ok" : "err"))
-      : "apply-msg";
-    dom.stateApplyBar.appendChild(el("span", msgCls, msgText));
+  function jsonEditor(value, editable) {
+    if (!editable) {
+      const pre = el("pre");
+      syntax(pre, value);
+      return pre;
+    }
+    const initial = JSON.stringify(jsonValue(value), null, 2);
+    const input = control("textarea", "control mono json-editor", "State JSON");
+    input.spellcheck = false;
+    input.value = draft.json ?? initial;
+    input.addEventListener("input", () => {
+      if (draft.busy) return;
+      draft.error = draft.message = draft.invalid = "";
+      draft.json = input.value === initial ? undefined : input.value;
+      try { JSON.parse(input.value); } catch (err) { draft.invalid = "Invalid JSON. " + err.message; }
+      input.setAttribute("aria-invalid", !!draft.invalid);
+      renderApply();
+    });
+    input.setAttribute("aria-invalid", !!draft.invalid);
+    return input;
+  }
 
-    if (hasOps || hasJsonEdit) {
-      const actions = el("div", "apply-actions");
-      const cancelBtn = el("button", "top-btn", "Cancel");
-      cancelBtn.type = "button";
-      cancelBtn.disabled = state.commandBusy;
-      cancelBtn.addEventListener("click", function () {
-        clearPendingStateEdits();
+  function inlineValue(v, path, segments, schema, optional) {
+    const op = draft.ops.get(path);
+    const current = op ? op.value : jsonValue(v);
+    const value = preview(current);
+    const kind = schema?.kind || typeof current;
+    const options = kind === "union" ? schema.options : kind === "boolean" ? [true, false] : null;
+    const cls = "mono " + (current == null ? "muted" : typeof current);
+    const holder = span("line");
+    function edit() {
+      if (draft.busy) return;
+      const input = options ? control("select", "control inline-select", path) : control("input", "control inline-input", path);
+      if (options) {
+        if (current == null) input.append(option("", "nil", true));
+        for (const opt of options) input.append(option(JSON.stringify(opt), String(opt), current === opt));
+      } else {
+        input.type = kind === "number" ? "number" : "text";
+        input.value = current ?? "";
+      }
+      const initial = input.value;
+      const editing = draft;
+      let done = false;
+      function finish(cancel = false, unset = false) {
+        if (done || editing !== draft) return;
+        done = true;
+        draft.editing = false;
+        if (!cancel && (unset || input.value !== initial)) {
+          const raw = input.value;
+          const val = unset ? null : options ? JSON.parse(raw) : kind === "number" ? Number(raw) : raw;
+          draft.error = draft.message = "";
+          if (kind === "number" && !unset && (!raw || !Number.isFinite(val))) draft.error = "Enter a valid number.";
+          else if (val === jsonValue(v)) draft.ops.delete(path);
+          else draft.ops.set(path, unset ? { op: "unset", path: segments } : { op: "set", path: segments, value: val });
+        }
         renderState();
+      }
+      draft.editing = true;
+      holder.replaceChildren(input);
+      if (optional) {
+        const nil = button("blue", "Set nil", () => finish(false, true), "Set nil");
+        nil.addEventListener("mousedown", e => e.preventDefault());
+        holder.append(nil);
+      }
+      if (options) input.addEventListener("change", () => finish());
+      input.addEventListener("blur", () => finish());
+      input.addEventListener("keydown", e => {
+        if (e.key === "Escape" || e.key === "Enter") {
+          e.stopPropagation();
+          finish(e.key === "Escape");
+        }
       });
-      actions.appendChild(cancelBtn);
+      input.focus();
+    }
+    const change = button("inline-val-btn " + cls, "Edit " + path, edit, value);
+    if (op) holder.append(cell(preview(v), "mono muted"), icon("arrow", "muted"), change, icon("check", "blue"));
+    else holder.append(change);
+    return holder;
+  }
 
-      const applyBtn = el("button", "primary-btn", state.commandBusy ? "Applying..." : "Apply");
-      applyBtn.type = "button";
-      applyBtn.disabled = state.commandBusy || state.readOnly;
-      applyBtn.addEventListener("click", function () {
-        if (!activeMeta) return;
-        const curEntryId = selectedEntry ? selectedEntry.id : null;
-        if (
-          state.pendingTarget &&
-          (state.pendingTarget.key !== activeMeta.key || state.pendingTarget.entry !== curEntryId)
-        ) {
-          clearPendingStateEdits();
-          state.applyStatus = { ok: false, msg: "Target changed before Apply — edits were discarded." };
+  function renderTree(body, value, changes, schema, writable, prefix = "", segments = []) {
+    const table = v => v && typeof v === "object" && typeof v.t !== "string";
+    const depth = segments.length;
+    if (schema?.kind === "optional") schema = schema.inner;
+    const entries = table(value) ? Object.entries(value) : [["(root)", value]];
+    for (const [k, v] of entries) {
+      const field = Array.isArray(value) ? "[" + (Number(k) + 1) + "]" : k;
+      const path = pathOf(prefix, field) || "(root)";
+      const parts = [...segments, k];
+      const desc = schema?.fields?.find(f => f.name === k);
+      const child = desc?.schema || schema?.value;
+      const optional = desc?.optional || schema?.kind === "map" || child?.kind === "optional";
+      const fieldSchema = child?.kind === "optional" ? child.inner : child;
+      const editable = writable && table(value) && !Array.isArray(value) && fieldSchema?.kind !== "readonly";
+      const type = table(v) ? "table" : v?.t || (v == null ? "nil" : typeof v);
+      const open = !folded.has(path);
+      let label = cell(field, "field mono");
+      if (table(v)) {
+        label = button("field mono line", path, () => {
+          if (open) folded.add(path);
+          else folded.delete(path);
           renderState();
-          return;
-        }
-        const payload = {
-          kind: "setState",
-          store: activeMeta.key,
-        };
-        if (activeMeta.stateKind === "playerState" && selectedEntry) {
-          payload.player = selectedEntry.userId || selectedEntry.id;
-        } else if ((activeMeta.stateKind === "publicMap" || activeMeta.stateKind === "privateMap") && selectedEntry) {
-          payload.key = coerceMapKey(activeMeta, selectedEntry.id);
-        }
-
-        if (hasJsonEdit) {
-          let parsed;
-          try {
-            parsed = JSON.parse(state.pendingJsonText);
-          } catch (err) {
-            state.applyStatus = { ok: false, msg: "Invalid JSON: " + err.message };
-            renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-            return;
-          }
-          payload.action = "replace";
-          payload.value = parsed;
-        } else {
-          payload.action = "patch";
-          payload.ops = Array.from(state.pendingOps.values());
-        }
-
-        state.commandBusy = true;
-        state.applyStatus = null;
-        renderStateApplyBar(activeMeta, selectedEntry, snapValue);
-        submitStateCommand(payload, {
-          activeMeta: activeMeta,
-          selectedEntry: selectedEntry,
-          snapValue: snapValue,
-          successMsg: "Validated & replicated to Play Solo.",
-          failMsg: "Apply failed",
-          onSettled: function () {
-            state.commandBusy = false;
-          },
-          onSuccess: clearPendingStateEdits,
-        });
-      });
-      actions.appendChild(applyBtn);
-      dom.stateApplyBar.appendChild(actions);
+        }, icon(open ? "down" : "right"), cell(field));
+        label.setAttribute("aria-expanded", open);
+      }
+      label.style.paddingLeft = depth * 34 + 22 + "px";
+      label.style.backgroundPositionX = depth ? depth * 34 - 25 + "px" : "-1px";
+      const changed = changes.get(path);
+      const pending = draft.ops.has(path);
+      const display = editable && !table(v) && !lossy(v)
+        ? inlineValue(v, path, parts, fieldSchema, optional)
+        : cell(preview(v), "mono " + (table(v) ? "muted" : type));
+      const row = el("div", "grid tree-grid" + (pending ? " pending" : ""), label, display,
+        cell(type, "mono muted"), pending ? span("blue", "Pending") : when(changed?.at));
+      if (changed?.direct && Date.now() - changed.at < 3000) row.classList.add("changed");
+      body.append(row);
+      if (table(v) && open) renderTree(body, v, changes, fieldSchema, editable, path, parts);
     }
   }
 
-  function renderTreeNodes(container, val, prefix, segs, depth, recentPaths, rootSchema, canEdit, activeMeta, selectedEntry) {
-    if (val === null || typeof val !== "object" || (val.t && Object.keys(val).length <= 4)) {
-      const row = el("div", "tree-row");
-      row.style.paddingLeft = (8 + depth * 20) + "px";
-      row.appendChild(el("span", "", formatPreviewInline(val)));
-      container.appendChild(row);
-      return;
-    }
-    const isArr = Array.isArray(val);
-    const keys = isArr ? val.map(function (_, i) { return String(i + 1); }) : Object.keys(val);
-
-    keys.forEach(function (k, idx) {
-      const itemVal = isArr ? val[idx] : val[k];
-      const fullPath = isArr
-        ? (prefix ? prefix + "[" + k + "]" : "[" + k + "]")
-        : (prefix ? prefix + "." + k : k);
-      const nextSegs = isArr ? null : segs.concat([k]);
-      const isNested = itemVal !== null && typeof itemVal === "object" && !(itemVal.t && Object.keys(itemVal).length <= 4);
-
-      const pendingOp = !isArr && state.pendingOps.has(fullPath) ? state.pendingOps.get(fullPath) : null;
-      const effectiveVal = pendingOp ? (pendingOp.op === "unset" ? { t: "nil" } : pendingOp.value) : itemVal;
-      const fMeta = !isArr && rootSchema && nextSegs ? resolveFieldSchema(rootSchema, nextSegs) : { schema: null, optional: false };
-      const fieldReadonly = (fMeta.schema && fMeta.schema.kind === "readonly") || isPreviewTruncatedOrLossy(itemVal);
-      const rowEditable = Boolean(canEdit && !isArr && !isNested && !fieldReadonly);
-
-      const row = el("div", "tree-row" + (recentPaths[fullPath] || pendingOp ? " changed" : "") + (rowEditable ? " editable" : ""));
-      row.style.paddingLeft = (8 + depth * 20) + "px";
-
-      const left = el("div", "tree-left");
-      left.appendChild(el("span", "tok-key", k));
-      if (!isNested) {
-        left.appendChild(document.createTextNode(":"));
-        if (rowEditable && state.editingPath === fullPath) {
-          left.appendChild(buildInlineFieldEditor(fullPath, nextSegs, effectiveVal, fMeta, activeMeta, selectedEntry));
-        } else if (rowEditable) {
-          const valBtn = el("button", "inline-val-btn");
-          valBtn.type = "button";
-          renderSyntaxValue(valBtn, effectiveVal, 0);
-          valBtn.addEventListener("click", function () {
-            state.editingPath = fullPath;
-            state.applyStatus = null;
-            renderState();
-          });
-          left.appendChild(valBtn);
-        } else {
-          const valSpan = el("span");
-          renderSyntaxValue(valSpan, effectiveVal, 0);
-          left.appendChild(valSpan);
+  function mutations() {
+    const changes = new Map(), rows = document.createDocumentFragment();
+    let writes = 0, diffs = 0;
+    for (const m of snapshot.mutations || []) {
+      if (clearedMutation && m.seq <= clearedMutation) continue;
+      const local = m.key === store && (!player || !m.player || m.player.name === player);
+      const base = nameOf(m.key) + (m.player ? "[" + m.player.name + "]" : "");
+      writes++;
+      for (const d of m.diffs) {
+        diffs++;
+        if (local) {
+          let path = d.path;
+          while (path && !changes.has(path)) {
+            changes.set(path, { at: m.receivedAt, direct: path === d.path });
+            path = path.replace(/(\.[^.[\]]+|\[\d+\]|^[^.[\]]+)$/, "");
+          }
         }
-      } else {
-        const count = Array.isArray(itemVal) ? itemVal.length : Object.keys(itemVal).length;
-        left.appendChild(el("span", "tok-muted", Array.isArray(itemVal) ? "[" + count + "]" : "{" + count + "}"));
+        const full = pathOf(base, d.path);
+        const label = cell(local && d.path !== "(root)" ? d.path : full, "mono");
+        label.title = full;
+        const change = span("line mono", cell(preview(d.old), "negative"), icon("arrow", "muted"), cell(preview(d.new), "positive"));
+        const trigger = m.via === "Inspector" ? span("badge", "Inspector")
+          : m.via ? cell(nameOf(m.via), "mono blue") : span("muted", "Direct");
+        rows.append(el("div", "grid mutation-grid", label, change, trigger, cell(m.source || "–", "mono muted"), when(m.receivedAt)));
       }
-      row.appendChild(left);
+    }
+    $("mutations-count").textContent = diffs + " recorded";
+    $("mutations-count").title = count(diffs, "diff") + " (" + count(writes, "write") + ")";
+    $("mutations-rows").replaceChildren(diffs ? rows : empty("No state mutations recorded yet."));
+    return changes;
+  }
 
-      const right = el("div", "tree-right");
-      if (pendingOp) {
-        right.appendChild(el("span", "changed-badge", "edited"));
-      } else if (recentPaths[fullPath]) {
-        right.appendChild(el("span", "changed-badge", "changed " + formatAgo(recentPaths[fullPath])));
-      } else if (rowEditable && state.editingPath !== fullPath) {
-        right.appendChild(el("span", "edit-hint", "click to edit"));
-      }
-      const tyLabel = Array.isArray(itemVal)
-        ? "array"
-        : (itemVal && typeof itemVal === "object" && itemVal.t ? itemVal.t : typeof itemVal);
-      right.appendChild(el("span", "tree-type", tyLabel));
-      row.appendChild(right);
-      container.appendChild(row);
+  const storeGroups = {
+    state: "Global", playerState: "Per player", savedState: "Saved · savedState",
+    mirrorState: "Mirrored · mirrorState", publicMap: "Public maps", privateMap: "Private maps",
+  };
 
-      if (isNested && depth < 4) {
-        renderTreeNodes(container, itemVal, fullPath, nextSegs || [], depth + 1, recentPaths, rootSchema, canEdit && !isArr, activeMeta, selectedEntry);
-      }
+  function catalog() {
+    if (!snapshot) return [];
+    const { global = {}, player = {}, privateMaps = {}, declaredStates = [] } = snapshot;
+    const declarations = new Map(declaredStates.map(d => [d.key, d]));
+    const keys = new Set([...Object.keys(global), ...Object.keys(player), ...Object.keys(privateMaps)]);
+    return [...keys].sort().map(key => {
+      const data = { ...declarations.get(key), ...(global[key] || player[key]) };
+      const kind = data.stateKind || (privateMaps[key] ? "privateMap" : player[key] ? "playerState" : "state");
+      const map = kind === "publicMap" || kind === "privateMap";
+      const entries = kind === "privateMap" ? privateMaps[key] : map ? data.value : data.players;
+      const readOnly = data.readOnly || kind === "savedState" || kind === "mirrorState";
+      return { ...data, key, kind, map, readOnly, entries: entries || {} };
     });
   }
 
-  function buildInlineFieldEditor(fullPath, segs, currentVal, fMeta, activeMeta, selectedEntry) {
-    const wrap = el("span", "inline-edit-wrap");
-    const sc = fMeta.schema || {};
-    const isNilVal = currentVal === null || currentVal === undefined || (typeof currentVal === "object" && currentVal.t === "nil");
-    let control;
-
-    function closeEditor() {
-      state.editingPath = null;
-      renderState();
+  function chooseStore(key, id) {
+    if (store !== key || entryId !== id) {
+      draft = newDraft();
+      folded.clear();
     }
-
-    function commitVal(nextVal) {
-      bindPendingTarget(activeMeta, selectedEntry);
-      state.pendingOps.set(fullPath, { op: "set", path: segs, value: nextVal });
-      state.editingPath = null;
-      state.applyStatus = null;
-      renderState();
-    }
-
-    function buildSelectControl(items, selectedCheck, onCommit) {
-      const sel = el("select", "inline-select");
-      if (isNilVal) {
-        const nilOpt = el("option", "", "(nil)");
-        nilOpt.value = "__nil__";
-        nilOpt.selected = true;
-        sel.appendChild(nilOpt);
-      }
-      items.forEach(function (item) {
-        const o = el("option", "", item.label);
-        o.value = item.value;
-        if (!isNilVal && selectedCheck(item)) o.selected = true;
-        sel.appendChild(o);
-      });
-      sel.addEventListener("change", function () {
-        if (sel.value === "__nil__") {
-          closeEditor();
-          return;
-        }
-        onCommit(sel.value);
-      });
-      sel.addEventListener("keydown", function (e) {
-        if (e.key === "Escape") closeEditor();
-      });
-      sel.addEventListener("blur", closeEditor);
-      return sel;
-    }
-
-    function buildTextControl(type, initialStr, onSave, configure) {
-      const inp = el("input", "inline-input");
-      inp.type = type;
-      if (configure) configure(inp);
-      inp.value = initialStr;
-      function save() {
-        if (inp.value === initialStr) {
-          closeEditor();
-          return;
-        }
-        onSave(inp.value);
-      }
-      inp.addEventListener("keydown", function (e) {
-        if (e.key === "Enter") save();
-        else if (e.key === "Escape") closeEditor();
-      });
-      inp.addEventListener("blur", save);
-      return inp;
-    }
-
-    if (sc.kind === "union" && Array.isArray(sc.options)) {
-      control = buildSelectControl(
-        sc.options.map(function (opt) { return { label: String(opt), value: JSON.stringify(opt), raw: opt }; }),
-        function (item) { return currentVal === item.raw; },
-        function (val) { commitVal(JSON.parse(val)); }
-      );
-    } else if (sc.kind === "boolean" || typeof currentVal === "boolean") {
-      control = buildSelectControl(
-        ["false", "true"].map(function (b) { return { label: b, value: b }; }),
-        function (item) { return String(Boolean(currentVal)) === item.value; },
-        function (val) { commitVal(val === "true"); }
-      );
-    } else if (sc.kind === "number" || typeof currentVal === "number") {
-      control = buildTextControl(
-        "number",
-        isNilVal ? "" : String(currentVal),
-        function (raw) {
-          const n = Number(raw);
-          if (raw.trim() !== "" && Number.isFinite(n)) commitVal(n);
-          else closeEditor();
-        },
-        function (inp) { inp.step = sc.int ? "1" : "any"; }
-      );
-    } else if (sc.kind === "string" || sc.kind === "enum" || sc.kind === "player" || typeof currentVal === "string") {
-      const initialStr = isNilVal ? "" : (typeof currentVal === "object" && currentVal.v ? String(currentVal.v) : String(currentVal));
-      control = buildTextControl("text", initialStr, function (raw) {
-        if (isNilVal && raw === "") {
-          closeEditor();
-          return;
-        }
-        commitVal(raw);
-      });
-    } else {
-      control = buildTextControl(
-        "text",
-        isNilVal ? "" : JSON.stringify(unboxPreviewForJson(currentVal)),
-        function (raw) {
-          try {
-            commitVal(JSON.parse(raw));
-          } catch (_) {
-            closeEditor();
-          }
-        },
-        function (inp) { inp.placeholder = "JSON value"; }
-      );
-    }
-
-    wrap.appendChild(control);
-    if (fMeta.optional) {
-      const nilBtn = el("button", "inline-nil-btn", "Set nil");
-      nilBtn.type = "button";
-      nilBtn.addEventListener("mousedown", function (e) {
-        e.preventDefault();
-        bindPendingTarget(activeMeta, selectedEntry);
-        state.pendingOps.set(fullPath, { op: "unset", path: segs });
-        state.editingPath = null;
-        state.applyStatus = null;
-        renderState();
-      });
-      wrap.appendChild(nilBtn);
-    }
-    setTimeout(function () { if (control.focus) control.focus(); }, 0);
-    return wrap;
+    store = key;
+    entryId = id;
+    renderState();
   }
 
-  // --- Endpoints Rendering ---
+  function renderRail(stores) {
+    const q = query("state-rail");
+    const rail = document.createDocumentFragment();
+    const hydrated = new Set((snapshot?.hydrated || []).map(p => p.name));
+    for (const [kind, title] of Object.entries(storeGroups)) {
+      const match = k => nameOf(k).toLowerCase().includes(q);
+      const group = stores.filter(s => s.kind === kind && (match(s.key) || match(kind) ||
+        (kind === "playerState" && Object.keys(s.entries).some(match))));
+      if (!group.length) continue;
+      const collapsed = collapsedGroups.has(kind) && !q;
+      const header = button("group", title, () => {
+        if (collapsed) collapsedGroups.delete(kind);
+        else collapsedGroups.add(kind);
+        renderRail(stores);
+      }, title, span("push mono", group.length));
+      header.setAttribute("aria-expanded", !collapsed);
+      rail.append(header);
+      if (collapsed) continue;
+      for (const { key, entries, map, readOnly } of group) {
+        const players = kind === "playerState" && Object.keys(entries).length > 0;
+        const open = players && (expandedStores.has(key) || !match(key));
+        const active = store === key && !open;
+        const glyph = readOnly ? "lock" : map ? "state" : kind === "state" ? "cube" : open ? "down" : "right";
+        const item = button("rail-item" + (active ? " selected" : ""), nameOf(key), () => {
+          if (open) expandedStores.delete(key);
+          else if (players) expandedStores.add(key);
+          chooseStore(key, store === key ? entryId : undefined);
+        }, icon(glyph), cell(nameOf(key), "mono"));
+        if (players) item.setAttribute("aria-expanded", open);
+        rail.append(item);
+        if (!open) continue;
+        for (const name of Object.keys(entries).sort()) {
+          if (!match(key) && !match(kind) && !match(name)) continue;
+          const btn = button("player" + (store === key && name === entryId ? " selected" : ""), name,
+            () => chooseStore(key, name), icon("person"), cell(name));
+          if (hydrated.has(name)) btn.append(dot("push positive"));
+          rail.append(btn);
+        }
+      }
+    }
+    $("state-rail-list").replaceChildren(rail.firstChild ? rail : empty("No stores found."));
+    $("stores-count").textContent = stores.length;
+    $("state-rail-footer").replaceChildren(dot(hydrated.size ? "positive" : "secondary"), count(hydrated.size, "player") + " hydrated");
+    return hydrated;
+  }
+
+  function mapKey(s, id) {
+    return s.keyKind === "number" ? Number(id) : s.keyKind === "Player" ? Number(id) || id : id;
+  }
+
+  function renderEntries(s, ids, entry, label) {
+    const bar = $("state-entry-bar");
+    bar.replaceChildren();
+    const show = s && (s.map || s.readOnly || ids.length > 1 || entry?.status);
+    bar.classList.toggle("hidden", !show);
+    if (!show) return;
+    const title = s.map && s.keyKind !== "Player" ? "Key" : "Player";
+    const select = control("select", "control entry-select", title);
+    const filter = control("input", "control", "Filter entries");
+    function options() {
+      const list = ids.filter(id => label(id).toLowerCase().includes(filter.value.toLowerCase()));
+      select.replaceChildren(...list.map((id, i) => option(id, label(id) + "  (" + (i + 1) + "/" + list.length + ")", id === entryId)));
+      if (!list.includes(entryId)) {
+        const prompt = option("", list.length ? "Select a row" : ids.length ? "No matching rows" : "No rows yet", true);
+        prompt.disabled = true;
+        select.append(prompt);
+      }
+    }
+    bar.append(span("muted", title));
+    if (ids.length > 6) {
+      filter.placeholder = "Filter " + ids.length + " entries";
+      filter.addEventListener("input", options);
+      bar.append(filter);
+    }
+    options();
+    select.addEventListener("change", () => chooseStore(s.key, select.value));
+    if (title === "Player") bar.append(span("line player-input", icon("person"), select));
+    else bar.append(select);
+    if (entry?.status) bar.append(span("line positive", icon("check"), capital(entry.status)));
+    if (s.readOnly) {
+      const source = s.kind === "mirrorState" ? "mirrored from DataStore" : "DataStore-backed";
+      bar.append(span("line push muted", icon("lock"), "Read-only (" + source + ")"));
+      return;
+    }
+    if (s.map && writable() && s.keyKind !== "Player") {
+      const input = control("input", "control", "New key");
+      input.type = s.keyKind === "number" ? "number" : "text";
+      input.placeholder = input.type === "number" ? "New integer key" : "New key";
+      if (entryId != null) bar.append(button("btn negative", "Remove", () =>
+        submitState({ action: "remove", key: mapKey(s, entryId) }), "Remove"));
+      bar.append(span("line push", input, button("btn blue", "Add", () => {
+        const value = input.value.trim();
+        if (value) submitState({ action: "add", key: mapKey(s, value) });
+      }, "+ Add")));
+    }
+    if (s.kind !== "privateMap" || !entry) return;
+    const viewers = new Set((entry.viewers || []).map(playerKey));
+    const players = knownPlayers();
+    bar.append(span("muted viewers", "Viewers"));
+    if (!players.length) bar.append(span("muted", "No live players"));
+    for (const p of players) {
+      const id = playerKey(p), on = viewers.has(id);
+      const pill = button("btn viewer-pill" + (on ? " on" : ""), p.name, () => {
+        const next = new Set(viewers);
+        if (on) next.delete(id);
+        else next.add(id);
+        submitState({ kind: "setViewers", key: mapKey(s, entryId), viewers: [...next] });
+      }, on ? icon("check") : span("", "+"), p.name);
+      pill.setAttribute("aria-pressed", on);
+      pill.disabled = !writable();
+      bar.append(pill);
+    }
+  }
+
+  function renderState(refresh = false) {
+    if (!snapshot) return;
+    const stores = catalog();
+    let s = stores.find(item => item.key === store);
+    if (!s) {
+      s = stores.find(item => !item.map && item.kind !== "state") || stores[0];
+      store = s?.key;
+      entryId = undefined;
+      if (s) expandedStores.add(store);
+    }
+    const ids = Object.keys(s?.entries || {}).sort();
+    if (!ids.includes(entryId)) entryId = ids[0];
+    const entry = s?.entries[entryId];
+    player = s && !s.map && s.kind !== "state" ? entryId : undefined;
+    const value = s?.kind === "state" ? s.value : s?.kind === "publicMap" ? entry : entry?.value;
+    const editable = writable() && !s?.readOnly && value !== undefined;
+    const binding = JSON.stringify([store, s?.kind, entryId, entry?.player?.userId, editable]);
+    const focused = document.activeElement;
+    const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(focused?.tagName) &&
+      ($("state-entry-bar").contains(focused) || $("snapshot").contains(focused));
+    if (draft.binding && draft.binding !== binding) {
+      const lost = dirty() || draft.editing;
+      draft = newDraft();
+      if (lost) draft.error = "The selected player or row changed. Unsaved edits were discarded.";
+    } else if (refresh && (dirty() || draft.editing || draft.busy || typing)) {
+      if (typing) lastState = undefined;
+      return;
+    }
+    draft.binding = binding;
+    draft.target = player ? { player: entry?.player?.userId || player } : {};
+    if (s?.map && entryId != null) draft.target.key = mapKey(s, entryId);
+    if (!s || s.readOnly) draft.target = null;
+    const players = knownPlayers();
+    const label = id => s?.keyKind === "Player"
+      ? s.entries[id]?.key?.name || players.find(p => String(p.userId) === id)?.name || id : id;
+    const hydrated = renderRail(stores);
+    const title = $("state-title");
+    title.replaceChildren(cell(store ? nameOf(store) : "State", "mono"));
+    if (entryId != null) title.append(icon("right", "muted"), cell(label(entryId)));
+    if (hydrated.has(player)) title.append(span("line positive", icon("check"), "Hydrated"));
+    $("state-src").textContent = s?.src || "";
+    renderEntries(s, ids, entry, label);
+    const changes = mutations();
+    const body = document.createDocumentFragment();
+    $("tree-head").hidden = mode === "json";
+    if (value === undefined) body.append(empty("No state values captured yet."));
+    else if (mode === "json") body.append(jsonEditor(value, editable && !lossy(value)));
+    else renderTree(body, value, changes, s.schema, editable);
+    $("state-snapshot-body").replaceChildren(body);
+    renderApply();
+    footer();
+  }
+
+  // Endpoint counts are cumulative on the server. Clear only changes the local baseline.
   function renderEndpoints() {
-    const data = state.endpointsData;
-    if (!data) return;
-
-    const totals = data.totals || {};
-    dom.endpointsSummary.textContent =
-      (totals.declared || 0) + " declared · " +
-      (totals.active || 0) + " active · " +
-      ((totals.rejections || 0) + (totals.invalid || 0) + (totals.errors || 0)) + " rejections/errors · " +
-      (totals.sizeWarnings || 0) + " size warnings";
-
-    const q = state.epSearch.trim().toLowerCase();
-    const rows = (data.endpoints || []).filter(function (ep) {
-      if (!q) return true;
-      return displayEndpoint(ep.key).toLowerCase().indexOf(q) !== -1 ||
-        (ep.src || "").toLowerCase().indexOf(q) !== -1;
-    }).slice();
-
-    rows.sort(function (a, b) {
-      if (state.epSort === "calls") return (b.calls || 0) - (a.calls || 0);
-      if (state.epSort === "maxMs") return (b.maxMs || 0) - (a.maxMs || 0);
-      if (state.epSort === "name") return a.key.localeCompare(b.key);
-      const af = (a.rejections || 0) + (a.invalid || 0) + (a.errors || 0);
-      const bf = (b.rejections || 0) + (b.invalid || 0) + (b.errors || 0);
-      return bf - af || (b.calls || 0) - (a.calls || 0);
+    if (!endpoints) return;
+    const q = query("ep");
+    const sort = $("ep-sort").value || "rejections";
+    const all = endpoints.endpoints.map(ep => {
+      const before = baseline?.get(ep.key);
+      const delta = k => (ep[k] || 0) - (before?.[k] || 0);
+      return { ...ep, calls: delta("calls"), rejections: delta("rejections") + delta("errors") + delta("invalid"),
+        sizeWarnings: delta("sizeWarnings") };
     });
-
-    const maxFails = rows.reduce(function (m, r) {
-      return Math.max(m, (r.rejections || 0) + (r.invalid || 0) + (r.errors || 0));
-    }, 1);
-
-    clearNode(dom.epRows);
-    if (rows.length === 0) {
-      dom.epRows.appendChild(el("div", "empty-state", "No declared endpoints match the filter."));
-      return;
-    }
-
-    const frag = document.createDocumentFragment();
-    rows.forEach(function (ep) {
-      const invocable = ep.direction === "c2s" && !state.readOnly;
-      const isSel = invocable && state.selectedEndpointKey === ep.key;
-      const row = el("div", "ep-row ep-grid" + (ep.unused ? " unused" : "") + (invocable ? " invocable" : "") + (isSel ? " selected" : ""));
-      row.appendChild(buildEndpointCell(ep.key, ep.direction, ep.unused ? el("span", "pill pill-muted", "Unused") : null));
-      row.appendChild(el("span", "kind-tag", ep.kind));
-      row.appendChild(el("span", "cell-dur", String(ep.calls || 0)));
-
-      const fails = (ep.rejections || 0) + (ep.invalid || 0) + (ep.errors || 0);
-      const rejCell = el("div", "rej-cell");
-      rejCell.appendChild(el("span", fails > 0 ? "tok-num" : "tok-muted", String(fails)));
-      if (fails > 0) {
-        const track = el("div", "rej-bar-track");
-        const fill = el("div", "rej-bar-fill");
-        fill.style.width = Math.max(8, Math.round((fails / maxFails) * 100)) + "%";
-        track.appendChild(fill);
-        rejCell.appendChild(track);
-      }
-      row.appendChild(rejCell);
-
-      row.appendChild(el("span", "cell-dur", ep.calls > 0 ? Number(ep.maxMs || 0).toFixed(1) + " ms" : "—"));
-      row.appendChild(el("span", "source-tag", ep.src || "—"));
-      if (invocable) {
-        row.addEventListener("click", function () {
-          state.selectedEndpointKey = state.selectedEndpointKey === ep.key ? null : ep.key;
-          renderEndpoints();
-        });
-      }
-      frag.appendChild(row);
-    });
-    dom.epRows.appendChild(frag);
-    renderEndpointInvokeCard(rows);
-  }
-
-  function renderEndpointInvokeCard(rows) {
-    if (!dom.epInvokeCard) return;
-    if (state.readOnly || !state.selectedEndpointKey) {
-      state.lastRenderedEpKey = null;
-      state.lastRenderedEpReadOnly = state.readOnly;
-      clearNode(dom.epInvokeCard);
-      dom.epInvokeCard.classList.add("hidden");
-      return;
-    }
-    const ep = rows.find(function (r) { return r.key === state.selectedEndpointKey && r.direction === "c2s"; });
-    if (!ep) {
-      state.lastRenderedEpKey = null;
-      state.lastRenderedEpReadOnly = state.readOnly;
-      clearNode(dom.epInvokeCard);
-      dom.epInvokeCard.classList.add("hidden");
-      return;
-    }
-    // Preserve typed args and live result banner across background polls for the same endpoint
-    if (
-      state.lastRenderedEpKey === ep.key &&
-      state.lastRenderedEpReadOnly === state.readOnly &&
-      !dom.epInvokeCard.classList.contains("hidden")
-    ) {
-      return;
-    }
-    state.lastRenderedEpKey = ep.key;
-    state.lastRenderedEpReadOnly = state.readOnly;
-    clearNode(dom.epInvokeCard);
-    dom.epInvokeCard.classList.remove("hidden");
-
-    const head = el("div", "detail-header");
-    const tg = el("div", "detail-title-group");
-    const r1 = el("div", "detail-ep-row");
-    r1.appendChild(el("span", "detail-ep", displayEndpoint(ep.key)));
-    r1.appendChild(el("span", "kind-tag", ep.kind + " · " + (ep.wire || "standard")));
-    tg.appendChild(r1);
-    const sig = "(" + (ep.params || []).map(function (p) { return p.name + ": " + p.type; }).join(", ") + ")" +
-      (ep.returnType ? " -> " + ep.returnType : "");
-    tg.appendChild(el("span", "source-tag", sig));
-    head.appendChild(tg);
-
-    const closeBtn = el("button", "top-btn", "Close");
-    closeBtn.type = "button";
-    closeBtn.addEventListener("click", function () {
-      state.selectedEndpointKey = null;
-      renderEndpoints();
-    });
-    head.appendChild(closeBtn);
-    dom.epInvokeCard.appendChild(head);
-
-    const body = el("div", "detail-body");
-    const defaultArgs = (ep.params || []).map(function (p) { return defaultArgForType(p.type); });
-    body.appendChild(buildInvokeDrawer({
-      title: "Invoke in Play Solo",
-      endpointKey: ep.key,
-      wire: ep.wire || "standard",
-      defaultPlayer: "",
-      defaultArgs: JSON.stringify(defaultArgs),
-      lossyWarning: "",
-      buttonLabel: "Invoke",
+    const rows = all.filter(ep => nameOf(ep.key).toLowerCase().includes(q) || ep.src.toLowerCase().includes(q));
+    if (invoked && !rows.some(ep => ep.key === invoked && canInvoke(ep))) setInvocation();
+    rows.sort((a, b) => sort === "name" ? a.key.localeCompare(b.key) : b[sort] - a[sort] || b.calls - a.calls);
+    const active = all.filter(ep => ep.calls).length;
+    const sum = k => all.reduce((n, ep) => n + ep[k], 0);
+    const metrics = [
+      ["Declared", "cube", all.length, ""], ["Active", "network", active, ""],
+      ["Unused", "clear", all.length - active, "muted"], ["Rejections", "alert", sum("rejections"), "negative"],
+      ["Size warnings", "warn", sum("sizeWarnings"), "warning"],
+    ];
+    $("endpoints-summary").replaceChildren(...metrics.map(([title, id, n, tone]) =>
+      el("div", "metric", span("line muted", icon(id, tone), title), el("strong", tone, n))));
+    $("audit-project").textContent = meta.projectName + " · " + $("session-label").textContent + " · Build " + build();
+    const columns = ["Endpoint", "Route", "Kind", "Calls", "Rejections", "Max time", "Source"];
+    const sorted = { name: 0, calls: 3, rejections: 4, maxMs: 5 }[sort];
+    $("ep-columns").replaceChildren(...columns.map((label, i) => {
+      const node = span("", label);
+      if (i === sorted) node.append(" ", icon("descending", sort === "name" ? "ascending" : ""));
+      return node;
     }));
-    dom.epInvokeCard.appendChild(body);
+    const maxCalls = Math.max(1, ...rows.map(ep => ep.calls));
+    const maxRej = Math.max(1, ...rows.map(ep => ep.rejections));
+    const list = document.createDocumentFragment();
+    for (const ep of rows) {
+      const endpoint = span("line mono endpoint", cell(nameOf(ep.key)));
+      if (!ep.calls) endpoint.append(span("badge", "Unused"));
+      const kind = span("line", capital(ep.kind));
+      if (ep.sizeWarnings) kind.append(icon("warn", "warning"));
+      const volume = span("line mono volume", span("", ep.calls), bar(ep.calls, maxCalls));
+      const failures = span("line mono " + (ep.rejections ? "negative" : "secondary"), ep.rejections);
+      if (ep.rejections) failures.append(bar(ep.rejections, maxRej));
+      const fields = [endpoint, route(ep.direction), kind, volume, failures,
+        span("mono", duration(ep.calls ? ep.maxMs : null)), cell(ep.src, "mono muted")];
+      const cls = "grid ep-grid ep-row" + (ep.calls ? "" : " secondary") + (ep.key === invoked ? " selected" : "");
+      const row = canInvoke(ep) ? button(cls, "Invoke " + nameOf(ep.key), () => setInvocation(ep), ...fields)
+        : el("div", cls, ...fields);
+      row.dataset.key = ep.key;
+      list.append(row);
+    }
+    $("ep-rows").replaceChildren(rows.length ? list : empty("No declared endpoints match the filter."));
+    $("build").textContent = "Showing " + (q ? rows.length + " of " : "all ") + count(all.length, "declaration");
   }
 
-  function pendingTargetEntryStillExists(res) {
-    const pt = state.pendingTarget;
-    if (!pt || pt.entry === null) return true;
-    const key = pt.key;
-    if (pt.stateKind === "playerState") {
-      const ps = res && res.player && res.player[key];
-      return Boolean(ps && ps.players && Object.prototype.hasOwnProperty.call(ps.players, pt.entry));
-    }
-    if (pt.stateKind === "publicMap") {
-      const g = res && res.global && res.global[key];
-      return Boolean(g && g.value && typeof g.value === "object" && Object.prototype.hasOwnProperty.call(g.value, pt.entry));
-    }
-    if (pt.stateKind === "privateMap") {
-      const pm = res && res.privateMaps && res.privateMaps[key];
-      return Boolean(pm && Object.prototype.hasOwnProperty.call(pm, pt.entry));
-    }
-    return true;
+  function footer(offline = false) {
+    const status = $("status");
+    const live = !offline && (waiting || meta.live);
+    const label = offline ? "Reconnecting" : waiting ? "Dev server ready" : live ? "Live" : "Ended";
+    status.className = "line " + (paused ? "warning" : live ? "positive" : "muted");
+    status.replaceChildren(paused ? icon("pause") : dot(live ? "live" : ""), paused ? "Paused" : label);
+    const audit = tab === "endpoints" && !waiting;
+    $("address").hidden = audit;
+    if (!audit) $("build").textContent = "Build #" + (waiting ? meta.latestBuildId : meta.sessionBuildId ?? meta.latestBuildId);
+    const shortcuts = tab === "network" && !paused && !waiting;
+    $("shortcuts").hidden = !shortcuts;
+    const info = $("footer-info");
+    info.hidden = shortcuts;
+    if (waiting) info.textContent = "Waiting for Play Solo";
+    else if (audit) info.replaceChildren(cli("rogrid inspect endpoints --unused"));
+    else if (tab === "state" && store) {
+      info.replaceChildren(cli("rogrid inspect state --store " + nameOf(store) + (player ? " --player " + player : "")));
+    } else info.textContent = paused ? "Resume to load new events" : "";
   }
 
-  // --- Polling Loop (GET-only, non-overlapping) ---
-  function schedulePoll() {
-    if (state.pollTimer) clearTimeout(state.pollTimer);
-    if (!state.token || state.paused || document.hidden) return;
-    state.pollTimer = setTimeout(pollNow, POLL_MS);
+  function showTab() {
+    for (const id of tabs) $("view-" + id).hidden = waiting || id !== tab;
+    $("waiting").hidden = !waiting;
+    $(tab + "-actions").append($("actions"));
+    footer();
   }
 
-  function pollNow() {
-    if (!state.token || state.paused || document.hidden || state.inFlight) return;
-    state.inFlight = true;
-    const sessParam = state.sessionId ? "&session=" + encodeURIComponent(state.sessionId) : "";
-    const sessOnly = state.sessionId ? "session=" + encodeURIComponent(state.sessionId) : "";
-    let req;
+  function menu(open) {
+    $("session-menu").hidden = !open;
+    $("session-btn").setAttribute("aria-expanded", open);
+    if (!open) return;
+    const choices = (meta.sessions || []).map(s => button("", s.sessionId, () => pick(s),
+      dot(s.live ? "live" : "secondary"), cell(s.sessionId, "mono"), span("push muted", s.live ? "Live" : "Ended")));
+    $("session-menu").replaceChildren(...(choices.length ? choices : [empty("No sessions yet.")]));
+  }
 
-    if (state.tab === "network") {
-      req = apiGet("/v1/inspect/events?since=" + state.latestSeq + "&limit=250" + sessParam)
-        .then(function (res) {
-          let reset = false;
-          if (state.epoch && res.epoch && res.epoch !== state.epoch) {
-            state.events = [];
-            state.eventsBySeq.clear();
-            state.latestSeq = 0;
-            state.clearedBeforeSeq = 0;
-            state.sessionId = null;
-            state.selectedSeq = null;
-            state.lastDetailSeq = undefined;
-            reset = true;
-          }
-          state.epoch = res.epoch || state.epoch;
-          updateChrome(res);
-          const incoming = Array.isArray(res.events) ? res.events : [];
-          if (incoming.length > 0) {
-            for (let i = 0; i < incoming.length; i++) {
-              const ev = indexEvent(incoming[i]);
-              state.events.push(ev);
-              state.eventsBySeq.set(ev.seq, ev);
-              if (ev.seq > state.latestSeq) state.latestSeq = ev.seq;
-            }
-            if (state.events.length > MAX_CLIENT_EVENTS) {
-              const removed = state.events.splice(0, state.events.length - MAX_CLIENT_EVENTS);
-              for (let i = 0; i < removed.length; i++) {
-                state.eventsBySeq.delete(removed[i].seq);
-              }
-            }
-          }
-          if (reset || incoming.length > 0 || !state.hasRenderedNetwork) {
-            renderNetwork();
-          }
-        });
-    } else if (state.tab === "state") {
-      req = apiGetText("/v1/inspect/state?" + sessOnly).then(function (raw) {
-        if (raw === state.lastStateRaw) return;
-        state.lastStateRaw = raw;
-        const res = JSON.parse(raw);
-        state.epoch = res.epoch || state.epoch;
-        state.stateData = res;
-        updateChrome(res);
-        if (!hasPendingStateEdits() || !pendingTargetEntryStillExists(res)) {
-          renderState();
-        }
-      });
+  function pick(s) {
+    menu(false);
+    session = s.live && s === meta.sessions[0] ? undefined : s.sessionId;
+    lastState = lastAudit = undefined;
+    setPaused(false);
+  }
+
+  function updateSession(data) {
+    const accessChanged = meta.live !== data.live || !!meta.readOnly !== !!data.readOnly;
+    const reset = data.epoch !== meta.epoch || data.sessionId !== meta.sessionId;
+    if (reset) {
+      if (!data.sessionId || (meta.epoch && data.epoch !== meta.epoch)) session = undefined;
+      latestSeq = clearedMutation = 0;
+      snapshot = endpoints = store = entryId = player = baseline = dismissed = selected = undefined;
+      closed = false;
+      events.clear();
+      buckets.clear();
+      expandedStores.clear();
+      folded.clear();
+      renderNetwork();
+      for (const id of ["state-title", "state-src", "stores-count", "state-rail-list", "state-rail-footer",
+        "state-snapshot-body", "mutations-rows", "mutations-count", "ep-rows", "endpoints-summary", "audit-project"]) {
+        $(id).replaceChildren();
+      }
+    }
+    const changed = reset || accessChanged || meta.staleBuild !== data.staleBuild ||
+      meta.latestBuildId !== data.latestBuildId || meta.projectName !== data.projectName;
+    meta = data;
+    if (reset || accessChanged) {
+      draft = newDraft();
+      setInvocation();
+      for (const id of ["state-entry-bar", "state-apply-bar"]) $(id).classList.add("hidden");
+      if (events.has(selected)) renderDetail(events.get(selected).ev);
+      if (endpoints && tab !== "endpoints") renderEndpoints();
+      if (snapshot && tab !== "state") renderState();
+    }
+    $("readonly-pill").classList.toggle("hidden", !meta.readOnly);
+    const wait = !meta.sessionId || (!meta.live && !session);
+    if (!changed && wait === waiting) return reset;
+    waiting = wait;
+    $("project-name").textContent = meta.projectName;
+    $("session-label").textContent = waiting ? "Sessions" : meta.live ? "Play Solo" : "Ended";
+    $("live-dot").classList.toggle("live", !!meta.live);
+    $("stale").hidden = waiting || !meta.staleBuild || dismissed === meta.latestBuildId;
+    $("stale-current").textContent = "Studio is running build " + build() + ".";
+    $("stale-next").textContent = "Restart Play Solo to use build #" + meta.latestBuildId + ".";
+    if (waiting) {
+      const recent = meta.sessions.slice(0, 3);
+      $("recent").hidden = !recent.length;
+      $("recent-project").textContent = meta.projectName;
+      $("recent-list").replaceChildren(...recent.map(s =>
+        button("", "Inspect " + s.sessionId, () => pick(s), span("line mono", dot(), cell(s.sessionId)),
+          span("muted", "Ended"), span("mono muted", count(s.eventCount, "call")),
+          span(s.failureCount ? "negative" : "muted", count(s.failureCount, "error")), icon("right"))));
+    }
+    showTab();
+    return reset;
+  }
+
+  function auth(message) {
+    const locked = message !== undefined;
+    $("auth-gate").classList.toggle("hidden", !locked);
+    $("workspace").classList.toggle("hidden", locked);
+    $("server").hidden = !locked;
+    $("tabs").hidden = $("session-picker").hidden = locked;
+    $("auth-error").textContent = message || "";
+    if (locked) {
+      token = "";
+      $("auth-input").focus();
     } else {
-      req = apiGetText("/v1/inspect/endpoints?" + sessOnly).then(function (raw) {
-        if (raw === state.lastEndpointsRaw) return;
-        state.lastEndpointsRaw = raw;
-        const res = JSON.parse(raw);
-        state.epoch = res.epoch || state.epoch;
-        state.endpointsData = res;
-        updateChrome(res);
+      $("auth-input").value = "";
+    }
+    try { sessionStorage.setItem(storageKey, token); } catch {}
+  }
+
+  // Supersede an in-flight response when the user changes views, pauses or switches sessions.
+  async function poll() {
+    clearTimeout(timer);
+    request?.abort();
+    if (!token || paused || document.hidden) return;
+    const controller = new AbortController();
+    request = controller;
+    const pin = session ? "&session=" + encodeURIComponent(session) : "";
+    const path = tab === "network" ? "events?since=" + latestSeq + "&limit=1000" + pin : tab + "?" + pin.slice(1);
+    try {
+      let raw;
+      try {
+        const res = await fetch("/v1/inspect/" + path, {
+          method: "GET", headers: { Authorization: "Bearer " + token }, cache: "no-store", signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (res.status === 401) return auth(authError);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        raw = await res.text();
+      } catch {
+        if (!controller.signal.aborted) {
+          offline = true;
+          footer(true);
+        }
+        return;
+      }
+      if (controller.signal.aborted) return;
+      if (offline) {
+        offline = false;
+        footer();
+      }
+      if (tab === "state" && raw === lastState) {
+        for (const node of document.querySelectorAll("time[data-ms]")) updateAge(node);
+        return;
+      }
+      if (tab === "endpoints" && raw === lastAudit) return;
+      const data = JSON.parse(raw);
+      const oldSeq = latestSeq;
+      const reset = updateSession(data);
+      if (reset) lastState = lastAudit = undefined;
+      if (tab === "network") {
+        // A new session can restart its sequence below the previous cursor.
+        if (reset && oldSeq && data.totalInRing > data.events.length) return poll();
+        for (const ev of data.events) if (ev.seq > latestSeq) ingest(ev);
+        const changed = reset || data.events.length > 0;
+        if (changed) renderNetwork(!reset);
+        activity(changed);
+      } else if (tab === "state") {
+        lastState = raw;
+        snapshot = data;
+        renderState(true);
+      } else {
+        lastAudit = raw;
+        endpoints = data;
         renderEndpoints();
+      }
+    } finally {
+      if (!controller.signal.aborted && token && !paused && !document.hidden) timer = setTimeout(poll, 350);
+    }
+  }
+
+  function setPaused(value) {
+    paused = value;
+    $("pause-btn").classList.toggle("primary", paused);
+    $("pause-btn").replaceChildren(icon(paused ? "play" : "pause"), paused ? "Resume" : "Pause");
+    footer();
+    poll();
+  }
+
+  function toggleGroup(selector, attr, change) {
+    const controls = document.querySelectorAll(selector);
+    for (const control of controls) {
+      control.setAttribute("aria-pressed", control.classList.contains("active"));
+      control.addEventListener("click", () => {
+        for (const other of controls) {
+          other.classList.toggle("active", control === other);
+          other.setAttribute("aria-pressed", control === other);
+        }
+        change(control.getAttribute("data-" + attr));
       });
     }
-
-    req.catch(function () {}).finally(function () {
-      state.inFlight = false;
-      schedulePoll();
-    });
   }
 
-  function startPolling() {
-    if (state.pollTimer) clearTimeout(state.pollTimer);
-    pollNow();
-  }
-
-  // --- Wire UI Events ---
-  function wireToggleGroup(selector, attr, onSelect) {
-    const buttons = Array.prototype.slice.call(document.querySelectorAll(selector));
-    buttons.forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        buttons.forEach(function (b) {
-          const active = b === btn;
-          b.classList.toggle("active", active);
-          if (b.hasAttribute("aria-selected")) {
-            b.setAttribute("aria-selected", active ? "true" : "false");
-          }
-        });
-        onSelect(btn.getAttribute(attr) || "");
-      });
-    });
-  }
-
-  wireToggleGroup(".nav-tab", "data-tab", function (tab) {
-    state.tab = tab || "network";
-    dom.viewNetwork.classList.toggle("hidden", state.tab !== "network");
-    dom.viewState.classList.toggle("hidden", state.tab !== "state");
-    dom.viewEndpoints.classList.toggle("hidden", state.tab !== "endpoints");
-    pollNow();
+  toggleGroup(".nav-tab", "tab", next => {
+    tab = next;
+    showTab();
+    if (tab === "endpoints") renderEndpoints();
+    if (tab === "state") renderState();
+    if (paused && ((tab === "endpoints" && !endpoints) || (tab === "state" && !snapshot))) {
+      $(tab === "state" ? "state-snapshot-body" : "ep-rows").replaceChildren(empty("Resume to load this view."));
+    }
+    poll();
   });
-
-  wireToggleGroup("#net-filter-group .seg-btn", "data-filter", function (f) {
-    state.netFilter = f || "all";
+  toggleGroup("#net-filter-group .seg-btn", "filter", value => {
+    filter = value;
     renderNetwork();
   });
-
-  wireToggleGroup("#state-view-toggle .seg-btn", "data-mode", function (m) {
-    state.stateMode = m || "tree";
-    state.editingPath = null;
-    state.pendingJsonText = null;
+  toggleGroup("#state-view-toggle .seg-btn", "mode", value => {
+    if (dirty() && value !== mode) return;
+    mode = value;
     renderState();
   });
-
-  if (dom.stateRailSearch) {
-    dom.stateRailSearch.addEventListener("input", function (ev) {
-      state.stateRailFilter = ev.target.value || "";
+  $("session-btn").addEventListener("click", () => menu($("session-menu").hidden));
+  document.addEventListener("click", e => {
+    if (!$("session-picker").contains(e.target)) menu(false);
+  });
+  $("dismiss").addEventListener("click", () => {
+    dismissed = meta.latestBuildId;
+    $("stale").hidden = true;
+  });
+  $("pause-btn").addEventListener("click", () => setPaused(!paused));
+  $("clear-btn").addEventListener("click", () => {
+    if (tab === "network") {
+      events.clear();
+      buckets.clear();
+      closed = false;
+      renderNetwork();
+      activity(true);
+    } else if (tab === "state" && snapshot) {
+      clearedMutation = snapshot.mutations[0]?.seq || 0;
       renderState();
-    });
-  }
-
-  // Single delegated click listener for all network rows
-  dom.netRows.addEventListener("click", function (ev) {
-    const row = ev.target && ev.target.closest ? ev.target.closest(".net-row") : null;
-    if (!row || !row.dataset.seq) return;
-    selectNetworkSeq(Number(row.dataset.seq), false);
-  });
-
-  dom.sessionBtn.addEventListener("click", function () {
-    const open = dom.sessionMenu.classList.toggle("hidden") === false;
-    dom.sessionBtn.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) renderSessionMenu();
-  });
-
-  document.addEventListener("click", function (ev) {
-    if (!dom.sessionPicker.contains(ev.target)) {
-      dom.sessionMenu.classList.add("hidden");
-      dom.sessionBtn.setAttribute("aria-expanded", "false");
+    } else if (endpoints) {
+      baseline = new Map(endpoints.endpoints.map(ep => [ep.key, ep]));
+      renderEndpoints();
     }
   });
 
-  dom.pauseBtn.addEventListener("click", function () {
-    state.paused = !state.paused;
-    dom.pauseBtn.classList.toggle("active", state.paused);
-    dom.pauseBtn.textContent = state.paused ? "Resume" : "Pause";
-    if (state.paused) {
-      if (state.pollTimer) clearTimeout(state.pollTimer);
-    } else {
-      pollNow();
+  $("net-rows").addEventListener("click", e => {
+    const row = e.target.closest(".net-row");
+    if (row) {
+      closed = false;
+      select(Number(row.dataset.seq));
     }
-    renderNetwork();
   });
-
-  dom.clearBtn.addEventListener("click", function () {
-    state.clearedBeforeSeq = state.latestSeq;
-    state.selectedSeq = null;
-    state.lastDetailSeq = undefined;
-    renderNetwork();
+  $("net-search").addEventListener("input", () => renderNetwork());
+  $("reset-filter").addEventListener("click", () => {
+    $("net-search").value = "";
+    document.querySelector("#net-filter-group .seg-btn").click();
   });
+  $("state-rail-search").addEventListener("input", () => renderRail(catalog()));
+  $("ep-search").addEventListener("input", renderEndpoints);
+  $("ep-sort").addEventListener("change", renderEndpoints);
+  for (const btn of document.querySelectorAll("[data-copy]")) btn.addEventListener("click", () => copy(btn, btn.dataset.copy));
 
-  dom.netSearch.addEventListener("input", function (ev) {
-    state.netSearch = ev.target.value || "";
-    renderNetwork();
+  $("reveal").addEventListener("click", () => {
+    const reveal = $("auth-input").type === "password";
+    $("auth-input").type = reveal ? "text" : "password";
+    $("reveal").setAttribute("aria-pressed", reveal);
   });
-
-  dom.epSearch.addEventListener("input", function (ev) {
-    state.epSearch = ev.target.value || "";
-    renderEndpoints();
+  $("auth-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const value = $("auth-input").value.trim();
+    if (!value) return;
+    try {
+      const res = await fetch("/v1/inspect/ping", { method: "GET", headers: { Authorization: "Bearer " + value }, cache: "no-store" });
+      if (!res.ok) return auth("Invalid or expired session token.");
+      token = value;
+      auth();
+      poll();
+    } catch {
+      auth("Cannot reach the dev server. Check that rogrid dev is running.");
+    }
   });
-
-  dom.epSort.addEventListener("change", function (ev) {
-    state.epSort = ev.target.value || "rejections";
-    renderEndpoints();
-  });
-
-  dom.epCliCopy.addEventListener("click", function () {
-    copyText("rogrid inspect endpoints --unused", dom.epCliCopy);
-  });
-
-  dom.authForm.addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    const val = (dom.authInput.value || "").trim();
-    if (!val) return;
-    state.token = val;
-    try { sessionStorage.setItem(STORAGE_KEY, val); } catch (_) {}
-    apiGet("/v1/inspect/ping")
-      .then(function () {
-        hideAuthGate();
-        startPolling();
-      })
-      .catch(function () {});
-  });
-
-  document.addEventListener("keydown", function (ev) {
-    const tag = document.activeElement ? document.activeElement.tagName : "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-      if (ev.key === "Escape") document.activeElement.blur();
+  document.addEventListener("keydown", e => {
+    if (!token || waiting || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+      if (e.key === "Escape") document.activeElement.blur();
       return;
     }
-    if (ev.key === "/") {
-      ev.preventDefault();
-      const target = state.tab === "endpoints" ? dom.epSearch : dom.netSearch;
-      if (target) target.focus();
-      return;
-    }
-    if (state.tab === "network" && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) {
-      const list = getFilteredEvents();
-      if (list.length === 0) return;
-      ev.preventDefault();
-      // Visual order is newest first (index len-1 down to 0)
-      let curIdx = -1;
-      for (let i = list.length - 1; i >= 0; i--) {
-        if (list[i].seq === state.selectedSeq) {
-          curIdx = list.length - 1 - i;
-          break;
-        }
-      }
-      const nextVis = ev.key === "ArrowDown"
-        ? Math.min(list.length - 1, curIdx + 1)
-        : Math.max(0, curIdx - 1);
-      selectNetworkSeq(list[list.length - 1 - nextVis].seq, true);
+    if (e.key === "/") {
+      e.preventDefault();
+      $(({ network: "net", endpoints: "ep", state: "state-rail" })[tab] + "-search").focus();
+    } else if (e.key === "Escape") {
+      if (!$("session-menu").hidden) menu(false);
+      else if (tab === "network") closeDetails();
+      else if (tab === "endpoints") setInvocation();
+    } else if (tab === "network" && visible.length && ["ArrowUp", "ArrowDown"].includes(e.key)) {
+      e.preventDefault();
+      const index = visible.indexOf(selected) + (e.key === "ArrowDown" ? 1 : -1);
+      closed = false;
+      select(visible[Math.max(0, Math.min(visible.length - 1, index))], true);
     }
   });
+  document.addEventListener("visibilitychange", poll);
 
-  document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) pollNow();
-  });
-
-  // Boot
-  if (loadToken()) {
-    hideAuthGate();
-    startPolling();
+  $("host").textContent = $("address").textContent = host;
+  const match = window.location.hash.match(/(?:^#|&)t=([a-fA-F0-9]{16,128})/);
+  if (match) {
+    token = match[1];
+    history.replaceState(null, "", window.location.pathname + window.location.search);
   } else {
-    showAuthGate("");
+    try { token = sessionStorage.getItem(storageKey); } catch {}
   }
+  auth(token ? undefined : "");
+  if (token) poll();
 })();

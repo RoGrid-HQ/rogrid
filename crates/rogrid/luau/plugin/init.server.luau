@@ -11,7 +11,7 @@ local RunService = game:GetService("RunService")
 local ServerStorage = game:GetService("ServerStorage")
 local TweenService = game:GetService("TweenService")
 
-local DEFAULT_HOST = "localhost"
+local DEFAULT_HOST = "127.0.0.1"
 local DEFAULT_PORT = 34873
 local MAX_WORLD_DEPTH = 64
 local MAX_WORLD_NODES = 25000
@@ -34,8 +34,6 @@ local SETTING_STREAM_OUTPUT = "RoGrid_StreamOutput"
 local SETTING_ACTIVE = "RoGrid_CompanionActive"
 
 local TOOLBAR_ICON = "rbxasset://textures/StudioSharedUI/grid@2x.png"
-local ICON_GEAR = "rbxasset://textures/ui/Settings/MenuBarIcons/GameSettingsTab@2x.png"
-local ICON_BACK = "rbxasset://textures/ui/MenuBar/arrow_left.png"
 
 local SYNCED_SERVICES = {
 	"Workspace",
@@ -121,20 +119,24 @@ local function isSkippedReplicatedStorageDescendant(inst: Instance): boolean
 	return false
 end
 
+local JSON_HEADERS: { [string]: string | Secret } = { ["Content-Type"] = "application/json" }
+
 local function postRawJsonWithResponse(url: string, encoded: string): (boolean, any, number?)
-	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
-		Url = url,
-		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
-		Body = encoded,
-	})
+	local reqOk, res = pcall(function()
+		return HttpService:RequestAsync({
+			Url = url,
+			Method = "POST",
+			Headers = JSON_HEADERS,
+			Body = encoded,
+		})
+	end)
 	if not reqOk then
 		return false, nil, nil
 	end
 	if not res.Success then
 		return false, nil, res.StatusCode
 	end
-	local decOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+	local decOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body or "")
 	return true, if decOk then data else nil, res.StatusCode
 end
 
@@ -166,11 +168,13 @@ local activeMaxWorldNodes = MAX_WORLD_NODES
 local activeSyncedServices: { string } = SYNCED_SERVICES
 
 local function pingServer(host: string, port: number): (boolean, string?)
-	local reqOk, res = pcall(HttpService.RequestAsync, HttpService, {
-		Url = `{baseUrl(host, port)}/v1/ping`,
-		Method = "GET",
-	})
-	if not reqOk or not res.Success then
+	local reqOk, res = pcall(function()
+		return HttpService:RequestAsync({
+			Url = `{baseUrl(host, port)}/v1/ping`,
+			Method = "GET",
+		})
+	end)
+	if not reqOk or not res.Success or not res.Body then
 		return false, nil
 	end
 	local decodeOk, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
@@ -739,662 +743,258 @@ end, function()
 end, "edit")
 
 --------------------------------------------------------------------------------
--- Studio-native theme & fonts
+-- Studio Companion
 --------------------------------------------------------------------------------
 
-type ThemePalette = {
-	bg: Color3,
-	inputBg: Color3,
-	inputBorder: Color3,
-	btnBg: Color3,
-	btnHover: Color3,
-	btnPress: Color3,
-	btnBorder: Color3,
-	primary: Color3,
-	primaryHover: Color3,
-	primaryPress: Color3,
-	primaryText: Color3,
-	text: Color3,
-	subText: Color3,
-	muted: Color3,
-	scrollBar: Color3,
-	green: Color3,
-	amber: Color3,
-	red: Color3,
+local C = {
+	panel = Color3.fromHex("25272D"),
+	line = Color3.fromHex("383B43"),
+	text = Color3.fromHex("F2F3F5"),
+	muted = Color3.fromHex("BCBFCA"),
+	input = Color3.fromHex("191B20"),
+	border = Color3.fromHex("454852"),
+	button = Color3.fromHex("32353D"),
+	primary = Color3.fromHex("335FFF"),
+	focus = Color3.fromHex("88ACFF"),
+	positive = Color3.fromHex("39D596"),
+	negative = Color3.fromHex("FF8994"),
+	white = Color3.new(1, 1, 1),
 }
-
-local function readStudioTheme(): ThemePalette
-	local ok, theme = pcall(function()
-		return settings().Studio.Theme
-	end)
-	local function pick(color: Enum.StudioStyleGuideColor, mod: Enum.StudioStyleGuideModifier?, fallback: Color3): Color3
-		if ok and theme then
-			local cOk, res = pcall(function()
-				return if mod then theme:GetColor(color, mod) else theme:GetColor(color)
-			end)
-			if cOk and typeof(res) == "Color3" then
-				return res
-			end
-		end
-		return fallback
-	end
-
-	local M = Enum.StudioStyleGuideModifier
-	local G = Enum.StudioStyleGuideColor
-	return {
-		bg = pick(G.MainBackground, M.Default, Color3.fromHex("#1F2127")),
-		inputBg = pick(G.InputFieldBackground, M.Default, Color3.fromHex("#252830")),
-		inputBorder = pick(G.InputFieldBorder, M.Default, Color3.fromHex("#373B45")),
-		btnBg = pick(G.Button, M.Default, Color3.fromHex("#2B2E37")),
-		btnHover = pick(G.Button, M.Hover, Color3.fromHex("#343844")),
-		btnPress = pick(G.Button, M.Pressed, Color3.fromHex("#23262E")),
-		btnBorder = pick(G.ButtonBorder, M.Default, Color3.fromHex("#3D424F")),
-		primary = pick(G.DialogMainButton, M.Default, Color3.fromHex("#335FFF")),
-		primaryHover = pick(G.DialogMainButton, M.Hover, Color3.fromHex("#476FFF")),
-		primaryPress = pick(G.DialogMainButton, M.Pressed, Color3.fromHex("#294FD9")),
-		primaryText = pick(G.DialogMainButtonText, M.Default, Color3.fromHex("#FFFFFF")),
-		text = pick(G.MainText, M.Default, Color3.fromHex("#ECEEF2")),
-		subText = pick(G.SubText, M.Default, Color3.fromHex("#A5AAB5")),
-		muted = pick(G.DimmedText, M.Default, Color3.fromHex("#7E8492")),
-		scrollBar = pick(G.ScrollBar, M.Default, Color3.fromHex("#525866")),
-		green = Color3.fromHex("#34D399"),
-		amber = Color3.fromHex("#F5A623"),
-		red = Color3.fromHex("#F05252"),
-	}
-end
-
-local C = readStudioTheme()
-
-local function resolveFontFamily(enumName: string, fallback: Enum.Font): string
-	local ok, family = pcall(function()
-		return Font.fromEnum((Enum.Font :: any)[enumName]).Family
-	end)
-	return if ok and type(family) == "string" and family ~= "" then family else Font.fromEnum(fallback).Family
-end
-
-local SANS_FAMILY = resolveFontFamily("BuilderSans", Enum.Font.Gotham)
-local MONO_FAMILY = resolveFontFamily("RobotoMono", Enum.Font.Code)
-
-local FONT_REGULAR = Font.new(SANS_FAMILY, Enum.FontWeight.Regular)
-local FONT_MEDIUM = Font.new(SANS_FAMILY, Enum.FontWeight.Medium)
-local FONT_BOLD = Font.new(SANS_FAMILY, Enum.FontWeight.Bold)
-local FONT_MONO_MEDIUM = Font.new(MONO_FAMILY, Enum.FontWeight.Medium)
-
-local HEADER_H = 32
-local INPUT_H = 44
-local BUTTON_H = 40
-local STREAM_H = 32
-local SETTINGS_ROW_H = 38
-local ERROR_H = 20
-local SUBTITLE_H = 20
-local PORT_W = 96
-local RADIUS = 8
-local MIN_PAGE_W = 300
-local MAX_PAGE_W = 420
-local MIN_FLOAT_H = 166
-
-local TWEEN_FAST = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-local TWEEN_SMOOTH = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-
---------------------------------------------------------------------------------
--- UI helpers
---------------------------------------------------------------------------------
-
-local function make(className: string, props: { [string]: any }): any
-	local inst = Instance.new(className)
-	for key, value in props do
-		if key ~= "Parent" then
-			(inst :: any)[key] = value
-		end
-	end
-	if props.Parent then
-		inst.Parent = props.Parent
-	end
-	return inst
-end
-
-local function makeFrame(props: { [string]: any }): Frame
-	props.BorderSizePixel = 0
-	if props.BackgroundColor3 == nil and props.BackgroundTransparency == nil then
-		props.BackgroundTransparency = 1
-	end
-	return make("Frame", props)
-end
-
-local function addCorner(parent: Instance, radius: number)
-	make("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
-end
-
-local function addStroke(parent: Instance, color: Color3): UIStroke
-	return make("UIStroke", {
-		Color = color,
-		Thickness = 1,
-		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-		Parent = parent,
-	})
-end
-
-local function addRow(parent: Instance, gap: number, align: Enum.HorizontalAlignment?): UIListLayout
-	return make("UIListLayout", {
-		FillDirection = Enum.FillDirection.Horizontal,
-		Padding = UDim.new(0, gap),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-		VerticalAlignment = Enum.VerticalAlignment.Center,
-		HorizontalAlignment = align or Enum.HorizontalAlignment.Left,
-		Parent = parent,
-	})
-end
-
-local function addColumn(parent: Instance, gap: number): UIListLayout
-	return make("UIListLayout", {
-		FillDirection = Enum.FillDirection.Vertical,
-		Padding = UDim.new(0, gap),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-		HorizontalAlignment = Enum.HorizontalAlignment.Center,
-		Parent = parent,
-	})
-end
-
-local function addFill(parent: Instance): UIFlexItem
-	return make("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = parent })
-end
-
-local function makeLabel(props: { [string]: any }): TextLabel
-	local merged: { [string]: any } = {
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		FontFace = FONT_REGULAR,
-		TextSize = 15,
-		TextColor3 = C.text,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextYAlignment = Enum.TextYAlignment.Center,
-	}
-	for k, v in props do
-		merged[k] = v
-	end
-	return make("TextLabel", merged)
-end
-
-local function setProps(inst: Instance, props: { [string]: any }, animate: boolean, info: TweenInfo?)
-	if animate then
-		TweenService:Create(inst, info or TWEEN_FAST, props):Play()
-	else
-		for k, v in props do
-			(inst :: any)[k] = v
-		end
-	end
-end
-
--- Toggle switch
-type Toggle = { track: Frame, thumb: Frame }
-local THUMB_OFF = UDim2.new(0, 2, 0.5, 0)
-local THUMB_ON = UDim2.new(0, 18, 0.5, 0)
-
-local function makeToggle(parent: Instance, layoutOrder: number): Toggle
-	local track = makeFrame({
-		Name = "Toggle",
-		Size = UDim2.fromOffset(38, 22),
-		BackgroundColor3 = C.primary,
-		LayoutOrder = layoutOrder,
-		Parent = parent,
-	})
-	addCorner(track, 11)
-	local thumb = makeFrame({
-		Name = "Thumb",
-		AnchorPoint = Vector2.new(0, 0.5),
-		Position = THUMB_ON,
-		Size = UDim2.fromOffset(18, 18),
-		BackgroundColor3 = C.primaryText,
-		Parent = track,
-	})
-	addCorner(thumb, 9)
-	return { track = track, thumb = thumb }
-end
-
-local function styleToggle(toggle: Toggle, on: boolean, animate: boolean)
-	setProps(toggle.track, { BackgroundColor3 = if on then C.primary else C.btnBorder }, animate, TWEEN_SMOOTH)
-	setProps(toggle.thumb, {
-		Position = if on then THUMB_ON else THUMB_OFF,
-		BackgroundColor3 = if on then C.primaryText else C.subText,
-	}, animate, TWEEN_SMOOTH)
-end
-
--- Input field box
-type InputField = {
-	frame: Frame,
-	stroke: UIStroke,
-	box: TextBox,
-	focused: boolean,
-	hovered: boolean,
-}
-
-local function styleInputField(field: InputField, editable: boolean, animate: boolean)
-	local borderColor = if editable and field.focused
-		then C.primary
-		elseif editable and field.hovered then C.btnBorder
-		else C.inputBorder
-	setProps(field.stroke, { Color = borderColor }, animate)
-	field.box.TextEditable = editable
-	field.box.TextColor3 = if editable then C.text else C.muted
-	if not editable and field.box:IsFocused() then
-		field.box:ReleaseFocus()
-	end
-end
-
-local function makeInputField(
-	parent: Instance,
-	name: string,
-	placeholder: string,
-	initialText: string,
-	align: Enum.TextXAlignment,
-	layoutOrder: number
-): InputField
-	local frame = makeFrame({
-		Name = name,
-		Size = UDim2.fromScale(0, 1),
-		BackgroundColor3 = C.inputBg,
-		LayoutOrder = layoutOrder,
-		Parent = parent,
-	})
-	addCorner(frame, RADIUS)
-	local stroke = addStroke(frame, C.inputBorder)
-
-	local padX = if align == Enum.TextXAlignment.Center then 8 else 14
-	local box: TextBox = make("TextBox", {
-		Position = UDim2.fromOffset(padX, 0),
-		Size = UDim2.new(1, -padX * 2, 1, 0),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ClearTextOnFocus = false,
-		ClipsDescendants = true,
-		FontFace = FONT_MONO_MEDIUM,
-		TextSize = 20,
-		TextColor3 = C.text,
-		PlaceholderColor3 = C.muted,
-		PlaceholderText = placeholder,
-		Text = initialText,
-		TextXAlignment = align,
-		TextYAlignment = Enum.TextYAlignment.Center,
-		Parent = frame,
-	})
-
-	local field: InputField = {
-		frame = frame,
-		stroke = stroke,
-		box = box,
-		focused = false,
-		hovered = false,
-	}
-	frame.MouseEnter:Connect(function()
-		field.hovered = true
-		styleInputField(field, field.box.TextEditable, true)
-	end)
-	frame.MouseLeave:Connect(function()
-		field.hovered = false
-		styleInputField(field, field.box.TextEditable, true)
-	end)
-	return field
-end
-
--- Action button
-type ActionButton = {
-	root: TextButton,
-	stroke: UIStroke?,
-	primary: boolean,
-	hovered: boolean,
-	pressed: boolean,
-}
-
-local function styleButton(btn: ActionButton, animate: boolean)
-	if btn.primary then
-		local fill = if btn.pressed then C.primaryPress elseif btn.hovered then C.primaryHover else C.primary
-		setProps(btn.root, { BackgroundColor3 = fill }, animate)
-		btn.root.TextColor3 = C.primaryText
-	else
-		local fill = if btn.pressed then C.btnPress elseif btn.hovered then C.btnHover else C.btnBg
-		setProps(btn.root, { BackgroundColor3 = fill }, animate)
-		if btn.stroke then
-			setProps(btn.stroke, { Color = C.btnBorder }, animate)
-		end
-		btn.root.TextColor3 = C.text
-	end
-end
-
-local function makeActionButton(parent: Instance, name: string, primary: boolean, layoutOrder: number, onClick: () -> ()): ActionButton
-	local root: TextButton = make("TextButton", {
-		Name = name,
-		Size = UDim2.fromScale(0, 1),
-		AutoButtonColor = false,
-		BorderSizePixel = 0,
-		BackgroundColor3 = if primary then C.primary else C.btnBg,
-		FontFace = if primary then FONT_BOLD else FONT_MEDIUM,
-		TextSize = 18,
-		TextColor3 = if primary then C.primaryText else C.text,
-		Text = "",
-		LayoutOrder = layoutOrder,
-		Parent = parent,
-	})
-	addCorner(root, RADIUS)
-	addFill(root)
-	local stroke = if primary then nil else addStroke(root, C.btnBorder)
-
-	local btn: ActionButton = {
-		root = root,
-		stroke = stroke,
-		primary = primary,
-		hovered = false,
-		pressed = false,
-	}
-	root.MouseEnter:Connect(function()
-		btn.hovered = true
-		styleButton(btn, true)
-	end)
-	root.MouseLeave:Connect(function()
-		btn.hovered = false
-		btn.pressed = false
-		styleButton(btn, true)
-	end)
-	root.MouseButton1Down:Connect(function()
-		btn.pressed = true
-		styleButton(btn, true)
-	end)
-	root.MouseButton1Up:Connect(function()
-		btn.pressed = false
-		styleButton(btn, true)
-	end)
-	root.MouseButton1Click:Connect(onClick)
-	return btn
-end
-
-type IconButton = { root: ImageButton, img: ImageLabel, hovered: boolean }
-
-local function makeIconButton(parent: Instance, name: string, image: string, iconSize: number, layoutOrder: number, onClick: () -> ()): IconButton
-	local root: ImageButton = make("ImageButton", {
-		Name = name,
-		Size = UDim2.fromOffset(HEADER_H, HEADER_H),
-		AutoButtonColor = false,
-		BorderSizePixel = 0,
-		BackgroundColor3 = C.btnHover,
-		BackgroundTransparency = 1,
-		Image = "",
-		LayoutOrder = layoutOrder,
-		Parent = parent,
-	})
-	addCorner(root, RADIUS)
-	local img: ImageLabel = make("ImageLabel", {
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(iconSize, iconSize),
-		BackgroundTransparency = 1,
-		Image = image,
-		ImageColor3 = C.subText,
-		ScaleType = Enum.ScaleType.Fit,
-		Parent = root,
-	})
-	local btn: IconButton = { root = root, img = img, hovered = false }
-	root.MouseEnter:Connect(function()
-		btn.hovered = true
-		setProps(root, { BackgroundTransparency = 0, BackgroundColor3 = C.btnHover }, true)
-		setProps(img, { ImageColor3 = C.text }, true)
-	end)
-	root.MouseLeave:Connect(function()
-		btn.hovered = false
-		setProps(root, { BackgroundTransparency = 1 }, true)
-		setProps(img, { ImageColor3 = C.subText }, true)
-	end)
-	root.MouseButton1Click:Connect(onClick)
-	return btn
-end
-
-type ToggleRow = { button: TextButton, label: TextLabel, toggle: Toggle }
-
-local function makeToggleRow(parent: Instance, name: string, text: string, height: number, layoutOrder: number, onClick: () -> ()): ToggleRow
-	local button: TextButton = make("TextButton", {
-		Name = name,
-		Size = UDim2.new(1, 0, 0, height),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		AutoButtonColor = false,
-		Text = "",
-		LayoutOrder = layoutOrder,
-		Parent = parent,
-	})
-	addRow(button, 10)
-	local label = makeLabel({
-		Size = UDim2.fromOffset(0, 24),
-		FontFace = FONT_MEDIUM,
-		TextSize = 18,
-		TextColor3 = C.text,
-		Text = text,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		LayoutOrder = 1,
-		Parent = button,
-	})
-	addFill(label)
-	local toggle = makeToggle(button, 2)
-	button.MouseButton1Click:Connect(onClick)
-	return { button = button, label = label, toggle = toggle }
-end
-
---------------------------------------------------------------------------------
--- Toolbar, DockWidget & Layout
---------------------------------------------------------------------------------
+local regular = Font.fromEnum(Enum.Font.BuilderSans)
+local medium = Font.fromEnum(Enum.Font.BuilderSansMedium)
+local heading = Font.new(regular.Family, Enum.FontWeight.SemiBold)
+local mono = Font.fromEnum(Enum.Font.RobotoMono)
+local offset = UDim2.fromOffset
 
 local toolbar = plugin:CreateToolbar("RoGrid")
 local toggleButton = toolbar:CreateButton("RoGridCompanion", "Toggle RoGrid Live Companion panel", TOOLBAR_ICON, "RoGrid")
 toggleButton.ClickableWhenViewportHidden = true
 
-local widget = plugin:CreateDockWidgetPluginGui(
+local widget = plugin:CreateDockWidgetPluginGuiAsync(
 	"RoGridCompanionWidget",
-	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 380, 200, MIN_PAGE_W, MIN_FLOAT_H)
+	-- The floating frame uses 2 px horizontally and 24 px for Studio’s title bar.
+	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 382, 224, 300, 166)
 )
 widget.Title = "RoGrid"
 widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-local scroller: ScrollingFrame = make("ScrollingFrame", {
-	Name = "Root",
-	Size = UDim2.fromScale(1, 1),
-	BackgroundColor3 = C.bg,
-	BorderSizePixel = 0,
-	CanvasSize = UDim2.new(),
-	ScrollingDirection = Enum.ScrollingDirection.Y,
-	ScrollBarThickness = 5,
-	ScrollBarImageColor3 = C.scrollBar,
-	VerticalScrollBarInset = Enum.ScrollBarInset.None,
-	ElasticBehavior = Enum.ElasticBehavior.Never,
-	Parent = widget,
+local function make(className: string, parent: Instance, props: { [string]: any }): any
+	local inst = Instance.new(className)
+	for key, value in props do
+		(inst :: any)[key] = value
+	end
+	inst.Parent = parent
+	return inst
+end
+
+local function panel(parent: Instance, name: string, color: Color3?): Frame
+	return make("Frame", parent, {
+		Name = name, BorderSizePixel = 0, BackgroundTransparency = if color then 0 else 1,
+		BackgroundColor3 = color or C.panel, Size = UDim2.fromScale(1, 1),
+	})
+end
+
+local function round(gui: GuiObject, radius: number)
+	make("UICorner", gui, { CornerRadius = UDim.new(0, radius) })
+end
+
+local function outline(gui: GuiObject, color: Color3): UIStroke
+	return make("UIStroke", gui, { Color = color, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+end
+
+local function label(parent: Instance, text: string, size: number, color: Color3, font: Font?): TextLabel
+	return make("TextLabel", parent, {
+		BackgroundTransparency = 1, Text = text, TextSize = size, TextColor3 = color,
+		FontFace = font or regular, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.fromScale(1, 1),
+	})
+end
+
+local function button(parent: Instance, name: string, color: Color3?): TextButton
+	return make("TextButton", parent, {
+		Name = name, Text = "", BorderSizePixel = 0, BackgroundColor3 = color or C.panel,
+		BackgroundTransparency = if color then 0 else 1, Size = UDim2.fromScale(1, 1),
+	})
+end
+
+-- The Paper glyphs are small, square alpha masks (one hexadecimal digit per pixel).
+-- Share a single local sprite sheet so the installed plugin works without asset uploads.
+local masks: { [string]: string } = {
+	gear = "000000033300000000000008fff8000000000003e717e300000003edfa101afde30000bb640000046bb0005f20006960002f5004f400cebec004f4000ab06e101e60ba00008b09b000b80b80000ab06e101e60ba0004f400cebec004f4005f20006860002f5000bb640000046bb00003edfa101afde300000003e717e3000000000008fff800000000000003330000000",
+	back = "000000000000000000000000000000000000002000000000000005f20000000000005f60000000000005f60000000000005f60000000000005fd99999999994005fd999999999940005f6000000000000005f6000000000000005f6000000000000005f200000000000000200000000000000000000000000000000000000000",
+	plug = "000000000000000000a2002a00000000e4004e00000000e4004e0000008efeeeefe80000aa444444aa0000a80000008a0000980000008900006d000000d600001d900009d1000002dd88dd2000000016cc6100000000009900000000000022000000",
+	sync = "0000000100000009307cffd710000c6cd6225cd2000cfb1000009d000cfee200000d60024440000007b000000000000140041000000000000b70000004442006d000002eefc000d9000001bfc0002dc5226dc6c000017dffc6039000000010000000",
+	check = "000000000000000000000000000000000100000000004e5000000004ea000380004ea00003ea04ea0000004ebea000000004ea000000000010000000000000000000000000000000",
+	alert = "000000000000000000016aba6100000004ee989ee4000004f8000018f40001e8001d1008e1006e0002f2001e600a90002f20009a00b80002f20008b00a9000050000aa006e100050001e6001e8001c1008d10004f8100018f4000004ee989ed4000000016ab9610000000000000000000",
+	loading = "000000000000000000028cd20000000007ffca1000000007fb200000000002fb0000000000008f2000000000000cc0000000001200da000000000ad00cc000000000cc008f200000002f8002fb0000000bf20007fb20002bf7000007ffcacff7000000028cdc820000000000000000000",
+	cube = "000000030000000000004cfc4000000003bf717eb3000019f9dc4018f9100af8007eb308fa00abdc4019fddba00a717ea4ae717a00a70019f91007a00a70001f10007a00a70001f10007a00ab2001f1002ba0019f811f118f9100003be8f8eb3000000004cfc400000000000030000000",
+	clock = "0000000000000000000059a95000000003dd878dd3000003e700b007e30000d7001f1007d0005d0001f1000d500980001f10009900a70001ea2007a0098000029f6099005d000000220d5000d700000007d00003e7000007e3000003dd979dd30000000059a9500000000000000000000",
+	tag = "00000000000000006aaaaa400000000ab7778e50000000a700004e5000000a7045005e500000a70450005e50000a800000005e50004e500000005e50005e50000002e700004e500002d80000004e5002d8000000004e52d800000000005ee800000000000057000000000000000000000",
+	terminal = "00000000000000000000000000000000500000000000000ca00000000000001ca00000000000001ca00000000000001ca00000000000003f5000000000001ca000000000001ca000000000001da001555540000ca0004ccccb00005000000000000000000000000000000000000000000",
+}
+local spriteSize = Vector2.new(20, 220)
+local sheet = game:GetService("AssetService"):CreateEditableImage({ Size = spriteSize })
+local glyphs: { [string]: { size: number, origin: Vector2 } } = {}
+do
+	local pixels = buffer.create(spriteSize.X * spriteSize.Y * 4)
+	local top = 1
+	for name, mask in masks do
+		local size = math.sqrt(#mask)
+		glyphs[name] = { size = size, origin = Vector2.new(1, top) }
+		for i = 0, #mask - 1 do
+			local alpha = (tonumber(mask:sub(i + 1, i + 1), 16) or 0) * 17
+			local index = (top + math.floor(i / size)) * spriteSize.X + 1 + i % size
+			buffer.writeu32(pixels, index * 4, 0xFFFFFF + alpha * 0x1000000)
+		end
+		top += 20
+	end
+	sheet:WritePixelsBuffer(Vector2.zero, spriteSize, pixels)
+end
+
+local function setGlyph(image: ImageLabel, name: string, color: Color3)
+	local glyph = glyphs[name]
+	image.ImageColor3 = color
+	image.ImageRectOffset = glyph.origin
+	image.ImageRectSize = Vector2.new(glyph.size, glyph.size)
+	image.Size = offset(glyph.size, glyph.size)
+end
+
+local function icon(parent: Instance, name: string, color: Color3, x: number): ImageLabel
+	local image: ImageLabel = make("ImageLabel", parent, {
+		Name = name, BackgroundTransparency = 1, ImageContent = Content.fromObject(sheet),
+		AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, x, 0.5, 0),
+	})
+	setGlyph(image, name, color)
+	return image
+end
+
+local scroller: ScrollingFrame = make("ScrollingFrame", widget, {
+	Name = "Root", Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.panel, BorderSizePixel = 0,
+	ScrollBarThickness = 4, ScrollBarImageColor3 = C.muted, CanvasSize = UDim2.new(),
 })
+local page = panel(scroller, "Companion")
+local header = panel(page, "Header")
+local body = panel(page, "Body")
+local footer = panel(page, "Actions")
+local headerRule = panel(header, "Divider", C.line)
+headerRule.Position = UDim2.new(0, 0, 1, -1)
+headerRule.Size = UDim2.new(1, 0, 0, 1)
+panel(footer, "Divider", C.line).Size = UDim2.new(1, 0, 0, 1)
 
-local page = makeFrame({ Name = "Page", Size = UDim2.new(1, 0, 0, MIN_FLOAT_H), Parent = scroller })
-local pagePad: UIPadding = make("UIPadding", {
-	PaddingTop = UDim.new(0, 14),
-	PaddingRight = UDim.new(0, 20),
-	PaddingBottom = UDim.new(0, 14),
-	PaddingLeft = UDim.new(0, 20),
-	Parent = page,
-})
-local pageLayout = addColumn(page, 12)
+local statusDot = panel(header, "Status", C.positive)
+statusDot.Size = offset(8, 8)
+statusDot.Position = UDim2.new(0, 14, 0.5, -4)
+round(statusDot, 4)
+local statusIcon = icon(header, "loading", C.focus, 14)
+local spin = TweenService:Create(statusIcon, TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In, -1), { Rotation = 360 })
+local title = label(header, "", 17, C.text, heading)
+title.RichText = true
+local address = label(header, "", 13, C.muted, mono)
+address.TextXAlignment = Enum.TextXAlignment.Right
+address.Position = UDim2.new(1, -145, 0, 0)
+address.Size = UDim2.new(0, 105, 1, 0)
+local settingsButton = button(header, "Settings")
+settingsButton.Size = UDim2.new(0, 32, 1, 0)
+settingsButton.Position = UDim2.new(1, -38, 0, 0)
+icon(settingsButton, "gear", C.muted, 7)
+local backButton = button(header, "Back")
+backButton.Size = UDim2.new(0, 108, 1, 0)
+icon(backButton, "back", C.text, 14)
 
--- Forward declarations for callbacks referenced while constructing UI
-local setSettingsOpen: (boolean) -> ()
-local handlePrimaryClick: () -> ()
-local handleSecondaryClick: () -> ()
-local setStreamOutput: (boolean) -> ()
-local toggleAutoConnect: () -> ()
+local form = panel(body, "Connection")
+local function input(name: string, value: string, x: UDim, width: UDim)
+	local field = panel(form, name)
+	field.Position = UDim2.new(x, UDim.new())
+	field.Size = UDim2.new(width, UDim.new(1, 0))
+	local caption = label(field, name, 15, C.muted, medium)
+	caption.Size = UDim2.new(1, 0, 0, 16)
+	local box: TextBox = make("TextBox", field, {
+		Name = name, Text = value, ClearTextOnFocus = false, TextSize = 14, FontFace = mono,
+		BackgroundColor3 = C.input, TextColor3 = C.text, TextXAlignment = Enum.TextXAlignment.Left,
+		BorderSizePixel = 0, Position = offset(1, 22), Size = UDim2.new(1, -2, 0, 26),
+	})
+	round(box, 4)
+	make("UIPadding", box, { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+	return { root = field, box = box, stroke = outline(box, C.border) }
+end
 
--- Main Header block (title row + optional connected stats line directly beneath)
-local headerBlock = makeFrame({
-	Name = "HeaderBlock",
-	Size = UDim2.new(1, 0, 0, HEADER_H),
-	LayoutOrder = 1,
-	Parent = page,
-})
-addColumn(headerBlock, 2)
+local hostField = input("Host", currentHost, UDim.new(0, 14), UDim.new(1, -140))
+local portField = input("Port", tostring(currentPort), UDim.new(1, -116), UDim.new(0, 102))
+local hint = panel(form, "Hint")
+local hintIcon = icon(hint, "terminal", C.muted, 14)
+local hintText = label(hint, "", 15, C.muted)
+hintText.Position = offset(36, 0)
+hintText.Size = UDim2.new(1, -50, 1, 0)
 
-local headerRow = makeFrame({
-	Name = "HeaderRow",
-	Size = UDim2.new(1, 0, 0, HEADER_H),
-	LayoutOrder = 1,
-	Parent = headerBlock,
-})
-addRow(headerRow, 10)
+local function checkbox(parent: TextButton, left: boolean?)
+	local box = panel(parent, "Checkbox", C.primary)
+	box.Size = offset(14, 14)
+	box.Position = if left then UDim2.new(0, 14, 0.5, -7) else UDim2.new(1, -28, 0.5, -7)
+	round(box, 3)
+	local edge = outline(box, Color3.fromHex("828797"))
+	edge.BorderStrokePosition = Enum.BorderStrokePosition.Inner
+	local tick = icon(box, "check", C.white, 1)
+	return function(on: boolean)
+		box.BackgroundTransparency = if on then 0 else 1
+		tick.Visible = on
+		edge.Enabled = not on
+	end
+end
 
-local statusDot = makeFrame({
-	Name = "StatusDot",
-	Size = UDim2.fromOffset(10, 10),
-	BackgroundColor3 = C.green,
-	Visible = false,
-	LayoutOrder = 1,
-	Parent = headerRow,
-})
-addCorner(statusDot, 5)
+local AUTO = "Auto-connect"
+local OUTPUT = "Stream Output to terminal"
+local preferences = panel(body, "Preferences")
+local function preference(name: string, description: string, y: number)
+	local row = button(preferences, name)
+	row.Position = UDim2.fromScale(0, y)
+	row.Size = UDim2.fromScale(1, 0.5)
+	local caption = label(row, name, 16, C.text, medium)
+	caption.Position = UDim2.new(0, 14, 0.5, -18)
+	caption.Size = UDim2.new(1, -52, 0, 18)
+	local help = label(row, description, 15, C.muted)
+	help.Position = UDim2.new(0, 14, 0.5, 2)
+	help.Size = UDim2.new(1, -52, 0, 16)
+	return row, checkbox(row)
+end
+local autoSetting, showAutoSetting = preference(AUTO, "Reconnect when the local server starts.", 0)
+local outputSetting, showOutputSetting = preference(OUTPUT, "Send Studio logs to rogrid dev.", 0.5)
 
-local titleLabel = makeLabel({
-	Size = UDim2.fromOffset(0, 26),
-	FontFace = FONT_BOLD,
-	TextSize = 22,
-	Text = "RoGrid",
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	LayoutOrder = 2,
-	Parent = headerRow,
-})
-addFill(titleLabel)
+local overview = panel(body, "Overview")
+local function property(name: string, glyph: string)
+	local row = panel(overview, name)
+	icon(row, glyph, C.muted, 14)
+	local key = label(row, name, 15, C.text)
+	key.Position = offset(37, 0)
+	key.Size = UDim2.new(0, 82, 1, 0)
+	local value = label(row, "", 15, C.muted)
+	value.TextXAlignment = Enum.TextXAlignment.Right
+	value.Position = offset(120, 0)
+	value.Size = UDim2.new(1, -134, 1, 0)
+	return row, value
+end
+local workspaceRow, instances = property("Workspace", "cube")
+local tagRow, tags = property("Tags", "tag")
+local syncRow, lastSync = property("Last sync", "clock")
+local outputRow = button(overview, OUTPUT)
+icon(outputRow, "terminal", C.muted, 14)
+label(outputRow, OUTPUT, 15, C.text).Position = offset(37, 0)
+local showOutput = checkbox(outputRow)
 
-local settingsBtn = makeIconButton(headerRow, "Settings", ICON_GEAR, 20, 3, function()
-	setSettingsOpen(true)
-end)
+local autoRow = button(footer, AUTO)
+autoRow.Size = UDim2.new(0, 135, 1, 0)
+label(autoRow, AUTO, 15, C.text).Position = offset(36, 0)
+local showAuto = checkbox(autoRow, true)
 
-local statsLine = makeLabel({
-	Name = "StatsLine",
-	Size = UDim2.new(1, 0, 0, SUBTITLE_H),
-	FontFace = FONT_REGULAR,
-	TextSize = 15,
-	TextColor3 = C.subText,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	Visible = false,
-	LayoutOrder = 2,
-	Parent = headerBlock,
-})
-make("UIPadding", { PaddingLeft = UDim.new(0, 20), Parent = statsLine })
-
--- Settings Header: flush-left clickable [< Settings]
-local settingsHeader: TextButton = make("TextButton", {
-	Name = "SettingsHeader",
-	Size = UDim2.new(1, 0, 0, HEADER_H),
-	BackgroundTransparency = 1,
-	BorderSizePixel = 0,
-	AutoButtonColor = false,
-	Text = "",
-	Visible = false,
-	LayoutOrder = 1,
-	Parent = page,
-})
-addRow(settingsHeader, 8)
-local backIcon: ImageLabel = make("ImageLabel", {
-	Size = UDim2.fromOffset(18, 18),
-	BackgroundTransparency = 1,
-	Image = ICON_BACK,
-	ImageColor3 = C.subText,
-	ScaleType = Enum.ScaleType.Fit,
-	LayoutOrder = 1,
-	Parent = settingsHeader,
-})
-local settingsTitle = makeLabel({
-	Size = UDim2.fromOffset(0, 26),
-	FontFace = FONT_BOLD,
-	TextSize = 22,
-	Text = "Settings",
-	LayoutOrder = 2,
-	Parent = settingsHeader,
-})
-addFill(settingsTitle)
-local settingsHeaderHovered = false
-settingsHeader.MouseEnter:Connect(function()
-	settingsHeaderHovered = true
-	setProps(backIcon, { ImageColor3 = C.text }, true)
-end)
-settingsHeader.MouseLeave:Connect(function()
-	settingsHeaderHovered = false
-	setProps(backIcon, { ImageColor3 = C.subText }, true)
-end)
-settingsHeader.MouseButton1Click:Connect(function()
-	setSettingsOpen(false)
-end)
-
--- Address inputs row (Offline / Connecting / Error): [ localhost ]  [ 34873 ]
-local addressRow = makeFrame({
-	Name = "AddressRow",
-	Size = UDim2.new(1, 0, 0, INPUT_H),
-	LayoutOrder = 2,
-	Parent = page,
-})
-addRow(addressRow, 8)
-
-local hostField = makeInputField(addressRow, "Host", DEFAULT_HOST, currentHost, Enum.TextXAlignment.Left, 1)
-addFill(hostField.frame)
-
-local portField = makeInputField(addressRow, "Port", tostring(DEFAULT_PORT), tostring(currentPort), Enum.TextXAlignment.Center, 2)
-portField.frame.Size = UDim2.new(0, PORT_W, 1, 0)
-
--- Error line (shown only after a failed connection attempt)
-local errorLabel = makeLabel({
-	Name = "ErrorLabel",
-	Size = UDim2.new(1, 0, 0, ERROR_H),
-	FontFace = FONT_MEDIUM,
-	TextSize = 15,
-	TextColor3 = C.red,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	Visible = false,
-	LayoutOrder = 3,
-	Parent = page,
-})
-
--- Connected Stream Output row
-local streamRow = makeToggleRow(page, "StreamRow", "Stream Output to terminal", STREAM_H, 3, function()
-	setStreamOutput(not streamOutput)
-end)
-streamRow.button.Visible = false
-
--- Settings rows
-local settingsList = makeFrame({
-	Name = "SettingsList",
-	Size = UDim2.new(1, 0, 0, SETTINGS_ROW_H * 2 + 8),
-	Visible = false,
-	LayoutOrder = 2,
-	Parent = page,
-})
-addColumn(settingsList, 8)
-
-local autoRow = makeToggleRow(settingsList, "AutoConnect", "Auto-connect", SETTINGS_ROW_H, 1, function()
-	toggleAutoConnect()
-end)
-local settingsStreamRow = makeToggleRow(settingsList, "StreamOutput", "Stream Output to terminal", SETTINGS_ROW_H, 2, function()
-	setStreamOutput(not streamOutput)
-end)
-
--- Action buttons row
-local actions = makeFrame({
-	Name = "Actions",
-	Size = UDim2.new(1, 0, 0, BUTTON_H),
-	LayoutOrder = 4,
-	Parent = page,
-})
-addRow(actions, 10)
-
-local secondaryButton = makeActionButton(actions, "Secondary", false, 1, function()
-	handleSecondaryClick()
-end)
-local primaryButton = makeActionButton(actions, "Primary", true, 2, function()
-	handlePrimaryClick()
-end)
-
---------------------------------------------------------------------------------
--- State -> visuals & responsive centering
---------------------------------------------------------------------------------
-
-local dotPulse: Tween? = nil
-local showStreamRow = true
-local applyState: (boolean) -> ()
+local secondary = button(footer, "Secondary", C.button)
+round(secondary, 5)
+outline(secondary, C.border)
+local secondaryText = label(secondary, "", 15, C.text, medium)
+secondaryText.TextXAlignment = Enum.TextXAlignment.Center
+local primary = button(footer, "Primary", C.primary)
+round(primary, 5)
+local primaryIcon = icon(primary, "plug", C.white, 16)
+local primaryText = label(primary, "", 15, C.white, medium)
+primaryText.TextXAlignment = Enum.TextXAlignment.Center
 
 local function formatCount(n: number?): string
 	if n == nil then
@@ -1404,177 +1004,137 @@ local function formatCount(n: number?): string
 	return if formatted:sub(1, 1) == "," then formatted:sub(2) else formatted
 end
 
-local function formatStatsSummary(): string
-	local instances = if syncInFlight and lastNodeCount == nil then "…" else formatCount(lastNodeCount)
-	local tags = if syncInFlight and lastTagCount == nil then "…" else formatCount(lastTagCount)
-	local synced = "syncing…"
-	if lastSyncAt ~= nil then
-		local elapsed = math.max(0, os.clock() - (lastSyncAt :: number))
-		if elapsed < 2 then
-			synced = "synced just now"
-		elseif elapsed < 60 then
-			synced = `synced {math.floor(elapsed)}s ago`
-		elseif elapsed < 3600 then
-			synced = `synced {math.floor(elapsed / 60)}m ago`
-		else
-			synced = `synced {math.floor(elapsed / 3600)}h ago`
-		end
-	end
-	return `{instances} instances · {tags} tags · {synced}`
-end
-
-local function canEditAddress(): boolean
-	return connectionState ~= "connecting"
-end
-
-local function setDotState(visible: boolean, color: Color3, pulse: boolean, animate: boolean)
-	statusDot.Visible = visible
-	if visible then
-		setProps(statusDot, { BackgroundColor3 = color }, animate)
-	end
-	if visible and pulse then
-		if dotPulse == nil then
-			statusDot.BackgroundTransparency = 0
-			local tween = TweenService:Create(
-				statusDot,
-				TweenInfo.new(0.7, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
-				{ BackgroundTransparency = 0.6 }
-			)
-			dotPulse = tween
-			tween:Play()
-		end
+local compact = false
+local function updateStats()
+	local nodes = formatCount(lastNodeCount) .. (if lastNodeCount == 1 then " instance" else " instances")
+	tags.Text = formatCount(lastTagCount)
+	instances.Text = if compact then nodes else nodes .. " · " .. tags.Text .. (if lastTagCount == 1 then " tag" else " tags")
+	local elapsed = math.floor(os.clock() - (lastSyncAt or os.clock()))
+	if not lastSyncAt then
+		lastSync.Text = if syncInFlight then "Syncing…" else "–"
+	elseif elapsed < 2 then
+		lastSync.Text = "Just now"
+	elseif elapsed < 60 then
+		lastSync.Text = tostring(elapsed) .. "s ago"
+	elseif elapsed < 3600 then
+		lastSync.Text = tostring(math.floor(elapsed / 60)) .. "m ago"
 	else
-		if dotPulse then
-			dotPulse:Cancel()
-			dotPulse = nil
-		end
-		statusDot.BackgroundTransparency = 0
+		lastSync.Text = tostring(math.floor(elapsed / 3600)) .. "h ago"
 	end
 end
 
-local function applyThemeColors()
-	C = readStudioTheme()
-	scroller.BackgroundColor3 = C.bg
-	scroller.ScrollBarImageColor3 = C.scrollBar
-	titleLabel.TextColor3 = C.text
-	settingsTitle.TextColor3 = C.text
-	statsLine.TextColor3 = C.subText
-	errorLabel.TextColor3 = C.red
-	for _, field in { hostField, portField } do
-		field.frame.BackgroundColor3 = C.inputBg
-		field.box.PlaceholderColor3 = C.muted
-	end
-	for _, row in { streamRow, autoRow, settingsStreamRow } do
-		row.label.TextColor3 = C.text
-	end
-	settingsBtn.root.BackgroundColor3 = C.btnHover
-	settingsBtn.img.ImageColor3 = if settingsBtn.hovered then C.text else C.subText
-	backIcon.ImageColor3 = if settingsHeaderHovered then C.text else C.subText
-	applyState(false)
+local function band(row: GuiObject, y: number, height: number)
+	row.Position = offset(0, y)
+	row.Size = UDim2.new(1, 0, 0, height)
 end
 
-local function computeNaturalHeight(withStreamRow: boolean): number
-	local padY = 14 * 2
-	local gap = 12
-	if settingsOpen then
-		return padY + HEADER_H + gap + (SETTINGS_ROW_H * 2 + 8)
-	elseif connectionState == "connected" then
-		local h = padY + (HEADER_H + 2 + SUBTITLE_H) + gap + BUTTON_H
-		return if withStreamRow then h + STREAM_H + gap else h
-	end
-	local h = padY + HEADER_H + gap + INPUT_H + gap + BUTTON_H
-	if connectFailed then
-		h += ERROR_H + gap
-	end
-	return h
-end
-
-local function layoutPage()
-	local viewportW = scroller.AbsoluteSize.X
-	local viewportH = scroller.AbsoluteSize.Y
-	if viewportW <= 0 or viewportH <= 0 then
-		page.Position = UDim2.new()
-		page.Size = UDim2.new(1, 0, 0, MIN_FLOAT_H)
-		scroller.CanvasSize = UDim2.new()
+-- Keep all three bands in one layout pass, including the first frame after a resize.
+local function applyState()
+	if unloading then
 		return
 	end
-
-	local nextStream = connectionState == "connected" and viewportH >= 174
-	local streamChanged = nextStream ~= showStreamRow
-	showStreamRow = nextStream
-
-	local padX = if viewportW < 340 then 14 else 20
-	pagePad.PaddingLeft = UDim.new(0, padX)
-	pagePad.PaddingRight = UDim.new(0, padX)
-	pageLayout.Padding = UDim.new(0, 12)
-
-	local pageW = math.min(viewportW, MAX_PAGE_W)
-	local pageH = computeNaturalHeight(showStreamRow)
-	local offsetX = math.max(0, math.floor((viewportW - pageW) * 0.5))
-	local offsetY = math.max(0, math.floor((viewportH - pageH) * 0.5))
-	page.Position = UDim2.fromOffset(offsetX, offsetY)
-	page.Size = UDim2.fromOffset(pageW, pageH)
-	scroller.CanvasSize = UDim2.fromOffset(0, if viewportH < pageH then pageH else 0)
-	if streamChanged then
-		applyState(false)
-	end
-end
-
-applyState = function(animate: boolean)
 	local connected = connectionState == "connected"
 	local connecting = connectionState == "connecting"
 	local failed = connectionState == "disconnected" and connectFailed
+	local viewport = scroller.AbsoluteSize
+	local width = math.clamp(viewport.X, 300, 420)
+	local height = math.clamp(viewport.Y, 166, 200)
+	compact = height < 174
+	local headerH = if compact then 36 else 42
+	local footerH = if compact then 46 else 54
+	local bodyH = height - headerH - footerH
+	page.Position = offset(math.max(0, math.floor((viewport.X - width) / 2)), math.max(0, math.floor((viewport.Y - height) / 2)))
+	page.Size = offset(width, height)
+	scroller.CanvasSize = offset(width, height)
+	band(header, 0, headerH)
+	band(body, headerH, bodyH)
+	band(footer, height - footerH, footerH)
+	preferences.Visible = settingsOpen
+	overview.Visible = not settingsOpen and connected
+	form.Visible = not settingsOpen and not connected
 
-	headerBlock.Visible = not settingsOpen
-	headerBlock.Size = UDim2.new(1, 0, 0, if connected then HEADER_H + 2 + SUBTITLE_H else HEADER_H)
-	settingsHeader.Visible = settingsOpen
-	addressRow.Visible = not settingsOpen and not connected
-	errorLabel.Visible = not settingsOpen and failed
-	statsLine.Visible = not settingsOpen and connected
-	streamRow.button.Visible = not settingsOpen and connected and showStreamRow
-	settingsList.Visible = settingsOpen
-	actions.Visible = not settingsOpen
-
-	if connected then
-		titleLabel.Text = connectedProject or "RoGrid"
-		setDotState(true, C.green, false, animate)
-		statsLine.Text = formatStatsSummary()
-	elseif connecting then
-		titleLabel.Text = "Connecting…"
-		setDotState(true, C.amber, true, animate)
+	settingsButton.Visible = not settingsOpen
+	backButton.Visible = settingsOpen
+	address.Visible = overview.Visible and not compact and width >= 340
+	address.Text = activeHost .. ":" .. tostring(activePort)
+	statusDot.Visible = not settingsOpen and not connecting and not failed
+	statusDot.BackgroundColor3 = if connected then C.positive else Color3.fromHex("959BA8")
+	statusIcon.Visible = not settingsOpen and (connecting or failed)
+	if connecting and not settingsOpen then
+		setGlyph(statusIcon, "loading", C.focus)
+		if spin.PlaybackState ~= Enum.PlaybackState.Playing then
+			spin:Play()
+		end
 	else
-		titleLabel.Text = "RoGrid"
-		setDotState(false, C.green, false, animate)
+		spin:Cancel()
+		statusIcon.Rotation = 0
+		setGlyph(statusIcon, "alert", C.negative)
 	end
 
-	if failed then
-		errorLabel.Text = if failedHost == DEFAULT_HOST
-			then `No server on port {failedPort}`
-			else `No server at {failedHost}:{failedPort}`
-	end
-
-	local editable = canEditAddress()
-	styleInputField(hostField, editable, animate)
-	styleInputField(portField, editable, animate)
-
-	styleToggle(streamRow.toggle, streamOutput, animate)
-	styleToggle(settingsStreamRow.toggle, streamOutput, animate)
-	styleToggle(autoRow.toggle, autoConnect, animate)
-
-	secondaryButton.root.Visible = not settingsOpen and (connected or connecting)
-	primaryButton.root.Visible = settingsOpen or not connecting
-	secondaryButton.root.Text = if connected then "Disconnect" else "Cancel"
+	local left = if settingsOpen then 39 elseif statusDot.Visible then 31 else 38
+	title.Position = offset(left, 0)
+	title.Size = UDim2.new(1, -left - (if address.Visible then 149 else 44), 1, 0)
 	if settingsOpen then
-		primaryButton.root.Text = "Done"
+		title.Text = "Settings"
 	elseif connected then
-		primaryButton.root.Text = if syncInFlight then "Syncing…" else "Sync now"
-	elseif failed then
-		primaryButton.root.Text = "Try again"
+		local project = (connectedProject or "RoGrid"):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+		title.Text = project .. '<font size="14" color="#BCBFCA"> · Connected</font>'
+	elseif connecting then
+		title.Text = "Connecting…"
 	else
-		primaryButton.root.Text = "Connect"
+		title.Text = if failed then "Connection failed" else "Disconnected"
 	end
-	styleButton(primaryButton, animate)
-	styleButton(secondaryButton, animate)
+
+	local hintH = math.min(32, bodyH - 54)
+	for _, field in { hostField, portField } do
+		field.root.Position = UDim2.new(field.root.Position.X, UDim.new(0, math.floor((bodyH - hintH - 49) / 2)))
+		field.box.TextEditable = not connecting
+		field.box.TextColor3 = if connecting then C.muted else C.text
+		field.stroke.Color = if connecting then C.line elseif field.box:IsFocused() then C.focus else C.border
+	end
+	band(hint, bodyH - hintH, hintH)
+	hintText.TextColor3 = if failed then C.negative else C.muted
+	setGlyph(hintIcon, if failed then "alert" elseif connecting then "sync" else "terminal", hintText.TextColor3)
+	if failed then
+		hintText.Text = if isLoopbackHost(failedHost)
+			then "No server on port " .. failedPort .. ". Check rogrid dev."
+			else "No server at " .. failedHost .. ":" .. failedPort .. ". Check rogrid dev."
+	elseif connecting then
+		hintText.Text = "Looking for rogrid dev on this computer…"
+	else
+		hintText.Text = "Start rogrid dev in your project to connect."
+	end
+
+	local edgeH = math.round(bodyH * (if compact then 1 / 3 else 36 / 104))
+	band(workspaceRow, 0, edgeH)
+	band(tagRow, edgeH, bodyH - 2 * edgeH)
+	band(syncRow, if compact then bodyH - edgeH else edgeH, if compact then edgeH else bodyH - 2 * edgeH)
+	band(outputRow, bodyH - edgeH, edgeH)
+	tagRow.Visible = compact
+	outputRow.Visible = not compact
+	updateStats()
+	showAuto(autoConnect)
+	showAutoSetting(autoConnect)
+	showOutput(streamOutput)
+	showOutputSetting(streamOutput)
+
+	autoRow.Visible = form.Visible
+	secondary.Visible = not settingsOpen and (connecting or connected)
+	secondaryText.Text = if connected then "Disconnect" else "Cancel"
+	secondary.Position = UDim2.new(1, if connected then -219 else -109, 0.5, -13)
+	secondary.Size = offset(94, 26)
+	primary.Visible = settingsOpen or not connecting
+	local primaryW = if settingsOpen then 76 elseif connected then 102 else 100
+	primary.Position = UDim2.new(1, -14 - primaryW, 0.5, -14)
+	primary.Size = offset(primaryW, 28)
+	primaryIcon.Visible = not settingsOpen
+	setGlyph(primaryIcon, if connected or failed then "sync" else "plug", C.white)
+	primaryIcon.Position = UDim2.new(0, if connected then 12 else 16, 0.5, 0)
+	primaryText.Position = offset(if settingsOpen then 0 else 10, 0)
+	primaryText.Text = if settingsOpen then "Done"
+		elseif connected then (if syncInFlight then "Syncing…" else "Sync now")
+		elseif failed then "Try again"
+		else "Connect"
 end
 
 --------------------------------------------------------------------------------
@@ -1702,8 +1262,7 @@ local function disconnect(markFailed: boolean?)
 	logStreamer.stop()
 	plugin:SetSetting(SETTING_ACTIVE, false)
 	resetTelemetry()
-	layoutPage()
-	applyState(true)
+	applyState()
 end
 
 -- Coalesces overlapping sync requests and cleanly drops connection if `rogrid dev` has stopped.
@@ -1720,7 +1279,7 @@ local function pushWorldSnapshot(force: boolean?)
 	end
 
 	syncInFlight = true
-	applyState(true)
+	applyState()
 
 	local forceCurrent = force == true
 	repeat
@@ -1765,7 +1324,7 @@ local function pushWorldSnapshot(force: boolean?)
 	until not syncPending or connectionState ~= "connected" or unloading
 
 	syncInFlight = false
-	applyState(true)
+	applyState()
 end
 
 local function scheduleWorldSync()
@@ -1786,7 +1345,7 @@ local function scheduleWorldSync()
 end
 
 local function watchInstanceName(inst: Instance)
-	if nameWatchers[inst] ~= nil or nameWatcherCount >= MAX_NAME_WATCHERS then
+	if nameWatchers[inst] or nameWatcherCount >= MAX_NAME_WATCHERS then
 		return
 	end
 	nameWatcherCount += 1
@@ -1867,7 +1426,7 @@ local function startSyncTicker()
 		while not unloading and gen == tickerGeneration and connectionState == "connected" do
 			task.wait(SYNC_TICK_SECONDS)
 			if not unloading and gen == tickerGeneration and connectionState == "connected" then
-				statsLine.Text = formatStatsSummary()
+				updateStats()
 			end
 		end
 	end)
@@ -1908,15 +1467,16 @@ local function connect(
 	local host, port = currentHost, currentPort
 	connectionState = "connecting"
 	connectFailed = false
-	layoutPage()
-	applyState(true)
+	applyState()
 
-	local ok, projectName
+	local ok: boolean
+	local projectName: string?
 	if preVerifiedProject ~= nil and preVerifiedHost == host and preVerifiedPort == port then
 		ok, projectName = true, preVerifiedProject
 	else
 		ok, projectName = pingServer(host, port)
-		if attempt ~= connectAttempt or connectionState ~= "connecting" or unloading then
+		-- Cancel and disconnect both invalidate the attempt while the ping yields.
+		if attempt ~= connectAttempt or unloading then
 			return
 		end
 	end
@@ -1928,8 +1488,7 @@ local function connect(
 		connectedProject = nil
 		plugin:SetSetting(SETTING_ACTIVE, false)
 		resetTelemetry()
-		layoutPage()
-		applyState(true)
+		applyState()
 		return
 	end
 
@@ -1941,8 +1500,7 @@ local function connect(
 	attachWorldWatchers()
 	applyStreaming()
 	startSyncTicker()
-	layoutPage()
-	applyState(true)
+	applyState()
 	task.spawn(pushWorldSnapshot, true)
 end
 
@@ -1953,22 +1511,20 @@ local function cancelConnect()
 	connectAttempt += 1
 	connectionState = "disconnected"
 	connectFailed = false
-	layoutPage()
-	applyState(true)
+	applyState()
 end
 
-setSettingsOpen = function(open: boolean)
+local function setSettingsOpen(open: boolean)
 	settingsOpen = open
 	for _, field in { hostField, portField } do
 		if field.box:IsFocused() then
 			field.box:ReleaseFocus()
 		end
 	end
-	layoutPage()
-	applyState(true)
+	applyState()
 end
 
-handlePrimaryClick = function()
+local function handlePrimaryClick()
 	if settingsOpen then
 		setSettingsOpen(false)
 	elseif connectionState == "connected" then
@@ -1979,7 +1535,7 @@ handlePrimaryClick = function()
 	end
 end
 
-handleSecondaryClick = function()
+local function handleSecondaryClick()
 	if connectionState == "connecting" then
 		manualDisconnect = true
 		cancelConnect()
@@ -1989,20 +1545,20 @@ handleSecondaryClick = function()
 	end
 end
 
-setStreamOutput = function(on: boolean)
+local function setStreamOutput(on: boolean)
 	streamOutput = on
 	plugin:SetSetting(SETTING_STREAM_OUTPUT, on)
 	applyStreaming()
-	applyState(true)
+	applyState()
 end
 
-toggleAutoConnect = function()
+local function toggleAutoConnect()
 	autoConnect = not autoConnect
 	if autoConnect then
 		manualDisconnect = false
 	end
 	plugin:SetSetting(SETTING_AUTO_CONNECT, autoConnect)
-	applyState(true)
+	applyState()
 end
 
 local function startAutoReconnectLoop()
@@ -2043,12 +1599,22 @@ end
 -- Event wiring
 --------------------------------------------------------------------------------
 
-scroller:GetPropertyChangedSignal("AbsoluteSize"):Connect(layoutPage)
-
-local themeConn: RBXScriptConnection? = nil
-pcall(function()
-	themeConn = settings().Studio.ThemeChanged:Connect(applyThemeColors)
+scroller:GetPropertyChangedSignal("AbsoluteSize"):Connect(applyState)
+settingsButton.MouseButton1Click:Connect(function()
+	setSettingsOpen(true)
 end)
+backButton.MouseButton1Click:Connect(function()
+	setSettingsOpen(false)
+end)
+primary.MouseButton1Click:Connect(handlePrimaryClick)
+secondary.MouseButton1Click:Connect(handleSecondaryClick)
+autoRow.MouseButton1Click:Connect(toggleAutoConnect)
+autoSetting.MouseButton1Click:Connect(toggleAutoConnect)
+for _, control in { outputRow, outputSetting } do
+	control.MouseButton1Click:Connect(function()
+		setStreamOutput(not streamOutput)
+	end)
+end
 
 toggleButton.Click:Connect(function()
 	widget.Enabled = not widget.Enabled
@@ -2057,24 +1623,21 @@ widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 	toggleButton:SetActive(widget.Enabled)
 end)
 
-local function bindInputField(field: InputField, commit: (string) -> boolean)
+local function bindInputField(field: typeof(hostField), commit: (string) -> boolean)
 	field.box.Focused:Connect(function()
-		if not canEditAddress() then
+		if connectionState ~= "disconnected" or settingsOpen then
 			field.box:ReleaseFocus()
 			return
 		end
-		field.focused = true
-		styleInputField(field, true, true)
+		field.stroke.Color = C.focus
 	end)
 	field.box.FocusLost:Connect(function(enterPressed: boolean)
-		field.focused = false
 		local changed = commit(field.box.Text)
 		if connectionState == "disconnected" and changed then
 			connectFailed = false
 		end
-		layoutPage()
-		applyState(true)
-		if enterPressed and canEditAddress() and connectionState == "disconnected" then
+		applyState()
+		if enterPressed and not settingsOpen and connectionState == "disconnected" then
 			manualDisconnect = false
 			task.spawn(connect, false)
 		end
@@ -2086,18 +1649,14 @@ bindInputField(portField, commitPort)
 
 plugin.Unloading:Connect(function()
 	unloading = true
-	setDotState(false, C.green, false, false)
-	if themeConn then
-		themeConn:Disconnect()
-		themeConn = nil
-	end
+	spin:Cancel()
 	disconnect(false)
 	widget:Destroy()
+	sheet:Destroy()
 end)
 
 toggleButton:SetActive(widget.Enabled)
-applyState(false)
-layoutPage()
+applyState()
 if autoConnect and isLoopbackHost(currentHost) then
 	task.defer(connect, true)
 end

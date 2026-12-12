@@ -73,7 +73,7 @@ return Shop
     .unwrap();
 }
 
-fn send_raw_http(port: u16, request: &str) -> (u16, String, String) {
+fn send_http_bytes(port: u16, request: &str) -> Vec<u8> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -81,7 +81,11 @@ fn send_raw_http(port: u16, request: &str) -> (u16, String, String) {
     stream.write_all(request.as_bytes()).unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).unwrap();
-    let raw = String::from_utf8(buf).unwrap();
+    buf
+}
+
+fn send_raw_http(port: u16, request: &str) -> (u16, String, String) {
+    let raw = String::from_utf8(send_http_bytes(port, request)).unwrap();
     let (headers, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
     let status = headers
         .lines()
@@ -248,6 +252,20 @@ fn companion_inspector_security_ingest_cli_and_lockfile_lifecycle() {
     assert!(html_headers.contains("Cross-Origin-Resource-Policy: same-origin"));
     assert!(html_headers.contains("Cache-Control: no-store"));
     assert!(html_body.contains("/inspector/app.js"));
+
+    for (name, font) in [
+        ("inter", rogrid::assets::INTER),
+        ("jetbrains-mono", rogrid::assets::JETBRAINS_MONO),
+    ] {
+        let response = send_http_bytes(
+            port,
+            &format!(
+                "GET /inspector/fonts/{name}.woff2 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: font/woff2\r\n"));
+        assert!(response.ends_with(font));
+    }
 
     let (js_status, _, js_body) = send_raw_http(
         port,
