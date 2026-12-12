@@ -995,14 +995,14 @@ fn write_asset_response(
     stream: &mut TcpStream,
     content_type: &str,
     extra_headers: &str,
-    body: &str,
+    body: &[u8],
 ) {
     let headers = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-store\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(headers.as_bytes());
-    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.write_all(body);
     let _ = stream.flush();
 }
 
@@ -1588,7 +1588,7 @@ fn handle_connection(
                 &mut stream,
                 "text/html; charset=utf-8",
                 "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'\r\n",
-                assets::INSPECTOR_HTML,
+                assets::INSPECTOR_HTML.as_bytes(),
             );
         }
 
@@ -1601,7 +1601,7 @@ fn handle_connection(
                 &mut stream,
                 "text/css; charset=utf-8",
                 "",
-                assets::INSPECTOR_CSS,
+                assets::INSPECTOR_CSS.as_bytes(),
             );
         }
 
@@ -1614,8 +1614,21 @@ fn handle_connection(
                 &mut stream,
                 "application/javascript; charset=utf-8",
                 "",
-                assets::INSPECTOR_JS,
+                assets::INSPECTOR_JS.as_bytes(),
             );
+        }
+
+        "/inspector/fonts/inter.woff2" | "/inspector/fonts/jetbrains-mono.woff2" => {
+            if req.method != "GET" {
+                write_method_not_allowed(&mut stream);
+                return;
+            }
+            let font = if req.path.ends_with("/inter.woff2") {
+                assets::INTER
+            } else {
+                assets::JETBRAINS_MONO
+            };
+            write_asset_response(&mut stream, "font/woff2", "", font);
         }
 
         "/v1/inspect/ping"

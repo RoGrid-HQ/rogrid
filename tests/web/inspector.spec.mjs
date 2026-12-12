@@ -1,4 +1,4 @@
-// Zero-dependency behavioral tests for the embedded V4 Inspector UI (`app.js`).
+// Zero-dependency behavioral tests for the embedded Live Inspector UI (`app.js`).
 // Run with: `node --test tests/web/inspector.spec.mjs`
 
 import test from "node:test";
@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_JS_PATH = path.resolve(__dirname, "../../crates/rogrid/web/inspector/app.js");
 const APP_JS_SOURCE = fs.readFileSync(APP_JS_PATH, "utf8");
+const HTML = fs.readFileSync(path.join(path.dirname(APP_JS_PATH), "index.html"), "utf8");
 
 class FakeClassList {
   constructor(node) {
@@ -89,6 +90,29 @@ class FakeNode {
     this.children = [];
     this._textContent = String(v);
   }
+  append(...children) {
+    for (const child of children) {
+      if (child instanceof FakeNode) this.appendChild(child);
+      else {
+        const node = new FakeNode("#TEXT");
+        node.textContent = child;
+        this.appendChild(node);
+      }
+    }
+  }
+  prepend(fragment) {
+    for (const child of fragment.children) child.parentNode = this;
+    this.children.unshift(...fragment.children);
+    fragment.children = [];
+  }
+  remove() { this.parentNode?.removeChild(this); }
+  replaceChildren(...children) {
+    this.clearCount++;
+    for (const child of this.children) if (child.parentNode === this) child.parentNode = null;
+    this.textContent = "";
+    this.append(...children);
+  }
+  focus() {}
   appendChild(child) {
     if (child.tagName === "#FRAGMENT") {
       for (const c of child.children) {
@@ -172,21 +196,11 @@ class FakeNode {
 }
 
 function createHarness({ hash = "", fetchImpl }) {
-  const ids = [
-    "auth-gate", "auth-form", "auth-input", "auth-error", "workspace",
-    "project-name", "live-dot", "session-label", "stale-pill", "readonly-pill",
-    "session-picker", "session-btn", "session-menu", "pause-btn", "clear-btn",
-    "view-network", "view-state", "view-endpoints", "err-count", "net-search",
-    "net-rows", "net-footer-status", "net-detail", "state-rail-search",
-    "state-rail-list", "state-rail-footer", "state-title", "state-src",
-    "state-entry-bar", "state-snapshot-body", "state-apply-bar",
-    "mutations-count", "mutations-rows", "endpoints-summary", "ep-search",
-    "ep-sort", "ep-rows", "ep-cli-copy", "ep-invoke-card",
-  ];
   const byId = new Map();
-  for (const id of ids) byId.set(id, new FakeNode("div", id));
-  byId.get("session-menu").classList.add("hidden");
-  byId.get("auth-gate").classList.add("hidden");
+  for (const [, tag, id] of HTML.matchAll(/<(\w+)\b[^>]*?\sid="([^"]+)"/g)) {
+    assert.ok(!byId.has(id), "duplicate id " + id);
+    byId.set(id, new FakeNode(tag, id));
+  }
 
   const navTabs = ["network", "state", "endpoints"].map((tab) => {
     const b = new FakeNode("button");
@@ -219,6 +233,7 @@ function createHarness({ hash = "", fetchImpl }) {
     activeElement: null,
     getElementById: (id) => byId.get(id) || null,
     createElement: (tag) => new FakeNode(tag),
+    createElementNS: (_, tag) => new FakeNode(tag),
     createTextNode: (txt) => {
       const n = new FakeNode("#TEXT");
       n._textContent = String(txt);
@@ -238,7 +253,7 @@ function createHarness({ hash = "", fetchImpl }) {
   };
 
   const sandbox = {
-    window: { location: { hash, pathname: "/inspector", search: "" } },
+    window: { location: { host: "127.0.0.1:34873", hash, pathname: "/inspector", search: "" } },
     document,
     sessionStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
@@ -247,6 +262,7 @@ function createHarness({ hash = "", fetchImpl }) {
     history: {
       replaceState: (_s, _t, url) => replacedUrls.push(url),
     },
+    AbortController,
     navigator: {},
     fetch: fetchImpl,
     setTimeout: (fn, ms) => {
@@ -277,19 +293,20 @@ function createHarness({ hash = "", fetchImpl }) {
     storage,
     replacedUrls,
     filterBtns,
+    stateBtns,
     navTabs,
     async flushPoll() {
       // Allow current microtasks to settle, then trigger scheduled timers
-      for (let i = 0; i < 6; i++) await Promise.resolve();
+      await new Promise(setImmediate);
       if (timers.size > 0) {
         const batch = Array.from(timers.entries());
         for (const [id] of batch) timers.delete(id);
         for (const [, entry] of batch) entry.fn();
-        for (let i = 0; i < 6; i++) await Promise.resolve();
+        await new Promise(setImmediate);
       }
     },
     async settle() {
-      for (let i = 0; i < 8; i++) await Promise.resolve();
+      await new Promise(setImmediate);
     },
   };
 }
@@ -536,15 +553,106 @@ test("app.js State tab counts rendered diffs accurately and highlights array pat
   h.navTabs[1].dispatch("click", { target: h.navTabs[1] });
   await h.settle();
 
-  assert.equal(h.byId.get("mutations-count").textContent, "2 diffs (1 write)");
+  assert.equal(h.byId.get("mutations-count").textContent, "2 recorded");
+  assert.equal(h.byId.get("mutations-count").title, "2 diffs (1 write)");
   const mutText = h.byId.get("mutations-rows").textContent;
-  assert.ok(mutText.includes("Profile.data[Alice].inventory[1]"), mutText);
+  assert.ok(mutText.includes("inventory[1]"), mutText);
+  assert.equal(h.byId.get("mutations-rows").children[1].firstChild.title, "Profile.data[Alice].inventory[1]");
   assert.ok(!mutText.includes("inventory.[1]"), mutText);
 
   // Verify the array element row in the State tree received the `changed` highlight
   const treeRows = h.byId.get("state-snapshot-body").children;
   const changedRows = treeRows.filter((r) => r.classList.contains("changed"));
   assert.equal(changedRows.length, 2, "both coins and inventory[1] rows must highlight as changed");
+  assert.ok(h.byId.get("state-title").textContent.includes("Hydrated"));
+  h.stateBtns[1].dispatch("click");
+  assert.deepEqual(JSON.parse(h.byId.get("state-snapshot-body").firstChild.value), { coins: 125, inventory: ["StarterSword"] });
+});
+
+const session = {
+  ok: true, epoch: 1, projectName: "Basic", sessionBuildId: 42, latestBuildId: 43,
+  live: true, staleBuild: true, sessionId: "s1", sessions: [{ sessionId: "s1", live: true }],
+};
+
+function response(data) {
+  return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+}
+
+test("activity counts batched calls, marks warnings, and freezes on pause", async () => {
+  const calls = [];
+  const h = createHarness({
+    hash: "#t=" + "a".repeat(64),
+    fetchImpl: async (url) => {
+      calls.push(url);
+      const next = { ...SAMPLE_EVENTS[0], seq: calls.length, receivedAt: Date.now() };
+      if (calls.length === 2) Object.assign(next, { aggregated: true, count: 15, sizeWarn: true, approxBytes: 884 });
+      return response({ ...session, events: [next] });
+    },
+  });
+  await h.settle();
+  const ui = id => h.byId.get(id);
+  const first = ui("net-rows").firstChild;
+  const clears = ui("net-rows").clearCount;
+  assert.equal(ui("stale").hidden, false);
+  assert.match(ui("stale-current").textContent, /#42/);
+  ui("dismiss").dispatch("click");
+  await h.flushPoll();
+  assert.equal(ui("stale").hidden, true);
+  assert.equal(ui("net-rows").children[1], first);
+  assert.equal(ui("net-rows").clearCount, clears);
+  assert.equal(ui("calls").textContent, "16");
+  assert.equal(ui("warnings").textContent, "1 warning");
+  assert.equal(ui("err-count").textContent, "1");
+  h.filterBtns[3].dispatch("click");
+  assert.equal(ui("net-rows").children.length, 1);
+  assert.match(ui("net-detail").textContent, /Large unreliable payload~884 B/);
+  ui("pause-btn").dispatch("click");
+  await h.flushPoll();
+  assert.equal(calls.length, 2);
+  assert.equal(ui("status").textContent, "Paused");
+  ui("clear-btn").dispatch("click");
+  assert.equal(ui("calls").textContent, "0");
+  assert.equal(ui("net-detail").hidden, true);
+  ui("pause-btn").dispatch("click");
+  await h.settle();
+  assert.match(calls[2], /since=2/);
+  assert.equal(ui("calls").textContent, "1");
+  assert.equal(ui("net-rows").children.length, 0);
+});
+
+test("an ended session opens from the waiting screen and stays selected across views", async () => {
+  const requests = [];
+  const ended = { ...session, live: false, sessions: [{ sessionId: "s1", live: false, eventCount: 2, failureCount: 1 }] };
+  const endpoints = [
+    { key: "Shop::buyItem", src: "Shop.luau:2", kind: "request", calls: 1, rejections: 1, maxMs: 0.2 },
+    { key: "Hud::notify", src: "Hud.luau:5", kind: "event", calls: 10, sizeWarnings: 1, maxMs: 0.1 },
+  ];
+  const h = createHarness({
+    hash: "#t=" + "b".repeat(64),
+    fetchImpl: async url => {
+      requests.push(url);
+      return response({ ...ended, events: SAMPLE_EVENTS, endpoints });
+    },
+  });
+  await h.settle();
+  const ui = id => h.byId.get(id);
+  assert.equal(ui("waiting").hidden, false);
+  ui("recent-list").firstChild.dispatch("click");
+  await h.settle();
+  assert.equal(ui("waiting").hidden, true);
+  assert.equal(ui("session-label").textContent, "Ended");
+  h.navTabs[2].dispatch("click");
+  await h.settle();
+  assert.match(requests.at(-1), /endpoints\?session=s1/);
+  assert.match(ui("ep-rows").firstChild.textContent, /Shop.buyItem/);
+  ui("ep-sort").value = "calls";
+  ui("ep-sort").dispatch("change");
+  assert.match(ui("ep-rows").firstChild.textContent, /Hud.notify/);
+  ui("ep-search").value = "shop.luau";
+  ui("ep-search").dispatch("input");
+  assert.equal(ui("ep-rows").children.length, 1);
+  ui("clear-btn").dispatch("click");
+  assert.match(ui("ep-rows").textContent, /Unused/);
 });
 
 test("app.js Interactive State rail filter, inline edit -> POST /v1/inspect/command, privateMap viewers, and --read-only lock", async () => {
@@ -891,4 +999,90 @@ test("app.js renders savedState and mirrorState in dedicated rail groups as read
   profileBtn.dispatch("click", { target: profileBtn });
   assert.equal(h.byId.get("state-snapshot-body").querySelectorAll(".inline-val-btn").length, 0, "savedState must not render inline edit buttons");
   assert.ok(h.byId.get("state-entry-bar").textContent.includes("Read-only (DataStore-backed)"));
+});
+
+test("replay uses the captured player and arguments, preserves the result, and closes when access changes", async () => {
+  const commands = [];
+  let readOnly = false;
+  const h = createHarness({
+    hash: "#t=" + "a".repeat(64),
+    fetchImpl: async (url, opts) => {
+      if (opts.method === "POST") {
+        commands.push(JSON.parse(opts.body));
+        return response({ id: "cmd-replay" });
+      }
+      if (url.endsWith("/cmd-replay")) return response({ status: "completed", result: { outcome: "ok", reply: false } });
+      return response({ ...session, readOnly, events: SAMPLE_EVENTS });
+    },
+  });
+  await h.settle();
+  const detail = h.byId.get("net-detail");
+  const replay = () => detail.querySelectorAll(".btn").find(b => b.getAttribute("aria-label") === "Replay");
+  replay().dispatch("click");
+  const form = detail.querySelector(".invoke");
+  const args = form.querySelector(".mono");
+  assert.deepEqual(JSON.parse(args.value), SAMPLE_EVENTS[1].args);
+  args.value = "{}";
+  form.querySelector(".primary-btn").dispatch("click");
+  await h.settle();
+  assert.match(form.textContent, /must be a JSON array/);
+  assert.equal(commands.length, 0);
+  args.value = '["compass",2]';
+  form.querySelector(".primary-btn").dispatch("click");
+  await h.settle();
+  assert.deepEqual(commands, [{
+    kind: "callEndpoint", endpoint: "Shop::buyItem", player: 2, args: ["compass", 2], raw: false, sessionId: "s1",
+  }]);
+  assert.match(detail.textContent, /reply: false/);
+  readOnly = true;
+  await h.flushPoll();
+  assert.equal(replay(), undefined);
+  assert.equal(detail.querySelector(".invoke"), null);
+});
+
+test("public map commands target numeric keys and never submit invalid JSON or a removed row", async () => {
+  const commands = [];
+  const values = { 12: { count: 6 } };
+  const h = createHarness({
+    hash: "#t=" + "a".repeat(64),
+    fetchImpl: async (url, opts) => {
+      if (opts.method === "POST") {
+        const cmd = JSON.parse(opts.body);
+        commands.push(cmd);
+        if (cmd.action === "add") values[cmd.key] = { count: 1 };
+        if (cmd.action === "remove") delete values[cmd.key];
+        return response({ id: "cmd-map" });
+      }
+      if (url.endsWith("/cmd-map")) return response({ status: "completed", result: {} });
+      return response({ ...session, events: [], global: {
+        "Shop::stock": { stateKind: "publicMap", keyKind: "number", value: values },
+      } });
+    },
+  });
+  await h.settle();
+  h.navTabs[1].dispatch("click");
+  await h.settle();
+  const bar = h.byId.get("state-entry-bar");
+  const apply = h.byId.get("state-apply-bar");
+  const action = label => bar.querySelectorAll(".btn").find(b => b.getAttribute("aria-label") === label);
+  bar.querySelectorAll(".control").find(c => c.tagName === "INPUT").value = "17";
+  action("Add").dispatch("click");
+  await h.settle();
+  assert.equal(bar.querySelector(".entry-select").value, "17");
+  h.stateBtns[1].dispatch("click");
+  const editor = h.byId.get("state-snapshot-body").firstChild;
+  editor.value = "{";
+  editor.dispatch("input");
+  assert.equal(apply.querySelector(".primary-btn").disabled, true);
+  assert.match(apply.textContent, /Invalid JSON/);
+  editor.value = '{"count":5}';
+  editor.dispatch("input");
+  apply.querySelector(".primary-btn").dispatch("click");
+  await h.settle();
+  action("Remove").dispatch("click");
+  await h.settle();
+  assert.equal(bar.querySelector(".entry-select").value, "12");
+  assert.deepEqual(commands.map(c => [c.action, c.key]), [["add", 17], ["replace", 17], ["remove", 17]]);
+  assert.deepEqual(commands[1].value, { count: 5 });
+  assert.equal(apply.querySelector(".primary-btn"), null);
 });
