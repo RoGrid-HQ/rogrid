@@ -20,7 +20,7 @@ use crate::emitter::codecs::resolve_endpoint_wire;
 use crate::fs_util;
 use crate::ir::{
     EndpointDef, EndpointKind, EndpointOptions, EndpointWire, MapKeyKind, ModuleIR, ParamDef,
-    ProjectIR, PropertyAccess, Realm, StateDef, StateKind, TagBindingDef, TypeIR,
+    ProjectIR, PropertyAccess, Realm, Scope, StateDef, StateKind, TagBindingDef, TypeIR,
 };
 use crate::parser::types::{
     ModuleTypeTable, TypeIndex, extract_ident, infer_literal_type, node_span, register_type_decl,
@@ -62,6 +62,7 @@ impl DataStoreAdapter {
 }
 
 struct ParsedFile {
+    scope: Scope,
     realm: Realm,
     module_path: String,
     source_file: PathBuf,
@@ -87,17 +88,60 @@ pub fn parse_project_with_wire_override(
     let mut parsed_files: Vec<ParsedFile> = Vec::new();
     let mut type_index = TypeIndex::default();
 
-    let mut realms = vec![
-        (Realm::Shared, project_root.join(&config.paths.shared)),
-        (Realm::Server, project_root.join(&config.paths.server)),
-        (Realm::Client, project_root.join(&config.paths.client)),
+    let mut scan_roots: Vec<(Scope, Realm, PathBuf)> = vec![
+        (
+            Scope::Global,
+            Realm::Shared,
+            project_root.join(&config.paths.shared),
+        ),
+        (
+            Scope::Global,
+            Realm::Server,
+            project_root.join(&config.paths.server),
+        ),
+        (
+            Scope::Global,
+            Realm::Client,
+            project_root.join(&config.paths.client),
+        ),
     ];
     if config.is_first_realm_active(project_root) {
-        realms.push((Realm::First, project_root.join(config.resolved_first_rel())));
+        scan_roots.push((
+            Scope::Global,
+            Realm::First,
+            project_root.join(config.resolved_first_rel()),
+        ));
+    }
+
+    for group_id in config.groups.keys() {
+        for realm in [Realm::Shared, Realm::Server, Realm::Client, Realm::First] {
+            let dir = rewriter::scope_realm_root(
+                project_root,
+                config,
+                &Scope::Group(group_id.clone()),
+                realm,
+            );
+            if dir.is_dir() {
+                scan_roots.push((Scope::Group(group_id.clone()), realm, dir));
+            }
+        }
+    }
+    for place_id in config.places.keys() {
+        for realm in [Realm::Shared, Realm::Server, Realm::Client, Realm::First] {
+            let dir = rewriter::scope_realm_root(
+                project_root,
+                config,
+                &Scope::Place(place_id.clone()),
+                realm,
+            );
+            if dir.is_dir() {
+                scan_roots.push((Scope::Place(place_id.clone()), realm, dir));
+            }
+        }
     }
 
     // Pass 1: Read & parse every Luau source file and build the project-wide TypeIndex.
-    for (realm, root_dir) in &realms {
+    for (scope, realm, root_dir) in &scan_roots {
         for file in fs_util::collect_luau_files(root_dir) {
             if *realm == Realm::First
                 && let Some(file_name) = file.file_name().and_then(|n| n.to_str())
@@ -109,15 +153,14 @@ pub fn parse_project_with_wire_override(
                     Diagnostic::error(
                         codes::API_DISALLOWED_REALM,
                         format!(
-                            "Rojo script suffix `{file_name}` is not allowed inside `{}/`",
-                            config.paths.first
+                            "Rojo script suffix `{file_name}` is not allowed inside `{}`",
+                            fs_util::to_posix(root_dir)
                         ),
                     )
                     .with_file(file)
-                    .with_help(format!(
-                        "use `{}/main.luau` as the single ReplicatedFirst entry point and plain `.luau` modules for helpers",
-                        config.paths.first
-                    )),
+                    .with_help(
+                        "use `first/main.luau` as the ReplicatedFirst entry point and plain `.luau` modules for helpers",
+                    ),
                 );
                 continue;
             }
@@ -125,6 +168,22 @@ pub fn parse_project_with_wire_override(
             else {
                 continue;
             };
+            if is_init && module_path == "init" {
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::CONFIG_INVALID,
+                        format!(
+                            "`init.luau` cannot be placed directly at realm root `{}`",
+                            fs_util::to_posix(root_dir)
+                        ),
+                    )
+                    .with_file(file)
+                    .with_help(
+                        "rename it to `main.luau` for an entry point or move it into a subfolder like `ui/init.luau`",
+                    ),
+                );
+                continue;
+            }
 
             let source = match fs::read_to_string(&file) {
                 Ok(s) => s,
@@ -214,10 +273,13 @@ pub fn parse_project_with_wire_override(
                     } else {
                         datastore_aliases.push((local_name, ds_adapter));
                     }
-                } else if let Some((target_realm, target_mod)) =
+                } else if let Some((target_scope, target_realm, target_mod)) =
                     rewriter::resolve_alias_to_key(&req_path)
                 {
-                    imports.insert(local_name, (target_realm, target_mod, req_path));
+                    imports.insert(
+                        local_name,
+                        (target_scope, target_realm, target_mod, req_path),
+                    );
                 }
             }
 
@@ -273,9 +335,10 @@ pub fn parse_project_with_wire_override(
 
             type_index
                 .modules
-                .insert((*realm, module_path.clone()), mod_types);
+                .insert((scope.clone(), *realm, module_path.clone()), mod_types);
 
             parsed_files.push(ParsedFile {
+                scope: scope.clone(),
                 realm: *realm,
                 module_path,
                 source_file: file,
@@ -306,6 +369,7 @@ pub fn parse_project_with_wire_override(
         let rw = rewriter::rewrite_module_with_requires(
             &pf.source,
             &pf.requires,
+            &pf.scope,
             pf.realm,
             &pf.module_path,
             pf.is_init,
@@ -342,6 +406,7 @@ pub fn parse_project_with_wire_override(
         }
 
         modules.push(ModuleIR {
+            scope: pf.scope,
             realm: pf.realm,
             module_path: pf.module_path,
             source_file: pf.source_file,
@@ -361,10 +426,10 @@ pub fn parse_project_with_wire_override(
     }
 
     // Pass 2b: Detect dot-joined Roblox chunk path collisions (e.g. `a.b.luau` vs `a/b.luau`)
-    let mut seen_dot_paths: HashMap<(Realm, String), (String, PathBuf)> = HashMap::new();
+    let mut seen_dot_paths: HashMap<(Scope, Realm, String), (String, PathBuf)> = HashMap::new();
     for m in &modules {
         let dot_path = m.module_path.replace('/', ".");
-        let key = (m.realm, dot_path.clone());
+        let key = (m.scope.clone(), m.realm, dot_path.clone());
         if let Some((prev_module_path, _)) = seen_dot_paths.get(&key) {
             diagnostics.push(
                 Diagnostic::error(
@@ -388,18 +453,20 @@ pub fn parse_project_with_wire_override(
         }
     }
 
-    // Pass 3: Verify every `@net/server/<M>` and `@net/client/<M>` import targets a module
+    // Pass 3: Verify every `@net/*` import targets a module
     // that actually declares at least one RoGrid endpoint or replicated state.
-    let modules_with_net_exports: HashSet<(Realm, &str)> = modules
+    let modules_with_net_exports: HashSet<(&Scope, Realm, &str)> = modules
         .iter()
         .filter(|m| !m.endpoints.is_empty() || !m.states.is_empty())
-        .map(|m| (m.realm, m.module_path.as_str()))
+        .map(|m| (&m.scope, m.realm, m.module_path.as_str()))
         .collect();
 
     for (source_file, net_ref) in &all_net_imports {
-        if !modules_with_net_exports
-            .contains(&(net_ref.target_realm, net_ref.target_module.as_str()))
-        {
+        if !modules_with_net_exports.contains(&(
+            &net_ref.target_scope,
+            net_ref.target_realm,
+            net_ref.target_module.as_str(),
+        )) {
             diagnostics.push(
                 Diagnostic::error(
                     codes::IMPORT_INVALID_NET_TARGET,
@@ -419,13 +486,28 @@ pub fn parse_project_with_wire_override(
         }
     }
 
-    let world_data = match world::load_world_data(project_root, config) {
+    let mut world_data = match world::load_world_data(project_root, config) {
         Ok(w) => w,
         Err(diag) => {
             diagnostics.push(diag);
             world::WorldData::default()
         }
     };
+    if config.is_multi_place() {
+        match world::load_union_world_tags(project_root, config) {
+            Ok((union_tags, warnings)) => {
+                world_data.tags = union_tags;
+                for w in warnings {
+                    if !world_data.warnings.contains(&w) {
+                        world_data.warnings.push(w);
+                    }
+                }
+            }
+            Err(diag) => {
+                diagnostics.push(diag);
+            }
+        }
+    }
 
     // Pass 4: Resolve compile-time wire mode (`standard` or `buffer`) and reliable batching per endpoint,
     // validating buffer-wire constraints on buffer endpoints and explicitly batched endpoints.
@@ -485,6 +567,7 @@ pub fn parse_project_with_wire_override(
     Ok(ProjectIR {
         project_name: config.project.name.clone(),
         project_root: project_root.to_path_buf(),
+        place_id: None,
         modules,
         wire,
         batch: project_batch,
@@ -1364,7 +1447,7 @@ fn extract_module_declarations(
     }
 
     // Validate top-level `RoGrid.tag(...)` declarations
-    let current_key = (pf.realm, pf.module_path.clone());
+    let current_key = (pf.scope.clone(), pf.realm, pf.module_path.clone());
     for call in tag_candidates {
         let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
         if matches!(pf.realm, Realm::Shared | Realm::First) {
@@ -1934,7 +2017,7 @@ fn validate_state_declaration<'a>(
     func_args: &'a FunctionArgs,
     call_span: SourceSpan,
     type_index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     local_const_defs: &HashMap<
         String,
         (
@@ -2059,7 +2142,7 @@ fn validate_datastore_store_declaration<'a>(
     func_args: &'a FunctionArgs,
     call_span: SourceSpan,
     type_index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     local_const_defs: &HashMap<
         String,
         (
@@ -2228,7 +2311,7 @@ fn validate_state_value_expr<'a>(
     init_expr: &'a Expression,
     call_span: SourceSpan,
     type_index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     local_const_defs: &HashMap<
         String,
         (
@@ -2412,7 +2495,7 @@ fn validate_map_state_declaration(
     arg_list: &[&Expression],
     call_span: SourceSpan,
     type_index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<StateDef> {
     let ctor_name = kind.as_str();

@@ -1,6 +1,5 @@
-sync = "rojo"
-package_manager = "none"
-
 [project]
 name = "rogrid-basic"
-out = "basic.rbxl"
+sync = "rojo"
+package_manager = "none"
+out = "dist/basic.rbxl"

@@ -250,11 +250,10 @@ pub fn init_project(options: InitOptions) -> Result<InitResult, Vec<Diagnostic>>
 
     // 1. rogrid.toml
     let rogrid_toml = format!(
-        r#"sync = "{}"
-package_manager = "{}"
-
-[project]
+        r#"[project]
 name = "{project_name}"
+sync = "{}"
+package_manager = "{}"
 "#,
         sync.as_str(),
         pm.as_str()
@@ -396,7 +395,7 @@ fn update_gitignore(project_root: &Path, pm: PackageManagerKind) -> Result<(), V
         Vec::new()
     };
 
-    let mut required = vec![".rogrid/", "*.rbxl", "*.rbxlx"];
+    let mut required = vec![".rogrid/", "dist/", "ejected/", "*.rbxl.lock"];
     match pm {
         PackageManagerKind::Wally => {
             required.push("Packages/");
@@ -450,7 +449,14 @@ fn write_vscode_settings(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut required_globs = vec![".rogrid/out/**", ".rogrid/.staging-*/**"];
+    let mut required_globs = vec![
+        ".rogrid/out/**",
+        ".rogrid/release-out/**",
+        ".rogrid/places/**",
+        ".rogrid/worlds/**",
+        ".rogrid/.staging-*/**",
+        "ejected/**",
+    ];
     match pm {
         PackageManagerKind::Pesde => {
             required_globs.push("roblox_packages/**");
@@ -478,6 +484,9 @@ fn write_vscode_settings(
         .cloned()
         .unwrap_or_default();
     search_exclude.insert("**/.rogrid/out".to_string(), json!(true));
+    search_exclude.insert("**/.rogrid/release-out".to_string(), json!(true));
+    search_exclude.insert("**/.rogrid/places".to_string(), json!(true));
+    search_exclude.insert("**/.rogrid/worlds".to_string(), json!(true));
     search_exclude.insert("**/.rogrid/.staging-*".to_string(), json!(true));
     obj.insert("search.exclude".to_string(), Value::Object(search_exclude));
 
@@ -487,6 +496,9 @@ fn write_vscode_settings(
         .cloned()
         .unwrap_or_default();
     watcher_exclude.insert("**/.rogrid/out/**".to_string(), json!(true));
+    watcher_exclude.insert("**/.rogrid/release-out/**".to_string(), json!(true));
+    watcher_exclude.insert("**/.rogrid/places/**".to_string(), json!(true));
+    watcher_exclude.insert("**/.rogrid/worlds/**".to_string(), json!(true));
     watcher_exclude.insert("**/.rogrid/.staging-*/**".to_string(), json!(true));
     obj.insert(
         "files.watcherExclude".to_string(),

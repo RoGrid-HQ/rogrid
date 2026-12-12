@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 
 use crate::assets;
 
-use crate::config::RoGridConfig;
+use crate::config::{ResolvedPlaceConfig, RoGridConfig};
 use crate::diagnostics::{Diagnostic, codes};
 use crate::fs_util;
 use crate::ir::{ProjectIR, Realm};
@@ -220,9 +220,53 @@ pub struct EmitOutput {
     pub sourcemap_json: PathBuf,
 }
 
-/// Emits `.rogrid/` in `EmitMode::Dev` (compiled line-preserved output, bundled runtime,
-/// validators/schema, typed editor stubs, auto-boot scripts, root `.luaurc`, `default.project.json`,
-/// `sourcemap.json`). Refuses symlinks and Windows junctions across all target paths.
+/// Emits only editor-facing artifacts from the full (unfiltered) project IR:
+/// - Root `.luaurc`
+/// - `.rogrid/stubs/` (union of all scopes so single-place `dev` never deletes sibling stubs)
+/// - Root `.rogrid/sourcemap.json` (union of all scopes + active/default place's world/tree)
+///
+/// Never touches `.rogrid/out/`, `.rogrid/release-out/`, or any `.project.json`.
+pub fn emit_editor_files(
+    full_ir: &ProjectIR,
+    config: &RoGridConfig,
+    world_place: &ResolvedPlaceConfig,
+    cached_packages: Option<&project::CachedPackageNodes>,
+) -> Result<(), Diagnostic> {
+    let project_root = &full_ir.project_root;
+    let rogrid_dir = project_root.join(".rogrid");
+    let stubs_dir = rogrid_dir.join("stubs");
+
+    fs_util::ensure_no_symlink_or_escape(project_root, &rogrid_dir)?;
+    fs_util::ensure_no_symlink_or_escape(project_root, &stubs_dir)?;
+    sweep_stale_staging_dirs(project_root, &rogrid_dir);
+
+    let stage_id = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stage_stubs = rogrid_dir.join(format!(".staging-stubs-{pid}-{stage_id}"));
+    let _stage_stubs_guard = StagingDirGuard {
+        project_root,
+        dir: stage_stubs.clone(),
+    };
+    fs_util::safe_create_dir_all(project_root, &stage_stubs)?;
+
+    stubs::emit_editor_stubs(full_ir, config, &stage_stubs).map_err(|e| {
+        Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit stubs: {e}"))
+    })?;
+    sync_dir_incremental(project_root, &stage_stubs, &stubs_dir, &[])?;
+
+    project::emit_root_luaurc(project_root, config, full_ir.has_first_modules())?;
+    project::emit_sourcemap_json_to(
+        full_ir,
+        config,
+        world_place,
+        &rogrid_dir.join("sourcemap.json"),
+        cached_packages,
+    )?;
+
+    Ok(())
+}
+
+/// Emits `.rogrid/` in `EmitMode::Dev` for a single-place or default-place project.
 pub fn emit_project(ir: &ProjectIR, config: &RoGridConfig) -> Result<EmitOutput, Diagnostic> {
     emit_project_with_mode(ir, config, EmitMode::Dev, 1)
 }
@@ -258,16 +302,60 @@ pub fn emit_project_with_packages(
     dev_keys: Option<&crate::inspector_commands::DevInspectorKeys>,
     cached_packages: Option<&project::CachedPackageNodes>,
 ) -> Result<EmitOutput, Diagnostic> {
-    let project_root = &ir.project_root;
-    let rogrid_dir = project_root.join(".rogrid");
-    let (out_name, project_json_name) = match mode {
-        EmitMode::Dev => ("out", "default.project.json"),
-        EmitMode::Release => ("release-out", "release.project.json"),
+    let place = config.default_or_single_place()?;
+    let place_ir = if place.is_multi_place {
+        ir.filter_for_place(&place, ir.world.clone())
+    } else {
+        ir.clone()
     };
-    let out_dir = rogrid_dir.join(out_name);
+    let dev_meta = bootstrap::DevBootMeta {
+        build_id: dev_build_id,
+        place_name: Some(&place.id),
+        companion_port: None,
+        keys: if mode == EmitMode::Dev {
+            dev_keys
+        } else {
+            None
+        },
+    };
+    emit_place_with_options(
+        &place_ir,
+        Some(ir),
+        config,
+        &place,
+        mode,
+        &dev_meta,
+        false,
+        cached_packages,
+    )
+}
+
+/// Emits compiled artifacts for one resolved place (`place_ir`).
+///
+/// - When `mode == EmitMode::Dev` and `full_ir` is `Some`, updates `.luaurc`, `.rogrid/stubs/`
+///   (across ALL scopes), and root `.rogrid/sourcemap.json` from `full_ir`, and also emits
+///   per-place `.rogrid/places/<id>/sourcemap.json` when multi-place.
+/// - When `mode == EmitMode::Release`, writes ONLY into `place.release_out_dir()` and
+///   `place.release_project_json_path()`, with zero dev inspector code or metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_place_with_options(
+    place_ir: &ProjectIR,
+    full_ir: Option<&ProjectIR>,
+    config: &RoGridConfig,
+    place: &ResolvedPlaceConfig,
+    mode: EmitMode,
+    dev_meta: &bootstrap::DevBootMeta<'_>,
+    allow_local: bool,
+    cached_packages: Option<&project::CachedPackageNodes>,
+) -> Result<EmitOutput, Diagnostic> {
+    let project_root = &place_ir.project_root;
+    let rogrid_dir = project_root.join(".rogrid");
+    let out_dir = match mode {
+        EmitMode::Dev => place.dev_out_dir(project_root),
+        EmitMode::Release => place.release_out_dir(project_root),
+    };
     let stubs_dir = rogrid_dir.join("stubs");
 
-    // Verify `.rogrid`, target out dir, and (in Dev) `.rogrid/stubs` are not symlinks/junctions.
     fs_util::ensure_no_symlink_or_escape(project_root, &rogrid_dir)?;
     fs_util::ensure_no_symlink_or_escape(project_root, &out_dir)?;
     if mode == EmitMode::Dev {
@@ -275,69 +363,66 @@ pub fn emit_project_with_packages(
     }
     sweep_stale_staging_dirs(project_root, &rogrid_dir);
 
-    // Emit into isolated staging dirs inside `.rogrid/`, then sync incrementally into `out_dir` /
-    // `stubs_dir` so Rojo / Argon / Luau-LSP never observe mapped directories disappearing mid-rebuild.
     let stage_id = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let stage_out = rogrid_dir.join(format!(".staging-{out_name}-{pid}-{stage_id}"));
+    let mode_tag = match mode {
+        EmitMode::Dev => "out",
+        EmitMode::Release => "release-out",
+    };
+    let stage_out = rogrid_dir.join(format!(".staging-{mode_tag}-{pid}-{stage_id}"));
     let _stage_out_guard = StagingDirGuard {
         project_root,
         dir: stage_out.clone(),
     };
-    let stage_stubs = rogrid_dir.join(format!(".staging-stubs-{pid}-{stage_id}"));
-    let _stage_stubs_guard = if mode == EmitMode::Dev {
-        Some(StagingDirGuard {
-            project_root,
-            dir: stage_stubs.clone(),
-        })
-    } else {
-        None
-    };
 
     fs_util::safe_create_dir_all(
         project_root,
-        &stage_out.join("ReplicatedStorage").join("Shared"),
+        &stage_out
+            .join("ReplicatedStorage")
+            .join("RoGrid")
+            .join("Shared"),
     )?;
     fs_util::safe_create_dir_all(
         project_root,
-        &stage_out.join("ServerScriptService").join("Server"),
+        &stage_out
+            .join("ServerScriptService")
+            .join("RoGrid")
+            .join("Server"),
     )?;
     fs_util::safe_create_dir_all(
         project_root,
         &stage_out
             .join("StarterPlayer")
             .join("StarterPlayerScripts")
+            .join("RoGrid")
             .join("Client"),
     )?;
-    if ir.has_first_modules() {
+    let first_layout = project::ReplicatedFirstLayout::from_ir(place_ir);
+    if first_layout.is_active() {
         fs_util::safe_create_dir_all(
             project_root,
-            &stage_out.join("ReplicatedFirst").join("First"),
+            &stage_out.join("ReplicatedFirst").join("RoGrid"),
         )?;
     }
-    if mode == EmitMode::Dev {
-        fs_util::safe_create_dir_all(project_root, &stage_stubs)?;
-    }
 
-    // 1. Emit compiled user modules (exact line-preserving output)
-    for m in &ir.modules {
-        let realm_out_base = match m.realm {
-            Realm::Shared => stage_out.join("ReplicatedStorage").join("Shared"),
-            Realm::Server => stage_out.join("ServerScriptService").join("Server"),
+    // 1. Emit compiled user modules (exact line-preserving output inside `<Service>/RoGrid/`).
+    for m in &place_ir.modules {
+        let rogrid_base = match m.realm {
+            Realm::Shared => stage_out.join("ReplicatedStorage").join("RoGrid"),
+            Realm::Server => stage_out.join("ServerScriptService").join("RoGrid"),
             Realm::Client => stage_out
                 .join("StarterPlayer")
                 .join("StarterPlayerScripts")
-                .join("Client"),
-            Realm::First => stage_out.join("ReplicatedFirst").join("First"),
+                .join("RoGrid"),
+            Realm::First => stage_out.join("ReplicatedFirst").join("RoGrid"),
         };
 
-        let dest = stubs::module_file_path(&realm_out_base, &m.module_path, m.is_init);
+        let rel = m.emitted_rel_path();
+        let dest = stubs::module_file_path(&rogrid_base, &rel, m.is_init);
 
-        // Entry scripts (`src/server/main.luau` / `src/client/main.luau` / `src/first/main.luau`),
-        // tag behavior modules, `RoGrid.onPlayer(...)` hook modules, and modules importing auto-boot
-        // `@rogrid/*` submodules are required as ModuleScripts by `RoGridBoot.*` / `RoGridFirst`.
-        // Append `\nreturn nil\n` at the VERY END if they don't already end with a return statement
-        // — preserving line numbers 1..N 1:1 with `src/`.
+        // Entry scripts (`main.luau` in Global/Group/Place), tag behavior modules,
+        // `RoGrid.onPlayer(...)` hook modules, and modules importing auto-boot `@rogrid/*`
+        // submodules are required as ModuleScripts by `RoGridBoot.*` / `RoGridFirst`.
         let is_auto_booted = match m.realm {
             Realm::Server | Realm::Client => m.module_path == "main" || m.is_auto_booted(),
             Realm::First => m.module_path == "main",
@@ -356,51 +441,43 @@ pub fn emit_project_with_packages(
         fs_util::safe_write_file(project_root, &dest, content)?;
     }
 
-    // 2. Emit bundled runtime (Dev also emits server-only `ServerScriptService/RoGridInspector.luau`)
-    // and tree-shaken `@rogrid/*` submodules actually imported by user code.
+    // 2. Emit bundled runtime (`ReplicatedStorage/RoGrid/Runtime/` + dev-only
+    // `ServerScriptService/RoGrid/RoGridInspector.luau`) and tree-shaken `@rogrid/*` submodules.
     emit_runtime(&stage_out, mode).map_err(|e| {
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit runtime: {e}"))
     })?;
-    emit_submodules(ir, config, &stage_out).map_err(|e| {
+    emit_submodules(place_ir, config, place, &stage_out).map_err(|e| {
         Diagnostic::error(
             codes::BUILD_FAILED,
             format!("failed to emit submodules: {e}"),
         )
     })?;
 
-    // 3. Emit generated Schema.luau with runtime validators & revision hash
-    validators::emit_schema(ir, &stage_out).map_err(|e| {
+    // 3. Emit generated `ReplicatedStorage/RoGrid/Runtime/Schema.luau`.
+    validators::emit_schema(place_ir, &stage_out).map_err(|e| {
         Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit schema: {e}"))
     })?;
 
-    // 4. Emit typed editor stubs (Dev) & runtime Net proxies
-    match mode {
-        EmitMode::Dev => {
-            stubs::emit_stubs_and_proxies(ir, &stage_stubs, &stage_out).map_err(|e| {
-                Diagnostic::error(codes::BUILD_FAILED, format!("failed to emit stubs: {e}"))
-            })?;
-        }
-        EmitMode::Release => {
-            stubs::emit_proxies_only(ir, &stage_out).map_err(|e| {
-                Diagnostic::error(
-                    codes::BUILD_FAILED,
-                    format!("failed to emit net proxies: {e}"),
-                )
-            })?;
-        }
-    }
+    // 4. Emit runtime Net proxies into `ReplicatedStorage/RoGrid/Net/`.
+    stubs::emit_proxies_only(place_ir, &stage_out).map_err(|e| {
+        Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!("failed to emit net proxies: {e}"),
+        )
+    })?;
 
-    // 5. Emit server & client auto-boot scripts (including server-only tag metadata & dev inspector hook)
+    // 5. Emit server, client, and optional ReplicatedFirst auto-boot scripts.
+    let effective_dev_meta = if mode == EmitMode::Dev {
+        dev_meta.clone()
+    } else {
+        bootstrap::DevBootMeta::default()
+    };
     bootstrap::emit_bootstrap_scripts(
-        ir,
+        place_ir,
         &stage_out,
         mode,
-        dev_build_id,
-        if mode == EmitMode::Dev {
-            dev_keys
-        } else {
-            None
-        },
+        &place.groups,
+        &effective_dev_meta,
     )
     .map_err(|e| {
         Diagnostic::error(
@@ -409,41 +486,44 @@ pub fn emit_project_with_packages(
         )
     })?;
 
-    // Sync staged trees atomically into the live target dirs without removing mapped realm dirs.
-    sync_dir_incremental(
-        project_root,
-        &stage_out,
-        &out_dir,
-        &[
-            "ReplicatedStorage/Shared",
-            "ReplicatedStorage/RoGrid",
-            "ReplicatedStorage/Net",
-            "ServerScriptService/Server",
-            "StarterPlayer/StarterPlayerScripts/Client",
-        ],
-    )?;
-    if mode == EmitMode::Dev {
-        sync_dir_incremental(project_root, &stage_stubs, &stubs_dir, &[])?;
+    // Sync staged tree atomically into live `out_dir` without removing mounted `RoGrid/` folders.
+    let mut preserved: Vec<&str> = vec![
+        "ReplicatedStorage/RoGrid",
+        "ReplicatedStorage/RoGrid/Runtime",
+        "ReplicatedStorage/RoGrid/Shared",
+        "ReplicatedStorage/RoGrid/Net",
+        "ServerScriptService/RoGrid",
+        "ServerScriptService/RoGrid/Server",
+        "StarterPlayer/StarterPlayerScripts/RoGrid",
+        "StarterPlayer/StarterPlayerScripts/RoGrid/Client",
+    ];
+    if first_layout.is_active() {
+        preserved.push("ReplicatedFirst/RoGrid");
     }
+    sync_dir_incremental(project_root, &stage_out, &out_dir, &preserved)?;
 
-    // 6. Emit project files (Release writes isolated `.rogrid/release.project.json` without clobbering dev files)
-    match mode {
-        EmitMode::Dev => {
-            project::emit_project_files_with_packages(ir, config, &rogrid_dir, cached_packages)?;
+    // 6. Emit `.project.json` and (in Dev) editor files + per-place sourcemap.
+    let is_release = mode == EmitMode::Release;
+    let project_json =
+        project::emit_place_project_json(place_ir, config, place, is_release, allow_local)?;
+
+    if mode == EmitMode::Dev {
+        if let Some(full) = full_ir {
+            emit_editor_files(full, config, place, cached_packages)?;
         }
-        EmitMode::Release => {
-            project::emit_rojo_project_json_to(
-                ir,
+        if place.is_multi_place {
+            project::emit_sourcemap_json_to(
+                place_ir,
                 config,
-                &rogrid_dir,
-                out_name,
-                project_json_name,
+                place,
+                &place.place_sourcemap_path(project_root),
+                cached_packages,
             )?;
         }
     }
 
     Ok(EmitOutput {
-        project_json: rogrid_dir.join(project_json_name),
+        project_json,
         sourcemap_json: rogrid_dir.join("sourcemap.json"),
         rogrid_dir,
         out_dir,
@@ -451,26 +531,29 @@ pub fn emit_project_with_packages(
     })
 }
 
-/// Emits the bundled Luau runtime directly into `<out_dir>/ReplicatedStorage/RoGrid/`.
+/// Emits the bundled Luau runtime directly into `<out_dir>/ReplicatedStorage/RoGrid/Runtime/`.
 /// In `EmitMode::Dev`, also emits the server-only dev inspector module into
-/// `<out_dir>/ServerScriptService/RoGridInspector.luau` (never under `ReplicatedStorage`).
+/// `<out_dir>/ServerScriptService/RoGrid/RoGridInspector.luau` (never under `ReplicatedStorage`).
 fn emit_runtime(out_dir: &Path, mode: EmitMode) -> anyhow::Result<()> {
-    let rogrid_dir = out_dir.join("ReplicatedStorage").join("RoGrid");
-    fs::create_dir_all(&rogrid_dir)
-        .with_context(|| format!("failed to create {}", rogrid_dir.display()))?;
+    let runtime_dir = out_dir
+        .join("ReplicatedStorage")
+        .join("RoGrid")
+        .join("Runtime");
+    fs::create_dir_all(&runtime_dir)
+        .with_context(|| format!("failed to create {}", runtime_dir.display()))?;
 
     for &(name, embedded) in assets::REPLICATED_RUNTIME_FILES {
         let content = assets::runtime_source(name, embedded);
-        fs::write(rogrid_dir.join(name), content.as_ref())?;
+        fs::write(runtime_dir.join(name), content.as_ref())?;
     }
 
     if mode == EmitMode::Dev {
-        let server_dir = out_dir.join("ServerScriptService");
-        fs::create_dir_all(&server_dir)
-            .with_context(|| format!("failed to create {}", server_dir.display()))?;
+        let server_rogrid_dir = out_dir.join("ServerScriptService").join("RoGrid");
+        fs::create_dir_all(&server_rogrid_dir)
+            .with_context(|| format!("failed to create {}", server_rogrid_dir.display()))?;
         let inspector_src = assets::runtime_source("Inspector.luau", assets::RUNTIME_INSPECTOR);
         fs::write(
-            server_dir.join("RoGridInspector.luau"),
+            server_rogrid_dir.join("RoGridInspector.luau"),
             inspector_src.as_ref(),
         )?;
     }
@@ -480,8 +563,15 @@ fn emit_runtime(out_dir: &Path, mode: EmitMode) -> anyhow::Result<()> {
 
 /// Emits only the `@rogrid/*` submodules actually imported by user modules in `ir`:
 /// - Client submodules -> `<out_dir>/ReplicatedStorage/RoGrid/Modules/<name>.luau`
-/// - Server submodules -> `<out_dir>/ServerScriptService/RoGridModules/<name>.luau`
-fn emit_submodules(ir: &ProjectIR, config: &RoGridConfig, out_dir: &Path) -> anyhow::Result<()> {
+/// - Server submodules -> `<out_dir>/ServerScriptService/RoGrid/Modules/<name>.luau`
+/// - `@rogrid/boot` -> `ReplicatedFirst/RoGrid/boot.luau` if `first` modules exist, else `ReplicatedStorage/RoGrid/Modules/boot.luau`
+/// - `@rogrid/place` -> dynamically baked per place into `ReplicatedStorage/RoGrid/Modules/place.luau` and/or `ReplicatedFirst/RoGrid/place.luau`
+fn emit_submodules(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    place: &ResolvedPlaceConfig,
+    out_dir: &Path,
+) -> anyhow::Result<()> {
     let used: HashSet<&str> = ir
         .modules
         .iter()
@@ -497,11 +587,31 @@ fn emit_submodules(ir: &ProjectIR, config: &RoGridConfig, out_dir: &Path) -> any
         if !used.contains(sub.name) {
             continue;
         }
+        if sub.name == "place" {
+            let content = stubs::generate_place_runtime_module(config, place);
+            if ir.place_in_replicated_storage() {
+                let target = out_dir
+                    .join("ReplicatedStorage")
+                    .join("RoGrid")
+                    .join("Modules");
+                fs::create_dir_all(&target)
+                    .with_context(|| format!("failed to create {}", target.display()))?;
+                fs::write(target.join("place.luau"), &content)?;
+            }
+            if ir.place_in_replicated_first() {
+                let target = out_dir.join("ReplicatedFirst").join("RoGrid");
+                fs::create_dir_all(&target)
+                    .with_context(|| format!("failed to create {}", target.display()))?;
+                fs::write(target.join("place.luau"), &content)?;
+            }
+            continue;
+        }
+
         let raw = assets::submodule_source(sub);
         let mut rewritten = if sub.uses_runtime {
             assets::rewrite_submodule_runtime_require(
                 raw.as_ref(),
-                "@game/ReplicatedStorage/RoGrid",
+                "@game/ReplicatedStorage/RoGrid/Runtime",
             )
         } else {
             raw.into_owned()
@@ -531,7 +641,7 @@ fn emit_submodules(ir: &ProjectIR, config: &RoGridConfig, out_dir: &Path) -> any
         }
 
         let target_dir = match sub.realm {
-            assets::SubmoduleRealm::Client => out_dir
+            assets::SubmoduleRealm::Client | assets::SubmoduleRealm::All => out_dir
                 .join("ReplicatedStorage")
                 .join("RoGrid")
                 .join("Modules"),
@@ -545,9 +655,10 @@ fn emit_submodules(ir: &ProjectIR, config: &RoGridConfig, out_dir: &Path) -> any
                         .join("Modules")
                 }
             }
-            assets::SubmoduleRealm::Server => {
-                out_dir.join("ServerScriptService").join("RoGridModules")
-            }
+            assets::SubmoduleRealm::Server => out_dir
+                .join("ServerScriptService")
+                .join("RoGrid")
+                .join("Modules"),
         };
         fs::create_dir_all(&target_dir)
             .with_context(|| format!("failed to create {}", target_dir.display()))?;

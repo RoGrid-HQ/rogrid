@@ -62,6 +62,8 @@ pub struct CompanionLockfile {
     pub port: u16,
     pub token: String,
     pub project_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
     pub started_at: u64,
     pub version: String,
 }
@@ -71,39 +73,90 @@ impl CompanionLockfile {
         project_root.join(".rogrid").join("companion.json")
     }
 
+    pub fn path_for_place(project_root: &Path, place: Option<&str>) -> PathBuf {
+        match place {
+            Some(id) => project_root
+                .join(".rogrid")
+                .join("places")
+                .join(id)
+                .join("companion.json"),
+            None => Self::path(project_root),
+        }
+    }
+
     pub fn write(&self, project_root: &Path) -> Result<PathBuf, Diagnostic> {
-        let dest = Self::path(project_root);
+        let dest = Self::path_for_place(project_root, self.place.as_deref());
+        self.write_to(project_root, &dest)
+    }
+
+    pub fn write_to(&self, project_root: &Path, dest: &Path) -> Result<PathBuf, Diagnostic> {
         let json = serde_json::to_string_pretty(self).map_err(|e| {
             Diagnostic::error(
                 codes::BUILD_FAILED,
                 format!("failed to serialize companion lockfile: {e}"),
             )
         })?;
-        fs_util::safe_write_file(project_root, &dest, format!("{json}\n"))?;
+        fs_util::safe_write_file(project_root, dest, format!("{json}\n"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
         }
-        Ok(dest)
+        Ok(dest.to_path_buf())
     }
 
     pub fn read(project_root: &Path) -> Option<Self> {
-        let dest = Self::path(project_root);
-        let meta = fs::symlink_metadata(&dest).ok()?;
+        Self::read_from(&Self::path(project_root))
+    }
+
+    pub fn read_from(dest: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(dest).ok()?;
         if fs_util::is_symlink_or_reparse(&meta) || !meta.is_file() {
             return None;
         }
-        let raw = fs::read_to_string(&dest).ok()?;
+        let raw = fs::read_to_string(dest).ok()?;
         serde_json::from_str(&raw).ok()
+    }
+
+    /// Scans `.rogrid/companion.json` and `.rogrid/places/*/companion.json` for lockfiles.
+    pub fn list_active_place_lockfiles(
+        project_root: &Path,
+    ) -> Vec<(Option<String>, PathBuf, Self)> {
+        let mut out = Vec::new();
+        let single_path = Self::path(project_root);
+        if let Some(lock) = Self::read_from(&single_path) {
+            out.push((lock.place.clone(), single_path, lock));
+        }
+        let places_dir = project_root.join(".rogrid").join("places");
+        if let Ok(entries) = fs::read_dir(&places_dir) {
+            let mut place_entries: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_string();
+                    let p = e.path().join("companion.json");
+                    Some((name, p))
+                })
+                .collect();
+            place_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, p) in place_entries {
+                if let Some(lock) = Self::read_from(&p) {
+                    out.push((Some(name), p, lock));
+                }
+            }
+        }
+        out
     }
 
     /// Removes `.rogrid/companion.json` ONLY if its stored token still matches `expected_token`.
     pub fn remove_if_owned(project_root: &Path, expected_token: &str) {
-        if let Some(current) = Self::read(project_root)
+        Self::remove_at_if_owned(project_root, &Self::path(project_root), expected_token);
+    }
+
+    pub fn remove_at_if_owned(project_root: &Path, dest: &Path, expected_token: &str) {
+        if let Some(current) = Self::read_from(dest)
             && constant_time_eq(current.token.as_bytes(), expected_token.as_bytes())
         {
-            let _ = fs_util::safe_remove_file(project_root, &Self::path(project_root));
+            let _ = fs_util::safe_remove_file(project_root, dest);
         }
     }
 }
@@ -166,6 +219,8 @@ pub struct DeclaredStateInfo {
 #[derive(Debug, Clone)]
 pub struct EndpointIndex {
     pub project_name: String,
+    pub place_id: Option<String>,
+    pub multi_place: bool,
     pub latest_build_id: u64,
     pub latest_revision: String,
     pub endpoints: BTreeMap<String, DeclaredEndpointInfo>,
@@ -181,8 +236,9 @@ impl EndpointIndex {
         let mut init_modules = HashSet::new();
 
         for m in &ir.modules {
+            let mod_key = m.canonical_key();
             if m.is_init {
-                init_modules.insert((m.realm, m.module_path.clone()));
+                init_modules.insert((m.realm, mod_key.clone()));
             }
             let rel_src = rel_source_path(
                 &ir.project_root,
@@ -194,7 +250,7 @@ impl EndpointIndex {
             );
 
             for ep in &m.endpoints {
-                let key = format!("{}::{}", m.module_path, ep.name);
+                let key = format!("{mod_key}::{}", ep.name);
                 let direction = match m.realm {
                     Realm::Server | Realm::Shared => "c2s",
                     Realm::Client | Realm::First => "s2c",
@@ -212,7 +268,7 @@ impl EndpointIndex {
                     key.clone(),
                     DeclaredEndpointInfo {
                         key,
-                        module: m.module_path.clone(),
+                        module: mod_key.clone(),
                         name: ep.name.clone(),
                         kind: ep.kind.as_str().to_string(),
                         direction: direction.to_string(),
@@ -226,7 +282,7 @@ impl EndpointIndex {
             }
 
             for st in &m.states {
-                let key = format!("{}::{}", m.module_path, st.name);
+                let key = format!("{mod_key}::{}", st.name);
                 let scope = match st.kind {
                     crate::ir::StateKind::Global | crate::ir::StateKind::PublicMap => "global",
                     crate::ir::StateKind::Player
@@ -239,7 +295,7 @@ impl EndpointIndex {
                     key.clone(),
                     DeclaredStateInfo {
                         key,
-                        module: m.module_path.clone(),
+                        module: mod_key.clone(),
                         name: st.name.clone(),
                         scope: scope.to_string(),
                         state_kind: st.kind.as_str().to_string(),
@@ -257,6 +313,8 @@ impl EndpointIndex {
 
         Self {
             project_name: ir.project_name.clone(),
+            place_id: ir.place_id.clone(),
+            multi_place: config.is_multi_place(),
             latest_build_id: build_id,
             latest_revision: ir.revision.clone(),
             endpoints,
@@ -269,6 +327,8 @@ impl EndpointIndex {
     pub fn empty(project_name: String, build_id: u64) -> Self {
         Self {
             project_name,
+            place_id: None,
+            multi_place: false,
             latest_build_id: build_id,
             latest_revision: String::new(),
             endpoints: BTreeMap::new(),
@@ -665,6 +725,10 @@ struct EventsResponse<'a> {
     read_only: bool,
     epoch: u64,
     project_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    multi_place: bool,
     latest_build_id: u64,
     latest_revision: &'a str,
     session_id: Option<&'a str>,
@@ -728,6 +792,10 @@ struct StateResponse<'a> {
     read_only: bool,
     epoch: u64,
     project_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    multi_place: bool,
     latest_build_id: u64,
     session_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -788,6 +856,10 @@ struct EndpointsResponse<'a> {
     read_only: bool,
     epoch: u64,
     project_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    multi_place: bool,
     latest_build_id: u64,
     session_id: Option<&'a str>,
     session_build_id: Option<u64>,
@@ -822,6 +894,10 @@ struct SummaryResponse<'a> {
     ok: bool,
     epoch: u64,
     project_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    multi_place: bool,
     latest_build_id: u64,
     latest_revision: &'a str,
     session_id: Option<&'a str>,
@@ -1565,6 +1641,8 @@ impl InspectorStore {
                 read_only: self.read_only,
                 epoch: self.epoch,
                 project_name: &self.index.project_name,
+                place: self.index.place_id.as_deref(),
+                multi_place: self.index.multi_place,
                 latest_build_id: self.index.latest_build_id,
                 latest_revision: &self.index.latest_revision,
                 session_id: None,
@@ -1629,6 +1707,8 @@ impl InspectorStore {
             read_only: self.read_only,
             epoch: self.epoch,
             project_name: &self.index.project_name,
+            place: self.index.place_id.as_deref(),
+            multi_place: self.index.multi_place,
             latest_build_id: self.index.latest_build_id,
             latest_revision: &self.index.latest_revision,
             session_id: Some(&sess.session_id),
@@ -1659,6 +1739,8 @@ impl InspectorStore {
                 read_only: self.read_only,
                 epoch: self.epoch,
                 project_name: &self.index.project_name,
+                place: self.index.place_id.as_deref(),
+                multi_place: self.index.multi_place,
                 latest_build_id: self.index.latest_build_id,
                 session_id: None,
                 session_build_id: None,
@@ -1768,6 +1850,8 @@ impl InspectorStore {
             read_only: self.read_only,
             epoch: self.epoch,
             project_name: &self.index.project_name,
+            place: self.index.place_id.as_deref(),
+            multi_place: self.index.multi_place,
             latest_build_id: self.index.latest_build_id,
             session_id: Some(&sess.session_id),
             session_build_id: Some(sess.build_id),
@@ -1849,6 +1933,8 @@ impl InspectorStore {
             read_only: self.read_only,
             epoch: self.epoch,
             project_name: &self.index.project_name,
+            place: self.index.place_id.as_deref(),
+            multi_place: self.index.multi_place,
             latest_build_id: self.index.latest_build_id,
             session_id: sess.map(|s| s.session_id.as_str()),
             session_build_id: sess.map(|s| s.build_id),
@@ -1915,6 +2001,8 @@ impl InspectorStore {
             ok: true,
             epoch: self.epoch,
             project_name: &self.index.project_name,
+            place: self.index.place_id.as_deref(),
+            multi_place: self.index.multi_place,
             latest_build_id: self.index.latest_build_id,
             latest_revision: &self.index.latest_revision,
             session_id: sess.map(|s| s.session_id.as_str()),

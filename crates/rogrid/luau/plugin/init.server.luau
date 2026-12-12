@@ -9,6 +9,7 @@ local LogService = game:GetService("LogService")
 local ReplicatedFirst = game:GetService("ReplicatedFirst")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ServerScriptService = game:GetService("ServerScriptService")
 local ServerStorage = game:GetService("ServerStorage")
 local TweenService = game:GetService("TweenService")
 
@@ -48,15 +49,36 @@ local SYNCED_SERVICES = {
 
 local SKIPPED_REPLICATED_STORAGE_CHILDREN: { [string]: boolean } = {
 	RoGrid = true,
-	Shared = true,
-	Net = true,
 	__RoGridNet = true,
 }
 
 local SKIPPED_REPLICATED_FIRST_CHILDREN: { [string]: boolean } = {
-	First = true,
 	RoGrid = true,
-	RoGridFirst = true,
+}
+
+local SKIPPED_SERVER_SCRIPT_SERVICE_CHILDREN: { [string]: boolean } = {
+	RoGrid = true,
+}
+
+local function isSkippedStarterPlayerDescendant(starterPlayer: Instance, inst: Instance): boolean
+	local sps = starterPlayer:FindFirstChild("StarterPlayerScripts")
+	if sps == nil then
+		return false
+	end
+	local rogrid = sps:FindFirstChild("RoGrid")
+	if rogrid == nil then
+		return false
+	end
+	return inst == rogrid or inst:IsDescendantOf(rogrid)
+end
+
+type PingInfo = {
+	projectName: string,
+	place: string?,
+	multiPlace: boolean,
+	allowedPlaceIds: { number },
+	blockedPlaceIds: { number },
+	knownPlaces: { [string]: string },
 }
 
 type WorldNodePayload = {
@@ -174,7 +196,74 @@ local MAX_LOG_BATCH_RETRIES = 3
 local activeMaxWorldNodes = MAX_WORLD_NODES
 local activeSyncedServices: { string } = SYNCED_SERVICES
 
-local function pingServer(host: string, port: number): (boolean, string?)
+local function getSyncedPlaceAttribute(): string?
+	local ok, val = pcall(function()
+		local rogridFolder = ServerScriptService:FindFirstChild("RoGrid")
+		if rogridFolder ~= nil then
+			local attr = rogridFolder:GetAttribute("RoGridPlace")
+			if type(attr) == "string" and attr ~= "" then
+				return attr
+			end
+		end
+		return nil
+	end)
+	if ok and type(val) == "string" then
+		return val
+	end
+	return nil
+end
+
+local function getSyncedCompanionPortAttribute(): number?
+	local ok, val = pcall(function()
+		local rogridFolder = ServerScriptService:FindFirstChild("RoGrid")
+		if rogridFolder ~= nil then
+			local attr = rogridFolder:GetAttribute("RoGridCompanionPort")
+			if type(attr) == "number" and attr >= 1 and attr <= 65535 and attr == math.floor(attr) then
+				return attr
+			end
+		end
+		return nil
+	end)
+	if ok and type(val) == "number" then
+		return val
+	end
+	return nil
+end
+
+local function numberArrayContains(arr: { number }, needle: number): boolean
+	for _, v in ipairs(arr) do
+		if v == needle then
+			return true
+		end
+	end
+	return false
+end
+
+local function checkPlaceMismatch(info: PingInfo): string?
+	local currentPlaceId = game.PlaceId
+	if currentPlaceId ~= 0 and numberArrayContains(info.blockedPlaceIds, currentPlaceId) then
+		local otherName = info.knownPlaces[tostring(currentPlaceId)]
+		if otherName ~= nil then
+			return `This Studio window is '{otherName}' (PlaceId {currentPlaceId}), but rogrid dev is serving '{info.place or info.projectName}'.`
+		end
+		return `PlaceId {currentPlaceId} belongs to another place; rogrid dev is serving '{info.place or info.projectName}'.`
+	end
+	if #info.allowedPlaceIds > 0 and not numberArrayContains(info.allowedPlaceIds, currentPlaceId) then
+		if currentPlaceId == 0 then
+			return `Local unsaved file (PlaceId 0) is not allowed for '{info.place or info.projectName}'; pass --allow-local to rogrid dev.`
+		end
+		return `PlaceId {currentPlaceId} is not allowed for '{info.place or info.projectName}'.`
+	end
+	if info.multiPlace and info.place ~= nil then
+		local syncedPlace = getSyncedPlaceAttribute()
+		if syncedPlace ~= nil and syncedPlace ~= info.place then
+			return `Studio has synced scripts for '{syncedPlace}', but companion is serving '{info.place}'.`
+		end
+	end
+	return nil
+end
+
+local function pingServer(host: string, port: number): (boolean, PingInfo?)
 	local reqOk, res = pcall(function()
 		return HttpService:RequestAsync({
 			Url = `{baseUrl(host, port)}/v1/ping`,
@@ -202,8 +291,39 @@ local function pingServer(host: string, port: number): (boolean, string?)
 			activeSyncedServices = list
 		end
 	end
-	local projectName = if type(data.projectName) == "string" then data.projectName else "RoGrid"
-	return true, projectName
+	local allowed: { number } = {}
+	if type(data.allowedPlaceIds) == "table" then
+		for _, v in ipairs(data.allowedPlaceIds) do
+			if type(v) == "number" then
+				table.insert(allowed, v)
+			end
+		end
+	end
+	local blocked: { number } = {}
+	if type(data.blockedPlaceIds) == "table" then
+		for _, v in ipairs(data.blockedPlaceIds) do
+			if type(v) == "number" then
+				table.insert(blocked, v)
+			end
+		end
+	end
+	local known: { [string]: string } = {}
+	if type(data.knownPlaces) == "table" then
+		for k, v in pairs(data.knownPlaces) do
+			if type(k) == "string" and type(v) == "string" then
+				known[k] = v
+			end
+		end
+	end
+	local info: PingInfo = {
+		projectName = if type(data.projectName) == "string" then data.projectName else "RoGrid",
+		place = if type(data.place) == "string" and data.place ~= "" then data.place else nil,
+		multiPlace = data.multiPlace == true,
+		allowedPlaceIds = allowed,
+		blockedPlaceIds = blocked,
+		knownPlaces = known,
+	}
+	return true, info
 end
 
 -- O(1) bounded FIFO log queue shared between Edit/Client log streamer and Server telemetry bridge.
@@ -325,7 +445,12 @@ local function createLogStreamer(getBaseUrl: () -> string, isActive: () -> boole
 			return
 		end
 		flushing = true
-		postJson(`{getBaseUrl()}/v1/logs`, { dm = dm, entries = batch })
+		postJson(`{getBaseUrl()}/v1/logs`, {
+			dm = dm,
+			place = getSyncedPlaceAttribute(),
+			placeId = game.PlaceId,
+			entries = batch,
+		})
 		flushing = false
 	end
 
@@ -421,8 +546,12 @@ if RunService:IsRunning() then
 					while running do
 						local batch = clientQueue.takeBatch()
 						if batch ~= nil then
-							local okPost, statusCode =
-								postJsonWithStatus(`{url}/v1/logs`, { dm = "client", entries = batch })
+							local okPost, statusCode = postJsonWithStatus(`{url}/v1/logs`, {
+								dm = "client",
+								place = getSyncedPlaceAttribute(),
+								placeId = game.PlaceId,
+								entries = batch,
+							})
 							if okPost then
 								postRetries = 0
 							elseif
@@ -453,14 +582,57 @@ if RunService:IsRunning() then
 	local lastAckSeq = 0
 	local lastSessionId: string? = nil
 	local lastProjectName: string? = nil
+	local lastPlaceName: string? = getSyncedPlaceAttribute()
 	local failedLogRetries = 0
 	local lastBuildId: number? = nil
 	local lastRevision: string? = nil
 	local activePollKey: string? = nil
+	local metadataLoaded = false
 	local lastPostClock = 0
 	local flushing = false
 	local connected = false
 	local commandPollerStarted = false
+
+	local function refreshMetadataFromBindable()
+		local bf = inspectorBindable
+		if bf == nil or bf.Parent == nil then
+			return
+		end
+		local okPing, pingRes = pcall(function()
+			return (bf :: BindableFunction):Invoke("ping")
+		end)
+		if okPing and type(pingRes) == "table" then
+			metadataLoaded = true
+			if type(pingRes.sessionId) == "string" then
+				lastSessionId = pingRes.sessionId
+			end
+			if type(pingRes.projectName) == "string" then
+				lastProjectName = pingRes.projectName
+			end
+			if type(pingRes.place) == "string" and pingRes.place ~= "" then
+				lastPlaceName = pingRes.place
+			end
+			if type(pingRes.buildId) == "number" then
+				lastBuildId = pingRes.buildId
+			end
+			if type(pingRes.revision) == "string" then
+				lastRevision = pingRes.revision
+			end
+			-- Prefer the per-place companionPort stamped into SERVER_INSPECTOR_META so two
+			-- Studio windows running Play Solo never clobber each other via global plugin settings.
+			if isLoopbackHost(host) and type(pingRes.companionPort) == "number" then
+				local metaPort = parsePort(pingRes.companionPort)
+				if metaPort ~= port then
+					port = metaPort
+					url = baseUrl(host, port)
+					connected = false
+				end
+			end
+			if type(pingRes.pollKey) == "string" and pingRes.pollKey ~= "" then
+				activePollKey = pingRes.pollKey
+			end
+		end
+	end
 
 	local function attachBindable(inst: Instance?)
 		if inst ~= nil and inst.Name == INSPECTOR_BINDABLE_NAME and inst:IsA("BindableFunction") then
@@ -505,6 +677,9 @@ if RunService:IsRunning() then
 				if type(res.projectName) == "string" then
 					lastProjectName = res.projectName
 				end
+				if type(res.place) == "string" and res.place ~= "" then
+					lastPlaceName = res.place
+				end
 				if type(res.buildId) == "number" then
 					lastBuildId = res.buildId
 				end
@@ -530,6 +705,8 @@ if RunService:IsRunning() then
 				dm = "server",
 				sessionId = if drained ~= nil then drained.sessionId else lastSessionId,
 				projectName = if drained ~= nil then drained.projectName else lastProjectName,
+				place = if drained ~= nil and drained.place ~= nil then drained.place else lastPlaceName,
+				placeId = game.PlaceId,
 				buildId = if drained ~= nil then drained.buildId else lastBuildId,
 				revision = if drained ~= nil then drained.revision else lastRevision,
 				sessionEnd = sessionEnd,
@@ -555,6 +732,9 @@ if RunService:IsRunning() then
 						lastAckSeq = 0.5 -- mark initial empty session handshake acknowledged
 					end
 				end
+			elseif statusCode == 409 then
+				connected = false
+				failedLogRetries = 0
 			elseif logs ~= nil then
 				if running and isTransientPostError(statusCode) and failedLogRetries < MAX_LOG_BATCH_RETRIES then
 					failedLogRetries += 1
@@ -589,6 +769,8 @@ if RunService:IsRunning() then
 		if not encOk then
 			postJson(`{url}/v1/commands/result`, {
 				pollKey = pollKey,
+				place = lastPlaceName,
+				placeId = game.PlaceId,
 				id = cmdId,
 				ok = false,
 				error = "plugin failed to encode command JSON",
@@ -610,6 +792,8 @@ if RunService:IsRunning() then
 		if type(resp) == "table" then
 			postJson(`{url}/v1/commands/result`, {
 				pollKey = pollKey,
+				place = lastPlaceName,
+				placeId = game.PlaceId,
 				id = cmdId,
 				ok = resp.ok == true,
 				result = resp.result,
@@ -618,6 +802,8 @@ if RunService:IsRunning() then
 		else
 			postJson(`{url}/v1/commands/result`, {
 				pollKey = pollKey,
+				place = lastPlaceName,
+				placeId = game.PlaceId,
 				id = cmdId,
 				ok = false,
 				error = if invOk then "malformed response from RoGridInspector" else tostring(rawResp),
@@ -638,10 +824,12 @@ if RunService:IsRunning() then
 				end
 				local pollKey = activePollKey
 				local bf = inspectorBindable
-				local ok, data = postJsonWithResponse(`{url}/v1/commands`, {
+				local ok, data, statusCode = postJsonWithResponse(`{url}/v1/commands`, {
 					pollKey = pollKey,
 					sessionId = lastSessionId or "",
 					projectName = lastProjectName or "",
+					place = lastPlaceName,
+					placeId = game.PlaceId,
 					buildId = lastBuildId or 0,
 					revision = lastRevision or "",
 					waitMs = 2500,
@@ -658,6 +846,9 @@ if RunService:IsRunning() then
 							end
 						end)
 					end
+				elseif statusCode == 409 then
+					connected = false
+					task.wait(1.5)
 				elseif not ok then
 					task.wait(0.5)
 				end
@@ -667,36 +858,38 @@ if RunService:IsRunning() then
 
 	task.spawn(function()
 		while running do
+			if not metadataLoaded and inspectorBindable ~= nil and inspectorBindable.Parent ~= nil then
+				refreshMetadataFromBindable()
+			end
+			if isLoopbackHost(host) and not connected then
+				local attrPort = getSyncedCompanionPortAttribute()
+				if attrPort ~= nil and attrPort ~= port then
+					port = attrPort
+					url = baseUrl(host, port)
+				end
+			end
 			if not connected then
-				if pingServer(host, port) then
-					connected = true
+				local pingOk, pingInfo = pingServer(host, port)
+				if pingOk and pingInfo ~= nil then
+					local mismatch = checkPlaceMismatch(pingInfo)
+					if mismatch == nil and pingInfo.multiPlace and pingInfo.place ~= nil and lastPlaceName ~= nil and lastPlaceName ~= pingInfo.place then
+						mismatch = `Play Solo is running '{lastPlaceName}', but companion is serving '{pingInfo.place}'.`
+					end
+					if mismatch == nil then
+						connected = true
+						if activePollKey ~= nil then
+							ensureCommandPoller()
+						end
+					else
+						task.wait(1.5)
+						continue
+					end
 				else
 					task.wait(1.5)
 					continue
 				end
-			end
-			if activePollKey == nil and inspectorBindable ~= nil and inspectorBindable.Parent ~= nil then
-				local okPing, pingRes = pcall(function()
-					return (inspectorBindable :: BindableFunction):Invoke("ping")
-				end)
-				if okPing and type(pingRes) == "table" then
-					if type(pingRes.sessionId) == "string" then
-						lastSessionId = pingRes.sessionId
-					end
-					if type(pingRes.projectName) == "string" then
-						lastProjectName = pingRes.projectName
-					end
-					if type(pingRes.buildId) == "number" then
-						lastBuildId = pingRes.buildId
-					end
-					if type(pingRes.revision) == "string" then
-						lastRevision = pingRes.revision
-					end
-					if type(pingRes.pollKey) == "string" and pingRes.pollKey ~= "" then
-						activePollKey = pingRes.pollKey
-						ensureCommandPoller()
-					end
-				end
+			elseif activePollKey ~= nil then
+				ensureCommandPoller()
 			end
 			flushTelemetry(false)
 			task.wait(TELEMETRY_FLUSH_INTERVAL_SECONDS)
@@ -710,7 +903,9 @@ end
 --------------------------------------------------------------------------------
 
 local currentHost = sanitizeHost(plugin:GetSetting(SETTING_HOST))
-local currentPort = parsePort(plugin:GetSetting(SETTING_PORT))
+local savedPort = parsePort(plugin:GetSetting(SETTING_PORT))
+local syncedAttrPort = if isLoopbackHost(currentHost) then getSyncedCompanionPortAttribute() else nil
+local currentPort = syncedAttrPort or savedPort
 local savedAuto = plugin:GetSetting(SETTING_AUTO_CONNECT)
 local autoConnect = if type(savedAuto) == "boolean" then savedAuto else true
 local streamOutput = plugin:GetSetting(SETTING_STREAM_OUTPUT) ~= false
@@ -726,6 +921,9 @@ local unloading = false
 local activeHost = currentHost
 local activePort = currentPort
 local connectedProject: string? = nil
+local connectedPlace: string? = nil
+local connectedMultiPlace = false
+local mismatchReason: string? = nil
 
 local worldConnections: { RBXScriptConnection } = {}
 local nameWatchers: { [Instance]: RBXScriptConnection } = {}
@@ -1084,12 +1282,18 @@ local function applyState()
 	if settingsOpen then
 		title.Text = "Settings"
 	elseif connected then
-		local project = (connectedProject or "RoGrid"):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+		local rawLabel = if connectedMultiPlace and connectedPlace ~= nil
+			then `{connectedProject or "RoGrid"} [{connectedPlace}]`
+			else (connectedProject or "RoGrid")
+		local project = rawLabel:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
 		title.Text = project .. '<font size="14" color="#BCBFCA"> · Connected</font>'
 	elseif connecting then
 		title.Text = "Connecting…"
 	else
-		title.Text = if failed then "Connection failed" else "Disconnected"
+		title.Text = if mismatchReason ~= nil
+			then "Wrong place"
+			elseif failed then "Connection failed"
+			else "Disconnected"
 	end
 
 	local hintH = math.min(32, bodyH - 54)
@@ -1102,7 +1306,9 @@ local function applyState()
 	band(hint, bodyH - hintH, hintH)
 	hintText.TextColor3 = if failed then C.negative else C.muted
 	setGlyph(hintIcon, if failed then "alert" elseif connecting then "sync" else "terminal", hintText.TextColor3)
-	if failed then
+	if mismatchReason ~= nil then
+		hintText.Text = mismatchReason
+	elseif failed then
 		hintText.Text = if isLoopbackHost(failedHost)
 			then "No server on port " .. failedPort .. ". Check rogrid dev."
 			else "No server at " .. failedHost .. ":" .. failedPort .. ". Check rogrid dev."
@@ -1185,6 +1391,9 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 				if skipSet ~= nil and skipSet[child.Name] then
 					continue
 				end
+				if inst.Name == "StarterPlayerScripts" and child.Name == "RoGrid" then
+					continue
+				end
 				if nodeCount >= maxNodes then
 					break
 				end
@@ -1208,6 +1417,7 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 			local skipSet: { [string]: boolean }? = if serviceName == "ReplicatedStorage"
 				then SKIPPED_REPLICATED_STORAGE_CHILDREN
 				elseif serviceName == "ReplicatedFirst" then SKIPPED_REPLICATED_FIRST_CHILDREN
+				elseif serviceName == "ServerScriptService" then SKIPPED_SERVER_SCRIPT_SERVICE_CHILDREN
 				else nil
 			local node = visitInstance(service, 1, skipSet)
 			if node then
@@ -1222,7 +1432,12 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 	end
 	table.sort(tagsOut)
 
-	return { services = servicesOut, tags = tagsOut }, nodeCount
+	return {
+		services = servicesOut,
+		tags = tagsOut,
+		place = getSyncedPlaceAttribute() or connectedPlace,
+		placeId = game.PlaceId,
+	}, nodeCount
 end
 
 local function clearWorldConnections()
@@ -1255,7 +1470,7 @@ local function applyStreaming()
 	end
 end
 
-local function disconnect(markFailed: boolean?)
+local function disconnect(markFailed: boolean?, keepSharedActive: boolean?)
 	connectAttempt += 1
 	connectionState = "disconnected"
 	connectFailed = markFailed == true
@@ -1263,6 +1478,11 @@ local function disconnect(markFailed: boolean?)
 		failedHost, failedPort = activeHost, activePort
 	end
 	connectedProject = nil
+	connectedPlace = nil
+	connectedMultiPlace = false
+	if not markFailed then
+		mismatchReason = nil
+	end
 	worldSyncGeneration += 1
 	if worldSyncTimer ~= nil then
 		pcall(task.cancel, worldSyncTimer)
@@ -1271,7 +1491,9 @@ local function disconnect(markFailed: boolean?)
 	tickerGeneration += 1
 	clearWorldConnections()
 	logStreamer.stop()
-	plugin:SetSetting(SETTING_ACTIVE, false)
+	if not keepSharedActive then
+		plugin:SetSetting(SETTING_ACTIVE, false)
+	end
 	resetTelemetry()
 	applyState()
 end
@@ -1301,22 +1523,31 @@ local function pushWorldSnapshot(force: boolean?)
 		local snapshot, nodeCount = buildWorldSnapshot()
 		local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, snapshot)
 		if encodeOk and not shouldForce and encoded == lastWorldJson then
-			local alive, projectName = pingServer(activeHost, activePort)
+			local alive, pingInfo = pingServer(activeHost, activePort)
 			if connectionState ~= "connected" or unloading then
 				break
 			end
-			if not alive then
+			if not alive or pingInfo == nil then
 				disconnect(true)
 				return
 			end
-			if projectName == connectedProject then
+			local mismatch = checkPlaceMismatch(pingInfo)
+			if mismatch ~= nil then
+				mismatchReason = mismatch
+				disconnect(true, true)
+				return
+			end
+			if pingInfo.projectName == connectedProject and pingInfo.place == connectedPlace then
 				continue
 			end
-			connectedProject = projectName
+			connectedProject = pingInfo.projectName
+			connectedPlace = pingInfo.place
+			connectedMultiPlace = pingInfo.multiPlace
 		end
-		local ok = if encodeOk
-			then (postRawJsonWithResponse(`{baseUrl(activeHost, activePort)}/v1/world`, encoded))
-			else false
+		local ok, _data, statusCode: number? = false, nil, nil
+		if encodeOk then
+			ok, _data, statusCode = postRawJsonWithResponse(`{baseUrl(activeHost, activePort)}/v1/world`, encoded)
+		end
 		if connectionState ~= "connected" or unloading then
 			break
 		end
@@ -1325,11 +1556,23 @@ local function pushWorldSnapshot(force: boolean?)
 			lastNodeCount = nodeCount
 			lastTagCount = #snapshot.tags
 			lastSyncAt = os.clock()
+		elseif statusCode == 409 then
+			mismatchReason = "Place mismatch rejected by rogrid dev (check --place and plugin port)."
+			disconnect(true, true)
+			return
 		else
-			local alive = pingServer(activeHost, activePort)
+			local alive, pingInfo = pingServer(activeHost, activePort)
 			if not alive and connectionState == "connected" then
 				disconnect(true)
 				return
+			end
+			if alive and pingInfo ~= nil then
+				local mismatch = checkPlaceMismatch(pingInfo)
+				if mismatch ~= nil then
+					mismatchReason = mismatch
+					disconnect(true, true)
+					return
+				end
 			end
 		end
 	until not syncPending or connectionState ~= "connected" or unloading
@@ -1380,6 +1623,9 @@ local function watchTreeBounded(parent: Instance, skipSet: { [string]: boolean }
 		if skipSet ~= nil and skipSet[child.Name] then
 			continue
 		end
+		if parent.Name == "StarterPlayerScripts" and child.Name == "RoGrid" then
+			continue
+		end
 		watchInstanceName(child)
 		if nameWatcherCount < MAX_NAME_WATCHERS then
 			watchTreeBounded(child, nil)
@@ -1396,11 +1642,14 @@ local function attachWorldWatchers()
 			local skipSet: { [string]: boolean }? = if serviceName == "ReplicatedStorage"
 				then SKIPPED_REPLICATED_STORAGE_CHILDREN
 				elseif serviceName == "ReplicatedFirst" then SKIPPED_REPLICATED_FIRST_CHILDREN
+				elseif serviceName == "ServerScriptService" then SKIPPED_SERVER_SCRIPT_SERVICE_CHILDREN
 				else nil
 			local skipService: Instance? = if serviceName == "ReplicatedStorage"
 				then ReplicatedStorage
 				elseif serviceName == "ReplicatedFirst" then ReplicatedFirst
+				elseif serviceName == "ServerScriptService" then ServerScriptService
 				else nil
+			local isStarterPlayer = serviceName == "StarterPlayer"
 			if nameWatcherCount < MAX_NAME_WATCHERS then
 				watchTreeBounded(service, skipSet)
 			end
@@ -1409,9 +1658,11 @@ local function attachWorldWatchers()
 				worldConnections,
 				service.DescendantAdded:Connect(function(descendant: Instance)
 					if
-						skipSet ~= nil
-						and skipService ~= nil
-						and isSkippedServiceDescendant(skipService, skipSet, descendant)
+						(
+							skipSet ~= nil
+							and skipService ~= nil
+							and isSkippedServiceDescendant(skipService, skipSet, descendant)
+						) or (isStarterPlayer and isSkippedStarterPlayerDescendant(service, descendant))
 					then
 						return
 					end
@@ -1425,9 +1676,11 @@ local function attachWorldWatchers()
 					unwatchInstanceName(descendant)
 					if
 						not (
-							skipSet ~= nil
-							and skipService ~= nil
-							and isSkippedServiceDescendant(skipService, skipSet, descendant)
+							(
+								skipSet ~= nil
+								and skipService ~= nil
+								and isSkippedServiceDescendant(skipService, skipSet, descendant)
+							) or (isStarterPlayer and isSkippedStarterPlayerDescendant(service, descendant))
 						)
 					then
 						scheduleWorldSync()
@@ -1480,7 +1733,7 @@ end
 
 local function connect(
 	silent: boolean,
-	preVerifiedProject: string?,
+	preVerifiedInfo: PingInfo?,
 	preVerifiedHost: string?,
 	preVerifiedPort: number?
 )
@@ -1495,26 +1748,43 @@ local function connect(
 	local host, port = currentHost, currentPort
 	connectionState = "connecting"
 	connectFailed = false
+	mismatchReason = nil
 	applyState()
 
 	local ok: boolean
-	local projectName: string?
-	if preVerifiedProject ~= nil and preVerifiedHost == host and preVerifiedPort == port then
-		ok, projectName = true, preVerifiedProject
+	local pingInfo: PingInfo?
+	if preVerifiedInfo ~= nil and preVerifiedHost == host and preVerifiedPort == port then
+		ok, pingInfo = true, preVerifiedInfo
 	else
-		ok, projectName = pingServer(host, port)
+		ok, pingInfo = pingServer(host, port)
 		-- Cancel and disconnect both invalidate the attempt while the ping yields.
 		if attempt ~= connectAttempt or unloading then
 			return
 		end
 	end
 
-	if not ok then
+	if not ok or pingInfo == nil then
 		connectionState = "disconnected"
 		connectFailed = not silent
 		failedHost, failedPort = host, port
 		connectedProject = nil
+		connectedPlace = nil
+		connectedMultiPlace = false
 		plugin:SetSetting(SETTING_ACTIVE, false)
+		resetTelemetry()
+		applyState()
+		return
+	end
+
+	local mismatch = checkPlaceMismatch(pingInfo)
+	if mismatch ~= nil then
+		connectionState = "disconnected"
+		connectFailed = true
+		mismatchReason = mismatch
+		failedHost, failedPort = host, port
+		connectedProject = nil
+		connectedPlace = nil
+		connectedMultiPlace = false
 		resetTelemetry()
 		applyState()
 		return
@@ -1522,8 +1792,11 @@ local function connect(
 
 	connectionState = "connected"
 	connectFailed = false
+	mismatchReason = nil
 	activeHost, activePort = host, port
-	connectedProject = projectName
+	connectedProject = pingInfo.projectName
+	connectedPlace = pingInfo.place
+	connectedMultiPlace = pingInfo.multiPlace
 	plugin:SetSetting(SETTING_ACTIVE, true)
 	attachWorldWatchers()
 	applyStreaming()
@@ -1605,9 +1878,10 @@ local function startAutoReconnectLoop()
 				continue
 			end
 			local pingedHost, pingedPort = currentHost, currentPort
-			local ok, projectName = pingServer(pingedHost, pingedPort)
+			local ok, pingInfo = pingServer(pingedHost, pingedPort)
 			if
 				ok
+				and pingInfo ~= nil
 				and not unloading
 				and autoConnect
 				and not manualDisconnect
@@ -1617,7 +1891,9 @@ local function startAutoReconnectLoop()
 				and currentHost == pingedHost
 				and currentPort == pingedPort
 			then
-				connect(true, projectName or "RoGrid", pingedHost, pingedPort)
+				if checkPlaceMismatch(pingInfo) == nil then
+					connect(true, pingInfo, pingedHost, pingedPort)
+				end
 			end
 		end
 	end)

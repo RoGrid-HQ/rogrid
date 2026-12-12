@@ -196,12 +196,14 @@ RoGrid.tag("Door", function(door: Model)
 end)
 ```
 
-Point `project.place` in `rogrid.toml` at your Studio `.rbxl` or `.rbxlx` file to sync `Workspace`, `StarterGui`, `ServerStorage`, and Studio `CollectionService` tags straight into `.rogrid/sourcemap.json` and typed `WorldTag` autocomplete, with zero Studio plugins:
+Point `[world] file` in `rogrid.toml` at your Studio `.rbxl`, `.rbxlx`, or `.rbx` (Roblox Archive) file to sync `Workspace`, `StarterGui`, `ServerStorage`, and Studio `CollectionService` tags straight into `.rogrid/sourcemap.json` and typed `WorldTag` autocomplete, with zero Studio plugins:
 
 ```toml
 [project]
 name = "my-game"
-place = "map.rbxl"              # Optional: .rbxl or .rbxlx saved from Roblox Studio
+
+[world]
+file = "maps/main.rbxl"         # Optional: .rbxl, .rbxlx, or .rbx saved from Roblox Studio
 extra_tags = ["RuntimeSpawned"] # Optional: tags created purely at runtime
 ```
 
@@ -273,17 +275,16 @@ See the [Benchmarks docs](https://rogrid.dev/docs/reference/benchmarks/) for ful
 Configure both in `rogrid.toml`:
 
 ```toml
-sync = "rojo"           # "rojo" | "argon" | "studio"
-package_manager = "none" # "none" | "pesde" | "wally"
-
 [project]
 name = "my-game"
+sync = "rojo"           # "rojo" | "argon" | "studio"
+package_manager = "none" # "none" | "pesde" | "wally"
 ```
 
 - **Sync backends:**
   - **Rojo** (`sync = "rojo"`): Runs `rojo serve` / `rojo build` against `.rogrid/default.project.json` (Rojo 7.7.1+ recommended when using Roblox `Content` types).
   - **Argon** (`sync = "argon"`): Runs `argon serve` / `argon build` in one-way sync mode against `.rogrid/default.project.json`.
-  - **Roblox Studio Script Sync** (`sync = "studio"`): Zero-plugin mode that syncs `.rogrid/out/{ReplicatedStorage,ServerScriptService,StarterPlayer/StarterPlayerScripts}` directly with Studio's built-in Script Sync.
+  - **Roblox Studio Script Sync** (`sync = "studio"`): Zero-plugin mode that syncs `.rogrid/out/{ReplicatedStorage,ServerScriptService,StarterPlayer/StarterPlayerScripts}/RoGrid` directly with Studio's built-in Script Sync.
 - **Package managers:**
   - **Pesde** (`package_manager = "pesde"`): Automatically wires `roblox_packages` (`@packages/*`) and `roblox_server_packages` (`@serverpackages/*`).
   - **Wally** (`package_manager = "wally"`): Automatically wires `Packages` (`@packages/*`), `ServerPackages` (`@serverpackages/*`), and invokes `wally-package-types` when installed.

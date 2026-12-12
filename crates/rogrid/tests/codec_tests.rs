@@ -17,7 +17,8 @@ fn scaffold_rich_project(root: &Path, extra_toml: &str) {
         root,
         "rogrid.toml",
         &format!(
-            r#"name = "CodecTest"
+            r#"[project]
+name = "CodecTest"
 {extra_toml}
 "#
         ),
@@ -154,7 +155,7 @@ fn standard_wire_emits_no_codecs_and_preserves_validators() {
 
     let schema = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
 
@@ -178,11 +179,12 @@ fn standard_wire_emits_no_codecs_and_preserves_validators() {
     // Proxy should pass endpoint schema from Schema.luau
     let server_proxy = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/Net/Server/CodecLab.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Net/Server/CodecLab.luau"),
     )
     .unwrap();
     assert!(
-        server_proxy.contains("local Schema = require(\"@game/ReplicatedStorage/RoGrid/Schema\")")
+        server_proxy
+            .contains("local Schema = require(\"@game/ReplicatedStorage/RoGrid/Runtime/Schema\")")
     );
     assert!(server_proxy.contains("_modSchema[\"aim\"]"));
     assert!(
@@ -210,7 +212,7 @@ fn buffer_wire_emits_valid_deduped_codecs_and_updates_revision() {
 
     let schema_path = buf_dir
         .path()
-        .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau");
+        .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau");
     let schema = fs::read_to_string(&schema_path).unwrap();
 
     if let Err(err) = full_moon::parse(&schema) {
@@ -241,7 +243,7 @@ fn buffer_wire_emits_valid_deduped_codecs_and_updates_revision() {
     let codec_luau = fs::read_to_string(
         buf_dir
             .path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Codec.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Codec.luau"),
     )
     .unwrap();
     assert!(full_moon::parse(&codec_luau).is_ok());
@@ -262,7 +264,7 @@ fn buffer_wire_rejects_table_map_keys() {
     write_file(
         dir.path(),
         "rogrid.toml",
-        "name = \"BadMapKey\"\n[network]\nwire = \"buffer\"\n",
+        "[project]\nname = \"BadMapKey\"\n[network]\nwire = \"buffer\"\n",
     );
     write_file(
         dir.path(),
@@ -300,19 +302,20 @@ fn eject_supports_buffer_wire_and_standard_override() {
         EjectOptions {
             force: false,
             wire: None,
+            place: None,
         },
     )
     .expect("buffer eject failed");
     assert_eq!(res.wire, WireEncoding::Buffer);
     let ejected_schema = fs::read_to_string(
         dir.path()
-            .join("ejected/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join("ejected/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(ejected_schema.contains("wire = \"buffer\""));
     assert!(
         dir.path()
-            .join("ejected/ReplicatedStorage/RoGrid/Codec.luau")
+            .join("ejected/ReplicatedStorage/RoGrid/Runtime/Codec.luau")
             .exists()
     );
 
@@ -322,6 +325,7 @@ fn eject_supports_buffer_wire_and_standard_override() {
         EjectOptions {
             force: true,
             wire: Some(WireEncoding::Standard),
+            place: None,
         },
     )
     .expect("standard override eject failed");
@@ -329,7 +333,7 @@ fn eject_supports_buffer_wire_and_standard_override() {
     assert!(!res_std.has_buffer_endpoints);
     let ejected_std_schema = fs::read_to_string(
         dir.path()
-            .join("ejected/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join("ejected/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(!ejected_std_schema.contains("wire = \"buffer\""));
@@ -339,7 +343,11 @@ fn eject_supports_buffer_wire_and_standard_override() {
 #[test]
 fn auto_wire_is_default_and_picks_optimal_mode_per_endpoint() {
     let dir = tempdir().unwrap();
-    write_file(dir.path(), "rogrid.toml", "name = \"AutoWire\"\n");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"AutoWire\"\n",
+    );
     write_file(
         dir.path(),
         "src/shared/Types.luau",
@@ -424,7 +432,7 @@ return Ui
 
     let schema = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(full_moon::parse(&schema).is_ok());
@@ -441,7 +449,11 @@ return Ui
 #[test]
 fn per_endpoint_wire_override_on_server_and_client_and_validation() {
     let dir = tempdir().unwrap();
-    write_file(dir.path(), "rogrid.toml", "name = \"PerEpWire\"\n");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"PerEpWire\"\n",
+    );
     write_file(
         dir.path(),
         "src/server/Api.luau",
@@ -502,20 +514,25 @@ return Notice
         EjectOptions {
             force: true,
             wire: Some(WireEncoding::Standard),
+            place: None,
         },
     )
     .expect("eject --wire standard failed");
     assert!(!ejected.has_buffer_endpoints);
     let ejected_schema = fs::read_to_string(
         dir.path()
-            .join("ejected/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join("ejected/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(!ejected_schema.contains("wire = \"buffer\""));
 
     // Invalid wire value rejected
     let bad_dir = tempdir().unwrap();
-    write_file(bad_dir.path(), "rogrid.toml", "name = \"BadWireOpt\"\n");
+    write_file(
+        bad_dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BadWireOpt\"\n",
+    );
     write_file(
         bad_dir.path(),
         "src/server/Api.luau",
@@ -534,7 +551,11 @@ return Api
 
     // Explicit `{ wire = "buffer" }` on table-key map is rejected cleanly
     let bad_map_dir = tempdir().unwrap();
-    write_file(bad_map_dir.path(), "rogrid.toml", "name = \"BadMapOpt\"\n");
+    write_file(
+        bad_map_dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BadMapOpt\"\n",
+    );
     write_file(
         bad_map_dir.path(),
         "src/server/Api.luau",
@@ -583,7 +604,7 @@ fn configurable_max_packet_bytes_max_refs_and_world_config() {
     let schema = fs::read_to_string(
         custom_dir
             .path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(full_moon::parse(&schema).is_ok());
@@ -597,7 +618,7 @@ fn configurable_max_packet_bytes_max_refs_and_world_config() {
     write_file(
         bad_net.path(),
         "rogrid.toml",
-        "name = \"BadNet\"\n[network]\nmax_packet_bytes = 512\n",
+        "[project]\nname = \"BadNet\"\n[network]\nmax_packet_bytes = 512\n",
     );
     let net_err = match check_project(bad_net.path()) {
         Ok(_) => panic!("expected error for too-small max_packet_bytes"),
@@ -610,7 +631,7 @@ fn configurable_max_packet_bytes_max_refs_and_world_config() {
     write_file(
         bad_world.path(),
         "rogrid.toml",
-        "name = \"BadWorld\"\n[world]\nmax_nodes = 10\n",
+        "[project]\nname = \"BadWorld\"\n[world]\nmax_nodes = 10\n",
     );
     let world_err = match check_project(bad_world.path()) {
         Ok(_) => panic!("expected error for too-small world.max_nodes"),
@@ -622,7 +643,7 @@ fn configurable_max_packet_bytes_max_refs_and_world_config() {
     write_file(
         bad_svc.path(),
         "rogrid.toml",
-        "name = \"BadSvc\"\n[world]\nservices = [\"Workspace\", \"   \"]\n",
+        "[project]\nname = \"BadSvc\"\n[world]\nservices = [\"Workspace\", \"   \"]\n",
     );
     let svc_err = match check_project(bad_svc.path()) {
         Ok(_) => panic!("expected error for empty world.services entry"),
@@ -632,6 +653,8 @@ fn configurable_max_packet_bytes_max_refs_and_world_config() {
 
     // 4. `parse_live_world_with_limit` honors configured `max_nodes`
     let payload = rogrid::companion::LiveWorldPayload {
+        place: None,
+        place_id: None,
         services: vec![rogrid::companion::LiveWorldNode {
             name: "Workspace".to_string(),
             class_name: "Workspace".to_string(),
@@ -652,7 +675,11 @@ fn configurable_max_packet_bytes_max_refs_and_world_config() {
 #[test]
 fn compact_numeric_types_and_bitpacking_compile_validate_and_update_revision() {
     let dir = tempdir().unwrap();
-    write_file(dir.path(), "rogrid.toml", "name = \"CompactWire\"\n");
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        "[project]\nname = \"CompactWire\"\n",
+    );
     write_file(
         dir.path(),
         "src/shared/Types.luau",
@@ -753,7 +780,7 @@ return Net
     // 3. Schema emits range validators in standard mode and bitpacking/compact ops in buffer mode
     let schema = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(schema.contains("Validators.u8"));
@@ -776,7 +803,11 @@ return Net
 
     // 5. Unknown `RoGrid.u64` produces clean `type/unresolved` error
     let bad = tempdir().unwrap();
-    write_file(bad.path(), "rogrid.toml", "name = \"BadCompact\"\n");
+    write_file(
+        bad.path(),
+        "rogrid.toml",
+        "[project]\nname = \"BadCompact\"\n",
+    );
     write_file(
         bad.path(),
         "src/server/Net.luau",
@@ -884,7 +915,7 @@ return Hud
 
     let schema = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(schema.contains("reliableBatch = true"));
@@ -913,7 +944,7 @@ return Hud
     assert_ne!(rev_auto, res_off.ir.revision);
     let schema_off = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(!schema_off.contains("reliableBatch = true"));
@@ -929,7 +960,7 @@ return Hud
     assert_ne!(rev_auto, res_cap.ir.revision);
     let schema_cap = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(schema_cap.contains("maxBatchMessages = 512"));

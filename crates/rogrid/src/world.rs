@@ -8,13 +8,14 @@ use rbx_dom_weak::{Instance, WeakDom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::config::RoGridConfig;
+use crate::config::{ResolvedPlaceConfig, RoGridConfig};
 use crate::diagnostics::{Diagnostic, codes};
+use crate::rbx_archive;
 
-/// Stack-overflow safety guard when parsing deeply nested `.rbxl` / `.rbxlx` place files.
+/// Stack-overflow safety guard when parsing deeply nested `.rbxl` / `.rbxlx` / `.rbx` place files.
 pub const MAX_WORLD_DEPTH: usize = 64;
 
-/// A simplified Roblox Instance node extracted from a `.rbxl` / `.rbxlx` place file
+/// A simplified Roblox Instance node extracted from a `.rbxl` / `.rbxlx` / `.rbx` place file
 /// for merging into `.rogrid/sourcemap.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldNode {
@@ -43,14 +44,14 @@ impl WorldNode {
     }
 }
 
-/// Extracted DataModel hierarchy and CollectionService tags from `project.place` + `project.extra_tags`.
+/// Extracted DataModel hierarchy and CollectionService tags from a read-only world snapshot + `extra_tags`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorldData {
     /// Top-level DataModel services from the place file (Workspace, StarterGui, etc.).
     pub services: Vec<WorldNode>,
-    /// All unique sorted CollectionService tag names (place tags + `project.extra_tags`).
+    /// All unique sorted CollectionService tag names (place tags + `extra_tags`).
     pub tags: Vec<String>,
-    /// Non-fatal warnings (e.g. configured `project.place` file does not exist yet).
+    /// Non-fatal warnings (e.g. configured world file does not exist yet).
     pub warnings: Vec<String>,
 }
 
@@ -72,15 +73,35 @@ pub const SYNCED_SERVICES: &[&str] = &[
     "Chat",
 ];
 
-/// Reads `project.place` (`.rbxl` or `.rbxlx`) if configured, collects all `CollectionService`
-/// tags across every instance in the place + `project.extra_tags`, and extracts the DataModel
-/// instance tree for merging into `.rogrid/sourcemap.json`.
+/// Returns true if a depth-1 child inside `service_class` is a RoGrid-managed runtime container
+/// that must be skipped when extracting Studio-authored instances from saved `.rbxl`/`.rbx` files.
+pub fn is_skipped_world_child(service_class: &str, child_name: &str) -> bool {
+    match service_class {
+        "ReplicatedStorage" => matches!(child_name, "RoGrid" | "__RoGridNet"),
+        "ServerScriptService" | "ReplicatedFirst" => child_name == "RoGrid",
+        _ => false,
+    }
+}
+
+/// Reads the default/single-place world snapshot if configured.
 pub fn load_world_data(
     project_root: &Path,
     config: &RoGridConfig,
 ) -> Result<WorldData, Diagnostic> {
+    let place = config.default_editor_place();
+    load_world_data_for_place(project_root, config, &place)
+}
+
+/// Reads the read-only world snapshot (`.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, `.rbxmx`) for a
+/// specific resolved place, collects all `CollectionService` tags + `extra_tags`, and extracts
+/// the DataModel instance tree for merging into `sourcemap.json`.
+pub fn load_world_data_for_place(
+    project_root: &Path,
+    config: &RoGridConfig,
+    place: &ResolvedPlaceConfig,
+) -> Result<WorldData, Diagnostic> {
     let mut tag_set: BTreeSet<String> = BTreeSet::new();
-    for extra in &config.project.extra_tags {
+    for extra in &place.extra_tags {
         let trimmed = extra.trim();
         if !trimmed.is_empty() {
             tag_set.insert(trimmed.to_string());
@@ -89,29 +110,37 @@ pub fn load_world_data(
 
     let mut data = WorldData::default();
 
-    let Some(place_path) = config.place_path(project_root) else {
+    let Some(world_path) = place.world_path(project_root) else {
+        // Also try persisted live cache if available
+        if let Some(cached) = load_cached_world(project_root, place) {
+            data.services = cached.services;
+            for t in cached.tags {
+                tag_set.insert(t);
+            }
+        }
         data.tags = tag_set.into_iter().collect();
         return Ok(data);
     };
 
-    if !place_path.exists() {
+    if !world_path.exists() {
+        let label = if place.is_multi_place {
+            format!("places.{}.world", place.id)
+        } else {
+            "world.file".to_string()
+        };
         data.warnings.push(format!(
-            "configured `project.place` file `{}` does not exist yet — skipping world sourcemap sync",
-            place_path.display()
+            "configured `{label}` file `{}` does not exist yet — skipping world sourcemap sync",
+            world_path.display()
         ));
         data.tags = tag_set.into_iter().collect();
         return Ok(data);
     }
 
-    let dom = parse_place_file(&place_path)?;
+    let dom = parse_place_file(&world_path)?;
     let root = dom.root();
 
-    // Collect tags from EVERY instance in the entire place DOM (bounded by depth and tag cap).
-    collect_tags_recursive(&dom, root, &mut tag_set, 0, &place_path)?;
+    collect_tags_recursive(&dom, root, &mut tag_set, 0, &world_path)?;
 
-    // Extract top-level services for sourcemap merging (respecting optional `[world] services`).
-    // Standard `.rbxl`/`.rbxlx` files place services directly under `dom.root()`;
-    // also unwrap a nested `DataModel` child if present.
     let service_allowed = |cls: &str| -> bool {
         match &config.world.services {
             Some(custom) => custom.iter().any(|s| s.trim() == cls),
@@ -126,18 +155,63 @@ pub fn load_world_data(
                         && service_allowed(nested.class.as_str())
                     {
                         data.services
-                            .push(build_world_node(&dom, nested, 1, &place_path)?);
+                            .push(build_service_world_node(&dom, nested, &world_path)?);
                     }
                 }
             } else if service_allowed(child.class.as_str()) {
                 data.services
-                    .push(build_world_node(&dom, child, 1, &place_path)?);
+                    .push(build_service_world_node(&dom, child, &world_path)?);
             }
         }
     }
 
     data.tags = tag_set.into_iter().collect();
     Ok(data)
+}
+
+/// Loads the union of `CollectionService` tags across ALL configured places (static world files,
+/// cached live world snapshots, and all `[world]`/`[groups]`/`[places]` `extra_tags`).
+/// Non-fatal warnings from missing world files are collected in the returned tuple.
+pub fn load_union_world_tags(
+    project_root: &Path,
+    config: &RoGridConfig,
+) -> Result<(Vec<String>, Vec<String>), Diagnostic> {
+    let mut tags = BTreeSet::new();
+    let mut warnings = Vec::new();
+    for t in config.all_extra_tags() {
+        tags.insert(t);
+    }
+    for place in config.resolved_places() {
+        let wd = load_world_data_for_place(project_root, config, &place)?;
+        for t in wd.tags {
+            tags.insert(t);
+        }
+        warnings.extend(wd.warnings);
+    }
+    Ok((tags.into_iter().collect(), warnings))
+}
+
+/// Persists a place's live world snapshot into `.rogrid/worlds/<id>.json`.
+pub fn save_cached_world(
+    project_root: &Path,
+    place: &ResolvedPlaceConfig,
+    world: &WorldData,
+) -> Result<(), Diagnostic> {
+    let cache_path = place.world_cache_path(project_root);
+    let json = serde_json::to_string(world).map_err(|e| {
+        Diagnostic::error(
+            codes::BUILD_FAILED,
+            format!("failed to serialize world cache: {e}"),
+        )
+    })?;
+    crate::fs_util::safe_write_file(project_root, &cache_path, &json)
+}
+
+/// Loads a previously persisted live world snapshot for `place` if present and valid.
+pub fn load_cached_world(project_root: &Path, place: &ResolvedPlaceConfig) -> Option<WorldData> {
+    let cache_path = place.world_cache_path(project_root);
+    let raw = std::fs::read_to_string(cache_path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Pre-scans XML bytes to reject deeply nested `<Item>` tags before `rbx_xml`'s recursive
@@ -153,7 +227,6 @@ fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
             i += 1;
             continue;
         }
-        // Skip comments (`<!-- ... -->`) and CDATA (`<![CDATA[ ... ]]>`)
         if bytes[i..].starts_with(b"<!--") {
             if let Some(end) = bytes[i + 4..].windows(3).position(|w| w == b"-->") {
                 i = i + 4 + end + 3;
@@ -181,7 +254,6 @@ fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
         }
         let tag_name = &bytes[name_start..name_end];
 
-        // Advance to closing `>`, respecting quoted attribute values
         let mut j = name_end;
         let mut quote: Option<u8> = None;
         while j < len {
@@ -222,7 +294,42 @@ fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
+fn parse_binary_bytes(bytes: &[u8], path: &Path) -> Result<WeakDom, Diagnostic> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rbx_binary::from_reader(bytes)
+    })) {
+        Ok(Ok(dom)) => Ok(dom),
+        Ok(Err(e)) => Err(Diagnostic::error(
+            codes::WORLD_INVALID_PLACE,
+            format!(
+                "failed to parse binary Roblox place `{}`: {e}",
+                path.display()
+            ),
+        )
+        .with_file(path.to_path_buf())),
+        Err(_) => Err(Diagnostic::error(
+            codes::WORLD_INVALID_PLACE,
+            format!(
+                "corrupt binary Roblox place `{}` triggered binary parser error",
+                path.display()
+            ),
+        )
+        .with_file(path.to_path_buf())),
+    }
+}
+
+fn parse_xml_bytes(bytes: &[u8], path: &Path) -> Result<WeakDom, Diagnostic> {
+    check_xml_item_depth(bytes, path)?;
+    rbx_xml::from_reader_default(bytes).map_err(|e| {
+        Diagnostic::error(
+            codes::WORLD_INVALID_PLACE,
+            format!("failed to parse XML Roblox place `{}`: {e}", path.display()),
+        )
+        .with_file(path.to_path_buf())
+    })
+}
+
+pub fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -280,19 +387,38 @@ fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
                 )
                 .with_file(path.to_path_buf())
             })?;
-            check_xml_item_depth(&bytes, path)?;
-            rbx_xml::from_reader_default(bytes.as_slice()).map_err(|e| {
-                Diagnostic::error(
-                    codes::WORLD_INVALID_PLACE,
-                    format!("failed to parse XML Roblox place `{}`: {e}", path.display()),
-                )
-                .with_file(path.to_path_buf())
-            })
+            parse_xml_bytes(&bytes, path)
+        }
+        "rbx" => {
+            let extracted = rbx_archive::extract_place_from_rbx(file, path)?;
+            if extracted.bytes.starts_with(b"<roblox!") {
+                parse_binary_bytes(&extracted.bytes, path)
+            } else {
+                let inner_ext = Path::new(&extracted.logical_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if matches!(inner_ext.as_str(), "rbxlx" | "rbxmx")
+                    || extracted
+                        .bytes
+                        .iter()
+                        .skip_while(|b| b.is_ascii_whitespace())
+                        .copied()
+                        .take(7)
+                        .collect::<Vec<_>>()
+                        == b"<roblox"
+                {
+                    parse_xml_bytes(&extracted.bytes, path)
+                } else {
+                    parse_binary_bytes(&extracted.bytes, path)
+                }
+            }
         }
         other => Err(Diagnostic::error(
             codes::WORLD_INVALID_PLACE,
             format!(
-                "unsupported `project.place` extension `.{other}` for `{}` (expected `.rbxl` or `.rbxlx`)",
+                "unsupported world file extension `.{other}` for `{}` (expected `.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, or `.rbxmx`)",
                 path.display()
             ),
         )
@@ -351,6 +477,45 @@ fn collect_tags_recursive(
         }
     }
     Ok(())
+}
+
+fn build_service_world_node(
+    dom: &WeakDom,
+    service: &Instance,
+    place_path: &Path,
+) -> Result<WorldNode, Diagnostic> {
+    let svc_class = service.class.as_str();
+    let mut children = Vec::with_capacity(service.children().len());
+    for &child_ref in service.children() {
+        if let Some(child) = dom.get_by_ref(child_ref) {
+            if is_skipped_world_child(svc_class, &child.name) {
+                continue;
+            }
+            if svc_class == "StarterPlayer" && child.class.as_str() == "StarterPlayerScripts" {
+                let mut sps_children = Vec::with_capacity(child.children().len());
+                for &sps_child_ref in child.children() {
+                    if let Some(sps_child) = dom.get_by_ref(sps_child_ref) {
+                        if sps_child.name == "RoGrid" {
+                            continue;
+                        }
+                        sps_children.push(build_world_node(dom, sps_child, 3, place_path)?);
+                    }
+                }
+                children.push(WorldNode {
+                    name: child.name.clone(),
+                    class_name: child.class.to_string(),
+                    children: sps_children,
+                });
+            } else {
+                children.push(build_world_node(dom, child, 2, place_path)?);
+            }
+        }
+    }
+    Ok(WorldNode {
+        name: service.name.clone(),
+        class_name: service.class.to_string(),
+        children,
+    })
 }
 
 fn build_world_node(

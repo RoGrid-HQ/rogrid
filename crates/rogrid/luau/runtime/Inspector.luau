@@ -461,6 +461,12 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	local projectName = if meta ~= nil and type(meta.projectName) == "string"
 		then meta.projectName
 		else "RoGrid"
+	local placeName: string? = if meta ~= nil and type(meta.place) == "string" and meta.place ~= ""
+		then meta.place
+		else nil
+	local companionPort: number? = if meta ~= nil and type(meta.companionPort) == "number" and meta.companionPort > 0
+		then meta.companionPort
+		else nil
 	local buildId = if meta ~= nil and type(meta.buildId) == "number" then meta.buildId else 1
 	local revision = if meta ~= nil and type(meta.revision) == "string" then meta.revision else ""
 	local checkLabelsMeta = if meta ~= nil and type(meta.checkLabels) == "table"
@@ -1508,6 +1514,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		return {
 			sessionId = sessionId,
 			projectName = projectName,
+			place = placeName,
 			buildId = buildId,
 			revision = revision,
 			t = now,
@@ -1539,6 +1546,8 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 					ok = true,
 					sessionId = sessionId,
 					projectName = projectName,
+					place = placeName,
+					companionPort = companionPort,
 					buildId = buildId,
 					revision = revision,
 					pollKey = pollKey,

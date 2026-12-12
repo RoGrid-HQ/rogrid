@@ -92,13 +92,14 @@ fn binary_place_merges_world_sourcemap_emits_typed_tags_and_autoboot() {
         root,
         "rogrid.toml",
         r#"
-sync = "rojo"
-package_manager = "none"
-
 [project]
 name = "world-game"
-out = "world-game.rbxl"
-place = "map.rbxl"
+sync = "rojo"
+package_manager = "none"
+out = "dist/world-game.rbxl"
+
+[world]
+file = "map.rbxl"
 extra_tags = ["RuntimeSpawned"]
 "#,
     );
@@ -158,15 +159,19 @@ end)
     assert!(find_child(hud, "ScoreLabel").is_some());
 
     let rep = find_child(&sourcemap, "ReplicatedStorage").expect("ReplicatedStorage");
+    let rogrid_node = find_child(rep, "RoGrid").expect("RoGrid container node preserved");
     assert!(
-        find_child(rep, "RoGrid").is_some(),
-        "RoGrid stub node preserved"
+        find_child(rogrid_node, "Runtime").is_some(),
+        "Runtime stub node preserved"
     );
     assert!(
-        find_child(rep, "Shared").is_some(),
+        find_child(rogrid_node, "Shared").is_some(),
         "Shared folder preserved"
     );
-    assert!(find_child(rep, "Net").is_some(), "Net folder preserved");
+    assert!(
+        find_child(rogrid_node, "Net").is_some(),
+        "Net folder preserved"
+    );
     let assets = find_child(rep, "Assets").expect("user ReplicatedStorage.Assets merged");
     assert!(find_child(assets, "Sword").is_some());
 
@@ -182,14 +187,15 @@ end)
     );
 
     // 3. Verify `RoGridBoot.server.luau` and `RoGridBoot.client.luau` auto-require tag modules BEFORE `main`
-    let server_boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let server_boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     let door_pos = server_boot
-        .find("require(\"@game/ServerScriptService/Server/world/Door\")")
+        .find("require(\"@game/ServerScriptService/RoGrid/Server/world/Door\")")
         .expect("server boot must auto-require world/Door");
     let main_pos = server_boot
-        .find("require(\"@game/ServerScriptService/Server/main\")")
+        .find("require(\"@game/ServerScriptService/RoGrid/Server/main\")")
         .expect("server boot must require main");
     assert!(
         door_pos < main_pos,
@@ -197,7 +203,7 @@ end)
     );
 
     let client_boot = fs::read_to_string(
-        root.join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+        root.join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau"),
     )
     .unwrap();
     let coin_pos = client_boot
@@ -210,9 +216,10 @@ end)
 
     // 4. Verify tag-only module got trailing `return nil` while preserving lines 1..N 1:1
     let src_door = fs::read_to_string(root.join("src/server/world/Door.luau")).unwrap();
-    let out_door =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/Server/world/Door.luau"))
-            .unwrap();
+    let out_door = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/Server/world/Door.luau"),
+    )
+    .unwrap();
     assert!(out_door.trim_end().ends_with("return nil"));
     for (i, src_line) in src_door.lines().enumerate() {
         let out_line = out_door.lines().nth(i).unwrap();
@@ -223,7 +230,8 @@ end)
 
     // 5. Verify serverTags stay server-only in RoGridBoot.server.luau, while clientTags live in Schema.luau
     let schema =
-        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")).unwrap();
+        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"))
+            .unwrap();
     assert!(server_boot.contains("[\"Door\"] = \"Model\""));
     assert!(!schema.contains("serverTags"));
     assert!(schema.contains("[\"Coin\"] = \"BasePart\""));
@@ -231,10 +239,10 @@ end)
     // 6. Verify `dev::should_trigger_rebuild` watches `map.rbxl` but ignores `world-game.rbxl`
     assert!(
         should_trigger_rebuild(root, &root.join("map.rbxl")),
-        "saving configured project.place must trigger rebuild"
+        "saving configured [world] file must trigger rebuild"
     );
     assert!(
-        !should_trigger_rebuild(root, &root.join("world-game.rbxl")),
+        !should_trigger_rebuild(root, &root.join("dist/world-game.rbxl")),
         "RoGrid's own output .rbxl must NOT trigger rebuild"
     );
 
@@ -261,7 +269,9 @@ fn xml_place_file_syncs_sourcemap_and_tags() {
         r#"
 [project]
 name = "xml-world"
-place = "world.rbxlx"
+
+[world]
+file = "world.rbxlx"
 "#,
     );
     write_file(root, "src/server/main.luau", "--!strict\n");
@@ -335,7 +345,7 @@ fn unannotated_tag_handler_relaxes_class_guard_to_instance() {
     write_file(
         dir.path(),
         "rogrid.toml",
-        "[project]\nname = \"tag-relax\"\nextra_tags = [\"Door\"]\n",
+        "[project]\nname = \"tag-relax\"\n[world]\nextra_tags = [\"Door\"]\n",
     );
     write_file(
         dir.path(),
@@ -361,7 +371,7 @@ end)
     check_project(dir.path()).expect("mixed annotated + unannotated tag handlers should compile");
     let boot = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
     )
     .unwrap();
     assert!(
@@ -420,16 +430,16 @@ end)
     // 1. Server and client boot scripts auto-require onPlayer-only modules
     let server_boot = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
     )
     .unwrap();
     assert!(
-        server_boot.contains("@game/ServerScriptService/Server/Setup"),
+        server_boot.contains("@game/ServerScriptService/RoGrid/Server/Setup"),
         "server boot must auto-require onPlayer-only module:\n{server_boot}"
     );
     let client_boot = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/RoGridBoot.client.luau"),
     )
     .unwrap();
     assert!(
@@ -440,7 +450,7 @@ end)
     // 2. Auto-booted onPlayer-only modules get `return nil` appended so ModuleScript require succeeds
     let emitted_setup = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/Server/Setup.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/Server/Setup.luau"),
     )
     .unwrap();
     assert!(

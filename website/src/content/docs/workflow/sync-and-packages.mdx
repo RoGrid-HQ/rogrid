@@ -9,11 +9,10 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 RoGrid works with whichever Studio sync tool and package manager you prefer. Set both in `rogrid.toml`:
 
 ```toml title="rogrid.toml"
-sync = "rojo"            # "rojo" | "argon" | "studio"
-package_manager = "none" # "none" | "pesde" | "wally"
-
 [project]
 name = "my-game"
+sync = "rojo"            # "rojo" | "argon" | "studio"
+package_manager = "none" # "none" | "pesde" | "wally"
 ```
 
 ## Sync tools
@@ -51,7 +50,7 @@ Turn Two-Way Sync off in the Argon Studio plugin. `.rogrid/out/` is generated ou
 
 Set `sync = "studio"` to use Roblox Studio's built-in Script Sync with zero extra tools.
 
-- `rogrid dev` prints the exact `.rogrid/out/` folders (`ReplicatedStorage`, `ServerScriptService`, `StarterPlayer/StarterPlayerScripts`) to link via **Right-click service > Script Sync > Sync with Directory...**.
+- `rogrid dev` prints the exact `.rogrid/out/` `RoGrid/` folders (`ReplicatedStorage/RoGrid`, `ServerScriptService/RoGrid`, `StarterPlayer/StarterPlayerScripts/RoGrid`, and `ReplicatedFirst/RoGrid` when active) to link via **Right-click service > Script Sync > Sync with Directory...**.
 - Save your place directly from Studio (or switch to `sync = "rojo"` if you need CLI `.rbxl` builds).
 
 </TabItem>

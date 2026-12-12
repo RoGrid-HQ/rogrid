@@ -153,9 +153,10 @@ return Mod
     );
 
     // 2. Server bootstrapper emits SERVER_CHECKS with exact inline counts and passes it to initServer
-    let server_boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let server_boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     assert!(server_boot.contains("local SERVER_CHECKS = table.freeze({"));
     assert!(server_boot.contains("[\"Combat\"] = table.freeze({"));
     assert!(server_boot.contains("[\"swing\"] = 1,"));
@@ -172,7 +173,8 @@ return Mod
 
     // 3. Client-visible Schema.luau MUST NOT leak server check metadata
     let schema =
-        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")).unwrap();
+        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"))
+            .unwrap();
     assert!(!schema.contains("checks"));
     assert!(!schema.contains("SERVER_CHECKS"));
     assert!(!schema.contains("isAdmin"));
@@ -685,9 +687,10 @@ return Shop
         .expect("dotted non-colliding filename and local check lists should compile");
     assert_eq!(res.ir.modules.len(), 1);
 
-    let boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     // M2: immutable same-file local lists (plain and table.freeze with non-tail call) resolve count = 2
     assert!(boot.contains("moduleCheckCount = 2,"), "boot was:\n{boot}");
     assert!(boot.contains("[\"buy\"] = 2,"), "boot was:\n{boot}");

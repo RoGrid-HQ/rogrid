@@ -26,8 +26,10 @@ rbx_dom_weak.workspace = true
 rbx_xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
 walkdir.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile = "3.19"

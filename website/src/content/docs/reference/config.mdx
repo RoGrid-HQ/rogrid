@@ -1,22 +1,21 @@
 ---
 title: Configuration (rogrid.toml)
-description: Complete reference for rogrid.toml options, defaults, and path safety rules.
+description: Complete reference for rogrid.toml options, defaults, multi-place tables, and path safety rules.
 slug: reference/config
 ---
 
-Every RoGrid project has a `rogrid.toml` file in its root directory. Missing or invalid configuration fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
+Every RoGrid project has a `rogrid.toml` file in its root directory. Missing, unknown, or invalid fields fail with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
 
-## Full example
+## Full example (single-place)
 
 ```toml title="rogrid.toml"
-sync = "rojo"
-package_manager = "none"
-
 [project]
 name = "my-game"
-out = "my-game.rbxl"
-place = "map.rbxl"
-extra_tags = ["RuntimeSpawned"]
+sync = "rojo"
+package_manager = "none"
+out = "dist/my-game.rbxl"
+# place_id = 123456789
+# serve_place_ids = [123456789, 987654321]
 
 [paths]
 server = "src/server"
@@ -33,6 +32,8 @@ batch = "auto"
 max_batch_messages = 256
 
 [world]
+file = "maps/main.rbxl" # .rbxl, .rbxlx, .rbx, .rbxm, or .rbxmx
+extra_tags = ["RuntimeSpawned"]
 max_nodes = 25000
 # services = ["Workspace", "ReplicatedStorage", "StarterGui"]
 
@@ -40,21 +41,17 @@ max_nodes = 25000
 "$path" = "assets/shared"
 ```
 
-## Top-level options
-
-| Key | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `sync` | `"rojo" \| "argon" \| "studio"` | `"rojo"` | Sync backend used by `rogrid dev` and `rogrid build`. |
-| `package_manager` | `"none" \| "pesde" \| "wally"` | `"none"` | Package manager adapter. |
-
 ## `[project]`
 
 | Key | Type | Default | Constraints / Description |
 | :--- | :--- | :--- | :--- |
 | `name` | `string` | `"rogrid-game"` | 1 to 128 characters. Must not be `.` or `..`, and must not contain `/`, `\`, `..`, or control characters. Used as the Rojo project `name` and default build filename. |
-| `out` | `string` (optional) | `<project.name>.rbxl` | Relative output path for `rogrid build`. Overridden by `-o` / `--output`. |
-| `place` | `string` (optional) | Unset | Relative path to a Studio-saved `.rbxl`, `.rbxlx`, `.rbxm`, or `.rbxmx` file for world sourcemap and `CollectionService` tag sync. |
-| `extra_tags` | `string[]` | `[]` | Additional `CollectionService` tag names (such as tags applied purely at runtime) included in the generated `WorldTag` union type. Blank/whitespace-only entries are ignored. |
+| `sync` | `"rojo" \| "argon" \| "studio"` | `"rojo"` | Sync backend used by `rogrid dev` and `rogrid build`. |
+| `package_manager` | `"none" \| "pesde" \| "wally"` | `"none"` | Package manager adapter. |
+| `out` | `string` (optional) | `dist/<project.name>.rbxl` | Relative output path for `rogrid build` (`.rbxl`, `.rbxlx`, or `.rbx`). Overridden by `-o` / `--output`. Must not collide with `[world] file`. |
+| `place_id` | `integer` (optional) | Unset | Positive Roblox PlaceId (`1` to `2^53 - 1`). Enables Rojo `servePlaceIds` / Argon `placeIds` sync guards, Studio Companion mismatch checks, and `@rogrid/place` (`Place.ids`). |
+| `serve_place_ids` | `integer[]` | `[]` | Additional allowed Roblox PlaceIds (for example staging/QA places) permitted during `rogrid dev`. |
+| `default_place` | `string` (optional) | Unset | Default place ID in multi-place projects when `--place` is omitted. Must match a key under `[places]`. |
 
 ## `[paths]`
 
@@ -62,15 +59,17 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `server` | `string` | `"src/server"` | Server realm directory (`@server/*`). Must be strictly disjoint from `client` and `shared`. |
-| `client` | `string` | `"src/client"` | Client realm directory (`@client/*`). Must be strictly disjoint from `server` and `shared`. |
-| `shared` | `string` | `"src/shared"` | Shared realm directory (`@shared/*`). Must be strictly disjoint from `server`, `client`, and `first`. |
+| `server` | `string` | `"src/server"` | Global server realm directory (`@server/*`). Must be strictly disjoint from all other realm, group, place, and package directories. |
+| `client` | `string` | `"src/client"` | Global client realm directory (`@client/*`). |
+| `shared` | `string` | `"src/shared"` | Global shared realm directory (`@shared/*`). |
 | `first` | `string` (optional) | `"src/first"` (auto-detected when `src/first/` has `.luau` files) | Optional `ReplicatedFirst` early-client realm (`@first/*`). See [Client Startup & ReplicatedFirst](/docs/building/client-startup/). |
+| `groups` | `string` | `"src/groups"` | Parent directory for multi-place `[groups.<id>]` folders (`@groups/<id>/<realm>/*`). |
+| `places` | `string` | `"src/places"` | Parent directory for multi-place `[places.<id>]` folders (`@places/<id>/<realm>/*`). |
 | `packages` | `string` (optional) | `"roblox_packages"` (`pesde`) or `"Packages"` (`wally` / `none`) | Shared packages directory (`@packages/*`, mapped to `ReplicatedStorage/Packages`). |
 | `server_packages` | `string` (optional) | `"roblox_server_packages"` (`pesde`) or `"ServerPackages"` (`wally` / `none`) | Server-only packages directory (`@serverpackages/*`, mapped to `ServerStorage/ServerPackages`). |
 
 :::note[Custom directories and `rogrid dev` watching]
-`rogrid dev`'s watcher checks top-level path segments against `src`, `rogrid.toml`, `wally.toml`, `pesde.toml`, standard package directories (`Packages`, `ServerPackages`, `roblox_packages`, `roblox_server_packages`, `luau_packages`), and `project.place`. Keeping `server`, `client`, and `shared` inside `src/` ensures automatic live rebuilds on save.
+`rogrid dev`'s watcher checks your configured `paths.*` directories, `rogrid.toml`, `wally.toml`, `pesde.toml`, configured package directories, and the active place's `[world] file`. In multi-place mode, edits inside sibling places or unattached groups are ignored.
 :::
 
 ## `[network]`
@@ -84,16 +83,74 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 
 ## `[world]`
 
-Controls how RoGrid extracts DataModel hierarchy into `.rogrid/sourcemap.json` from `project.place` and the live Studio Companion plugin.
+Controls how RoGrid extracts DataModel hierarchy and `CollectionService` tags into `.rogrid/sourcemap.json` and `WorldTag` from a saved place file and the live Studio Companion plugin.
 
 | Key | Type | Default | Constraints / Description |
 | :--- | :--- | :--- | :--- |
+| `file` | `string` (optional) | Unset | Relative path to a Studio-saved `.rbxl`, `.rbxlx`, `.rbx` (Roblox Archive), `.rbxm`, or `.rbxmx` file for world sourcemap and `CollectionService` tag sync. Must not collide with any build `out` path. |
+| `extra_tags` | `string[]` | `[]` | Additional `CollectionService` tag names (such as tags applied purely at runtime) included in the generated `WorldTag` union type. Blank/whitespace-only entries are ignored. |
 | `max_nodes` | `integer` | `25000` | Maximum instance nodes accepted in a live world snapshot from the Studio Companion plugin (minimum `100`). |
-| `services` | `string[]` (optional) | Default Roblox service list | Optional override listing which top-level DataModel services are synced into `.rogrid/sourcemap.json` (must contain non-empty service names). Defaults to 14 services for `project.place` and 7 services (`Workspace`, `StarterGui`, `ServerStorage`, `Lighting`, `SoundService`, `ReplicatedFirst`, `ReplicatedStorage`) for the live Studio plugin. |
+| `services` | `string[]` (optional) | Default Roblox service list | Optional override listing which top-level DataModel services are synced into `.rogrid/sourcemap.json` (must contain non-empty service names). Defaults to 14 services for `[world] file` and 7 services (`Workspace`, `StarterGui`, `ServerStorage`, `Lighting`, `SoundService`, `ReplicatedFirst`, `ReplicatedStorage`) for the live Studio plugin. |
+
+## `[groups.<id>]` and `[places.<id>]` (Multi-place)
+
+Add `[places.<id>]` tables to enable multi-place compilation. See [Multi-Place Experiences](/docs/building/multi-place/) for the full walkthrough.
+
+```toml title="rogrid.toml"
+[project]
+name = "my-experience"
+default_place = "lobby"
+
+[groups.combat]
+
+[places.lobby]
+place_id = 111111111
+world = "maps/lobby.rbxl"
+extra_tags = ["Portal"]
+sync_port = 34872
+plugin_port = 34873
+
+[places.game]
+place_id = 222222222
+groups = ["combat"]
+world = "maps/game.rbx"
+out = "dist/game.rbx"
+sync_port = 34874
+plugin_port = 34875
+```
+
+### `[groups.<id>]` options
+
+Declare `[groups.<id>]` in `rogrid.toml` to share code under `src/groups/<id>/` across a subset of places.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `extra_tags` | `string[]` | `[]` | Additional runtime `CollectionService` tag names merged into every place that attaches this group. |
+
+### `[places.<id>]` options
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `place_id` | `integer` (optional) | Unset | Positive Roblox PlaceId (`1` to `2^53 - 1`). Must be unique across places. |
+| `serve_place_ids` | `integer[]` | `[]` | Extra allowed PlaceIds (for example staging/QA places) added on top of `place_id` during `rogrid dev`. |
+| `groups` | `string[]` | `[]` | Ordered list of `[groups.<id>]` attached to this place. Controls `@groups/<id>/*` access and `main.luau` boot order. |
+| `world` | `string` (optional) | Unset | Relative path to this place's `.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, or `.rbxmx` world file (inherits global `[world] max_nodes` and `services`). |
+| `extra_tags` | `string[]` | `[]` | Additional runtime `CollectionService` tag names for this place (merged with global `[world] extra_tags` and attached groups' `extra_tags`). |
+| `out` | `string` (optional) | `dist/<id>.rbxl` | Relative output path for `rogrid build --place <id>` (`.rbxl`, `.rbxlx`, or `.rbx`). Must be unique across places and distinct from all world files. |
+| `sync_port` | `integer` (optional) | Backend default | Default Rojo/Argon serve port for `rogrid dev --place <id>`. Overridden by `--sync-port` or `ROGRID_SYNC_PORT`. |
+| `plugin_port` | `integer` (optional) | `34873` | Default Studio Companion port for `rogrid dev --place <id>`. Overridden by `--plugin-port` or `ROGRID_COMPANION_PORT`. |
+| `tree` | `[tree]` table (optional) | Merged on top of global `[tree]` | Per-place Rojo/Argon tree entries deep-merged over global `[tree]`. |
 
 ## `[tree]`
 
-Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project.json`, `.rogrid/sourcemap.json`, and `default.project.json` emitted by `rogrid eject`. The table deep-merges into the top-level `DataModel` tree, so you can target any Roblox service (`Workspace`, `ReplicatedStorage`, `ServerStorage`, `StarterGui`, `Lighting`, `SoundService`, `ReplicatedFirst`, and so on) as long as you do not overwrite RoGrid's managed script and package containers (`ReplicatedStorage.RoGrid`, `Shared`, `Net`, `Packages`, `ReplicatedFirst.First`, `ReplicatedFirst.RoGrid`, `ReplicatedFirst.RoGridFirst`, `ServerScriptService.Server`, `ServerStorage.ServerPackages`, and `StarterPlayer.StarterPlayerScripts.Client`) or expose server paths under a replicated service. Scripts, folders, data files, and `.model.json` files inside `[tree.*]` are emitted directly into `.rogrid/sourcemap.json` (binary `.rbxm` / `.rbxmx` models are synced by Rojo and surfaced via `project.place` or the Studio Companion plugin):
+Optional escape hatch for merging extra Rojo/Argon nodes into `.rogrid/default.project.json` (or `.rogrid/places/<id>/dev.project.json` in multi-place projects), `.rogrid/sourcemap.json`, and projects emitted by `rogrid eject`. The table deep-merges into the top-level `DataModel` tree, so you can target any Roblox service (`Workspace`, `ReplicatedStorage`, `ServerStorage`, `StarterGui`, `Lighting`, `SoundService`, `ReplicatedFirst`, and so on).
+
+RoGrid isolates all of its generated code inside dedicated `RoGrid/` folders (`ReplicatedStorage.RoGrid`, `ServerScriptService.RoGrid`, `StarterPlayer.StarterPlayerScripts.RoGrid`, and optional `ReplicatedFirst.RoGrid`) with `"$ignoreUnknownInstances": true` (Rojo) / `"$keepUnknowns": true` (Argon) on services, so Studio-authored scripts and instances outside those folders are never deleted on sync.
+
+`[tree]` rejects entries that:
+- Overwrite RoGrid's managed containers (`ReplicatedStorage.RoGrid`, `ReplicatedStorage.__RoGridNet`, `ReplicatedStorage.Packages`, `ServerScriptService.RoGrid`, `ServerStorage.ServerPackages`, `StarterPlayer.StarterPlayerScripts.RoGrid`, `ReplicatedFirst.RoGrid`).
+- Set `$path` directly on a top-level service root (target a child folder instead, such as `[tree.Workspace.World]`), or set `$ignoreUnknownInstances = false` / `$keepUnknowns = false` on a managed service.
+- Expose server source directories or `ServerPackages` under a client-replicated service (`ReplicatedStorage`, `ReplicatedFirst`, `Workspace`, `StarterPlayer`, `StarterGui`, `StarterPack`, `Lighting`, `SoundService`, `Teams`, `TextChatService`, `MaterialService`, `Chat`).
 
 ```toml
 [tree.Workspace]
@@ -115,7 +172,7 @@ Optional escape hatch for merging extra Rojo nodes into `.rogrid/default.project
 
 Validation rules for `[tree]`:
 
-- Every `$path` value is relative to your project root (RoGrid rebases paths automatically when writing `.rogrid/default.project.json` and `.rogrid/release.project.json`, and keeps them root-relative on `rogrid eject`).
+- Every `$path` value is relative to your project root (RoGrid rebases paths automatically when writing `.rogrid/` project files, and keeps them root-relative on `rogrid eject`).
 - Every `$path` value must be either a relative path string or an object `{ optional = "<relative-path>" }`. Any other key inside a `$path` object fails with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
 - Non-optional `$path` targets must exist on disk during `rogrid check`, `rogrid dev`, `rogrid build`, and `rogrid eject` (use `{ optional = "..." }` for folders that may be absent).
 - Every path is validated against the project containment rules below.
@@ -124,13 +181,13 @@ Validation rules for `[tree]`:
 
 You can keep your world in Studio, in repo asset files, or combine both:
 
-- **`project.place` (`.rbxl` / `.rbxlx`) + Studio Plugin:** Best when you build and edit your map visually in Roblox Studio. Gives you live `Workspace` and `CollectionService` tag autocomplete in `.rogrid/sourcemap.json`.
+- **`[world] file` (`.rbxl` / `.rbxlx` / `.rbx`) + Studio Plugin:** Best when you build and edit your map visually in Roblox Studio. Gives you live `Workspace` and `CollectionService` tag autocomplete in `.rogrid/sourcemap.json`.
 - **`[tree.Workspace.*]` (`$path`):** Best when you want version-controlled `.model.json`, `.rbxm`, or `.rbxmx` asset folders synced by Rojo right alongside your code in git.
 
 ## Path safety and realm rules
 
-RoGrid enforces strict filesystem containment on every configured path (`paths.*`, `project.out`, `project.place`, and `[tree]` `$path` values):
+RoGrid enforces strict filesystem containment on every configured path (`paths.*`, `project.out`, `places.*.out`, `world.file`, and `[tree]` `$path` values):
 
 1. **Relative paths only:** Absolute POSIX paths (`/etc/...`), UNC paths (`\\server\...`), Windows drive paths (`C:\...`), and parent traversals (`..`) are rejected with [`config/invalid`](/docs/reference/error-codes/#config-invalid).
 2. **No symlinks or Windows junctions:** Traversing or writing through a symlink or NTFS junction inside the project fails with [`fs/unsafe-path`](/docs/reference/error-codes/#fs-unsafe-path).
-3. **Disjoint realms:** `paths.server`, `paths.client`, and `paths.shared` cannot be identical or nested inside each other ([`config/invalid`](/docs/reference/error-codes/#config-invalid)).
+3. **Disjoint realms & outputs:** `paths.server`, `paths.client`, `paths.shared`, `paths.first`, `paths.groups`, `paths.places`, and package directories cannot overlap each other, and no build `out` path may equal any `[world] file` path ([`config/invalid`](/docs/reference/error-codes/#config-invalid)).

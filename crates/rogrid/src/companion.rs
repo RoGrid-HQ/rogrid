@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::assets;
-use crate::config::{DEFAULT_MAX_WORLD_NODES, RoGridConfig};
+use crate::config::{DEFAULT_MAX_WORLD_NODES, ResolvedPlaceConfig, RoGridConfig};
 use crate::defaults;
 use crate::diagnostics::sanitize_terminal_text;
 use crate::emitter::{project as emit_project, stubs as emit_stubs};
@@ -22,7 +22,7 @@ use crate::inspector::{
 use crate::inspector_commands::{
     CommandHub, CommandSubmitError, DevInspectorKeys, SubmitCommandRequest,
 };
-use crate::ir::{ProjectIR, Realm};
+use crate::ir::{ProjectIR, Realm, Scope};
 use crate::world::{MAX_WORLD_DEPTH, WorldData, WorldNode};
 
 pub const DEFAULT_COMPANION_PORT: u16 = 34873;
@@ -52,6 +52,10 @@ pub struct LiveWorldPayload {
     pub services: Vec<LiveWorldNode>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub place: Option<String>,
+    #[serde(default, rename = "placeId")]
+    pub place_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +73,10 @@ fn default_log_level() -> String {
 pub struct StudioLogsPayload {
     #[serde(default)]
     pub dm: Option<String>,
+    #[serde(default)]
+    pub place: Option<String>,
+    #[serde(default, rename = "placeId")]
+    pub place_id: Option<u64>,
     pub entries: Vec<StudioLogEntry>,
 }
 
@@ -77,13 +85,31 @@ pub struct CompanionSharedState {
     pub project_root: PathBuf,
     pub project_name: String,
     pub config: Arc<RoGridConfig>,
+    pub place: ResolvedPlaceConfig,
+    pub allow_local: bool,
     pub latest_ir: Option<Arc<ProjectIR>>,
+    /// Full union IR across all places (multi-place mode) so live `/v1/world` and `[tree]`
+    /// updates preserve sibling places and groups in the root `.rogrid/sourcemap.json`.
+    pub full_ir: Option<Arc<ProjectIR>>,
     pub live_world: Option<WorldData>,
     pub cached_packages: Option<Arc<emit_project::CachedPackageNodes>>,
 }
 
 impl CompanionSharedState {
     pub fn new(project_root: PathBuf, config: RoGridConfig, latest_ir: Option<ProjectIR>) -> Self {
+        let place = config
+            .default_or_single_place()
+            .unwrap_or_else(|_| config.all_resolved_places().remove(0));
+        Self::new_for_place(project_root, config, place, false, latest_ir)
+    }
+
+    pub fn new_for_place(
+        project_root: PathBuf,
+        config: RoGridConfig,
+        place: ResolvedPlaceConfig,
+        allow_local: bool,
+        latest_ir: Option<ProjectIR>,
+    ) -> Self {
         let project_name = latest_ir
             .as_ref()
             .map(|ir| ir.project_name.clone())
@@ -92,7 +118,10 @@ impl CompanionSharedState {
             project_root,
             project_name,
             config: Arc::new(config),
+            place,
+            allow_local,
             latest_ir: latest_ir.map(Arc::new),
+            full_ir: None,
             live_world: None,
             cached_packages: None,
         }
@@ -124,7 +153,7 @@ pub struct CompanionServer {
     token: String,
     inspector: Arc<Mutex<InspectorStore>>,
     command_hub: Arc<CommandHub>,
-    lockfile_root: Option<PathBuf>,
+    lockfile_info: Option<(PathBuf, PathBuf)>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -189,18 +218,24 @@ impl CompanionServer {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
 
-        let lockfile_root = if write_lockfile {
+        let lockfile_info = if write_lockfile {
             if let Ok(s) = shared.lock() {
                 let lock = CompanionLockfile {
                     pid: std::process::id(),
                     port: local_addr.port(),
                     token: token.clone(),
                     project_name: s.project_name.clone(),
+                    place: if s.place.is_multi_place {
+                        Some(s.place.id.clone())
+                    } else {
+                        None
+                    },
                     started_at: now_unix_ms(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
                 };
-                if lock.write(&s.project_root).is_ok() {
-                    Some(s.project_root.clone())
+                let dest = s.place.companion_lock_path(&s.project_root);
+                if lock.write_to(&s.project_root, &dest).is_ok() {
+                    Some((s.project_root.clone(), dest))
                 } else {
                     None
                 }
@@ -292,7 +327,7 @@ impl CompanionServer {
             token,
             inspector,
             command_hub,
-            lockfile_root,
+            lockfile_info,
             running,
             thread: Some(thread),
         })
@@ -334,8 +369,8 @@ impl CompanionServer {
             let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(200));
             let _ = handle.join();
         }
-        if let Some(root) = self.lockfile_root.take() {
-            CompanionLockfile::remove_if_owned(&root, &self.token);
+        if let Some((root, lock_path)) = self.lockfile_info.take() {
+            CompanionLockfile::remove_at_if_owned(&root, &lock_path, &self.token);
         }
     }
 }
@@ -468,7 +503,7 @@ fn map_studio_log_message_inner(
 
     while i < bytes.len() {
         if matches!(bytes[i], b'S' | b'R' | b'P')
-            && let Some((realm, after_prefix_idx, strip_game_prefix)) =
+            && let Some((scope, realm, after_prefix_idx, strip_game_prefix)) =
                 match_roblox_prefix(&clean, i)
             && let Some((mod_path, line_num, end_idx)) =
                 parse_module_and_line(&clean, after_prefix_idx)
@@ -476,8 +511,15 @@ fn map_studio_log_message_inner(
             if strip_game_prefix && out.ends_with("game.") {
                 out.truncate(out.len() - "game.".len());
             }
-            let mapped =
-                format_source_path(realm, &mod_path, config, ir, init_modules, project_root);
+            let mapped = format_source_path(
+                &scope,
+                realm,
+                &mod_path,
+                config,
+                ir,
+                init_modules,
+                project_root,
+            );
             out.push_str(&mapped);
             out.push(':');
             out.push_str(&line_num);
@@ -493,22 +535,56 @@ fn map_studio_log_message_inner(
     out
 }
 
-fn match_roblox_prefix(s: &str, idx: usize) -> Option<(Realm, usize, bool)> {
+fn match_scoped_suffix<'a>(rest: &'a str, realm_folder: &str) -> Option<(Scope, &'a str)> {
+    let global_prefix = format!("{realm_folder}.");
+    if let Some(after) = rest.strip_prefix(&global_prefix) {
+        return Some((Scope::Global, after));
+    }
+    for (container, is_group) in [("Groups.", true), ("Places.", false)] {
+        if let Some(after_container) = rest.strip_prefix(container) {
+            let dot = after_container.find('.')?;
+            let id = &after_container[..dot];
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            let after_id = &after_container[dot + 1..];
+            if let Some(after_realm) = after_id.strip_prefix(&global_prefix) {
+                let scope = if is_group {
+                    Scope::Group(id.to_string())
+                } else {
+                    Scope::Place(id.to_string())
+                };
+                return Some((scope, after_realm));
+            }
+        }
+    }
+    None
+}
+
+fn match_roblox_prefix(s: &str, idx: usize) -> Option<(Scope, Realm, usize, bool)> {
     let rest = &s[idx..];
-    if let Some(after) = rest.strip_prefix("ServerScriptService.Server.") {
-        return Some((Realm::Server, s.len() - after.len(), true));
+    if let Some(after_rogrid) = rest.strip_prefix("ServerScriptService.RoGrid.")
+        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "Server")
+    {
+        return Some((scope, Realm::Server, s.len() - after.len(), true));
     }
-    if let Some(after) = rest.strip_prefix("StarterPlayer.StarterPlayerScripts.Client.") {
-        return Some((Realm::Client, s.len() - after.len(), true));
+    if let Some(after_rogrid) = rest.strip_prefix("StarterPlayer.StarterPlayerScripts.RoGrid.")
+        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "Client")
+    {
+        return Some((scope, Realm::Client, s.len() - after.len(), true));
     }
-    if let Some(after) = rest.strip_prefix("ReplicatedStorage.Shared.") {
-        return Some((Realm::Shared, s.len() - after.len(), true));
+    if let Some(after_rogrid) = rest.strip_prefix("ReplicatedStorage.RoGrid.")
+        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "Shared")
+    {
+        return Some((scope, Realm::Shared, s.len() - after.len(), true));
     }
-    if let Some(after) = rest.strip_prefix("ReplicatedFirst.First.") {
-        return Some((Realm::First, s.len() - after.len(), true));
+    if let Some(after_rogrid) = rest.strip_prefix("ReplicatedFirst.RoGrid.")
+        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "First")
+    {
+        return Some((scope, Realm::First, s.len() - after.len(), true));
     }
     if let Some(after_players) = rest.strip_prefix("Players.") {
-        // Match `<playerName>.PlayerScripts.Client.` where `<playerName>` has no `.`, `:`, `/`, or whitespace
+        // Match `<playerName>.PlayerScripts.RoGrid.{Client,Groups.<g>.Client,Places.<p>.Client}.`
         let mut name_len = 0usize;
         for ch in after_players.chars() {
             if ch == '.' {
@@ -521,8 +597,10 @@ fn match_roblox_prefix(s: &str, idx: usize) -> Option<(Realm, usize, bool)> {
         }
         if name_len > 0 {
             let after_name = &after_players[name_len..];
-            if let Some(after) = after_name.strip_prefix(".PlayerScripts.Client.") {
-                return Some((Realm::Client, s.len() - after.len(), true));
+            if let Some(after_rogrid) = after_name.strip_prefix(".PlayerScripts.RoGrid.")
+                && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "Client")
+            {
+                return Some((scope, Realm::Client, s.len() - after.len(), true));
             }
         }
     }
@@ -587,6 +665,7 @@ fn parse_module_and_line(s: &str, start: usize) -> Option<(String, String, usize
 }
 
 fn format_source_path(
+    scope: &Scope,
     realm: Realm,
     module_path: &str,
     config: &RoGridConfig,
@@ -594,24 +673,39 @@ fn format_source_path(
     init_modules: Option<&HashSet<(Realm, String)>>,
     project_root: Option<&Path>,
 ) -> String {
-    let base_rel = match realm {
-        Realm::Server => config.paths.server.trim_end_matches('/'),
-        Realm::Client => config.paths.client.trim_end_matches('/'),
-        Realm::Shared => config.paths.shared.trim_end_matches('/'),
-        Realm::First => config.resolved_first_rel().trim_end_matches('/'),
+    let realm_sub = realm.as_str();
+    let base_rel: String = match scope {
+        Scope::Global => match realm {
+            Realm::Server => config.paths.server.trim_end_matches('/').to_string(),
+            Realm::Client => config.paths.client.trim_end_matches('/').to_string(),
+            Realm::Shared => config.paths.shared.trim_end_matches('/').to_string(),
+            Realm::First => config
+                .resolved_first_rel()
+                .trim_end_matches('/')
+                .to_string(),
+        },
+        Scope::Group(g) => format!(
+            "{}/{g}/{realm_sub}",
+            config.paths.groups.trim_end_matches('/')
+        ),
+        Scope::Place(p) => format!(
+            "{}/{p}/{realm_sub}",
+            config.paths.places.trim_end_matches('/')
+        ),
     };
 
+    let canonical_key = scope.canonical_module_key(module_path);
     let is_init = if let Some(init_set) = init_modules {
-        init_set.contains(&(realm, module_path.to_string()))
+        init_set.contains(&(realm, canonical_key))
     } else if let Some(project_ir) = ir {
         project_ir
             .modules
             .iter()
-            .find(|m| m.realm == realm && m.module_path == module_path)
+            .find(|m| &m.scope == scope && m.realm == realm && m.module_path == module_path)
             .map(|m| m.is_init)
             .unwrap_or(false)
     } else if let Some(root) = project_root {
-        let mut init_candidate = root.join(base_rel);
+        let mut init_candidate = root.join(&base_rel);
         for seg in module_path.split('/') {
             init_candidate.push(seg);
         }
@@ -1023,6 +1117,57 @@ fn write_method_not_allowed(stream: &mut TcpStream) {
     write_error(stream, 405, "Method Not Allowed", "method not allowed");
 }
 
+fn verify_plugin_place_guard(
+    shared: &Arc<Mutex<CompanionSharedState>>,
+    req_place: Option<&str>,
+    req_place_id: Option<u64>,
+) -> Result<(), String> {
+    let Ok(state) = shared.lock() else {
+        return Ok(());
+    };
+    let place = &state.place;
+    if place.is_multi_place {
+        match req_place.filter(|s| !s.is_empty()) {
+            Some(p) if p == place.id => {}
+            Some(p) => {
+                return Err(format!(
+                    "place mismatch: companion is serving place '{}', got '{}'",
+                    place.id, p
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "place mismatch: multi-place companion for '{}' requires matching `place` field",
+                    place.id
+                ));
+            }
+        }
+    }
+    if let Some(pid) = req_place_id {
+        if pid != 0 && place.blocked_place_ids.contains(&pid) {
+            return Err(format!(
+                "placeId {pid} belongs to a different place in `rogrid.toml` (companion is serving '{}')",
+                place.id
+            ));
+        }
+        if let Some(allowed) = place.effective_serve_place_ids(state.allow_local)
+            && !allowed.contains(&pid)
+        {
+            if pid == 0 {
+                return Err(format!(
+                    "local unsaved place (placeId 0) is not allowed for place '{}'; pass `--allow-local` to `rogrid dev`",
+                    place.id
+                ));
+            }
+            return Err(format!(
+                "placeId {pid} is not in allowed serve_place_ids for place '{}'",
+                place.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
@@ -1072,18 +1217,49 @@ fn handle_connection(
                 write_method_not_allowed(&mut stream);
                 return;
             }
-            let (project_name, world_max_nodes, synced_services) = shared
+            let (
+                project_name,
+                place_name,
+                multi_place,
+                allowed_place_ids,
+                blocked_place_ids,
+                known_places,
+                world_max_nodes,
+                synced_services,
+            ) = shared
                 .lock()
                 .map(|s| {
                     let services: Vec<String> = match &s.config.world.services {
                         Some(custom) => custom.iter().map(|v| v.trim().to_string()).collect(),
                         None => defaults::get().world.live_synced_services.clone(),
                     };
-                    (s.project_name.clone(), s.config.world.max_nodes, services)
+                    let mut known = serde_json::Map::new();
+                    for (id, p) in &s.config.places {
+                        if let Some(pid) = p.place_id {
+                            known.insert(pid.to_string(), json!(id));
+                        }
+                    }
+                    (
+                        s.project_name.clone(),
+                        s.place.id.clone(),
+                        s.place.is_multi_place,
+                        s.place
+                            .effective_serve_place_ids(s.allow_local)
+                            .unwrap_or_default(),
+                        s.place.blocked_place_ids.clone(),
+                        Value::Object(known),
+                        s.config.world.max_nodes,
+                        services,
+                    )
                 })
                 .unwrap_or_else(|_| {
                     (
                         "RoGrid".to_string(),
+                        "RoGrid".to_string(),
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        json!({}),
                         MAX_WORLD_NODES,
                         defaults::get().world.live_synced_services.clone(),
                     )
@@ -1095,6 +1271,11 @@ fn handle_connection(
                 &json!({
                     "ok": true,
                     "projectName": project_name,
+                    "place": place_name,
+                    "multiPlace": multi_place,
+                    "allowedPlaceIds": allowed_place_ids,
+                    "blockedPlaceIds": blocked_place_ids,
+                    "knownPlaces": known_places,
                     "version": env!("CARGO_PKG_VERSION"),
                     "worldMaxNodes": world_max_nodes,
                     "syncedServices": synced_services,
@@ -1119,6 +1300,12 @@ fn handle_connection(
                     return;
                 }
             };
+            if let Err(msg) =
+                verify_plugin_place_guard(shared, payload.place.as_deref(), payload.place_id)
+            {
+                write_error(&mut stream, 409, "Conflict", msg);
+                return;
+            }
 
             let max_world_nodes = shared
                 .lock()
@@ -1142,44 +1329,108 @@ fn handle_connection(
                 let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                 state.live_world = Some(live_world.clone());
 
-                let extra_tags = state.config.project.extra_tags.clone();
+                let extra_tags = state.place.extra_tags.clone();
                 let rogrid_dir = state.project_root.join(".rogrid");
                 let stubs_dir = rogrid_dir.join("stubs");
                 let config = state.config.clone();
+                let place = state.place.clone();
                 let cached_packages = state.cached_packages.clone();
+
+                let full_ir_updated = state.full_ir.as_mut().map(|full_arc| {
+                    let full = Arc::make_mut(full_arc);
+                    merge_live_world(&mut full.world, &live_world, &extra_tags);
+                    full.clone()
+                });
 
                 state.latest_ir.as_mut().map(|ir_arc| {
                     let ir = Arc::make_mut(ir_arc);
                     merge_live_world(&mut ir.world, &live_world, &extra_tags);
-                    (ir.clone(), config, rogrid_dir, stubs_dir, cached_packages)
+                    let _ = crate::world::save_cached_world(&ir.project_root, &place, &ir.world);
+                    (
+                        ir.clone(),
+                        full_ir_updated,
+                        config,
+                        place,
+                        rogrid_dir,
+                        stubs_dir,
+                        cached_packages,
+                    )
                 })
             };
 
-            let emit_result =
-                if let Some((ir, config, rogrid_dir, stubs_dir, cached_packages)) = emit_snapshot {
-                    let pkg_nodes = match cached_packages {
-                        Some(pkgs) => pkgs,
-                        None => {
-                            let scanned = Arc::new(emit_project::scan_package_sourcemap_nodes(
+            let emit_result = if let Some((
+                mut ir,
+                mut full_ir_opt,
+                config,
+                place,
+                rogrid_dir,
+                stubs_dir,
+                cached_packages,
+            )) = emit_snapshot
+            {
+                let pkg_nodes = match cached_packages {
+                    Some(pkgs) => pkgs,
+                    None => {
+                        let scanned =
+                            Arc::new(emit_project::scan_package_sourcemap_nodes_for_place(
                                 &ir.project_root,
                                 &config,
+                                &place,
                             ));
-                            if let Ok(mut state) = shared.lock() {
-                                state.cached_packages = Some(scanned.clone());
-                            }
-                            scanned
+                        if let Ok(mut state) = shared.lock() {
+                            state.cached_packages = Some(scanned.clone());
                         }
-                    };
-                    emit_project::emit_sourcemap_json_with_packages(
-                        &ir,
-                        &config,
-                        &rogrid_dir,
-                        Some(&pkg_nodes),
-                    )
-                    .and_then(|()| emit_stubs::emit_rogrid_stub(&ir, &stubs_dir))
-                } else {
-                    Ok(())
+                        scanned
+                    }
                 };
+                // Union tags across all places before re-emitting `WorldTag` in `.rogrid/stubs/rogrid/init.luau`
+                // so a live update for one place never deletes sibling places' tags.
+                if config.is_multi_place()
+                    && let Ok((union_tags, _)) =
+                        crate::world::load_union_world_tags(&ir.project_root, &config)
+                {
+                    for t in &union_tags {
+                        if !ir.world.tags.iter().any(|existing| existing == t) {
+                            ir.world.tags.push(t.clone());
+                        }
+                    }
+                    ir.world.tags.sort();
+                    ir.world.tags.dedup();
+                    if let Some(full) = full_ir_opt.as_mut() {
+                        for t in union_tags {
+                            if !full.world.tags.iter().any(|existing| existing == &t) {
+                                full.world.tags.push(t);
+                            }
+                        }
+                        full.world.tags.sort();
+                        full.world.tags.dedup();
+                    }
+                }
+                let root_ir = full_ir_opt.as_ref().unwrap_or(&ir);
+                emit_project::emit_sourcemap_json_to(
+                    root_ir,
+                    &config,
+                    &place,
+                    &rogrid_dir.join("sourcemap.json"),
+                    Some(&pkg_nodes),
+                )
+                .and_then(|()| {
+                    if place.is_multi_place {
+                        emit_project::emit_sourcemap_json_to(
+                            &ir,
+                            &config,
+                            &place,
+                            &place.place_sourcemap_path(&ir.project_root),
+                            Some(&pkg_nodes),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|()| emit_stubs::emit_rogrid_stub(root_ir, &config, &stubs_dir))
+            } else {
+                Ok(())
+            };
 
             match emit_result {
                 Ok(()) => {
@@ -1227,6 +1478,12 @@ fn handle_connection(
                         "log batch exceeds maximum entry count ({MAX_LOG_ENTRIES_PER_REQUEST})"
                     ),
                 );
+                return;
+            }
+            if let Err(msg) =
+                verify_plugin_place_guard(shared, payload.place.as_deref(), payload.place_id)
+            {
+                write_error(&mut stream, 409, "Conflict", msg);
                 return;
             }
 
@@ -1289,6 +1546,14 @@ fn handle_connection(
                     return;
                 }
             };
+            if let Err(msg) = verify_plugin_place_guard(
+                shared,
+                payload.get("place").and_then(Value::as_str),
+                payload.get("placeId").and_then(Value::as_u64),
+            ) {
+                write_error(&mut stream, 409, "Conflict", msg);
+                return;
+            }
 
             let (config, project_root) = {
                 let state = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1382,6 +1647,14 @@ fn handle_connection(
                 );
                 return;
             }
+            if let Err(msg) = verify_plugin_place_guard(
+                shared,
+                payload.get("place").and_then(Value::as_str),
+                payload.get("placeId").and_then(Value::as_u64),
+            ) {
+                write_error(&mut stream, 409, "Conflict", msg);
+                return;
+            }
 
             if !try_acquire_bounded(active_long_polls, MAX_LONG_POLL_CONNECTIONS) {
                 write_error(
@@ -1463,6 +1736,14 @@ fn handle_connection(
                     return;
                 }
             };
+            if let Err(msg) = verify_plugin_place_guard(
+                shared,
+                payload.get("place").and_then(Value::as_str),
+                payload.get("placeId").and_then(Value::as_u64),
+            ) {
+                write_error(&mut stream, 409, "Conflict", msg);
+                return;
+            }
             let poll_key = payload.get("pollKey").and_then(Value::as_str);
             let Some(id) = payload.get("id").and_then(Value::as_str) else {
                 write_error(&mut stream, 400, "Bad Request", "missing command `id`");

@@ -12,7 +12,7 @@ The optional RoGrid Studio Companion Plugin (`RoGrid.rbxm`) connects Roblox Stud
 2. **Clickable Studio Output in your terminal:** Streams Studio logs straight to `rogrid dev` and rewrites Roblox stack traces back to clickable `src/...luau:line` paths.
 3. **Live Inspector telemetry:** Streams network traffic, server checks, and replicated state diffs during Play Solo to the [Live Inspector](/docs/workflow/inspector/).
 
-Prefer zero plugins? Point `project.place` in [`rogrid.toml`](/docs/reference/config/#project) at a saved `.rbxl` file and run `rogrid dev --no-plugin`.
+Prefer zero plugins? Point `[world] file` in [`rogrid.toml`](/docs/reference/config/#world) at a saved `.rbxl`, `.rbxlx`, or `.rbx` file and run `rogrid dev --no-plugin`.
 
 ## Install & manage the plugin
 
@@ -64,7 +64,7 @@ With **Stream Output to terminal** enabled (default: on), `rogrid dev` prints Ed
 
 ```text
 # Before (Roblox Studio)
-ServerScriptService.Server.Shop:42: attempt to index nil with 'coins'
+ServerScriptService.RoGrid.Server.Shop:42: attempt to index nil with 'coins'
 
 # After (rogrid dev terminal - click to jump in VS Code / Cursor)
 src/server/Shop.luau:42: attempt to index nil with 'coins'

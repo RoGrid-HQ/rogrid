@@ -652,6 +652,7 @@ local function compileTempBufferSchema(): any
 	writeText(
 		`{TMP_DIR}/rogrid.toml`,
 		[[
+[project]
 name = "CodecE2E"
 [network]
 wire = "buffer"
@@ -856,7 +857,7 @@ return Notice
 		error(`rogrid check failed on temp buffer fixture:\nstdout: {res.stdout}\nstderr: {res.stderr}`)
 	end
 
-	local schemaSrc = fs.readFile(`{TMP_DIR}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	local schemaSrc = fs.readFile(`{TMP_DIR}/.rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau`)
 	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
 	local env = setmetatable({
 		require = function(path: string): any
@@ -1819,7 +1820,7 @@ return Profile
 		error(`rogrid check failed on state wire fixture:\nstdout: {res.stdout}\nstderr: {res.stderr}`)
 	end
 
-	local schemaSrc = fs.readFile(`{STATE_TMP}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	local schemaSrc = fs.readFile(`{STATE_TMP}/.rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau`)
 	removeDirRecursive(STATE_TMP)
 	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
 	local loadEnv = setmetatable({
@@ -2149,7 +2150,7 @@ return Feed
 		then process.exec(exePath, { "check", batchDir })
 		else process.exec("cargo", { "run", "-q", "-p", "rogrid", "--", "check", batchDir })
 	expect(chk.ok, "BatchLab rogrid check failed: " .. chk.stderr)
-	local schemaSrc = fs.readFile(batchDir .. "/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")
+	local schemaSrc = fs.readFile(batchDir .. "/.rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau")
 	local bc = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
 	local schemaEnv = setmetatable({
 		require = function(path: string): any
@@ -2446,7 +2447,7 @@ local _ = Arena.stats.all()
 		else process.exec("cargo", { "run", "-q", "-p", "rogrid", "--", "check", mapDir })
 	expect(checkRes.ok, `rogrid check maps_binary_test failed: {checkRes.stderr}`)
 
-	local schemaSrc = fs.readFile(`{mapDir}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	local schemaSrc = fs.readFile(`{mapDir}/.rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau`)
 	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
 	local loadEnv = setmetatable({
 		require = function(path: string): any
@@ -2588,7 +2589,7 @@ return Vault
 		error(`rogrid check failed on savedState binary fixture:\n{res.stdout}\n{res.stderr}`)
 	end
 
-	local schemaSrc = fs.readFile(`{SAVED_TMP}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	local schemaSrc = fs.readFile(`{SAVED_TMP}/.rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau`)
 	removeDirRecursive(SAVED_TMP)
 	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 1 })
 	local loadEnv = setmetatable({

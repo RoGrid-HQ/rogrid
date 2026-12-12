@@ -156,6 +156,8 @@ fn companion_world_endpoint_updates_sourcemap_and_world_tags_live() {
         "rogrid.toml",
         r#"[project]
 name = "companion-game"
+
+[world]
 extra_tags = ["RuntimeFX"]
 "#,
     );
@@ -237,7 +239,11 @@ extra_tags = ["RuntimeFX"]
     .expect("live ProximityPrompt node should be merged into sourcemap.json");
     assert_eq!(prompt_node["className"], "ProximityPrompt");
     assert!(
-        find_sourcemap_node(&sourcemap, &["ServerScriptService", "Server", "main"]).is_some(),
+        find_sourcemap_node(
+            &sourcemap,
+            &["ServerScriptService", "RoGrid", "Server", "main"]
+        )
+        .is_some(),
         "RoGrid server scripts must remain intact in sourcemap.json"
     );
 
@@ -322,10 +328,10 @@ fn studio_log_mapper_rewrites_stack_traces_to_src_and_strips_ansi() {
     let check = check_project(&root).unwrap();
 
     let raw_trace = concat!(
-        "\x1b[31mError in ServerScriptService.Server.Lobby:42: attempt to index nil\x1b[0m\n",
-        "  Players.Builderman.PlayerScripts.Client.ui.Notifications:17 function show\n",
-        "  StarterPlayer.StarterPlayerScripts.Client.hud:9\n",
-        "  game.ReplicatedStorage.Shared.Types:5\x1b]0;injected-title\x07"
+        "\x1b[31mError in ServerScriptService.RoGrid.Server.Lobby:42: attempt to index nil\x1b[0m\n",
+        "  Players.Builderman.PlayerScripts.RoGrid.Client.ui.Notifications:17 function show\n",
+        "  StarterPlayer.StarterPlayerScripts.RoGrid.Client.hud:9\n",
+        "  game.ReplicatedStorage.RoGrid.Shared.Types:5\x1b]0;injected-title\x07"
     );
 
     let mapped = map_studio_log_message(raw_trace, &check.config, Some(&check.ir), Some(&root));
@@ -412,7 +418,7 @@ fn companion_blocks_csrf_bad_host_oversized_headers_and_quadratic_logs() {
     assert_eq!(send_raw_http(port, &huge_header), 400);
 
     // 5. Pathological repeated prefix log maps in linear time (< 500ms)
-    let pathological = "ReplicatedStorage.Shared.".repeat(4000);
+    let pathological = "ReplicatedStorage.RoGrid.Shared.".repeat(4000);
     let started = std::time::Instant::now();
     let _ = map_studio_log_message(&pathological, &check.config, Some(&check.ir), Some(&root));
     assert!(

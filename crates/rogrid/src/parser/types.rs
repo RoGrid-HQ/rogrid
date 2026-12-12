@@ -10,7 +10,7 @@ use full_moon::node::Node;
 use full_moon::tokenizer::{Symbol, TokenReference, TokenType};
 
 use crate::diagnostics::{Diagnostic, SourceSpan, codes};
-use crate::ir::{CompactNumberKind, PropertyAccess, Realm, RecordField, TypeIR};
+use crate::ir::{CompactNumberKind, PropertyAccess, Realm, RecordField, Scope, TypeIR};
 use crate::roblox_api;
 
 const MAX_RESOLVED_TYPE_NODES: usize = 10_000;
@@ -50,14 +50,14 @@ pub struct ModuleTypeTable {
     pub file: PathBuf,
     pub rogrid_alias: Option<String>,
     pub types: BTreeMap<String, StoredTypeDecl>,
-    /// Local variable name -> (target_realm, target_module_path, original_alias_str)
-    pub imports: BTreeMap<String, (Realm, String, String)>,
+    /// Local variable name -> (target_scope, target_realm, target_module_path, original_alias_str)
+    pub imports: BTreeMap<String, (Scope, Realm, String, String)>,
 }
 
 /// Project-wide index of Luau `type` / `export type` declarations.
 #[derive(Debug, Default)]
 pub struct TypeIndex {
-    pub modules: BTreeMap<(Realm, String), ModuleTypeTable>,
+    pub modules: BTreeMap<(Scope, Realm, String), ModuleTypeTable>,
 }
 
 pub struct TypeResolveResult {
@@ -133,7 +133,7 @@ pub fn register_type_decl(table: &mut ModuleTypeTable, decl: &TypeDeclaration, i
 
 pub fn resolve_type_info(
     index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     type_info: &TypeInfo,
     source_file: &PathBuf,
 ) -> Result<TypeResolveResult, Diagnostic> {
@@ -309,10 +309,10 @@ fn merge_record_fields(
 #[allow(clippy::too_many_arguments)]
 fn resolve_decl_instantiation(
     index: &TypeIndex,
-    caller_key: &(Realm, String),
+    caller_key: &(Scope, Realm, String),
     caller_file: &PathBuf,
     caller_env: &BTreeMap<String, TypeIR>,
-    target_key: &(Realm, String),
+    target_key: &(Scope, Realm, String),
     target_file: &PathBuf,
     decl: &StoredTypeDecl,
     type_name: &str,
@@ -419,7 +419,13 @@ fn resolve_decl_instantiation(
         )?);
     }
 
-    let visit_key = format!("{}:{}::{}", target_key.0.as_str(), target_key.1, type_name);
+    let visit_key = format!(
+        "{}:{}:{}::{}",
+        target_key.0.canonical_module_key(&target_key.2),
+        target_key.1.as_str(),
+        target_key.2,
+        type_name
+    );
     if !visiting.insert(visit_key.clone()) {
         return Err(make_err(
             codes::TYPE_UNSUPPORTED,
@@ -494,7 +500,7 @@ fn resolve_decl_instantiation(
 #[allow(clippy::too_many_arguments)]
 fn resolve_inner(
     index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     type_info: &TypeInfo,
     source_file: &PathBuf,
     type_env: &BTreeMap<String, TypeIR>,
@@ -888,7 +894,7 @@ fn resolve_inner(
                 ));
             }
 
-            let (target_realm, target_path, raw_alias) =
+            let (target_scope, target_realm, target_path, raw_alias) =
                 mod_table.imports.get(&mod_name).ok_or_else(|| {
                     make_err(
                         codes::TYPE_UNRESOLVED,
@@ -899,7 +905,7 @@ fn resolve_inner(
                     )
                 })?;
 
-            let target_key = (*target_realm, target_path.clone());
+            let target_key = (target_scope.clone(), *target_realm, target_path.clone());
             let target_table = index.modules.get(&target_key).ok_or_else(|| {
                 make_err(
                     codes::TYPE_UNRESOLVED,
@@ -1101,7 +1107,7 @@ fn resolve_inner(
 /// `RoGrid.state` / `RoGrid.playerState` factories).
 pub fn infer_literal_type(
     index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     expr: &Expression,
     source_file: &PathBuf,
 ) -> Result<TypeResolveResult, Diagnostic> {
@@ -1124,7 +1130,7 @@ pub fn infer_literal_type(
 
 fn infer_literal_inner(
     index: &TypeIndex,
-    current_key: &(Realm, String),
+    current_key: &(Scope, Realm, String),
     expr: &Expression,
     source_file: &PathBuf,
     used_shared_imports: &mut BTreeMap<String, String>,

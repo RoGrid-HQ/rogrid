@@ -446,7 +446,7 @@
     }
     payload("Payload", bytes, ev.args, ev.params);
     if (ev.reply != null) payload("Reply", ev.returnType || "", ev.reply);
-    const cmd = "rogrid inspect events --endpoint " + endpoint + (ev.outcome === "ok" ? "" : " --outcome " + ev.outcome);
+    const cmd = "rogrid inspect" + placeFlag() + " events --endpoint " + endpoint + (ev.outcome === "ok" ? "" : " --outcome " + ev.outcome);
     $("net-detail").replaceChildren(body, cli(cmd));
   }
 
@@ -956,10 +956,14 @@
     const info = $("footer-info");
     info.hidden = shortcuts;
     if (waiting) info.textContent = "Waiting for Play Solo";
-    else if (audit) info.replaceChildren(cli("rogrid inspect endpoints --unused"));
+    else if (audit) info.replaceChildren(cli("rogrid inspect" + placeFlag() + " endpoints --unused"));
     else if (tab === "state" && store) {
-      info.replaceChildren(cli("rogrid inspect state --store " + nameOf(store) + (player ? " --player " + player : "")));
+      info.replaceChildren(cli("rogrid inspect" + placeFlag() + " state --store " + nameOf(store) + (player ? " --player " + player : "")));
     } else info.textContent = paused ? "Resume to load new events" : "";
+  }
+
+  function placeFlag() {
+    return meta.multiPlace && meta.place ? " --place " + meta.place : "";
   }
 
   function showTab() {
@@ -1004,7 +1008,8 @@
       }
     }
     const changed = reset || accessChanged || meta.staleBuild !== data.staleBuild ||
-      meta.latestBuildId !== data.latestBuildId || meta.projectName !== data.projectName;
+      meta.latestBuildId !== data.latestBuildId || meta.projectName !== data.projectName ||
+      meta.place !== data.place || !!meta.multiPlace !== !!data.multiPlace;
     meta = data;
     if (reset || accessChanged) {
       draft = newDraft();
@@ -1015,6 +1020,12 @@
       if (snapshot && tab !== "state") renderState();
     }
     $("readonly-pill").classList.toggle("hidden", !meta.readOnly);
+    const placePill = $("place-pill");
+    if (placePill) {
+      const showPlace = !!(meta.multiPlace && meta.place);
+      placePill.classList.toggle("hidden", !showPlace);
+      placePill.textContent = showPlace ? meta.place : "";
+    }
     const wait = !meta.sessionId || (!meta.live && !session);
     if (!changed && wait === waiting) return reset;
     waiting = wait;

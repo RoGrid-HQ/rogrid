@@ -255,7 +255,7 @@ fn rejects_object_form_tree_path_escape_deep_xml_and_sanitizes_summary() {
     write_file(
         xml_dir.path(),
         "rogrid.toml",
-        "[project]\nname = \"deep-xml\"\nplace = \"deep.rbxlx\"\n",
+        "[project]\nname = \"deep-xml\"\n[world]\nfile = \"deep.rbxlx\"\n",
     );
     write_file(
         xml_dir.path(),

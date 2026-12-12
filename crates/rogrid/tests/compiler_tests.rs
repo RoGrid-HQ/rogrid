@@ -114,20 +114,22 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     let src_lobby = fs::read_to_string(dir.path().join("src/server/Lobby.luau")).unwrap();
     let out_lobby = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/Server/Lobby.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/Server/Lobby.luau"),
     )
     .unwrap();
     assert_eq!(src_lobby.lines().count(), out_lobby.lines().count());
-    assert!(out_lobby.contains("require(\"@game/ReplicatedStorage/RoGrid\")"));
-    assert!(out_lobby.contains("require(\"@game/ReplicatedStorage/Shared/Types\")"));
+    assert!(out_lobby.contains("require(\"@game/ReplicatedStorage/RoGrid/Runtime\")"));
+    assert!(out_lobby.contains("require(\"@game/ReplicatedStorage/RoGrid/Shared/Types\")"));
 
     // Client-to-client `@client/*` rewritten to relative path inside PlayerScripts/Client
     let out_client_main = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/Client/main.luau"),
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGrid/Client/main.luau"),
     )
     .unwrap();
-    assert!(out_client_main.contains("require(\"@game/ReplicatedStorage/Net/Server/Lobby\")"));
+    assert!(
+        out_client_main.contains("require(\"@game/ReplicatedStorage/RoGrid/Net/Server/Lobby\")")
+    );
     assert!(out_client_main.contains("require(\"./ui/Notifications\")"));
     // Entry main without top-level return gets trailing `return nil` without shifting earlier lines
     assert!(out_client_main.trim_end().ends_with("return nil"));
@@ -160,7 +162,7 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     // 4. Schema.luau emits standard validators for simple endpoints and buffer codecs for complex/request endpoints
     let schema = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(schema.contains(&res.ir.revision));
@@ -191,24 +193,24 @@ fn end_to_end_check_emits_expected_artifacts_and_preserves_lines() {
     // 7. Embedded runtime exists
     assert!(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/init.luau")
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/init.luau")
             .exists()
     );
     assert!(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Validators.luau")
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Validators.luau")
             .exists()
     );
 
     // 8. Check Server & Client auto-boot scripts
     let server_boot = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"),
+            .join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
     )
     .unwrap();
     assert!(server_boot.contains("RoGrid._internal.initServer(Schema)"));
     assert!(server_boot.contains("registerServerModule(\"Lobby\""));
-    assert!(server_boot.contains("require(\"@game/ServerScriptService/Server/main\")"));
+    assert!(server_boot.contains("require(\"@game/ServerScriptService/RoGrid/Server/main\")"));
 
     // Without a place file or extra_tags, WorldTag defaults to `string`
     let rogrid_stub =
@@ -856,7 +858,7 @@ return Shop
 
     let res = check_project(custom.path()).expect("custom [paths] project should compile");
     let mapped = rogrid::companion::map_studio_log_message(
-        "ServerScriptService.Server.Shop:5 error",
+        "ServerScriptService.RoGrid.Server.Shop:5 error",
         &res.config,
         Some(&res.ir),
         Some(custom.path()),
@@ -1055,7 +1057,7 @@ local _Shop = require("@net/server/Shop")
     // Verify generated Schema.luau parses cleanly
     let schema = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(

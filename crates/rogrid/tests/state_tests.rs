@@ -166,18 +166,20 @@ local _ = current
 
     // 3. Runtime proxies call createGlobalStateProxy / createPlayerStateProxy
     let match_proxy =
-        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/Net/Server/Match.luau"))
+        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Net/Server/Match.luau"))
             .unwrap();
     assert!(match_proxy.contains("createGlobalStateProxy(\"Match\", \"state\")"));
 
-    let profile_proxy =
-        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/Net/Server/Profile.luau"))
-            .unwrap();
+    let profile_proxy = fs::read_to_string(
+        root.join(".rogrid/out/ReplicatedStorage/RoGrid/Net/Server/Profile.luau"),
+    )
+    .unwrap();
     assert!(profile_proxy.contains("createPlayerStateProxy(\"Profile\", \"data\")"));
 
     // 4. Schema.luau includes `state` and `playerState` validators and binary state codecs by default (`wire = "auto"`)
     let schema =
-        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau")).unwrap();
+        fs::read_to_string(root.join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"))
+            .unwrap();
     assert!(full_moon::parse(&schema).is_ok());
     assert!(schema.contains("stateWire = \"buffer\","));
     assert!(schema.contains("globalStateCount = 1,"));
@@ -221,7 +223,7 @@ local _ = current
     let std_schema = fs::read_to_string(
         std_dir
             .path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(full_moon::parse(&std_schema).is_ok());
@@ -230,9 +232,10 @@ local _ = current
     assert!(std_schema.contains("validateValue = Validators.record("));
 
     // 5. RoGridBoot.server.luau registers both state-only modules before markServerReady()
-    let server_boot =
-        fs::read_to_string(root.join(".rogrid/out/ServerScriptService/RoGridBoot.server.luau"))
-            .unwrap();
+    let server_boot = fs::read_to_string(
+        root.join(".rogrid/out/ServerScriptService/RoGrid/RoGridBoot.server.luau"),
+    )
+    .unwrap();
     let match_pos = server_boot
         .find("registerServerModule(\"Match\"")
         .expect("Match registered");
@@ -539,7 +542,7 @@ local _ = Combat.stats.all()
     // 3. Runtime client proxy uses createPublicMapProxy / createPrivateMapProxy
     let net_proxy = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/Net/Server/Combat.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Net/Server/Combat.luau"),
     )
     .unwrap();
     assert!(net_proxy.contains(r#"createPublicMapProxy("Combat", "stats", "Player")"#));
@@ -549,7 +552,7 @@ local _ = Combat.stats.all()
     // 4. Schema.luau emits publicMap & privateMap with binary state codecs and exact globalStateCount
     let schema = fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(schema.contains("stateWire = \"buffer\","));
@@ -805,7 +808,7 @@ return Data
     let out = check_project(dir.path()).expect("savedState and mirrorState should compile cleanly");
     let schema = std::fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau"),
     )
     .unwrap();
     assert!(
@@ -831,7 +834,7 @@ return Data
 
     let client_net = std::fs::read_to_string(
         dir.path()
-            .join(".rogrid/out/ReplicatedStorage/Net/Server/Data.luau"),
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Net/Server/Data.luau"),
     )
     .unwrap();
     assert!(

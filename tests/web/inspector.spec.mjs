@@ -1086,3 +1086,46 @@ test("public map commands target numeric keys and never submit invalid JSON or a
   assert.deepEqual(commands[1].value, { count: 5 });
   assert.equal(apply.querySelector(".primary-btn"), null);
 });
+
+test("multi-place session displays place badge and includes --place in copied CLI commands", async () => {
+  const h = createHarness({
+    hash: "#t=" + "c".repeat(64),
+    fetchImpl: async (url) => {
+      if (url.includes("/v1/inspect/endpoints")) {
+        return response({
+          ...session,
+          place: "trench",
+          multiPlace: true,
+          totals: { declared: 1, active: 0, unused: 1, calls: 0, rejections: 0, invalid: 0, errors: 0, sizeWarnings: 0 },
+          endpoints: [],
+        });
+      }
+      return response({
+        ...session,
+        place: "trench",
+        multiPlace: true,
+        events: [{ ...SAMPLE_EVENTS[0], seq: 1, receivedAt: Date.now() }],
+      });
+    },
+  });
+  await h.settle();
+  const pill = h.byId.get("place-pill");
+  assert.ok(pill, "place-pill element exists");
+  assert.equal(pill.classList.contains("hidden"), false);
+  assert.equal(pill.textContent, "trench");
+
+  // Click first event row -> detail CLI command includes `--place trench`
+  h.byId.get("net-rows").firstChild.dispatch("click");
+  assert.ok(
+    h.byId.get("net-detail").textContent.includes("rogrid inspect --place trench events"),
+    h.byId.get("net-detail").textContent,
+  );
+
+  // Switch to Endpoints tab -> footer CLI command includes `--place trench`
+  h.navTabs[2].dispatch("click");
+  await h.settle();
+  assert.ok(
+    h.byId.get("footer-info").textContent.includes("rogrid inspect --place trench endpoints --unused"),
+    h.byId.get("footer-info").textContent,
+  );
+});

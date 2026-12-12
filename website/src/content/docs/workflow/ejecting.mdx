@@ -19,25 +19,32 @@ Pass `--force` (`-f`) to overwrite an existing `ejected/` folder or root `defaul
 ```text
 default.project.json
 ejected/
+  .rogrid-eject.json       # Marker identifying this directory as RoGrid-ejected
   ReplicatedStorage/
-    RoGrid/                # Bundled runtime, Schema.luau, and used UI submodules (Modules/)
-    Shared/                # Compiled src/shared/
-    Net/                   # Generated client & server remote proxies
+    RoGrid/
+      Runtime/             # Bundled runtime & Schema.luau
+      Modules/             # Only client/shared submodules you actually imported
+      Shared/              # Compiled src/shared/
+      Net/                 # Generated client & server remote proxies
   ServerScriptService/
-    RoGridBoot.server.luau
-    RoGridModules/         # Only DataStore submodules you actually imported
-    Server/                # Compiled src/server/
+    RoGrid/
+      RoGridBoot.server.luau
+      Modules/             # Only DataStore submodules you actually imported
+      Server/              # Compiled src/server/
   StarterPlayer/
     StarterPlayerScripts/
-      RoGridBoot.client.luau
-      Client/              # Compiled src/client/
+      RoGrid/
+        RoGridBoot.client.luau
+        Client/            # Compiled src/client/
 ```
+
+In multi-place projects, `rogrid eject` exports each place to `ejected/<id>/` with a matching root `<id>.project.json` (pass `--place <id>` to eject a single place).
 
 ## 2. Serve or build with plain Rojo
 
 ```sh
 rojo serve default.project.json
-rojo build default.project.json -o my-game.rbxl
+rojo build default.project.json -o dist/my-game.rbxl
 ```
 
 ## 3. Clean up old files (if leaving RoGrid permanently)
@@ -48,5 +55,5 @@ rojo build default.project.json -o my-game.rbxl
 4. Remove `.luaurc` if you no longer need the `.rogrid/stubs` aliases.
 
 :::caution[Eject is a one-way snapshot]
-Once you edit files inside `ejected/` directly, adding or changing endpoints means updating `ejected/ReplicatedStorage/RoGrid/Schema.luau`, the matching proxy under `Net/`, and `RoGridBoot.*` yourself.
+Once you edit files inside `ejected/` directly, adding or changing endpoints means updating `ejected/ReplicatedStorage/RoGrid/Runtime/Schema.luau`, the matching proxy under `RoGrid/Net/`, and `RoGridBoot.*` yourself.
 :::

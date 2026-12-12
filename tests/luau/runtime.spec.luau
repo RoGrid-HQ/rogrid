@@ -3023,6 +3023,8 @@ test("Inspector: traces every arrival, records check labels/timings, peeks state
 	RoGrid._internal.initServer(schema)
 	RoGrid._internal.attachInspector(Inspector, {
 		projectName = "Demo",
+		place = "lobby",
+		companionPort = 34875,
 		buildId = 7,
 		revision = "rev-insp-1",
 		checkLabels = {
@@ -3036,6 +3038,9 @@ test("Inspector: traces every arrival, records check labels/timings, peeks state
 
 	local bf = env.ServerStorage:FindFirstChild("__RoGridInspector")
 	assertTrue(bf ~= nil, "ServerStorage.__RoGridInspector BindableFunction must exist in Studio")
+	local pingRes = (bf :: any):Invoke("ping")
+	assertEqual(pingRes.place, "lobby")
+	assertEqual(pingRes.companionPort, 34875)
 
 	local allowGold = false
 	local Shop: any = {}

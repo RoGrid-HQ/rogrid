@@ -219,11 +219,12 @@ fn render_endpoint_schema_buffer(
     writeln!(buf, "\t\t\t}},").unwrap();
 }
 
-/// Emits `.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`.
+/// Emits `<out_dir>/ReplicatedStorage/RoGrid/Runtime/Schema.luau`.
 pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
     let schema_path = out_dir
         .join("ReplicatedStorage")
         .join("RoGrid")
+        .join("Runtime")
         .join("Schema.luau");
 
     let any_buffer = ir.has_any_buffer_codec();
@@ -247,19 +248,21 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         std::collections::BTreeMap::new();
     if reliable_batch {
         for m in ir.server_endpoint_modules() {
+            let mod_key = m.canonical_key();
             for ep in &m.endpoints {
                 if ep.batched {
-                    c2s_batch_ids.insert((m.module_path.clone(), ep.name.clone()), 0);
+                    c2s_batch_ids.insert((mod_key.clone(), ep.name.clone()), 0);
                     if ep.kind == EndpointKind::Request {
-                        s2c_reply_batch_ids.insert((m.module_path.clone(), ep.name.clone()), 0);
+                        s2c_reply_batch_ids.insert((mod_key.clone(), ep.name.clone()), 0);
                     }
                 }
             }
         }
         for m in ir.client_endpoint_modules() {
+            let mod_key = m.canonical_key();
             for ep in &m.endpoints {
                 if ep.batched {
-                    s2c_client_batch_ids.insert((m.module_path.clone(), ep.name.clone()), 0);
+                    s2c_client_batch_ids.insert((mod_key.clone(), ep.name.clone()), 0);
                 }
             }
         }
@@ -285,16 +288,17 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         std::collections::BTreeMap::new();
     if binary_state {
         for m in ir.server_state_modules() {
+            let mod_key = m.canonical_key();
             for st in &m.states {
                 match st.kind {
                     StateKind::Global | StateKind::PublicMap => {
-                        global_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
+                        global_state_ids.insert((mod_key.clone(), st.name.clone()), 0);
                     }
                     StateKind::Player
                     | StateKind::SavedPlayer
                     | StateKind::MirrorPlayer
                     | StateKind::PrivateMap => {
-                        player_state_ids.insert((m.module_path.clone(), st.name.clone()), 0);
+                        player_state_ids.insert((mod_key.clone(), st.name.clone()), 0);
                     }
                 }
             }
@@ -329,9 +333,10 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
 
     writeln!(body, "\tserver = {{").unwrap();
     for m in ir.server_endpoint_modules() {
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        let mod_key = m.canonical_key();
+        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&mod_key)).unwrap();
         for ep in &m.endpoints {
-            let key = (m.module_path.clone(), ep.name.clone());
+            let key = (mod_key.clone(), ep.name.clone());
             let bid = c2s_batch_ids.get(&key).copied();
             let rid = s2c_reply_batch_ids.get(&key).copied();
             if ep.wire == EndpointWire::Buffer {
@@ -352,9 +357,10 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
 
     writeln!(body, "\tclient = {{").unwrap();
     for m in ir.client_endpoint_modules() {
-        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+        let mod_key = m.canonical_key();
+        writeln!(body, "\t\t[{}] = {{", luau_string_literal(&mod_key)).unwrap();
         for ep in &m.endpoints {
-            let key = (m.module_path.clone(), ep.name.clone());
+            let key = (mod_key.clone(), ep.name.clone());
             let bid = s2c_client_batch_ids.get(&key).copied();
             if ep.wire == EndpointWire::Buffer {
                 render_endpoint_schema_buffer(
@@ -413,7 +419,8 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
             if matching.is_empty() {
                 continue;
             }
-            writeln!(body, "\t\t[{}] = {{", luau_string_literal(&m.module_path)).unwrap();
+            let mod_key = m.canonical_key();
+            writeln!(body, "\t\t[{}] = {{", luau_string_literal(&mod_key)).unwrap();
             for st in matching {
                 writeln!(body, "\t\t\t[{}] = {{", luau_string_literal(&st.name)).unwrap();
                 writeln!(body, "\t\t\t\tkind = \"{table_name}\",").unwrap();
@@ -446,8 +453,8 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
                     } else {
                         &player_state_ids
                     };
-                    let state_id = id_map[&(m.module_path.clone(), st.name.clone())];
-                    let state_key = format!("{}::{}", m.module_path, st.name);
+                    let state_id = id_map[&(mod_key.clone(), st.name.clone())];
+                    let state_key = format!("{}::{}", mod_key, st.name);
                     if kind.is_map() {
                         let wire_ty = TypeIR::Map {
                             key: Box::new(TypeIR::String),
