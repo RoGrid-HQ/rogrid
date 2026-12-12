@@ -1330,3 +1330,599 @@ name = "scanner-hardening"
         );
     }
 }
+
+#[test]
+fn sourcemap_includes_tree_paths_services_models_guards_and_rojo_parity() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write_file(
+        root,
+        "rogrid.toml",
+        r#"
+[project]
+name = "tree-sourcemap"
+
+[tree.ReplicatedFirst]
+"$path" = "src/first"
+
+[tree.StarterPlayer.StarterCharacterScripts]
+"$path" = "src/character"
+
+[tree.ReplicatedStorage.Assets]
+"$path" = "assets/shared"
+
+[tree.ReplicatedStorage.RoGrid]
+"$path" = "assets/override_attempt"
+
+[tree.Workspace.World]
+"$path" = "assets/world"
+
+[tree.ServerStorage.OptionalMaps]
+"$path" = { optional = "assets/missing_maps" }
+
+[tree.Lighting]
+"$className" = "Lighting"
+"$properties" = { ClockTime = 14 }
+"#,
+    );
+    write_file(
+        root,
+        "src/server/main.luau",
+        "--!strict\nlocal RoGrid = require(\"@rogrid\")\nRoGrid.onPlayer(function(player: Player)\n\tprint(player.Name)\nend)\n",
+    );
+    write_file(
+        root,
+        "src/first/Loading.client.luau",
+        "--!strict\nlocal Bridge = require(script.Parent.LoadingBridge)\nlocal _ = Bridge\n",
+    );
+    write_file(
+        root,
+        "src/first/LoadingBridge.luau",
+        "--!strict\nreturn {}\n",
+    );
+    write_file(
+        root,
+        "src/character/Animate.client.luau",
+        "--!strict\nprint(\"char\")\n",
+    );
+    write_file(
+        root,
+        "assets/shared/Config.luau",
+        "--!strict\nreturn { version = 1 }\n",
+    );
+    write_file(
+        root,
+        "assets/override_attempt/Fake.luau",
+        "--!strict\nreturn {}\n",
+    );
+    write_file(
+        root,
+        "assets/world/Door.model.json",
+        r#"{
+            "ClassName": "Model",
+            "Children": [
+                { "Name": "Frame", "ClassName": "Part" },
+                { "Name": "Prompt", "ClassName": "ProximityPrompt" }
+            ]
+        }"#,
+    );
+
+    let res = check_project(root).expect("project with [tree.*] should compile");
+    let sm: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".rogrid/sourcemap.json")).unwrap())
+            .unwrap();
+
+    // 1. Top-level [tree.ReplicatedFirst] infers className = ReplicatedFirst and maps child scripts
+    let rf = find_sourcemap_path(&sm, &["ReplicatedFirst"])
+        .expect("ReplicatedFirst from [tree] must appear in sourcemap");
+    assert_eq!(rf["className"], "ReplicatedFirst");
+    let loading = find_sourcemap_path(rf, &["Loading"]).expect("Loading.client.luau in sourcemap");
+    assert_eq!(loading["className"], "LocalScript");
+    assert_eq!(loading["filePaths"][0], "src/first/Loading.client.luau");
+    let bridge =
+        find_sourcemap_path(rf, &["LoadingBridge"]).expect("LoadingBridge.luau in sourcemap");
+    assert_eq!(bridge["className"], "ModuleScript");
+    assert_eq!(bridge["filePaths"][0], "src/first/LoadingBridge.luau");
+
+    // 2. Nested [tree.StarterPlayer.StarterCharacterScripts] merges alongside StarterPlayerScripts
+    let char_scripts = find_sourcemap_path(&sm, &["StarterPlayer", "StarterCharacterScripts"])
+        .expect("StarterCharacterScripts merged into StarterPlayer");
+    assert_eq!(char_scripts["className"], "StarterCharacterScripts");
+    assert_eq!(
+        find_sourcemap_path(char_scripts, &["Animate"]).unwrap()["className"],
+        "LocalScript"
+    );
+    assert!(
+        find_sourcemap_path(&sm, &["StarterPlayer", "StarterPlayerScripts", "Client"]).is_some(),
+        "RoGrid Client container must remain intact"
+    );
+
+    // 3. [tree.ReplicatedStorage.Assets] merges cleanly while [tree.ReplicatedStorage.RoGrid] is ignored
+    let assets_cfg = find_sourcemap_path(&sm, &["ReplicatedStorage", "Assets", "Config"])
+        .expect("ReplicatedStorage.Assets.Config in sourcemap");
+    assert_eq!(assets_cfg["filePaths"][0], "assets/shared/Config.luau");
+    let rogrid_node = find_sourcemap_path(&sm, &["ReplicatedStorage", "RoGrid"])
+        .expect("RoGrid stub node must remain intact");
+    assert_eq!(
+        rogrid_node["filePaths"][0],
+        ".rogrid/stubs/rogrid/init.luau"
+    );
+    assert!(
+        find_sourcemap_path(rogrid_node, &["Fake"]).is_none(),
+        "[tree] must not overwrite RoGrid-managed containers"
+    );
+
+    // 4. [tree.Workspace.World] maps .model.json with nested Children, and missing optional $path is omitted
+    let door = find_sourcemap_path(&sm, &["Workspace", "World", "Door"])
+        .expect("Door.model.json in Workspace.World");
+    assert_eq!(door["className"], "Model");
+    assert_eq!(door["filePaths"][0], "assets/world/Door.model.json");
+    assert_eq!(
+        find_sourcemap_path(door, &["Frame"]).unwrap()["className"],
+        "Part"
+    );
+    assert_eq!(
+        find_sourcemap_path(door, &["Prompt"]).unwrap()["className"],
+        "ProximityPrompt"
+    );
+    assert!(
+        find_sourcemap_path(&sm, &["ServerStorage", "OptionalMaps"]).is_none(),
+        "missing optional [tree] path must be omitted"
+    );
+    assert_eq!(
+        find_sourcemap_path(&sm, &["Lighting"]).unwrap()["className"],
+        "Lighting"
+    );
+
+    // 5. World merge preserves [tree.*] script filePaths while merging Studio-authored siblings
+    let mut ir_with_world = res.ir.clone();
+    ir_with_world.world.services = vec![rogrid::world::WorldNode {
+        name: "ReplicatedFirst".to_string(),
+        class_name: "ReplicatedFirst".to_string(),
+        children: vec![
+            rogrid::world::WorldNode {
+                name: "Loading".to_string(),
+                class_name: "LocalScript".to_string(),
+                children: vec![],
+            },
+            rogrid::world::WorldNode {
+                name: "LoadingGui".to_string(),
+                class_name: "ScreenGui".to_string(),
+                children: vec![],
+            },
+        ],
+    }];
+    rogrid::emitter::project::emit_sourcemap_json(
+        &ir_with_world,
+        &res.config,
+        &root.join(".rogrid"),
+    )
+    .unwrap();
+    let sm_merged: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".rogrid/sourcemap.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        find_sourcemap_path(&sm_merged, &["ReplicatedFirst", "Loading"]).unwrap()["filePaths"][0],
+        "src/first/Loading.client.luau"
+    );
+    assert_eq!(
+        find_sourcemap_path(&sm_merged, &["ReplicatedFirst", "LoadingGui"]).unwrap()["className"],
+        "ScreenGui"
+    );
+
+    // 6. Dev watcher detects [tree.*] file edits for sourcemap refresh while ignoring temp files
+    assert!(rogrid::dev::event_touches_tree(
+        root,
+        &root.join("assets/world/Door.model.json"),
+        Some(&res.config)
+    ));
+    assert!(rogrid::dev::event_touches_tree(
+        root,
+        &root.join("src/first/Loading.client.luau"),
+        Some(&res.config)
+    ));
+    assert!(!rogrid::dev::event_touches_tree(
+        root,
+        &root.join("assets/world/Door.model.json.tmp"),
+        Some(&res.config)
+    ));
+    assert!(!rogrid::dev::event_touches_tree(
+        root,
+        &root.join("src/server/main.luau"),
+        Some(&res.config)
+    ));
+
+    // 7. Parity check against real `rojo sourcemap --include-non-scripts` on a clean [tree.*] fixture
+    if let Ok(rojo_check) = Command::new("rojo").arg("--version").output()
+        && rojo_check.status.success()
+    {
+        let parity = TempDir::new().unwrap();
+        let proot = parity.path();
+        write_file(
+            proot,
+            "rogrid.toml",
+            r#"
+[project]
+name = "tree-parity"
+
+[tree.ReplicatedFirst]
+"$path" = "src/first"
+
+[tree.Workspace.World]
+"$path" = "assets/world"
+"#,
+        );
+        write_file(proot, "src/first/Loading.client.luau", "print(1)\n");
+        write_file(proot, "src/first/LoadingBridge.luau", "return {}\n");
+        write_file(
+            proot,
+            "assets/world/Door.model.json",
+            r#"{"ClassName":"Model","Children":[{"Name":"Frame","ClassName":"Part"}]}"#,
+        );
+        write_file(proot, "src/server/main.luau", "print(1)\n");
+
+        let pres = check_project(proot).expect("parity fixture compiles");
+        let rogrid_sm: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(proot.join(".rogrid/sourcemap.json")).unwrap(),
+        )
+        .unwrap();
+        let rojo_out = Command::new("rojo")
+            .arg("sourcemap")
+            .arg("--include-non-scripts")
+            .arg(&pres.emitted.project_json)
+            .output()
+            .expect("run rojo sourcemap");
+        assert!(
+            rojo_out.status.success(),
+            "rojo sourcemap failed: {}",
+            String::from_utf8_lossy(&rojo_out.stderr)
+        );
+        let rojo_sm: serde_json::Value = serde_json::from_slice(&rojo_out.stdout).unwrap();
+
+        for path in [
+            &["ReplicatedFirst"][..],
+            &["ReplicatedFirst", "Loading"][..],
+            &["ReplicatedFirst", "LoadingBridge"][..],
+            &["Workspace", "World", "Door"][..],
+            &["Workspace", "World", "Door", "Frame"][..],
+        ] {
+            let rg_node = find_sourcemap_path(&rogrid_sm, path)
+                .unwrap_or_else(|| panic!("RoGrid sourcemap missing {path:?}"));
+            let rj_node = find_sourcemap_path(&rojo_sm, path)
+                .unwrap_or_else(|| panic!("Rojo sourcemap missing {path:?}"));
+            assert_eq!(rg_node["className"], rj_node["className"], "path {path:?}");
+        }
+    }
+}
+
+#[test]
+fn init_cli_prints_package_manager_next_steps_when_manifest_missing() {
+    let bin = env!("CARGO_BIN_EXE_rogrid");
+
+    let pesde_dir = TempDir::new().unwrap();
+    let out = Command::new(bin)
+        .args([
+            "init",
+            pesde_dir.path().to_str().unwrap(),
+            "--name",
+            "pesde-starter",
+            "--sync",
+            "rojo",
+            "--pm",
+            "pesde",
+            "--yes",
+        ])
+        .output()
+        .expect("run rogrid init --pm pesde");
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("pesde init") && stdout.contains("pesde/scripts_rojo"),
+        "expected pesde init guidance in Next steps:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("pesde install"),
+        "expected pesde install in Next steps:\n{stdout}"
+    );
+
+    // Existing pesde.toml should not prompt for `pesde init`
+    let pesde_existing = TempDir::new().unwrap();
+    write_file(pesde_existing.path(), "pesde.toml", "name = \"me/game\"\n");
+    let pesde_existing_out = Command::new(bin)
+        .args([
+            "init",
+            pesde_existing.path().to_str().unwrap(),
+            "--name",
+            "pesde-existing",
+            "--sync",
+            "rojo",
+            "--pm",
+            "pesde",
+            "--yes",
+        ])
+        .output()
+        .expect("run rogrid init --pm pesde with existing manifest");
+    assert!(pesde_existing_out.status.success());
+    let pesde_existing_stdout = String::from_utf8_lossy(&pesde_existing_out.stdout);
+    assert!(!pesde_existing_stdout.contains("pesde init"));
+
+    let wally_dir = TempDir::new().unwrap();
+    let wally_out = Command::new(bin)
+        .args([
+            "init",
+            wally_dir.path().to_str().unwrap(),
+            "--name",
+            "wally-starter",
+            "--sync",
+            "rojo",
+            "--pm",
+            "wally",
+            "--yes",
+        ])
+        .output()
+        .expect("run rogrid init --pm wally");
+    assert!(wally_out.status.success());
+    let wally_stdout = String::from_utf8_lossy(&wally_out.stdout);
+    assert!(
+        wally_stdout.contains("wally init") && wally_stdout.contains("wally install"),
+        "expected wally init/install in Next steps:\n{wally_stdout}"
+    );
+
+    let none_dir = TempDir::new().unwrap();
+    let none_out = Command::new(bin)
+        .args([
+            "init",
+            none_dir.path().to_str().unwrap(),
+            "--name",
+            "none-starter",
+            "--sync",
+            "rojo",
+            "--pm",
+            "none",
+            "--yes",
+        ])
+        .output()
+        .expect("run rogrid init --pm none");
+    assert!(none_out.status.success());
+    let none_stdout = String::from_utf8_lossy(&none_out.stdout);
+    assert!(!none_stdout.contains("pesde init"));
+    assert!(!none_stdout.contains("wally init"));
+}
+
+#[test]
+fn sourcemap_tree_edge_cases_duplicates_symlinks_guards_services_and_dev_cache() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    write_file(
+        root,
+        "rogrid.toml",
+        r#"
+package_manager = "pesde"
+
+[project]
+name = "tree-edge-cases"
+
+[tree.ReplicatedStorage.A]
+"$path" = "assets/dupe"
+
+[tree.ReplicatedStorage.B]
+"$path" = "assets/dupe"
+
+[tree.ReplicatedStorage.SingleFile]
+"$path" = "assets/single/Util.luau"
+
+[tree.ReplicatedStorage.SingleModel]
+"$path" = "assets/single/Prop.model.jsonc"
+
+[tree.ReplicatedStorage.OptionalPresent]
+"$path" = { optional = "assets/opt_present" }
+
+[tree.ReplicatedStorage.Packages]
+"$path" = "assets/override_attempt"
+
+[tree.ServerStorage.ServerPackages]
+"$path" = "assets/override_attempt"
+
+[tree.ServerScriptService.Server]
+"$path" = "assets/override_attempt"
+
+[tree.StarterPlayer.StarterPlayerScripts.Client]
+"$path" = "assets/override_attempt"
+
+[tree.Workspace.Terrain]
+"$path" = "assets/terrain"
+
+[tree.TextService]
+"$path" = "assets/text_svc"
+"#,
+    );
+    write_file(root, "src/server/main.luau", "--!strict\nprint(1)\n");
+    write_file(root, "src/client/main.luau", "--!strict\nprint(2)\n");
+    write_file(root, "roblox_packages/Vide.luau", "return {}\n");
+    write_file(root, "roblox_server_packages/Lapis.luau", "return {}\n");
+    write_file(root, "assets/dupe/D.luau", "return {}\n");
+    write_file(root, "assets/single/Util.luau", "return {}\n");
+    write_file(
+        root,
+        "assets/single/Prop.model.jsonc",
+        r#"{
+            // JSONC comment + nameless child defaults to ClassName
+            "ClassName": "Model",
+            "Children": [
+                { "ClassName": "Part", },
+            ],
+        }"#,
+    );
+    write_file(root, "assets/opt_present/Live.luau", "return {}\n");
+    write_file(root, "assets/override_attempt/Fake.luau", "return {}\n");
+    write_file(root, "assets/terrain/Marker.luau", "return {}\n");
+    write_file(root, "assets/text_svc/Helper.luau", "return {}\n");
+
+    // Unix symlink escape checks: symlinked file and symlinked default.project.json outside root
+    #[cfg(unix)]
+    let outside = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        write_file(outside.path(), "Secret.luau", "return {}\n");
+        write_file(
+            outside.path(),
+            "outside.project.json",
+            r#"{"name":"Leaked","tree":{"LeakedKey":{}}}"#,
+        );
+        symlink(
+            outside.path().join("Secret.luau"),
+            root.join("assets/dupe/Escaped.luau"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("assets/dupe/NestedProj")).unwrap();
+        symlink(
+            outside.path().join("outside.project.json"),
+            root.join("assets/dupe/NestedProj/default.project.json"),
+        )
+        .unwrap();
+    }
+
+    let res = check_project(root).expect("edge-case tree project should compile");
+    let sm: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".rogrid/sourcemap.json")).unwrap())
+            .unwrap();
+
+    // 1. Duplicate `$path` entries under the same service both emit children
+    assert_eq!(
+        find_sourcemap_path(&sm, &["ReplicatedStorage", "A", "D"]).unwrap()["filePaths"][0],
+        "assets/dupe/D.luau"
+    );
+    assert_eq!(
+        find_sourcemap_path(&sm, &["ReplicatedStorage", "B", "D"]).unwrap()["filePaths"][0],
+        "assets/dupe/D.luau"
+    );
+
+    // 2. `$path` pointing directly at a single .luau or .model.jsonc file (+ nameless child -> ClassName)
+    let single_file = find_sourcemap_path(&sm, &["ReplicatedStorage", "SingleFile"])
+        .expect("single .luau file $path");
+    assert_eq!(single_file["className"], "ModuleScript");
+    assert_eq!(single_file["filePaths"][0], "assets/single/Util.luau");
+
+    let single_model = find_sourcemap_path(&sm, &["ReplicatedStorage", "SingleModel"])
+        .expect("single .model.jsonc file $path");
+    assert_eq!(single_model["className"], "Model");
+    assert_eq!(
+        single_model["filePaths"][0],
+        "assets/single/Prop.model.jsonc"
+    );
+    assert_eq!(
+        find_sourcemap_path(single_model, &["Part"]).unwrap()["className"],
+        "Part"
+    );
+
+    // 3. Existing optional `$path` is emitted
+    assert_eq!(
+        find_sourcemap_path(&sm, &["ReplicatedStorage", "OptionalPresent", "Live"]).unwrap()["filePaths"]
+            [0],
+        "assets/opt_present/Live.luau"
+    );
+
+    // 4. Managed containers (Packages, ServerPackages, Server, Client) cannot be overwritten by [tree]
+    assert!(
+        find_sourcemap_path(&sm, &["ReplicatedStorage", "Packages", "Fake"]).is_none(),
+        "Packages must be protected from [tree] override"
+    );
+    assert!(find_sourcemap_path(&sm, &["ReplicatedStorage", "Packages", "Vide"]).is_some());
+    assert!(
+        find_sourcemap_path(&sm, &["ServerStorage", "ServerPackages", "Fake"]).is_none(),
+        "ServerPackages must be protected from [tree] override"
+    );
+    assert!(find_sourcemap_path(&sm, &["ServerStorage", "ServerPackages", "Lapis"]).is_some());
+    assert!(
+        find_sourcemap_path(&sm, &["ServerScriptService", "Server", "Fake"]).is_none(),
+        "Server must be protected from [tree] override"
+    );
+    assert!(
+        find_sourcemap_path(
+            &sm,
+            &["StarterPlayer", "StarterPlayerScripts", "Client", "Fake"]
+        )
+        .is_none(),
+        "Client must be protected from [tree] override"
+    );
+
+    // 5. Built-in className inference for Workspace.Terrain and Roblox *Service classes
+    assert_eq!(
+        find_sourcemap_path(&sm, &["Workspace", "Terrain"]).unwrap()["className"],
+        "Terrain"
+    );
+    assert_eq!(
+        find_sourcemap_path(&sm, &["TextService"]).unwrap()["className"],
+        "TextService"
+    );
+
+    // 6. Symlinked file and symlinked default.project.json escaping project root are excluded
+    #[cfg(unix)]
+    {
+        assert!(
+            find_sourcemap_path(&sm, &["ReplicatedStorage", "A", "Escaped"]).is_none(),
+            "symlinked file outside root must not appear in sourcemap"
+        );
+        assert!(
+            find_sourcemap_path(&sm, &["ReplicatedStorage", "A", "Leaked"]).is_none(),
+            "symlinked default.project.json outside root must not leak tree keys"
+        );
+        assert!(
+            find_sourcemap_path(&sm, &["ReplicatedStorage", "A", "NestedProj", "LeakedKey"])
+                .is_none(),
+            "symlinked default.project.json outside root must not leak tree keys"
+        );
+    }
+
+    // 7. Dev cache refresh helper:
+    //    (a) when latest_ir == None (failed initial build), tree change invalidates stale seeded cache
+    let failed_shared = std::sync::Mutex::new({
+        let mut s = rogrid::companion::CompanionSharedState::new(
+            root.to_path_buf(),
+            res.config.clone(),
+            None,
+        );
+        s.cached_packages = Some(std::sync::Arc::new(
+            rogrid::emitter::project::scan_package_sourcemap_nodes(root, &res.config),
+        ));
+        s
+    });
+    rogrid::dev::refresh_tree_sourcemap_cache(root, &failed_shared).unwrap();
+    assert!(
+        failed_shared.lock().unwrap().cached_packages.is_none(),
+        "tree edit while latest_ir is None must invalidate stale cached_packages"
+    );
+
+    //    (b) when latest_ir == Some, adding a file under [tree] refreshes sourcemap.json in-place
+    let live_shared = std::sync::Mutex::new({
+        let mut s = rogrid::companion::CompanionSharedState::new(
+            root.to_path_buf(),
+            res.config.clone(),
+            Some(res.ir.clone()),
+        );
+        s.cached_packages = Some(std::sync::Arc::new(
+            rogrid::emitter::project::scan_package_sourcemap_nodes(root, &res.config),
+        ));
+        s
+    });
+    write_file(root, "assets/dupe/AddedLive.luau", "return {}\n");
+    rogrid::dev::refresh_tree_sourcemap_cache(root, &live_shared).unwrap();
+    let refreshed_sm: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".rogrid/sourcemap.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        find_sourcemap_path(&refreshed_sm, &["ReplicatedStorage", "A", "AddedLive"]).unwrap()["filePaths"]
+            [0],
+        "assets/dupe/AddedLive.luau"
+    );
+    assert_eq!(
+        find_sourcemap_path(&refreshed_sm, &["ReplicatedStorage", "B", "AddedLive"]).unwrap()["filePaths"]
+            [0],
+        "assets/dupe/AddedLive.luau"
+    );
+}

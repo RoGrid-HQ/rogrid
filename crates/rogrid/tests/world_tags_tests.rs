@@ -178,7 +178,7 @@ end)
     );
     assert!(
         rogrid_stub
-            .contains("tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),")
+            .contains("tag: <T>(tag: WorldTag, handler: (instance: T) -> ...Cleanable?) -> (),")
     );
 
     // 3. Verify `RoGridBoot.server.luau` and `RoGridBoot.client.luau` auto-require tag modules BEFORE `main`
@@ -452,7 +452,7 @@ end)
     let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/rogrid/init.luau")).unwrap();
     assert!(stub.contains("export type Cleanable ="), "stub:\n{stub}");
     assert!(
-        stub.contains("onPlayer: (handler: (player: Player) -> Cleanable?) -> (),"),
+        stub.contains("onPlayer: (handler: (player: Player) -> ...Cleanable?) -> (),"),
         "stub:\n{stub}"
     );
     assert!(
@@ -464,7 +464,7 @@ end)
         "stub:\n{stub}"
     );
     assert!(
-        stub.contains("tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),"),
+        stub.contains("tag: <T>(tag: WorldTag, handler: (instance: T) -> ...Cleanable?) -> (),"),
         "stub:\n{stub}"
     );
     assert!(stub.contains("setViewers:"), "stub:\n{stub}");

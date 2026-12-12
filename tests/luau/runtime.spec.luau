@@ -4668,6 +4668,105 @@ test("RoGrid.onPlayer + RoGrid.onLeave: existing/joining, LIFO, state ordering, 
 	RoGrid._internal.resetEnv()
 end)
 
+test("onPlayer and tag clean up all returned Cleanables (multi-value returns, nil gaps, mid-yield untag, non-cleanable warn)", function()
+	local env = createMockEnv()
+	local warnings: { string } = {}
+	env.warn = function(...: any)
+		table.insert(warnings, tostring((...)))
+	end
+	RoGrid._internal.setEnv(env)
+
+	local alice = env.addPlayer("Alice")
+	local playerOrder: { string } = {}
+	RoGrid.onPlayer(function(_p: any)
+		return function()
+			table.insert(playerOrder, "first")
+		end, nil, {
+			Disconnect = function()
+				table.insert(playerOrder, "second")
+			end,
+		}, 12345 :: any
+	end)
+	task.wait()
+	env.removePlayer(alice)
+	task.wait()
+	assertEqual(#playerOrder, 2, "both returned cleanables from onPlayer must run on leave")
+	assertEqual(playerOrder[1], "second", "onPlayer returned cleanables run in LIFO order")
+	assertEqual(playerOrder[2], "first")
+	local sawPlayerWarn = false
+	for _, w in ipairs(warnings) do
+		if string.find(w, "non%-cleanable") then
+			sawPlayerWarn = true
+			break
+		end
+	end
+	assertTrue(sawPlayerWarn, "non-cleanable extra return value from onPlayer must log a warning")
+
+	-- onPlayer multi-return cleanup when player leaves mid-yield must also run in LIFO order
+	local bob = env.addPlayer("Bob")
+	local midYieldPlayerOrder: { string } = {}
+	RoGrid.onPlayer(function(p: any)
+		if p ~= bob then
+			return
+		end
+		task.wait(0.03)
+		return function()
+			table.insert(midYieldPlayerOrder, "first")
+		end, {
+			Disconnect = function()
+				table.insert(midYieldPlayerOrder, "second")
+			end,
+		}
+	end)
+	env.removePlayer(bob)
+	task.wait(0.06)
+	assertEqual(#midYieldPlayerOrder, 2, "mid-yield player leave must clean up all returned cleanables")
+	assertEqual(midYieldPlayerOrder[1], "second", "mid-yield onPlayer returned cleanables must run in LIFO order")
+	assertEqual(midYieldPlayerOrder[2], "first")
+
+	-- RoGrid.tag multi-return cleanup (normal unmount + mid-yield unmount)
+	local tagOrder: { string } = {}
+	local inst1 = env.makeInstance("Model", "MultiTag1")
+	RoGrid.tag("MultiTag", function(_inst: any)
+		return function()
+			table.insert(tagOrder, "c1")
+		end, nil, {
+			Destroy = function()
+				table.insert(tagOrder, "c2")
+			end,
+		}
+	end)
+	env.CollectionService:AddTag(inst1, "MultiTag")
+	task.wait()
+	assertEqual(#tagOrder, 0)
+	env.CollectionService:RemoveTag(inst1, "MultiTag")
+	task.wait()
+	assertEqual(#tagOrder, 2, "both returned cleanables from RoGrid.tag must run on untag")
+	assertEqual(tagOrder[1], "c2", "tag returned cleanables run in LIFO order")
+	assertEqual(tagOrder[2], "c1")
+
+	local midYieldOrder: { string } = {}
+	local inst2 = env.makeInstance("Model", "MultiTagYield")
+	RoGrid.tag("MultiTagYield", function(_inst: any)
+		task.wait(0.03)
+		return function()
+			table.insert(midYieldOrder, "y1")
+		end, {
+			Disconnect = function()
+				table.insert(midYieldOrder, "y2")
+			end,
+		}
+	end)
+	env.CollectionService:AddTag(inst2, "MultiTagYield")
+	env.CollectionService:RemoveTag(inst2, "MultiTagYield")
+	task.wait(0.06)
+	assertEqual(#midYieldOrder, 2, "mid-yield untag must clean up all returned cleanables")
+	assertEqual(midYieldOrder[1], "y2")
+	assertEqual(midYieldOrder[2], "y1")
+
+	RoGrid._internal.resetEnv()
+end)
+
 test("onPlayer/onLeave Mythos regressions: H1 throwing/yielding table, M1 ready gate, M2 player guard, M3 unregister, L2 thread, L3 strict __index", function()
 	local env = createMockEnv()
 	local alice = env.addPlayer("Alice")

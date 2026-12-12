@@ -7,7 +7,7 @@ Env.registerRuntimeSource(if type(debug) == "table" and type((debug :: any).info
 
 type TagMountEntry = {
 	state: "mounting" | "mounted" | "removed",
-	cleanup: any,
+	cleanups: { any }?,
 }
 
 local Lifecycle = {}
@@ -222,15 +222,16 @@ function Lifecycle.tag(
 
 		local entry: TagMountEntry = {
 			state = "mounting",
-			cleanup = nil,
+			cleanups = nil,
 		}
 		mounted[instance] = entry
 
 		Env.getTask().spawn(function()
-			local ok, result = pcall(handler, instance)
+			local packed = table.pack(pcall(handler, instance))
+			local ok = packed[1]
 			if not ok then
 				Env.logWarn(
-					string.format("[RoGrid] Error in tag handler '%s': %s", tagName, tostring(result))
+					string.format("[RoGrid] Error in tag handler '%s': %s", tagName, tostring(packed[2]))
 				)
 				if mounted[instance] == entry then
 					mounted[instance] = nil
@@ -238,10 +239,16 @@ function Lifecycle.tag(
 				return
 			end
 
-			if entry.state == "removed" then
+			local cleanups: { any }? = nil
+			for i = 2, packed.n do
+				local result = packed[i]
 				if result ~= nil then
 					if Lifecycle.isCleanable(result) then
-						runCleanableIsolated(result, string.format("tag cleanup '%s'", tagName))
+						if cleanups == nil then
+							cleanups = { result }
+						else
+							table.insert(cleanups, result)
+						end
 					else
 						Env.logWarn(
 							string.format(
@@ -252,23 +259,20 @@ function Lifecycle.tag(
 						)
 					end
 				end
+			end
+
+			if entry.state == "removed" then
+				if cleanups ~= nil then
+					local label = string.format("tag cleanup '%s'", tagName)
+					for i = #cleanups, 1, -1 do
+						runCleanableIsolated(cleanups[i], label)
+					end
+				end
 				return
 			end
 
 			entry.state = "mounted"
-			if result ~= nil then
-				if Lifecycle.isCleanable(result) then
-					entry.cleanup = result
-				else
-					Env.logWarn(
-						string.format(
-							"[RoGrid] Tag '%s' handler returned a non-cleanable value of type '%s' — ignoring",
-							tagName,
-							typeof(result)
-						)
-					)
-				end
-			end
+			entry.cleanups = cleanups
 		end)
 	end
 
@@ -285,8 +289,11 @@ function Lifecycle.tag(
 		end
 
 		entry.state = "removed"
-		if entry.cleanup ~= nil then
-			runCleanableIsolated(entry.cleanup, string.format("tag cleanup '%s'", tagName))
+		if entry.cleanups ~= nil then
+			local label = string.format("tag cleanup '%s'", tagName)
+			for i = #entry.cleanups, 1, -1 do
+				runCleanableIsolated(entry.cleanups[i], label)
+			end
 		end
 	end
 
@@ -355,27 +362,47 @@ local function dispatchPlayerToHandler(handler: (player: any) -> any, player: an
 	dispatched[player] = true
 
 	Env.getTask().spawn(function()
-		local ok, result = pcall(handler, player)
+		local packed = table.pack(pcall(handler, player))
+		local ok = packed[1]
 		if not ok then
 			Env.logWarn(
 				string.format(
 					"[RoGrid] Error in onPlayer handler for '%s': %s",
 					tostring(player),
-					tostring(result)
+					tostring(packed[2])
 				)
 			)
 			return
 		end
-		if result ~= nil then
-			if Lifecycle.isCleanable(result) then
-				Lifecycle.onLeave(player, result)
-			else
-				Env.logWarn(
-					string.format(
-						"[RoGrid] onPlayer handler returned a non-cleanable value of type '%s' — ignoring",
-						typeof(result)
+		local cleanups: { any }? = nil
+		for i = 2, packed.n do
+			local result = packed[i]
+			if result ~= nil then
+				if Lifecycle.isCleanable(result) then
+					if cleanups == nil then
+						cleanups = { result }
+					else
+						table.insert(cleanups, result)
+					end
+				else
+					Env.logWarn(
+						string.format(
+							"[RoGrid] onPlayer handler returned a non-cleanable value of type '%s' — ignoring",
+							typeof(result)
+						)
 					)
-				)
+				end
+			end
+		end
+		if cleanups ~= nil then
+			if Lifecycle.isPlayerCurrentlyInGame(player) then
+				for i = 1, #cleanups do
+					Lifecycle.onLeave(player, cleanups[i])
+				end
+			else
+				for i = #cleanups, 1, -1 do
+					Lifecycle.onLeave(player, cleanups[i])
+				end
 			end
 		end
 	end)
