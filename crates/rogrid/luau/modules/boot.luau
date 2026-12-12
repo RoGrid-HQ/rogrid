@@ -27,6 +27,7 @@ type Waiter = {
 	thread: thread,
 	resolved: boolean,
 	timer: thread?,
+	site: string,
 }
 
 type HoldEntry = {
@@ -54,9 +55,11 @@ local warnTimeout: number = DEFAULT_WARN_TIMEOUT
 local currentPhase: Phase = "connecting"
 local currentFailure: Failure? = nil
 local currentDetail: string? = nil
+local bootGeneration = 0
 local bootstrapFinished = false
 local pendingHolds = 0
 local startingThread: thread? = nil
+local connectingWarnTimer: thread? = nil
 local startingWarnTimer: thread? = nil
 local gameLoadedConn: any = nil
 
@@ -149,19 +152,25 @@ local function runObserver(label: string, fn: (...any) -> (), ...: any)
 	end)
 end
 
+local function resumeWaiter(thread: thread, ok: boolean, reason: WaitReason?, detail: string?)
+	if coroutine.status(thread) ~= "suspended" then
+		return
+	end
+	pcall(getTask().spawn, thread, ok, reason, detail)
+end
+
 local function wakeAllWaiters(ok: boolean, reason: WaitReason?, detail: string?)
 	if #waiters == 0 then
 		return
 	end
 	local snapshot = table.clone(waiters)
 	table.clear(waiters)
-	local t = getTask()
 	for _, w in ipairs(snapshot) do
 		if not w.resolved then
 			w.resolved = true
 			cancelTimer(w.timer)
 			w.timer = nil
-			t.spawn(w.thread, ok, reason, detail)
+			resumeWaiter(w.thread, ok, reason, detail)
 		end
 	end
 end
@@ -170,13 +179,20 @@ local function notifyPhaseListeners()
 	if #phaseListeners == 0 then
 		return
 	end
+	local phaseSnap = currentPhase
+	local failureSnap = currentFailure
+	local detailSnap = currentDetail
+	local genSnap = bootGeneration
 	local snapshot = table.clone(phaseListeners)
 	if isTerminal() then
 		table.clear(phaseListeners)
 	end
 	for _, entry in ipairs(snapshot) do
+		if bootGeneration ~= genSnap or currentPhase ~= phaseSnap then
+			break
+		end
 		if entry.active then
-			runObserver("Boot.onPhase", entry.fn, currentPhase, currentFailure, currentDetail)
+			runObserver("Boot.onPhase", entry.fn, phaseSnap, failureSnap, detailSnap)
 		end
 	end
 end
@@ -206,8 +222,31 @@ local function setPhaseInternal(nextPhase: Phase)
 	if nextPhase ~= "loading" then
 		disconnectGameLoaded()
 	end
+	if nextPhase ~= "connecting" then
+		cancelTimer(connectingWarnTimer)
+		connectingWarnTimer = nil
+	end
 	currentPhase = nextPhase
 	notifyPhaseListeners()
+end
+
+local function startConnectingWarnTimer()
+	cancelTimer(connectingWarnTimer)
+	connectingWarnTimer = nil
+	local genSnap = bootGeneration
+	local t = getTask()
+	if warnTimeout > 0 and type(t.delay) == "function" then
+		connectingWarnTimer = t.delay(warnTimeout, function()
+			if bootGeneration == genSnap and currentPhase == "connecting" and not isTerminal() then
+				logWarn(
+					string.format(
+						"[RoGrid/boot] Client startup has been in 'connecting' for %gs (server may have failed to mark itself ready)",
+						warnTimeout
+					)
+				)
+			end
+		end)
+	end
 end
 
 local function markReady()
@@ -215,6 +254,8 @@ local function markReady()
 		return
 	end
 	disconnectGameLoaded()
+	cancelTimer(connectingWarnTimer)
+	connectingWarnTimer = nil
 	cancelTimer(startingWarnTimer)
 	startingWarnTimer = nil
 	startingThread = nil
@@ -231,6 +272,8 @@ local function markFailed(detail: string)
 		return
 	end
 	disconnectGameLoaded()
+	cancelTimer(connectingWarnTimer)
+	connectingWarnTimer = nil
 	cancelTimer(startingWarnTimer)
 	startingWarnTimer = nil
 	startingThread = nil
@@ -292,7 +335,8 @@ function Boot.hold(fn: () -> ...any)
 		return
 	end
 
-	local site = captureCallSite(2, fn)
+	local genSnap = bootGeneration
+	local site = captureCallSite(3, fn)
 	local holdEntry: HoldEntry = { site = site }
 	table.insert(activeHolds, holdEntry)
 	pendingHolds += 1
@@ -310,6 +354,10 @@ function Boot.hold(fn: () -> ...any)
 		cancelTimer(holdWarnTimer)
 		holdWarnTimer = nil
 
+		if bootGeneration ~= genSnap then
+			return
+		end
+
 		local idx = table.find(activeHolds, holdEntry)
 		if idx ~= nil then
 			table.remove(activeHolds, idx)
@@ -325,9 +373,9 @@ function Boot.hold(fn: () -> ...any)
 		end
 	end)
 
-	if not finished and warnTimeout > 0 and type(t.delay) == "function" then
+	if not finished and bootGeneration == genSnap and warnTimeout > 0 and type(t.delay) == "function" then
 		holdWarnTimer = t.delay(warnTimeout, function()
-			if not finished and not isTerminal() then
+			if not finished and bootGeneration == genSnap and not isTerminal() then
 				logWarn(
 					string.format(
 						"[RoGrid/boot] Infinite yield possible in Boot.hold registered at %s (still pending after %gs)",
@@ -426,17 +474,19 @@ function Boot.waitUntilReady(timeout: number?): (boolean, WaitReason?, string?)
 		)
 	end
 
+	local genSnap = bootGeneration
 	local waiter: Waiter = {
 		thread = running,
 		resolved = false,
 		timer = nil,
+		site = captureCallSite(3, nil),
 	}
 	table.insert(waiters, waiter)
 
 	if timeout ~= nil then
 		local t = getTask()
 		waiter.timer = t.delay(timeout, function()
-			if waiter.resolved then
+			if waiter.resolved or bootGeneration ~= genSnap then
 				return
 			end
 			waiter.resolved = true
@@ -445,7 +495,7 @@ function Boot.waitUntilReady(timeout: number?): (boolean, WaitReason?, string?)
 			if idx ~= nil then
 				table.remove(waiters, idx)
 			end
-			t.spawn(waiter.thread, false, "timeout", buildPendingDetail())
+			resumeWaiter(waiter.thread, false, "timeout", buildPendingDetail())
 		end)
 	end
 
@@ -458,6 +508,9 @@ local internal = table.freeze({
 			return
 		end
 		setPhaseInternal(nextPhase)
+		if nextPhase == "connecting" and currentPhase == "connecting" then
+			startConnectingWarnTimer()
+		end
 	end,
 	beginStarting = function()
 		if isTerminal() then
@@ -467,14 +520,24 @@ local internal = table.freeze({
 		startingThread = coroutine.running()
 		cancelTimer(startingWarnTimer)
 		startingWarnTimer = nil
+		local genSnap = bootGeneration
 		local t = getTask()
 		if warnTimeout > 0 and type(t.delay) == "function" then
 			startingWarnTimer = t.delay(warnTimeout, function()
-				if not bootstrapFinished and not isTerminal() then
+				if bootGeneration == genSnap and not bootstrapFinished and not isTerminal() then
+					local extra = ""
+					if #waiters > 0 then
+						local sites = table.create(#waiters)
+						for i, w in ipairs(waiters) do
+							sites[i] = w.site
+						end
+						extra = "; parked Boot.waitUntilReady() at " .. table.concat(sites, ", ")
+					end
 					logWarn(
 						string.format(
-							"[RoGrid/boot] Client startup has been in 'starting' for %gs (check for top-level yields or Boot.waitUntilReady() inside src/client/)",
-							warnTimeout
+							"[RoGrid/boot] Client startup has been in 'starting' for %gs (check for top-level yields or Boot.waitUntilReady() inside src/client/%s)",
+							warnTimeout,
+							extra
 						)
 					)
 				end
@@ -503,7 +566,10 @@ local internal = table.freeze({
 		warnTimeout = if seconds ~= nil then seconds else DEFAULT_WARN_TIMEOUT
 	end,
 	reset = function(initialPhase: Phase?)
+		bootGeneration += 1
 		disconnectGameLoaded()
+		cancelTimer(connectingWarnTimer)
+		connectingWarnTimer = nil
 		cancelTimer(startingWarnTimer)
 		startingWarnTimer = nil
 		startingThread = nil

@@ -141,3 +141,7 @@ export type Connection = {
 | `Boot.waitUntilReady(timeout?)` | Yields until `"ready"` (`true, nil, nil`), `"failed"` (`false, "error", detail`), or `timeout` seconds pass (`false, "timeout", detail`). A caller timeout does not fail global boot. |
 
 Phases advance strictly forward (`"loading"` -> `"connecting"` -> `"hydrating"` -> `"starting"` -> `"ready"` or `"failed"`). `"loading"` is skipped when `@rogrid/boot` lives in `ReplicatedStorage` (no `src/first/`), and `"hydrating"` is skipped when your project declares no replicated state.
+
+:::note[Log `detail`, do not display it directly]
+The optional `detail` string returned on `"failed"` or `"timeout"` contains diagnostic tracebacks and call-site paths intended for logging or telemetry, not for showing verbatim in player-facing UI.
+:::

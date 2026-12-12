@@ -239,8 +239,40 @@ pub fn rewrite_module_with_requires(
                 None => (rest, None),
             };
 
-            // Already a native Roblox require path (`@game/...` or `@self/...`) — leave untouched.
-            if alias == "game" || alias == "self" {
+            // Already a native Roblox require path (`@game/...` or `@self/...`).
+            // Leave untouched except in `Realm::First`, where `@game/<non-ReplicatedFirst>`
+            // targets services that are not guaranteed replicated before `game:IsLoaded()`.
+            if alias == "game" {
+                if realm == Realm::First
+                    && let Some(sub) = subpath
+                {
+                    let service = sub.split('/').next().unwrap_or("");
+                    if matches!(
+                        service,
+                        "ReplicatedStorage"
+                            | "ServerScriptService"
+                            | "ServerStorage"
+                            | "StarterPlayer"
+                    ) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::IMPORT_CROSS_REALM,
+                                format!(
+                                    "ReplicatedFirst module cannot import `{req}` (`{service}` is not available before `game:IsLoaded()`)"
+                                ),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span)
+                            .with_help(format!(
+                                "keep early-startup modules inside `{}/` and use `@first/...` or `@rogrid/boot`",
+                                config.paths.first
+                            )),
+                        );
+                    }
+                }
+                continue;
+            }
+            if alias == "self" {
                 continue;
             }
 
@@ -474,7 +506,8 @@ pub fn rewrite_module_with_requires(
                                 );
                                 continue;
                             }
-                            if sub == "main" || sub == "main/init" {
+                            let normalized_sub = sub.trim_end_matches('/');
+                            if normalized_sub == "main" || normalized_sub == "main/init" {
                                 diagnostics.push(
                                     Diagnostic::error(
                                         codes::IMPORT_CROSS_REALM,

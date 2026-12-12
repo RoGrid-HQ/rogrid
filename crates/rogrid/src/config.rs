@@ -271,11 +271,9 @@ impl RoGridConfig {
             validate_tree_paths(project_root, tree, "tree", &config_path)?;
         }
 
-        // Enforce strictly disjoint server / client / shared / first realms
-        validate_disjoint_realms(project_root, &cfg.paths, &config_path)?;
-        if cfg.is_first_realm_active(project_root) {
-            validate_first_tree_conflict(project_root, &cfg, &config_path)?;
-        }
+        // Enforce strictly disjoint realm, package, and RoGrid-managed directories
+        validate_disjoint_realms(project_root, &cfg, &config_path)?;
+        validate_tree_security(project_root, &cfg, &config_path)?;
 
         // Validate network & world settings
         if cfg.network.max_packet_bytes < MIN_MAX_PACKET_BYTES
@@ -668,9 +666,10 @@ fn paths_overlap(path_a: &str, path_b: &str) -> bool {
 
 fn validate_disjoint_realms(
     project_root: &Path,
-    paths: &PathsConfig,
+    cfg: &RoGridConfig,
     config_path: &Path,
 ) -> Result<(), Diagnostic> {
+    let paths = &cfg.paths;
     let realms = [
         (
             "paths.server",
@@ -707,12 +706,42 @@ fn validate_disjoint_realms(
         }
     }
 
+    // Realm directories must never overlap packages, server packages, `.rogrid`, or `ejected`
+    // (otherwise server packages or compiled server output could be replicated to clients or loop `rogrid dev`).
+    let packages_rel = cfg.resolved_packages_rel();
+    let server_packages_rel = cfg.resolved_server_packages_rel();
+    let reserved = [
+        (
+            "packages directory",
+            normalize_overlap_path(project_root, &packages_rel),
+        ),
+        (
+            "server packages directory",
+            normalize_overlap_path(project_root, &server_packages_rel),
+        ),
+        ("`.rogrid`", normalize_overlap_path(project_root, ".rogrid")),
+        ("`ejected`", normalize_overlap_path(project_root, "ejected")),
+    ];
+    for (realm_name, realm_path) in &realms {
+        for (res_label, res_path) in &reserved {
+            if paths_overlap(realm_path, res_path) {
+                return Err(Diagnostic::error(
+                    codes::CONFIG_INVALID,
+                    format!("`{realm_name}` overlaps {res_label}; realm paths must stay disjoint from packages and generated output"),
+                )
+                .with_file(config_path.to_path_buf())
+                .with_help("keep realm directories under `src/` separate from package folders and `.rogrid/`"));
+            }
+        }
+    }
+
     Ok(())
 }
 
-/// Rejects `[tree.ReplicatedFirst]` `$path` mappings that collide with an active compiled
-/// `first` realm (preserving `[tree.ReplicatedFirst.<AssetChild>]` GUI/asset nodes cleanly).
-fn validate_first_tree_conflict(
+/// Validates `[tree]` against managed `ReplicatedFirst` nodes and prevents server-only
+/// directories (`paths.server`, `ServerPackages`, `.rogrid`) from being mapped into
+/// client-replicated Roblox services.
+fn validate_tree_security(
     project_root: &Path,
     cfg: &RoGridConfig,
     config_path: &Path,
@@ -720,37 +749,98 @@ fn validate_first_tree_conflict(
     let Some(toml::Value::Table(tree_map)) = &cfg.tree else {
         return Ok(());
     };
+    let first_active = cfg.is_first_realm_active(project_root);
     let first_rel = cfg.resolved_first_rel();
     let first_norm = normalize_overlap_path(project_root, first_rel);
 
-    if let Some(toml::Value::Table(rf_map)) = tree_map.get("ReplicatedFirst")
-        && rf_map.contains_key("$path")
-    {
-        return Err(Diagnostic::error(
-            codes::CONFIG_INVALID,
-            format!(
-                "`[tree.ReplicatedFirst]` sets `$path` while the compiled `first` realm (`{first_rel}`) is active"
-            ),
-        )
-        .with_file(config_path.to_path_buf())
-        .with_help(format!(
-            "remove `[tree.ReplicatedFirst] \"$path\" = ...` from `rogrid.toml` (RoGrid compiles `{first_rel}/main.luau` into `ReplicatedFirst` automatically; put non-script assets under named children like `[tree.ReplicatedFirst.LoadingGui]`)"
-        )));
+    if first_active {
+        if let Some(toml::Value::Table(rf_map)) = tree_map.get("ReplicatedFirst") {
+            if rf_map.contains_key("$path") {
+                return Err(Diagnostic::error(
+                    codes::CONFIG_INVALID,
+                    format!(
+                        "`[tree.ReplicatedFirst]` sets `$path` while the compiled `first` realm (`{first_rel}`) is active"
+                    ),
+                )
+                .with_file(config_path.to_path_buf())
+                .with_help(format!(
+                    "remove `[tree.ReplicatedFirst] \"$path\" = ...` from `rogrid.toml` (RoGrid compiles `{first_rel}` into `ReplicatedFirst` automatically; put non-script assets under named children like `[tree.ReplicatedFirst.LoadingGui]`)"
+                )));
+            }
+            for reserved_child in ["First", "RoGrid", "RoGridFirst"] {
+                if rf_map.contains_key(reserved_child) {
+                    return Err(Diagnostic::error(
+                        codes::CONFIG_INVALID,
+                        format!(
+                            "`[tree.ReplicatedFirst.{reserved_child}]` conflicts with RoGrid's managed `ReplicatedFirst` container"
+                        ),
+                    )
+                    .with_file(config_path.to_path_buf())
+                    .with_help(
+                        "rename the `[tree.ReplicatedFirst.<Asset>]` child so it does not collide with `First`, `RoGrid`, or `RoGridFirst`",
+                    ));
+                }
+            }
+        }
+
+        for tree_rel in cfg.all_tree_paths() {
+            let tree_norm = normalize_overlap_path(project_root, &tree_rel);
+            if paths_overlap(&first_norm, &tree_norm) {
+                return Err(Diagnostic::error(
+                    codes::CONFIG_INVALID,
+                    format!(
+                        "`[tree]` path `{tree_rel}` overlaps active `first` realm `{first_rel}`"
+                    ),
+                )
+                .with_file(config_path.to_path_buf())
+                .with_help(format!(
+                    "remove the overlapping `[tree]` entry or move non-script assets outside `{first_rel}`"
+                )));
+            }
+        }
     }
 
-    for tree_rel in cfg.all_tree_paths() {
-        let tree_norm = normalize_overlap_path(project_root, &tree_rel);
-        if paths_overlap(&first_norm, &tree_norm) {
-            return Err(Diagnostic::error(
-                codes::CONFIG_INVALID,
-                format!(
-                    "`[tree]` path `{tree_rel}` overlaps active `first` realm `{first_rel}`"
-                ),
-            )
-            .with_file(config_path.to_path_buf())
-            .with_help(format!(
-                "remove the overlapping `[tree]` entry or move non-script assets outside `{first_rel}`"
-            )));
+    // Never allow `[tree]` entries under replicated (non-server-only) services to map
+    // `paths.server`, server packages, or `.rogrid` onto clients.
+    let server_norm = normalize_overlap_path(project_root, &cfg.paths.server);
+    let spkg_rel = cfg.resolved_server_packages_rel();
+    let spkg_norm = normalize_overlap_path(project_root, &spkg_rel);
+    let rogrid_norm = normalize_overlap_path(project_root, ".rogrid");
+
+    for (service_name, service_val) in tree_map {
+        if matches!(
+            service_name.as_str(),
+            "ServerScriptService" | "ServerStorage"
+        ) {
+            continue;
+        }
+        let mut service_paths = Vec::new();
+        collect_tree_paths(
+            service_val,
+            &format!("tree.{service_name}"),
+            true,
+            &mut service_paths,
+        );
+        for (key_path, rel_path) in service_paths {
+            let tree_norm = normalize_overlap_path(project_root, &rel_path);
+            for (secret_label, secret_norm) in [
+                ("server realm", &server_norm),
+                ("server packages", &spkg_norm),
+                ("`.rogrid`", &rogrid_norm),
+            ] {
+                if paths_overlap(&tree_norm, secret_norm) {
+                    return Err(Diagnostic::error(
+                        codes::CONFIG_INVALID,
+                        format!(
+                            "`{key_path}` (`{rel_path}`) maps {secret_label} into client-replicated service `{service_name}`"
+                        ),
+                    )
+                    .with_file(config_path.to_path_buf())
+                    .with_help(
+                        "keep server source, server packages, and `.rogrid/` out of client-replicated `[tree]` entries",
+                    ));
+                }
+            }
         }
     }
 

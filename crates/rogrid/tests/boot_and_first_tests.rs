@@ -605,3 +605,148 @@ first = "custom_first"
         "dev error overlay must pause ReplicatedFirst/RoGridFirst.client.luau"
     );
 }
+
+#[test]
+fn security_audit_regressions_m1_m2_m4_l3_l6_l7() {
+    // M1: [tree] cannot hijack managed ReplicatedFirst children or map server/ServerPackages/.rogrid to clients
+    for (label, extra_toml) in [
+        (
+            "hijack First",
+            "[tree.ReplicatedFirst.First]\n\"$path\" = \"assets/evil\"\n",
+        ),
+        (
+            "hijack RoGridFirst",
+            "[tree.ReplicatedFirst.RoGridFirst]\n\"$path\" = \"assets/evil\"\n",
+        ),
+        (
+            "hijack RoGrid",
+            "[tree.ReplicatedFirst.RoGrid]\n\"$path\" = \"assets/evil\"\n",
+        ),
+        (
+            "leak server via ReplicatedFirst.Assets",
+            "[tree.ReplicatedFirst.Assets]\n\"$path\" = \"src/server\"\n",
+        ),
+        (
+            "leak ServerPackages via ReplicatedStorage",
+            "[tree.ReplicatedStorage.Leaked]\n\"$path\" = \"ServerPackages\"\n",
+        ),
+        (
+            "leak .rogrid via Workspace",
+            "[tree.Workspace.Leaked]\n\"$path\" = \".rogrid/out\"\n",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "rogrid.toml",
+            &format!(
+                "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"m1\"\n{extra_toml}"
+            ),
+        );
+        write_file(tmp.path(), "src/first/main.luau", "--!strict\nprint(1)\n");
+        let err = RoGridConfig::load_from_dir(tmp.path())
+            .expect_err(&format!("M1 case `{label}` must be rejected"));
+        assert_eq!(err.code, codes::CONFIG_INVALID, "case `{label}`");
+    }
+
+    // M2: realm paths cannot overlap ServerPackages, Packages, .rogrid, or ejected
+    for bad_first in [
+        "ServerPackages",
+        "Packages",
+        ".rogrid/out/ServerScriptService/Server",
+        "ejected/ServerScriptService",
+    ] {
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "rogrid.toml",
+            &format!(
+                "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"m2\"\n[paths]\nfirst = \"{bad_first}\"\n"
+            ),
+        );
+        let err = RoGridConfig::load_from_dir(tmp.path())
+            .expect_err(&format!("M2 bad paths.first `{bad_first}` must fail"));
+        assert_eq!(err.code, codes::CONFIG_INVALID);
+    }
+
+    // M4 + L6 + L7: aliased Boot.waitUntilReady, pcall(Boot.waitUntilReady), @first/main/,
+    // @game/ReplicatedStorage/... in src/first/, and *.plugin.luau in src/first/
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "rogrid.toml",
+        "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"m4-l6-l7\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "src/first/main.luau",
+        r#"--!strict
+local _Bad = require("@game/ReplicatedStorage/Shared/Types")
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "src/first/Tool.plugin.luau",
+        "--!strict\nprint(1)\n",
+    );
+    write_file(
+        tmp.path(),
+        "src/client/main.luau",
+        r#"--!strict
+local Boot = require("@rogrid/boot")
+local _Slash = require("@first/main/")
+local B2 = Boot
+B2.waitUntilReady()
+local w = Boot.waitUntilReady
+w()
+pcall(Boot.waitUntilReady)
+"#,
+    );
+    let diags = check_project(tmp.path())
+        .err()
+        .expect("M4/L6/L7 bypasses must all fail");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == codes::IMPORT_CROSS_REALM && d.message.contains("ReplicatedStorage")),
+        "L6: @game/ReplicatedStorage in src/first must fail: {diags:#?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == codes::IMPORT_CROSS_REALM && d.message.contains("@first/main/")),
+        "L6: @first/main/ trailing slash must fail: {diags:#?}"
+    );
+    assert!(
+        diags.iter().any(
+            |d| d.code == codes::API_DISALLOWED_REALM && d.message.contains("Tool.plugin.luau")
+        ),
+        "L7: *.plugin.luau in src/first must fail: {diags:#?}"
+    );
+    let wait_errs = diags
+        .iter()
+        .filter(|d| d.code == codes::API_DISALLOWED_REALM && d.message.contains("waitUntilReady"))
+        .count();
+    assert_eq!(
+        wait_errs, 3,
+        "M4: expected 3 top-level waitUntilReady errors (B2, w, pcall), got {wait_errs}: {diags:#?}"
+    );
+
+    // L3: RoGridFirst.client.luau emits a bounded deadline warning instead of an unbounded wait
+    let l3 = TempDir::new().unwrap();
+    write_file(
+        l3.path(),
+        "rogrid.toml",
+        "sync = \"rojo\"\npackage_manager = \"none\"\n[project]\nname = \"l3\"\n",
+    );
+    write_file(l3.path(), "src/first/main.luau", "--!strict\nprint(1)\n");
+    let res = check_project(l3.path()).expect("clean first project compiles");
+    let launcher = fs::read_to_string(
+        res.emitted
+            .out_dir
+            .join("ReplicatedFirst/RoGridFirst.client.luau"),
+    )
+    .unwrap();
+    assert!(launcher.contains("__deadline = os.clock() + 5"));
+    assert!(launcher.contains("Timed out waiting for ReplicatedFirst/First descendants"));
+}

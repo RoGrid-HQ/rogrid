@@ -3263,7 +3263,85 @@ test("@rogrid/boot: monotonic phases, holds, onReady/onPhase replay, failure, ti
 	task.wait(0.02)
 	assertTrue(holdDeadlockCaught, "waitUntilReady inside Boot.hold must throw immediate deadlock error")
 
-	-- 5. Client.initClient optional onHydrating callback skips stateless schemas & fires for stateful schemas
+	-- 5. Security audit regressions (M3 dead waiter, L1 duplicate terminal dispatch, L2 caller site, L4 reset generation, L5 connecting warn)
+	-- L2: Boot.hold error warning reports caller site (submodules.spec), not boot.luau itself
+	table.clear(warnings)
+	BootMod._internal.reset("connecting")
+	BootMod._internal.beginStarting()
+	BootMod.hold(function()
+		error("l2-site-check")
+	end)
+	BootMod._internal.finishStarting()
+	task.wait(0.02)
+	assertTrue(#warnings >= 1)
+	assertTrue(
+		string.find(warnings[1], "submodules.spec", 1, true) ~= nil,
+		"L2: Boot.hold warning should report caller site, got: " .. tostring(warnings[1])
+	)
+
+	-- M3: Dead/cancelled waiter thread must not prevent subsequent waiters from resuming
+	BootMod._internal.reset("connecting")
+	local deadThread = task.spawn(function()
+		BootMod.waitUntilReady(0.2)
+	end)
+	task.cancel(deadThread)
+	local liveOk: boolean? = nil
+	task.spawn(function()
+		liveOk = BootMod.waitUntilReady(0.2)
+	end)
+	BootMod._internal.beginStarting()
+	BootMod._internal.finishStarting()
+	task.wait(0.02)
+	assertEqual(liveOk, true, "M3: live waiter must still wake even if an earlier waiter thread died")
+
+	-- L1: Listener triggering fail synchronously during phase dispatch must not duplicate failed events
+	BootMod._internal.reset("connecting")
+	local l2Events: { string } = {}
+	BootMod.onPhase(function(p)
+		if p == "hydrating" then
+			BootMod._internal.fail("sync-fail")
+		end
+	end)
+	BootMod.onPhase(function(p)
+		table.insert(l2Events, p)
+	end)
+	task.wait(0.01)
+	BootMod._internal.setPhase("hydrating")
+	task.wait(0.02)
+	local failedCount = 0
+	for _, ev in ipairs(l2Events) do
+		if ev == "failed" then
+			failedCount += 1
+		end
+	end
+	assertEqual(failedCount, 1, "L1: listener must receive 'failed' exactly once")
+
+	-- L4: Stale hold completing after reset() must not corrupt pendingHolds
+	BootMod._internal.reset("connecting")
+	BootMod.hold(function()
+		task.wait(0.03)
+	end)
+	BootMod._internal.reset("connecting")
+	task.wait(0.05)
+	BootMod._internal.beginStarting()
+	BootMod._internal.finishStarting()
+	assertEqual(BootMod.phase(), "ready", "L4: stale hold from previous generation must not block ready")
+
+	-- L5: Stuck connecting phase warns after warnTimeout
+	table.clear(warnings)
+	BootMod._internal.setWarnTimeout(0.03)
+	BootMod._internal.reset("loading")
+	BootMod._internal.setPhase("connecting")
+	task.wait(0.06)
+	local sawConnectingWarn = false
+	for _, w in ipairs(warnings) do
+		if string.find(w, "in 'connecting'", 1, true) ~= nil then
+			sawConnectingWarn = true
+		end
+	end
+	assertTrue(sawConnectingWarn, "L5: connecting hang warning should fire")
+
+	-- 6. Client.initClient optional onHydrating callback skips stateless schemas & fires for stateful schemas
 	local h = setupHarness()
 	local hydratingCalls = 0
 	local statelessSchema: any = { revision = "boot-test-1", server = {}, client = {} }

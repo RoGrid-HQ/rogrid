@@ -210,13 +210,24 @@ pub fn build_rojo_project_json_value(
 
     // Optional `tree` escape hatch from `rogrid.toml`.
     // Rebase `$path` entries (relative to project root in `rogrid.toml`) against the emitted
-    // project JSON location (`../` for `.rogrid/*.project.json`, `""` for ejected root project).
+    // project JSON location (`../` for `.rogrid/*.project.json`, `""` for ejected root project),
+    // and never let `[tree]` overwrite RoGrid-managed script or package containers.
+    let has_packages = pm.packages_dir(project_root, config).is_some();
+    let has_server_packages = pm.server_packages_dir(project_root, config).is_some();
+    let has_first = first_layout.is_active();
     if let Some(toml_tree) = &config.tree
         && let Ok(mut json_tree) = serde_json::to_value(toml_tree)
     {
         rebase_tree_paths(&mut json_tree, pkg_parent_prefix);
         if let Value::Object(extra_map) = json_tree {
-            merge_json_objects(&mut tree, extra_map);
+            merge_json_objects_protected(
+                &mut tree,
+                extra_map,
+                &[],
+                has_packages,
+                has_server_packages,
+                has_first,
+            );
         }
     }
 
@@ -309,11 +320,49 @@ fn rebase_tree_paths(val: &mut Value, parent_prefix: &str) {
     }
 }
 
-fn merge_json_objects(base: &mut Map<String, Value>, extra: Map<String, Value>) {
+fn merge_json_objects_protected(
+    base: &mut Map<String, Value>,
+    extra: Map<String, Value>,
+    ancestors: &[&str],
+    has_packages_node: bool,
+    has_server_packages_node: bool,
+    has_first_node: bool,
+) {
     for (k, v) in extra {
+        if is_rogrid_managed_tree_path(
+            ancestors,
+            &k,
+            has_packages_node,
+            has_server_packages_node,
+            has_first_node,
+        ) {
+            continue;
+        }
+        // Protect RoGrid-managed `$path` on service roots when `has_first_node` is active
+        if k == "$path"
+            && matches!(
+                ancestors,
+                ["ReplicatedFirst"]
+                    | ["ServerScriptService"]
+                    | ["StarterPlayer", "StarterPlayerScripts"]
+            )
+            && (ancestors != ["ReplicatedFirst"] || has_first_node)
+        {
+            continue;
+        }
         match (base.get_mut(&k), v) {
             (Some(Value::Object(base_obj)), Value::Object(extra_obj)) => {
-                merge_json_objects(base_obj, extra_obj);
+                let mut next_ancestors = Vec::with_capacity(ancestors.len() + 1);
+                next_ancestors.extend_from_slice(ancestors);
+                next_ancestors.push(&k);
+                merge_json_objects_protected(
+                    base_obj,
+                    extra_obj,
+                    &next_ancestors,
+                    has_packages_node,
+                    has_server_packages_node,
+                    has_first_node,
+                );
             }
             (_, val) => {
                 base.insert(k, val);

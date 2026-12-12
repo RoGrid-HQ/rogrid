@@ -101,7 +101,9 @@ pub fn parse_project_with_wire_override(
         for file in fs_util::collect_luau_files(root_dir) {
             if *realm == Realm::First
                 && let Some(file_name) = file.file_name().and_then(|n| n.to_str())
-                && (file_name.ends_with(".client.luau") || file_name.ends_with(".server.luau"))
+                && (file_name.ends_with(".client.luau")
+                    || file_name.ends_with(".server.luau")
+                    || file_name.ends_with(".plugin.luau"))
             {
                 diagnostics.push(
                     Diagnostic::error(
@@ -3230,16 +3232,76 @@ fn clean_type_display(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Detects syntactically top-level `Boot.waitUntilReady(...)` calls inside `src/client/*`
-/// modules (excluding function bodies), which would deadlock client startup because `"ready"`
-/// waits for the client module require chain to finish.
+/// Detects syntactically top-level `Boot.waitUntilReady(...)` calls (and aliases / value uses
+/// such as `local B2 = Boot; B2.waitUntilReady()`, `local w = Boot.waitUntilReady; w()`, or
+/// `pcall(Boot.waitUntilReady)`) inside `src/client/*` modules (excluding function bodies), which
+/// would deadlock client startup because `"ready"` waits for the client module require chain to finish.
 fn check_top_level_boot_wait_deadlock(pf: &ParsedFile, diagnostics: &mut Vec<Diagnostic>) {
-    fn is_boot_wait_call(call: &FunctionCall, aliases: &[String]) -> Option<String> {
+    fn emit_deadlock_diag(
+        pf: &ParsedFile,
+        span: SourceSpan,
+        alias: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_DISALLOWED_REALM,
+                format!(
+                    "calling `{alias}.waitUntilReady()` at module top level inside `src/client/` deadlocks client startup"
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(span)
+            .with_help(format!(
+                "use `{alias}.onReady(function() ... end)` inside `src/client/`, or call `{alias}.waitUntilReady()` from `src/first/main.luau`"
+            )),
+        );
+    }
+
+    fn is_boot_wait_expr(expr: &Expression, boot_aliases: &[String]) -> Option<String> {
+        let Expression::Var(Var::Expression(var_expr)) = expr else {
+            return None;
+        };
+        let Prefix::Name(tok) = var_expr.prefix() else {
+            return None;
+        };
+        let name = extract_ident(tok);
+        if !boot_aliases.iter().any(|a| a == &name) {
+            return None;
+        }
+        let mut suffixes = var_expr.suffixes();
+        if let Some(Suffix::Index(Index::Dot { name: field, .. })) = suffixes.next()
+            && extract_ident(field) == "waitUntilReady"
+            && suffixes.next().is_none()
+        {
+            return Some(name);
+        }
+        None
+    }
+
+    fn is_boot_alias_expr(expr: &Expression, boot_aliases: &[String]) -> bool {
+        let Expression::Var(Var::Name(tok)) = expr else {
+            return false;
+        };
+        let name = extract_ident(tok);
+        boot_aliases.iter().any(|a| a == &name)
+    }
+
+    fn is_boot_wait_call(
+        call: &FunctionCall,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+    ) -> Option<String> {
         let Prefix::Name(tok) = call.prefix() else {
             return None;
         };
         let prefix_name = extract_ident(tok);
-        if !aliases.iter().any(|a| a == &prefix_name) {
+        if wait_fn_aliases.iter().any(|a| a == &prefix_name)
+            && matches!(call.suffixes().next(), Some(Suffix::Call(_)))
+        {
+            return Some(boot_aliases.first().cloned().unwrap_or(prefix_name));
+        }
+        if !boot_aliases.iter().any(|a| a == &prefix_name) {
             return None;
         }
         let mut suffixes = call.suffixes();
@@ -3257,92 +3319,163 @@ fn check_top_level_boot_wait_deadlock(pf: &ParsedFile, diagnostics: &mut Vec<Dia
         None
     }
 
-    fn scan_expr(expr: &Expression, pf: &ParsedFile, diagnostics: &mut Vec<Diagnostic>) {
+    fn scan_expr(
+        expr: &Expression,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(alias) = is_boot_wait_expr(expr, boot_aliases) {
+            let span = node_span(expr).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+            emit_deadlock_diag(pf, span, &alias, diagnostics);
+            return;
+        }
         match expr {
             Expression::Function(_) => {}
-            Expression::FunctionCall(call) => scan_call(call, pf, diagnostics),
-            Expression::Parentheses { expression, .. } => scan_expr(expression, pf, diagnostics),
-            Expression::UnaryOperator { expression, .. } => scan_expr(expression, pf, diagnostics),
+            Expression::FunctionCall(call) => {
+                scan_call(call, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Expression::Parentheses { expression, .. } => {
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Expression::UnaryOperator { expression, .. } => {
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
             Expression::BinaryOperator { lhs, rhs, .. } => {
-                scan_expr(lhs, pf, diagnostics);
-                scan_expr(rhs, pf, diagnostics);
+                scan_expr(lhs, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                scan_expr(rhs, pf, boot_aliases, wait_fn_aliases, diagnostics);
             }
             Expression::TableConstructor(tbl) => {
                 for field in tbl.fields() {
                     match field {
                         Field::ExpressionKey { key, value, .. } => {
-                            scan_expr(key, pf, diagnostics);
-                            scan_expr(value, pf, diagnostics);
+                            scan_expr(key, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
                         }
                         Field::NameKey { value, .. } => {
-                            scan_expr(value, pf, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
                         }
                         Field::NoKey(value) => {
-                            scan_expr(value, pf, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
                         }
                         _ => {}
                     }
                 }
             }
             Expression::IfExpression(if_expr) => {
-                scan_expr(if_expr.condition(), pf, diagnostics);
-                scan_expr(if_expr.if_expression(), pf, diagnostics);
+                scan_expr(
+                    if_expr.condition(),
+                    pf,
+                    boot_aliases,
+                    wait_fn_aliases,
+                    diagnostics,
+                );
+                scan_expr(
+                    if_expr.if_expression(),
+                    pf,
+                    boot_aliases,
+                    wait_fn_aliases,
+                    diagnostics,
+                );
                 if let Some(else_ifs) = if_expr.else_if_expressions() {
                     for ei in else_ifs {
-                        scan_expr(ei.condition(), pf, diagnostics);
-                        scan_expr(ei.expression(), pf, diagnostics);
+                        scan_expr(
+                            ei.condition(),
+                            pf,
+                            boot_aliases,
+                            wait_fn_aliases,
+                            diagnostics,
+                        );
+                        scan_expr(
+                            ei.expression(),
+                            pf,
+                            boot_aliases,
+                            wait_fn_aliases,
+                            diagnostics,
+                        );
                     }
                 }
-                scan_expr(if_expr.else_expression(), pf, diagnostics);
+                scan_expr(
+                    if_expr.else_expression(),
+                    pf,
+                    boot_aliases,
+                    wait_fn_aliases,
+                    diagnostics,
+                );
             }
-            Expression::TypeAssertion { expression, .. } => scan_expr(expression, pf, diagnostics),
+            Expression::TypeAssertion { expression, .. } => {
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
             Expression::InterpolatedString(interp) => {
                 for seg in interp.segments() {
-                    scan_expr(&seg.expression, pf, diagnostics);
+                    scan_expr(
+                        &seg.expression,
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
                 }
             }
             Expression::Var(Var::Expression(var_expr)) => {
                 if let Prefix::Expression(inner) = var_expr.prefix() {
-                    scan_expr(inner, pf, diagnostics);
+                    scan_expr(inner, pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
                 for suf in var_expr.suffixes() {
-                    scan_suffix(suf, pf, diagnostics);
+                    scan_suffix(suf, pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
             }
             _ => {}
         }
     }
 
-    fn scan_suffix(suf: &Suffix, pf: &ParsedFile, diagnostics: &mut Vec<Diagnostic>) {
+    fn scan_suffix(
+        suf: &Suffix,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         match suf {
             Suffix::Index(Index::Brackets { expression, .. }) => {
-                scan_expr(expression, pf, diagnostics);
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics);
             }
-            Suffix::Call(Call::AnonymousCall(args)) => scan_args(args, pf, diagnostics),
-            Suffix::Call(Call::MethodCall(mc)) => scan_args(mc.args(), pf, diagnostics),
+            Suffix::Call(Call::AnonymousCall(args)) => {
+                scan_args(args, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Suffix::Call(Call::MethodCall(mc)) => {
+                scan_args(mc.args(), pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
             _ => {}
         }
     }
 
-    fn scan_args(args: &FunctionArgs, pf: &ParsedFile, diagnostics: &mut Vec<Diagnostic>) {
+    fn scan_args(
+        args: &FunctionArgs,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
         match args {
             FunctionArgs::Parentheses { arguments, .. } => {
                 for arg in arguments {
-                    scan_expr(arg, pf, diagnostics);
+                    scan_expr(arg, pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
             }
             FunctionArgs::TableConstructor(tbl) => {
                 for field in tbl.fields() {
                     match field {
                         Field::ExpressionKey { key, value, .. } => {
-                            scan_expr(key, pf, diagnostics);
-                            scan_expr(value, pf, diagnostics);
+                            scan_expr(key, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
                         }
                         Field::NameKey { value, .. } => {
-                            scan_expr(value, pf, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
                         }
                         Field::NoKey(value) => {
-                            scan_expr(value, pf, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
                         }
                         _ => {}
                     }
@@ -3352,98 +3485,148 @@ fn check_top_level_boot_wait_deadlock(pf: &ParsedFile, diagnostics: &mut Vec<Dia
         }
     }
 
-    fn scan_call(call: &FunctionCall, pf: &ParsedFile, diagnostics: &mut Vec<Diagnostic>) {
-        if let Some(alias) = is_boot_wait_call(call, &pf.boot_aliases) {
+    fn scan_call(
+        call: &FunctionCall,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(alias) = is_boot_wait_call(call, boot_aliases, wait_fn_aliases) {
             let span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
-            diagnostics.push(
-                Diagnostic::error(
-                    codes::API_DISALLOWED_REALM,
-                    format!(
-                        "calling `{alias}.waitUntilReady()` at module top level inside `src/client/` deadlocks client startup"
-                    ),
-                )
-                .with_file(pf.source_file.clone())
-                .with_span(span)
-                .with_help(format!(
-                    "use `{alias}.onReady(function() ... end)` inside `src/client/`, or call `{alias}.waitUntilReady()` from `src/first/main.luau`"
-                )),
-            );
+            emit_deadlock_diag(pf, span, &alias, diagnostics);
         }
         if let Prefix::Expression(inner) = call.prefix() {
-            scan_expr(inner, pf, diagnostics);
+            scan_expr(inner, pf, boot_aliases, wait_fn_aliases, diagnostics);
         }
         for suf in call.suffixes() {
-            scan_suffix(suf, pf, diagnostics);
+            scan_suffix(suf, pf, boot_aliases, wait_fn_aliases, diagnostics);
         }
     }
 
     fn scan_block(
         block: &full_moon::ast::Block,
         pf: &ParsedFile,
+        boot_aliases: &mut Vec<String>,
+        wait_fn_aliases: &mut Vec<String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         for stmt in block.stmts() {
             match stmt {
                 Stmt::LocalFunction(_) | Stmt::FunctionDeclaration(_) => {}
-                Stmt::FunctionCall(call) => scan_call(call, pf, diagnostics),
+                Stmt::FunctionCall(call) => {
+                    scan_call(call, pf, boot_aliases, wait_fn_aliases, diagnostics)
+                }
                 Stmt::LocalAssignment(la) => {
-                    for expr in la.expressions() {
-                        scan_expr(expr, pf, diagnostics);
+                    let names: Vec<String> = la.names().iter().map(extract_ident).collect();
+                    let exprs: Vec<&Expression> = la.expressions().iter().collect();
+                    for (idx, expr) in exprs.iter().enumerate() {
+                        if let Some(lhs) = names.get(idx) {
+                            if is_boot_alias_expr(expr, boot_aliases) {
+                                boot_aliases.push(lhs.clone());
+                                continue;
+                            }
+                            if is_boot_wait_expr(expr, boot_aliases).is_some() {
+                                wait_fn_aliases.push(lhs.clone());
+                                continue;
+                            }
+                        }
+                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
                     }
                 }
                 Stmt::Assignment(assign) => {
                     for expr in assign.expressions() {
-                        scan_expr(expr, pf, diagnostics);
+                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
                     }
                 }
                 Stmt::CompoundAssignment(ca) => {
-                    scan_expr(ca.rhs(), pf, diagnostics);
+                    scan_expr(ca.rhs(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
-                Stmt::Do(do_stmt) => scan_block(do_stmt.block(), pf, diagnostics),
+                Stmt::Do(do_stmt) => {
+                    scan_block(
+                        do_stmt.block(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                }
                 Stmt::If(if_stmt) => {
-                    scan_expr(if_stmt.condition(), pf, diagnostics);
-                    scan_block(if_stmt.block(), pf, diagnostics);
+                    scan_expr(
+                        if_stmt.condition(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                    scan_block(
+                        if_stmt.block(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
                     if let Some(else_ifs) = if_stmt.else_if() {
                         for ei in else_ifs {
-                            scan_expr(ei.condition(), pf, diagnostics);
-                            scan_block(ei.block(), pf, diagnostics);
+                            scan_expr(
+                                ei.condition(),
+                                pf,
+                                boot_aliases,
+                                wait_fn_aliases,
+                                diagnostics,
+                            );
+                            scan_block(ei.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                         }
                     }
                     if let Some(else_blk) = if_stmt.else_block() {
-                        scan_block(else_blk, pf, diagnostics);
+                        scan_block(else_blk, pf, boot_aliases, wait_fn_aliases, diagnostics);
                     }
                 }
                 Stmt::NumericFor(nf) => {
-                    scan_expr(nf.start(), pf, diagnostics);
-                    scan_expr(nf.end(), pf, diagnostics);
+                    scan_expr(nf.start(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    scan_expr(nf.end(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                     if let Some(step) = nf.step() {
-                        scan_expr(step, pf, diagnostics);
+                        scan_expr(step, pf, boot_aliases, wait_fn_aliases, diagnostics);
                     }
-                    scan_block(nf.block(), pf, diagnostics);
+                    scan_block(nf.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
                 Stmt::GenericFor(gf) => {
                     for expr in gf.expressions() {
-                        scan_expr(expr, pf, diagnostics);
+                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
                     }
-                    scan_block(gf.block(), pf, diagnostics);
+                    scan_block(gf.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
                 Stmt::While(w) => {
-                    scan_expr(w.condition(), pf, diagnostics);
-                    scan_block(w.block(), pf, diagnostics);
+                    scan_expr(
+                        w.condition(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                    scan_block(w.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
                 Stmt::Repeat(r) => {
-                    scan_block(r.block(), pf, diagnostics);
-                    scan_expr(r.until(), pf, diagnostics);
+                    scan_block(r.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    scan_expr(r.until(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
                 _ => {}
             }
         }
         if let Some(LastStmt::Return(ret)) = block.last_stmt() {
             for expr in ret.returns() {
-                scan_expr(expr, pf, diagnostics);
+                scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
             }
         }
     }
 
-    scan_block(pf.ast.nodes(), pf, diagnostics);
+    let mut boot_aliases = pf.boot_aliases.clone();
+    let mut wait_fn_aliases: Vec<String> = Vec::new();
+    scan_block(
+        pf.ast.nodes(),
+        pf,
+        &mut boot_aliases,
+        &mut wait_fn_aliases,
+        diagnostics,
+    );
 }

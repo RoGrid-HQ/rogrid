@@ -372,12 +372,56 @@ pub fn emit_bootstrap_scripts(
         writeln!(fbuf, "if __parent then").unwrap();
         writeln!(fbuf, "\tlocal __first = __parent:WaitForChild(\"First\")").unwrap();
         if expected_descendants > 0 {
+            writeln!(fbuf, "\tlocal __deadline = os.clock() + 5").unwrap();
             writeln!(
                 fbuf,
                 "\twhile #__first:GetDescendants() < {expected_descendants} do"
             )
             .unwrap();
-            writeln!(fbuf, "\t\t__first.DescendantAdded:Wait()").unwrap();
+            writeln!(fbuf, "\t\tlocal __remaining = __deadline - os.clock()").unwrap();
+            writeln!(fbuf, "\t\tif __remaining <= 0 then").unwrap();
+            writeln!(
+                fbuf,
+                "\t\t\twarn(\"[RoGrid] Timed out waiting for ReplicatedFirst/First descendants; continuing startup\")"
+            )
+            .unwrap();
+            writeln!(fbuf, "\t\t\tbreak").unwrap();
+            writeln!(fbuf, "\t\tend").unwrap();
+            writeln!(fbuf, "\t\tlocal __waitThread = coroutine.running()").unwrap();
+            writeln!(fbuf, "\t\tlocal __done = false").unwrap();
+            writeln!(fbuf, "\t\tlocal __conn: RBXScriptConnection? = nil").unwrap();
+            writeln!(
+                fbuf,
+                "\t\tlocal __timer = task.delay(__remaining, function()"
+            )
+            .unwrap();
+            writeln!(fbuf, "\t\t\tif not __done then").unwrap();
+            writeln!(fbuf, "\t\t\t\t__done = true").unwrap();
+            writeln!(fbuf, "\t\t\t\tif __conn then __conn:Disconnect() end").unwrap();
+            writeln!(
+                fbuf,
+                "\t\t\t\tif coroutine.status(__waitThread) == \"suspended\" then pcall(task.spawn, __waitThread) end"
+            )
+            .unwrap();
+            writeln!(fbuf, "\t\t\tend").unwrap();
+            writeln!(fbuf, "\t\tend)").unwrap();
+            writeln!(
+                fbuf,
+                "\t\t__conn = __first.DescendantAdded:Connect(function()"
+            )
+            .unwrap();
+            writeln!(fbuf, "\t\t\tif not __done then").unwrap();
+            writeln!(fbuf, "\t\t\t\t__done = true").unwrap();
+            writeln!(fbuf, "\t\t\t\tif __conn then __conn:Disconnect() end").unwrap();
+            writeln!(fbuf, "\t\t\t\tpcall(task.cancel, __timer)").unwrap();
+            writeln!(
+                fbuf,
+                "\t\t\t\tif coroutine.status(__waitThread) == \"suspended\" then pcall(task.spawn, __waitThread) end"
+            )
+            .unwrap();
+            writeln!(fbuf, "\t\t\tend").unwrap();
+            writeln!(fbuf, "\t\tend)").unwrap();
+            writeln!(fbuf, "\t\tcoroutine.yield()").unwrap();
             writeln!(fbuf, "\tend").unwrap();
         }
         if ir.boot_in_replicated_first() {
