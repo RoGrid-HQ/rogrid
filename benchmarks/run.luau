@@ -402,7 +402,7 @@ local function compileRoGrid(): any
 	if not res.ok then
 		error(`rogrid check failed:\n{res.stdout}\n{res.stderr}`)
 	end
-	local schemaSrc = fs.readFile(`{PROJECT_DIR}/.rogrid/out/ReplicatedStorage/RoGrid/Schema.luau`)
+	local schemaSrc = fs.readFile(`{PROJECT_DIR}/.rogrid/out/ReplicatedStorage/RoGrid/Runtime/Schema.luau`)
 	local bytecode = luau.compile(schemaSrc, { optimizationLevel = 2, debugLevel = 0 })
 	local env = setmetatable({
 		require = function(path: string): any

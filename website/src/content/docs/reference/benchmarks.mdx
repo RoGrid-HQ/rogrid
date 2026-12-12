@@ -38,16 +38,16 @@ To avoid OS or GC bias favoring any single library, the harness warms up each sc
 
 | ID | Scenario | RoGrid `auto` | RoGrid (median) | Blink (median) | Zap (median) |
 | :--- | :--- | :--- | ---: | ---: | ---: |
-| `S1` | setReady(boolean) | `standard` | **0.71 us (+/-1.0%)** | 0.91 us (+/-1.6%) | 0.91 us (+/-1.9%) |
-| `S2` | aim(Vector3) | `standard` | **0.69 us (+/-0.8%)** | 1.76 us (+/-1.2%) | 1.63 us (+/-0.5%) |
-| `S3` | moveTick(5 args) | `buffer` | **2.15 us (+/-0.7%)** | 2.90 us (+/-0.9%) | 2.96 us (+/-0.5%) |
-| `S4` | syncCFrames(20 CFrames) | `buffer` | **11.97 us (+/-3.9%)** | 48.72 us (+/-0.6%) | 73.21 us (+/-0.3%) |
-| `S5` | snapshot(20 entities) | `buffer` | **23.95 us (+/-0.6%)** | 30.23 us (+/-0.3%) | 36.53 us (+/-0.6%) |
-| `S6` | getLoadout(req + reply) | `buffer` | **7.71 us (+/-0.6%)** | 8.16 us (+/-1.4%) | 8.10 us (+/-0.7%) |
-| `S7` | hitBurst(20x reliable) | `buffer` | 13.18 us (+/-0.7%) | **10.99 us (+/-0.9%)** | 12.99 us (+/-0.8%) |
-| `S8` | damageBroadcast(20x all, 20p) | `buffer` | **13.46 us (+/-0.6%)** | 152.02 us (+/-0.2%) | 169.05 us (+/-0.4%) |
+| `S1` | setReady(boolean) | `standard` | **0.71 us (+/-0.8%)** | 0.90 us (+/-1.8%) | 0.90 us (+/-1.4%) |
+| `S2` | aim(Vector3) | `standard` | **0.68 us (+/-0.5%)** | 1.72 us (+/-0.8%) | 1.62 us (+/-1.2%) |
+| `S3` | moveTick(5 args) | `buffer` | **2.13 us (+/-0.6%)** | 2.91 us (+/-0.9%) | 2.96 us (+/-0.2%) |
+| `S4` | syncCFrames(20 CFrames) | `buffer` | **12.43 us (+/-5.6%)** | 48.63 us (+/-0.5%) | 73.53 us (+/-0.2%) |
+| `S5` | snapshot(20 entities) | `buffer` | **24.10 us (+/-1.2%)** | 30.30 us (+/-0.6%) | 36.58 us (+/-0.3%) |
+| `S6` | getLoadout(req + reply) | `buffer` | **7.83 us (+/-0.8%)** | 8.13 us (+/-0.5%) | 8.06 us (+/-0.5%) |
+| `S7` | hitBurst(20x reliable) | `buffer` | 12.99 us (+/-0.2%) | **11.04 us (+/-0.8%)** | 13.14 us (+/-0.9%) |
+| `S8` | damageBroadcast(20x all, 20p) | `buffer` | **13.21 us (+/-0.4%)** | 147.88 us (+/-0.1%) | 167.60 us (+/-0.3%) |
 
-*Measured 2026-12-10 on 12th Gen Intel(R) Core(TM) i9-12900HK (linux/x86_64) with Lune 0.10.5 (`--!optimize 2`), RoGrid v0.8.3, Blink 0.18.9, and Zap 0.6.29. CPU timings are the median of 9 interleaved rounds (lower is better; bold marks the lowest value per row).*
+*Measured 2026-12-12 on 12th Gen Intel(R) Core(TM) i9-12900HK (linux/x86_64) with Lune 0.10.5 (`--!optimize 2`), RoGrid v0.11.0, Blink 0.18.9, and Zap 0.6.29. CPU timings are the median of 9 interleaved rounds (lower is better; bold marks the lowest value per row).*
 {/* BENCHMARKS:END */}
 
 ## How to read these numbers
