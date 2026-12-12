@@ -79,6 +79,7 @@ pub struct CompanionSharedState {
     pub config: Arc<RoGridConfig>,
     pub latest_ir: Option<Arc<ProjectIR>>,
     pub live_world: Option<WorldData>,
+    pub cached_packages: Option<Arc<emit_project::CachedPackageNodes>>,
 }
 
 impl CompanionSharedState {
@@ -93,6 +94,7 @@ impl CompanionSharedState {
             config: Arc::new(config),
             latest_ir: latest_ir.map(Arc::new),
             live_world: None,
+            cached_packages: None,
         }
     }
 }
@@ -1129,25 +1131,51 @@ fn handle_connection(
             let service_count = live_world.services.len();
             let tag_count = live_world.tags.len();
 
-            // Serialize disk writes with `rogrid dev` build cycles to avoid file races.
+            // Serialize disk writes with `rogrid dev` build cycles to avoid file races,
+            // and drop `shared` before touching disk so `/v1/ping` and log ingestion never block.
             let _emit_guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let emit_result = {
+            let emit_snapshot = {
                 let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                 state.live_world = Some(live_world.clone());
 
                 let extra_tags = state.config.project.extra_tags.clone();
                 let rogrid_dir = state.project_root.join(".rogrid");
                 let stubs_dir = rogrid_dir.join("stubs");
+                let config = state.config.clone();
+                let cached_packages = state.cached_packages.clone();
 
-                if let Some(ir_arc) = state.latest_ir.as_mut() {
+                state.latest_ir.as_mut().map(|ir_arc| {
                     let ir = Arc::make_mut(ir_arc);
                     merge_live_world(&mut ir.world, &live_world, &extra_tags);
-                    emit_project::emit_sourcemap_json(ir, &rogrid_dir)
-                        .and_then(|()| emit_stubs::emit_rogrid_stub(ir, &stubs_dir))
+                    (ir.clone(), config, rogrid_dir, stubs_dir, cached_packages)
+                })
+            };
+
+            let emit_result =
+                if let Some((ir, config, rogrid_dir, stubs_dir, cached_packages)) = emit_snapshot {
+                    let pkg_nodes = match cached_packages {
+                        Some(pkgs) => pkgs,
+                        None => {
+                            let scanned = Arc::new(emit_project::scan_package_sourcemap_nodes(
+                                &ir.project_root,
+                                &config,
+                            ));
+                            if let Ok(mut state) = shared.lock() {
+                                state.cached_packages = Some(scanned.clone());
+                            }
+                            scanned
+                        }
+                    };
+                    emit_project::emit_sourcemap_json_with_packages(
+                        &ir,
+                        &config,
+                        &rogrid_dir,
+                        Some(&pkg_nodes),
+                    )
+                    .and_then(|()| emit_stubs::emit_rogrid_stub(&ir, &stubs_dir))
                 } else {
                     Ok(())
-                }
-            };
+                };
 
             match emit_result {
                 Ok(()) => {

@@ -115,8 +115,13 @@ impl PackageManager for PesdePackageManager {
 pub struct WallyPackageManager;
 
 impl WallyPackageManager {
-    fn run_wally_package_types(sourcemap_json: &Path, dir: &Path) -> Result<(), String> {
+    fn run_wally_package_types(
+        project_root: &Path,
+        sourcemap_json: &Path,
+        dir: &Path,
+    ) -> Result<(), String> {
         let output = Command::new("wally-package-types")
+            .current_dir(project_root)
             .arg("--sourcemap")
             .arg(sourcemap_json)
             .arg(dir)
@@ -129,6 +134,33 @@ impl WallyPackageManager {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             Err(format!("failed:{stderr}"))
         }
+    }
+
+    /// Returns true if `dir` contains at least one fresh Wally link file (`require(script.Parent._Index...)`)
+    /// that has not already been rewritten by `wally-package-types`.
+    /// Prevents re-running `wally-package-types` on already-typed link files (which fails on run 2).
+    fn has_untyped_wally_links(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_luau = matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("lua" | "luau")
+            );
+            if !is_luau || !path.is_file() {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&path)
+                && content.contains("script.Parent._Index")
+                && !content.contains("REQUIRED_MODULE")
+                && !content.contains("export type ")
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -173,7 +205,10 @@ impl PackageManager for WallyPackageManager {
         }
 
         for dir in target_dirs {
-            match Self::run_wally_package_types(sourcemap_json, &dir) {
+            if !Self::has_untyped_wally_links(&dir) {
+                continue;
+            }
+            match Self::run_wally_package_types(project_root, sourcemap_json, &dir) {
                 Ok(()) => {
                     report.notices.push(format!(
                         "wally-package-types updated {}",

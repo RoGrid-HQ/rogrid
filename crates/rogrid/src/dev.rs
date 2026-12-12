@@ -17,13 +17,14 @@ use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, render_diagnostics, render_diagnostics_client_safe};
 use crate::emitter::EmitMode;
 use crate::emitter::project::build_rojo_project_json_value;
+use crate::emitter::project::{CachedPackageNodes, scan_package_sourcemap_nodes};
 use crate::fs_util;
 use crate::inspector::{EndpointIndex, InspectorStore, generate_session_token};
 use crate::inspector_commands::DevInspectorKeys;
 use crate::plugin;
 use crate::summary::format_endpoint_summary;
 use crate::world::WorldData;
-use crate::{CheckResult, check_project_with_all_options};
+use crate::{CheckResult, check_project_with_packages};
 
 pub const SERVER_ERROR_OVERLAY_REL: &str =
     ".rogrid/out/ServerScriptService/RoGridDevError.server.luau";
@@ -183,14 +184,25 @@ pub fn run_build_cycle_with_keys(
     dev_build_id: u64,
     dev_keys: Option<&DevInspectorKeys>,
 ) -> BuildCycleOutcome {
+    run_build_cycle_with_packages(project_root, live_world, dev_build_id, dev_keys, None)
+}
+
+fn run_build_cycle_with_packages(
+    project_root: &Path,
+    live_world: Option<&WorldData>,
+    dev_build_id: u64,
+    dev_keys: Option<&DevInspectorKeys>,
+    cached_packages: Option<&CachedPackageNodes>,
+) -> BuildCycleOutcome {
     let start = Instant::now();
-    match check_project_with_all_options(
+    match check_project_with_packages(
         project_root,
         live_world,
         EmitMode::Dev,
         dev_build_id,
         None,
         dev_keys,
+        cached_packages,
     ) {
         Ok(check) => {
             clear_studio_error_overlay(project_root);
@@ -268,6 +280,53 @@ pub fn should_trigger_rebuild_with_config(
     }
 
     should_trigger_rel(&rel_buf)
+}
+
+fn event_touches_packages(
+    project_root: &Path,
+    changed_path: &Path,
+    config: Option<&RoGridConfig>,
+) -> bool {
+    let rel_buf = match changed_path.strip_prefix(project_root) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => {
+            let clean_root = crate::fs_util::canonicalize_clean(project_root);
+            let clean_changed = crate::fs_util::canonicalize_clean(changed_path);
+            match clean_changed.strip_prefix(&clean_root) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => return false,
+            }
+        }
+    };
+    if let Some(cfg) = config {
+        let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
+        for rel_pkg in [
+            cfg.resolved_packages_rel(),
+            cfg.resolved_server_packages_rel(),
+        ] {
+            let norm_pkg = crate::fs_util::normalize_lexical(&project_root.join(rel_pkg));
+            if norm_changed == norm_pkg
+                || norm_changed.starts_with(&norm_pkg)
+                || norm_pkg.starts_with(&norm_changed)
+            {
+                return true;
+            }
+        }
+    }
+    let Some(first) = rel_buf.components().next() else {
+        return false;
+    };
+    matches!(
+        first.as_os_str().to_string_lossy().as_ref(),
+        "rogrid.toml"
+            | "wally.toml"
+            | "pesde.toml"
+            | "Packages"
+            | "ServerPackages"
+            | "roblox_packages"
+            | "roblox_server_packages"
+            | "luau_packages"
+    )
 }
 
 fn should_trigger_rel(rel: &Path) -> bool {
@@ -432,11 +491,16 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     };
     let inspector_store = Arc::new(Mutex::new(InspectorStore::new(initial_index)));
 
-    let shared_state = Arc::new(Mutex::new(CompanionSharedState::new(
+    let mut initial_shared = CompanionSharedState::new(
         project_root.to_path_buf(),
         initial_config.clone(),
         initial_ir,
+    );
+    initial_shared.cached_packages = Some(Arc::new(scan_package_sourcemap_nodes(
+        project_root,
+        &initial_config,
     )));
+    let shared_state = Arc::new(Mutex::new(initial_shared));
     let emit_lock = Arc::new(Mutex::new(()));
 
     // 2. Start localhost Studio Companion server (unless --no-plugin)
@@ -580,6 +644,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(batch)) => {
                 let mut rebuild_project = false;
+                let mut packages_dirty = false;
                 let mut update_plugin = false;
 
                 match batch {
@@ -608,6 +673,13 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                                     continue;
                                 }
                             }
+                            if event_touches_packages(
+                                project_root,
+                                &ev.path,
+                                batch_config.as_deref(),
+                            ) {
+                                packages_dirty = true;
+                            }
                             if should_trigger_rebuild_with_config(
                                 project_root,
                                 &ev.path,
@@ -619,6 +691,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                     }
                     DebouncedEventBatch::Rescan => {
                         rebuild_project = true;
+                        packages_dirty = true;
                     }
                     _ => {}
                 }
@@ -647,22 +720,35 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
 
                 if rebuild_project {
                     dev_build_id += 1;
-                    let outcome = {
+                    let (outcome, next_packages) = {
                         let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let live_world =
-                            shared_state.lock().ok().and_then(|s| s.live_world.clone());
-                        run_build_cycle_with_keys(
+                        let (live_world, existing_packages) = shared_state
+                            .lock()
+                            .ok()
+                            .map(|s| (s.live_world.clone(), s.cached_packages.clone()))
+                            .unwrap_or((None, None));
+                        let packages_for_build = if packages_dirty {
+                            RoGridConfig::load_from_dir(project_root).ok().map(|cfg| {
+                                Arc::new(scan_package_sourcemap_nodes(project_root, &cfg))
+                            })
+                        } else {
+                            existing_packages
+                        };
+                        let res = run_build_cycle_with_packages(
                             project_root,
                             live_world.as_ref(),
                             dev_build_id,
                             dev_keys.as_ref(),
-                        )
+                            packages_for_build.as_deref(),
+                        );
+                        (res, packages_for_build)
                     };
                     if let BuildCycleOutcome::Ok { ref check, .. } = outcome {
                         if let Ok(mut state) = shared_state.lock() {
                             state.config = Arc::new(check.config.clone());
                             state.project_name = check.ir.project_name.clone();
                             state.latest_ir = Some(Arc::new(check.ir.clone()));
+                            state.cached_packages = next_packages;
                         }
                         let next_index = Arc::new(EndpointIndex::from_ir(
                             &check.ir,
@@ -672,6 +758,8 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                         if let Ok(mut store) = inspector_store.lock() {
                             store.update_index(next_index);
                         }
+                    } else if packages_dirty && let Ok(mut state) = shared_state.lock() {
+                        state.cached_packages = None;
                     }
                     print_cycle_outcome(&outcome, &mut last_revision, false);
                     if sync_stopped_unexpectedly {
