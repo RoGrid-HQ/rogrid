@@ -183,6 +183,7 @@ pub fn rewrite_module(
     source_file: &Path,
     project_root: &Path,
     config: &RoGridConfig,
+    has_first_modules: bool,
 ) -> RewriteOutput {
     rewrite_module_with_requires(
         source,
@@ -193,6 +194,7 @@ pub fn rewrite_module(
         source_file,
         project_root,
         config,
+        has_first_modules,
     )
 }
 
@@ -208,6 +210,7 @@ pub fn rewrite_module_with_requires(
     source_file: &Path,
     project_root: &Path,
     config: &RoGridConfig,
+    has_first_modules: bool,
 ) -> RewriteOutput {
     let mut edits: Vec<ByteEdit> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -218,6 +221,7 @@ pub fn rewrite_module_with_requires(
     let server_root = project_root.join(&config.paths.server);
     let client_root = project_root.join(&config.paths.client);
     let shared_root = project_root.join(&config.paths.shared);
+    let first_root = project_root.join(config.resolved_first_rel());
     let packages_root = pm
         .packages_dir(project_root, config)
         .unwrap_or_else(|| project_root.join(config.resolved_packages_rel()));
@@ -243,14 +247,30 @@ pub fn rewrite_module_with_requires(
             match alias {
                 "rogrid" => match subpath {
                     None => {
-                        edits.push(ByteEdit {
-                            start: occ.start_byte,
-                            end: occ.end_byte,
-                            replacement: format!(
-                                "{q}@game/ReplicatedStorage/RoGrid{q}",
-                                q = occ.quote_char
-                            ),
-                        });
+                        if realm == Realm::First {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::IMPORT_CROSS_REALM,
+                                    "ReplicatedFirst module cannot import `@rogrid` runtime (ReplicatedStorage may not have replicated before `game:IsLoaded()`)"
+                                        .to_string(),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(format!(
+                                    "use `require(\"@rogrid/boot\")` inside `{}/` to coordinate client startup",
+                                    config.paths.first
+                                )),
+                            );
+                        } else {
+                            edits.push(ByteEdit {
+                                start: occ.start_byte,
+                                end: occ.end_byte,
+                                replacement: format!(
+                                    "{q}@game/ReplicatedStorage/RoGrid{q}",
+                                    q = occ.quote_char
+                                ),
+                            });
+                        }
                     }
                     Some(sub) if sub.is_empty() || sub.contains('/') => {
                         diagnostics.push(
@@ -273,6 +293,10 @@ pub fn rewrite_module_with_requires(
                             let allowed = matches!(
                                 (def.realm, realm),
                                 (SubmoduleRealm::Client, Realm::Client)
+                                    | (
+                                        SubmoduleRealm::ClientAndFirst,
+                                        Realm::Client | Realm::First
+                                    )
                                     | (SubmoduleRealm::Server, Realm::Server)
                             );
                             if allowed {
@@ -282,6 +306,16 @@ pub fn rewrite_module_with_requires(
                                             "@game/ReplicatedStorage/RoGrid/Modules/{}",
                                             def.name
                                         )
+                                    }
+                                    SubmoduleRealm::ClientAndFirst => {
+                                        if has_first_modules {
+                                            format!("@game/ReplicatedFirst/RoGrid/{}", def.name)
+                                        } else {
+                                            format!(
+                                                "@game/ReplicatedStorage/RoGrid/Modules/{}",
+                                                def.name
+                                            )
+                                        }
                                     }
                                     SubmoduleRealm::Server => {
                                         format!(
@@ -299,22 +333,33 @@ pub fn rewrite_module_with_requires(
                                     replacement: format!("{q}{target_path}{q}", q = occ.quote_char),
                                 });
                             } else {
+                                let help = match def.realm {
+                                    SubmoduleRealm::ClientAndFirst => format!(
+                                        "`@rogrid/{}` can only be imported from `{}/` or `{}/`",
+                                        def.name, config.paths.client, config.paths.first
+                                    ),
+                                    SubmoduleRealm::Client | SubmoduleRealm::Server => format!(
+                                        "`@rogrid/{}` can only be imported from `src/{}/`",
+                                        def.name,
+                                        def.realm.as_str()
+                                    ),
+                                };
+                                let realm_label = if realm == Realm::First {
+                                    "ReplicatedFirst"
+                                } else {
+                                    realm.as_str()
+                                };
                                 diagnostics.push(
                                     Diagnostic::error(
                                         codes::IMPORT_CROSS_REALM,
                                         format!(
-                                            "{} module cannot import {}-only submodule `{req}`",
-                                            realm.as_str(),
+                                            "{realm_label} module cannot import {}-only submodule `{req}`",
                                             def.realm.as_str()
                                         ),
                                     )
                                     .with_file(source_file.to_path_buf())
                                     .with_span(span)
-                                    .with_help(format!(
-                                        "`@rogrid/{}` can only be imported from `src/{}/`",
-                                        def.name,
-                                        def.realm.as_str()
-                                    )),
+                                    .with_help(help),
                                 );
                             }
                         } else if let Some(def) = assets::find_submodule_case_insensitive(sub) {
@@ -361,6 +406,23 @@ pub fn rewrite_module_with_requires(
                         );
                         continue;
                     };
+                    if realm == Realm::First {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::IMPORT_CROSS_REALM,
+                                format!(
+                                    "ReplicatedFirst module cannot import `{req}` (ReplicatedStorage may not have replicated before `game:IsLoaded()`)"
+                                ),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span)
+                            .with_help(format!(
+                                "move modules needed during early startup into `{}/` and import them via `@first/...` from both `{}/` and `{}/`",
+                                config.paths.first, config.paths.first, config.paths.client
+                            )),
+                        );
+                        continue;
+                    }
                     if check_module_exists(
                         &shared_root,
                         sub,
@@ -377,6 +439,92 @@ pub fn rewrite_module_with_requires(
                                 q = occ.quote_char
                             ),
                         });
+                    }
+                }
+
+                "first" => {
+                    let Some(sub) = subpath.filter(|s| !s.is_empty()) else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::IMPORT_UNKNOWN_ALIAS,
+                                "missing module path after `@first/`".to_string(),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span),
+                        );
+                        continue;
+                    };
+                    match realm {
+                        Realm::First | Realm::Client => {
+                            if !has_first_modules {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        codes::IMPORT_NOT_FOUND,
+                                        format!(
+                                            "cannot import `{req}` because `{}` has no Luau modules",
+                                            config.paths.first
+                                        ),
+                                    )
+                                    .with_file(source_file.to_path_buf())
+                                    .with_span(span)
+                                    .with_help(format!(
+                                        "create `{}/{sub}.luau` or configure `[paths] first = \"...\"` in `rogrid.toml`",
+                                        config.paths.first
+                                    )),
+                                );
+                                continue;
+                            }
+                            if sub == "main" || sub == "main/init" {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        codes::IMPORT_CROSS_REALM,
+                                        format!(
+                                            "cannot import entry module `{req}`; requiring `@first/main` can deadlock startup"
+                                        ),
+                                    )
+                                    .with_file(source_file.to_path_buf())
+                                    .with_span(span)
+                                    .with_help(format!(
+                                        "move shared early-startup helpers into another module under `{}/` (for example `@first/Theme`)",
+                                        config.paths.first
+                                    )),
+                                );
+                                continue;
+                            }
+                            if check_module_exists(
+                                &first_root,
+                                sub,
+                                req,
+                                source_file,
+                                span,
+                                &mut diagnostics,
+                            ) {
+                                edits.push(ByteEdit {
+                                    start: occ.start_byte,
+                                    end: occ.end_byte,
+                                    replacement: format!(
+                                        "{q}@game/ReplicatedFirst/First/{sub}{q}",
+                                        q = occ.quote_char
+                                    ),
+                                });
+                            }
+                        }
+                        Realm::Server | Realm::Shared => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::IMPORT_CROSS_REALM,
+                                    format!(
+                                        "{} module cannot import ReplicatedFirst module `{req}`",
+                                        realm.as_str()
+                                    ),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(
+                                    "`@first/*` modules can only be imported from `src/first/` and `src/client/`",
+                                ),
+                            );
+                        }
                     }
                 }
 
@@ -423,19 +571,25 @@ pub fn rewrite_module_with_requires(
                                 .with_help(format!("use \"@net/server/{sub}\" instead")),
                             );
                         }
-                        Realm::Shared => {
+                        Realm::Shared | Realm::First => {
+                            let realm_label = if realm == Realm::First {
+                                "ReplicatedFirst"
+                            } else {
+                                realm.as_str()
+                            };
                             diagnostics.push(
                                 Diagnostic::error(
                                     codes::IMPORT_CROSS_REALM,
                                     format!(
-                                        "shared module cannot import server-only module `{req}`"
+                                        "{realm_label} module cannot import server-only module `{req}`"
                                     ),
                                 )
                                 .with_file(source_file.to_path_buf())
                                 .with_span(span)
-                                .with_help(
-                                    "move shared types/utilities into `src/shared/` and import via `@shared/...`",
-                                ),
+                                .with_help(format!(
+                                    "move shared types/utilities into `{}/` and import via `@shared/...`",
+                                    config.paths.shared
+                                )),
                             );
                         }
                     }
@@ -497,6 +651,22 @@ pub fn rewrite_module_with_requires(
                                 ),
                             );
                         }
+                        Realm::First => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    codes::IMPORT_CROSS_REALM,
+                                    format!(
+                                        "ReplicatedFirst module cannot import client module `{req}` (StarterPlayerScripts is not available at frame 0)"
+                                    ),
+                                )
+                                .with_file(source_file.to_path_buf())
+                                .with_span(span)
+                                .with_help(format!(
+                                    "move shared early-startup modules into `{}/` and import them via `@first/...` from `{}/`",
+                                    config.paths.first, config.paths.client
+                                )),
+                            );
+                        }
                     }
                 }
 
@@ -554,11 +724,18 @@ pub fn rewrite_module_with_requires(
                                     .with_help(format!("use \"@server/{target}\" directly")),
                                 );
                             }
-                            Realm::Shared => {
+                            Realm::Shared | Realm::First => {
+                                let realm_label = if realm == Realm::First {
+                                    "ReplicatedFirst"
+                                } else {
+                                    realm.as_str()
+                                };
                                 diagnostics.push(
                                     Diagnostic::error(
                                         codes::IMPORT_CROSS_REALM,
-                                        format!("shared module cannot import network view `{req}`"),
+                                        format!(
+                                            "{realm_label} module cannot import network view `{req}`"
+                                        ),
                                     )
                                     .with_file(source_file.to_path_buf())
                                     .with_span(span),
@@ -605,11 +782,18 @@ pub fn rewrite_module_with_requires(
                                     .with_help(format!("use \"@client/{target}\" directly")),
                                 );
                             }
-                            Realm::Shared => {
+                            Realm::Shared | Realm::First => {
+                                let realm_label = if realm == Realm::First {
+                                    "ReplicatedFirst"
+                                } else {
+                                    realm.as_str()
+                                };
                                 diagnostics.push(
                                     Diagnostic::error(
                                         codes::IMPORT_CROSS_REALM,
-                                        format!("shared module cannot import network view `{req}`"),
+                                        format!(
+                                            "{realm_label} module cannot import network view `{req}`"
+                                        ),
                                     )
                                     .with_file(source_file.to_path_buf())
                                     .with_span(span),
@@ -642,6 +826,23 @@ pub fn rewrite_module_with_requires(
                         );
                         continue;
                     };
+                    if realm == Realm::First {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::IMPORT_CROSS_REALM,
+                                format!(
+                                    "ReplicatedFirst module cannot import `{req}` (ReplicatedStorage/Packages may not have replicated before `game:IsLoaded()`)"
+                                ),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span)
+                            .with_help(format!(
+                                "keep `{}/` self-contained using `@first/*` and `@rogrid/boot`",
+                                config.paths.first
+                            )),
+                        );
+                        continue;
+                    }
                     if check_package_exists(
                         &packages_root,
                         sub,
@@ -715,7 +916,7 @@ pub fn rewrite_module_with_requires(
                         .with_file(source_file.to_path_buf())
                         .with_span(span)
                         .with_help(
-                            "supported aliases: `@rogrid`, `@rogrid/*`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`",
+                            "supported aliases: `@rogrid`, `@rogrid/*`, `@shared/*`, `@server/*`, `@client/*`, `@first/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`",
                         ),
                     );
                 }
@@ -728,6 +929,7 @@ pub fn rewrite_module_with_requires(
                 Realm::Server => &server_root,
                 Realm::Client => &client_root,
                 Realm::Shared => &shared_root,
+                Realm::First => &first_root,
             };
             let own_dir = source_file.parent().unwrap_or(realm_root);
             let base_dir = if is_init {
@@ -740,6 +942,24 @@ pub fn rewrite_module_with_requires(
 
             if let Ok(inside_realm) = target_rel.strip_prefix(&realm_norm) {
                 let posix = fs_util::to_posix(inside_realm);
+                if realm == Realm::First && (posix == "main" || posix == "main/init") {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            codes::IMPORT_CROSS_REALM,
+                            format!(
+                                "cannot import entry module `{req}`; requiring `{}/main.luau` can deadlock startup",
+                                config.paths.first
+                            ),
+                        )
+                        .with_file(source_file.to_path_buf())
+                        .with_span(span)
+                        .with_help(format!(
+                            "move shared early-startup helpers into another module under `{}/`",
+                            config.paths.first
+                        )),
+                    );
+                    continue;
+                }
                 let before_len = diagnostics.len();
                 let found = check_module_exists(
                     realm_root,
@@ -957,6 +1177,8 @@ pub fn resolve_alias_to_key(raw: &str) -> Option<(Realm, String)> {
         Some((Realm::Shared, rest.to_string()))
     } else if let Some(rest) = raw.strip_prefix("@server/") {
         Some((Realm::Server, rest.to_string()))
+    } else if let Some(rest) = raw.strip_prefix("@first/") {
+        Some((Realm::First, rest.to_string()))
     } else {
         raw.strip_prefix("@client/")
             .map(|rest| (Realm::Client, rest.to_string()))

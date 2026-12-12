@@ -22,24 +22,61 @@ pub fn emit_project_files(
     emit_project_files_with_packages(ir, config, rogrid_dir, None)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicatedFirstLayout {
+    pub has_first_modules: bool,
+    pub has_first_main: bool,
+    pub has_first_boot: bool,
+}
+
+impl ReplicatedFirstLayout {
+    pub fn from_ir(ir: &ProjectIR) -> Self {
+        Self {
+            has_first_modules: ir.has_first_modules(),
+            has_first_main: ir.has_first_main(),
+            has_first_boot: ir.boot_in_replicated_first(),
+        }
+    }
+
+    pub fn from_out_dir(out_dir: &Path) -> Self {
+        let rf = out_dir.join("ReplicatedFirst");
+        Self {
+            has_first_modules: rf.join("First").is_dir(),
+            has_first_main: rf.join("RoGridFirst.client.luau").is_file(),
+            has_first_boot: rf.join("RoGrid").is_dir(),
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self.has_first_modules || self.has_first_main || self.has_first_boot
+    }
+}
+
 pub fn emit_project_files_with_packages(
     ir: &ProjectIR,
     config: &RoGridConfig,
     rogrid_dir: &Path,
     cached_packages: Option<&CachedPackageNodes>,
 ) -> Result<(), Diagnostic> {
-    emit_root_luaurc(&ir.project_root, config)?;
+    emit_root_luaurc(&ir.project_root, config, ir.has_first_modules())?;
     emit_rojo_project_json(ir, config, rogrid_dir)?;
     emit_sourcemap_json_with_packages(ir, config, rogrid_dir, cached_packages)?;
     Ok(())
 }
 
-fn emit_root_luaurc(project_root: &Path, config: &RoGridConfig) -> Result<(), Diagnostic> {
+fn emit_root_luaurc(
+    project_root: &Path,
+    config: &RoGridConfig,
+    has_first_modules: bool,
+) -> Result<(), Diagnostic> {
     let pm = crate::adapters::create_package_manager(config.package_manager);
     let mut aliases = Map::new();
     aliases.insert("server".to_string(), json!(config.paths.server));
     aliases.insert("client".to_string(), json!(config.paths.client));
     aliases.insert("shared".to_string(), json!(config.paths.shared));
+    if has_first_modules || config.is_first_realm_active(project_root) {
+        aliases.insert("first".to_string(), json!(config.resolved_first_rel()));
+    }
     aliases.insert("rogrid".to_string(), json!(".rogrid/stubs/rogrid"));
     aliases.insert("net".to_string(), json!(".rogrid/stubs/net"));
 
@@ -82,6 +119,7 @@ pub fn build_rojo_project_json_value(
     config: &RoGridConfig,
     out_prefix: &str,
     pkg_parent_prefix: &str,
+    first_layout: ReplicatedFirstLayout,
 ) -> Value {
     let pm = crate::adapters::create_package_manager(config.package_manager);
     let mut rep_storage = Map::new();
@@ -135,6 +173,30 @@ pub fn build_rojo_project_json_value(
         );
     }
 
+    if first_layout.is_active() {
+        let mut rf = Map::new();
+        rf.insert("$className".to_string(), json!("ReplicatedFirst"));
+        if first_layout.has_first_modules {
+            rf.insert(
+                "First".to_string(),
+                json!({ "$path": format!("{out_prefix}/ReplicatedFirst/First") }),
+            );
+        }
+        if first_layout.has_first_main {
+            rf.insert(
+                "RoGridFirst".to_string(),
+                json!({ "$path": format!("{out_prefix}/ReplicatedFirst/RoGridFirst.client.luau") }),
+            );
+        }
+        if first_layout.has_first_boot {
+            rf.insert(
+                "RoGrid".to_string(),
+                json!({ "$path": format!("{out_prefix}/ReplicatedFirst/RoGrid") }),
+            );
+        }
+        tree.insert("ReplicatedFirst".to_string(), Value::Object(rf));
+    }
+
     tree.insert(
         "StarterPlayer".to_string(),
         json!({
@@ -185,6 +247,7 @@ pub fn emit_rojo_project_json_to(
         config,
         out_prefix,
         "../",
+        ReplicatedFirstLayout::from_ir(ir),
     );
     let pretty = serde_json::to_string_pretty(&project).map_err(|e| {
         Diagnostic::error(
@@ -1216,6 +1279,11 @@ pub fn emit_sourcemap_json_with_packages(
         .iter()
         .filter(|m| m.realm == Realm::Client)
         .collect();
+    let first_mods: Vec<&ModuleIR> = ir
+        .modules
+        .iter()
+        .filter(|m| m.realm == Realm::First)
+        .collect();
 
     let server_net_mods = ir.server_net_modules();
     let client_ep_mods = ir.client_endpoint_modules();
@@ -1292,6 +1360,38 @@ pub fn emit_sourcemap_json_with_packages(
         }),
     ];
 
+    let has_first_node = if !first_mods.is_empty() || ir.boot_in_replicated_first() {
+        let mut rf_children: Vec<Value> = Vec::new();
+        if !first_mods.is_empty() {
+            rf_children.push(json!({
+                "name": "First",
+                "className": "Folder",
+                "children": build_realm_tree(&first_mods, &ir.project_root)
+            }));
+        }
+        if ir.boot_in_replicated_first() {
+            rf_children.push(json!({
+                "name": "RoGrid",
+                "className": "Folder",
+                "children": [
+                    {
+                        "name": "boot",
+                        "className": "ModuleScript",
+                        "filePaths": [".rogrid/stubs/rogrid/boot.luau"]
+                    }
+                ]
+            }));
+        }
+        root_children.push(json!({
+            "name": "ReplicatedFirst",
+            "className": "ReplicatedFirst",
+            "children": rf_children
+        }));
+        true
+    } else {
+        false
+    };
+
     let has_server_packages_node = if let Some(spkg_node) = &pkg_nodes.server_packages {
         root_children.push(json!({
             "name": "ServerStorage",
@@ -1304,7 +1404,7 @@ pub fn emit_sourcemap_json_with_packages(
     };
 
     // Merge `[tree.*]` entries from `rogrid.toml` without overwriting RoGrid's managed script
-    // or package containers (`RoGrid`, `Shared`, `Net`, `Packages`, `Server`, `Client`, `ServerPackages`).
+    // or package containers (`RoGrid`, `Shared`, `Net`, `Packages`, `Server`, `Client`, `First`, `ServerPackages`).
     for tree_node in pkg_nodes.tree_nodes.iter() {
         merge_tree_node_into_children(
             &mut root_children,
@@ -1312,6 +1412,7 @@ pub fn emit_sourcemap_json_with_packages(
             &[],
             has_packages_node,
             has_server_packages_node,
+            has_first_node,
         );
     }
 
@@ -1325,6 +1426,7 @@ pub fn emit_sourcemap_json_with_packages(
             None,
             has_packages_node,
             has_server_packages_node,
+            has_first_node,
         );
     }
 
@@ -1353,11 +1455,13 @@ fn is_rogrid_managed_tree_path(
     name: &str,
     has_packages_node: bool,
     has_server_packages_node: bool,
+    has_first_node: bool,
 ) -> bool {
     match ancestors {
         ["ReplicatedStorage"] => {
             matches!(name, "RoGrid" | "Shared" | "Net") || (has_packages_node && name == "Packages")
         }
+        ["ReplicatedFirst"] => has_first_node && matches!(name, "First" | "RoGrid" | "RoGridFirst"),
         ["ServerScriptService"] => name == "Server",
         ["StarterPlayer", "StarterPlayerScripts"] => name == "Client",
         ["ServerStorage"] => has_server_packages_node && name == "ServerPackages",
@@ -1371,6 +1475,7 @@ fn merge_tree_node_into_children(
     ancestors: &[&str],
     has_packages_node: bool,
     has_server_packages_node: bool,
+    has_first_node: bool,
 ) {
     let Some(node_name) = tree_node.get("name").and_then(Value::as_str) else {
         return;
@@ -1380,6 +1485,7 @@ fn merge_tree_node_into_children(
         node_name,
         has_packages_node,
         has_server_packages_node,
+        has_first_node,
     ) {
         return;
     }
@@ -1412,6 +1518,7 @@ fn merge_tree_node_into_children(
                         &next_ancestors,
                         has_packages_node,
                         has_server_packages_node,
+                        has_first_node,
                     );
                 }
             }
@@ -1428,16 +1535,20 @@ fn merge_world_node_into_children(
     service_name: Option<&str>,
     has_packages_node: bool,
     has_server_packages_node: bool,
+    has_first_node: bool,
 ) {
-    // Never overwrite RoGrid's filesystem-backed `Packages` / `ServerPackages` trees with
-    // Studio world snapshots that lack `filePaths`.
+    // Never overwrite RoGrid's filesystem-backed `Packages`, `ServerPackages`, or `ReplicatedFirst`
+    // managed script containers with Studio world snapshots that lack `filePaths`.
     if depth == 1
         && ((service_name == Some("ReplicatedStorage")
             && world_node.name == "Packages"
             && has_packages_node)
             || (service_name == Some("ServerStorage")
                 && world_node.name == "ServerPackages"
-                && has_server_packages_node))
+                && has_server_packages_node)
+            || (service_name == Some("ReplicatedFirst")
+                && has_first_node
+                && matches!(world_node.name.as_str(), "First" | "RoGrid" | "RoGridFirst")))
     {
         return;
     }
@@ -1471,6 +1582,7 @@ fn merge_world_node_into_children(
                         next_service,
                         has_packages_node,
                         has_server_packages_node,
+                        has_first_node,
                     );
                 }
             }

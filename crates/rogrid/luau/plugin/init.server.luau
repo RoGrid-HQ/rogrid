@@ -6,6 +6,7 @@
 local CollectionService = game:GetService("CollectionService")
 local HttpService = game:GetService("HttpService")
 local LogService = game:GetService("LogService")
+local ReplicatedFirst = game:GetService("ReplicatedFirst")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local ServerStorage = game:GetService("ServerStorage")
@@ -52,6 +53,12 @@ local SKIPPED_REPLICATED_STORAGE_CHILDREN: { [string]: boolean } = {
 	Shared = true,
 	Net = true,
 	__RoGridNet = true,
+}
+
+local SKIPPED_REPLICATED_FIRST_CHILDREN: { [string]: boolean } = {
+	First = true,
+	RoGrid = true,
+	RoGridFirst = true,
 }
 
 type WorldNodePayload = {
@@ -110,11 +117,11 @@ local function mapMessageType(messageType: Enum.MessageType): string
 	return "output"
 end
 
-local function isSkippedReplicatedStorageDescendant(inst: Instance): boolean
+local function isSkippedServiceDescendant(service: Instance, skipSet: { [string]: boolean }, inst: Instance): boolean
 	local current: Instance? = inst
-	while current and current ~= ReplicatedStorage do
-		if current.Parent == ReplicatedStorage then
-			return SKIPPED_REPLICATED_STORAGE_CHILDREN[current.Name] == true
+	while current and current ~= service do
+		if current.Parent == service then
+			return skipSet[current.Name] == true
 		end
 		current = current.Parent
 	end
@@ -1595,7 +1602,7 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 	end
 
 	local maxNodes = activeMaxWorldNodes
-	local function visitInstance(inst: Instance, depth: number, skipRoGrid: boolean): WorldNodePayload?
+	local function visitInstance(inst: Instance, depth: number, skipSet: { [string]: boolean }?): WorldNodePayload?
 		if depth > MAX_WORLD_DEPTH or nodeCount >= maxNodes then
 			return nil
 		end
@@ -1615,13 +1622,13 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 		local childrenOut: { WorldNodePayload }? = nil
 		if depth < MAX_WORLD_DEPTH and nodeCount < maxNodes then
 			for _, child in inst:GetChildren() do
-				if skipRoGrid and SKIPPED_REPLICATED_STORAGE_CHILDREN[child.Name] then
+				if skipSet ~= nil and skipSet[child.Name] then
 					continue
 				end
 				if nodeCount >= maxNodes then
 					break
 				end
-				local childNode = visitInstance(child, depth + 1, false)
+				local childNode = visitInstance(child, depth + 1, nil)
 				if childNode then
 					if childrenOut == nil then
 						childrenOut = {}
@@ -1638,7 +1645,11 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 	for _, serviceName in activeSyncedServices do
 		local service = game:FindService(serviceName)
 		if service then
-			local node = visitInstance(service, 1, serviceName == "ReplicatedStorage")
+			local skipSet: { [string]: boolean }? = if serviceName == "ReplicatedStorage"
+				then SKIPPED_REPLICATED_STORAGE_CHILDREN
+				elseif serviceName == "ReplicatedFirst" then SKIPPED_REPLICATED_FIRST_CHILDREN
+				else nil
+			local node = visitInstance(service, 1, skipSet)
 			if node then
 				table.insert(servicesOut, node)
 			end
@@ -1802,17 +1813,17 @@ local function unwatchInstanceName(inst: Instance)
 	end
 end
 
-local function watchTreeBounded(parent: Instance, skipRoGridChildren: boolean)
+local function watchTreeBounded(parent: Instance, skipSet: { [string]: boolean }?)
 	for _, child in parent:GetChildren() do
 		if nameWatcherCount >= MAX_NAME_WATCHERS then
 			return
 		end
-		if skipRoGridChildren and SKIPPED_REPLICATED_STORAGE_CHILDREN[child.Name] then
+		if skipSet ~= nil and skipSet[child.Name] then
 			continue
 		end
 		watchInstanceName(child)
 		if nameWatcherCount < MAX_NAME_WATCHERS then
-			watchTreeBounded(child, false)
+			watchTreeBounded(child, nil)
 		end
 	end
 end
@@ -1823,15 +1834,26 @@ local function attachWorldWatchers()
 	for _, serviceName in activeSyncedServices do
 		local service = game:FindService(serviceName)
 		if service then
-			local isRepStorage = serviceName == "ReplicatedStorage"
+			local skipSet: { [string]: boolean }? = if serviceName == "ReplicatedStorage"
+				then SKIPPED_REPLICATED_STORAGE_CHILDREN
+				elseif serviceName == "ReplicatedFirst" then SKIPPED_REPLICATED_FIRST_CHILDREN
+				else nil
+			local skipService: Instance? = if serviceName == "ReplicatedStorage"
+				then ReplicatedStorage
+				elseif serviceName == "ReplicatedFirst" then ReplicatedFirst
+				else nil
 			if nameWatcherCount < MAX_NAME_WATCHERS then
-				watchTreeBounded(service, isRepStorage)
+				watchTreeBounded(service, skipSet)
 			end
 
 			table.insert(
 				worldConnections,
 				service.DescendantAdded:Connect(function(descendant: Instance)
-					if isRepStorage and isSkippedReplicatedStorageDescendant(descendant) then
+					if
+						skipSet ~= nil
+						and skipService ~= nil
+						and isSkippedServiceDescendant(skipService, skipSet, descendant)
+					then
 						return
 					end
 					watchInstanceName(descendant)
@@ -1842,7 +1864,13 @@ local function attachWorldWatchers()
 				worldConnections,
 				service.DescendantRemoving:Connect(function(descendant: Instance)
 					unwatchInstanceName(descendant)
-					if not (isRepStorage and isSkippedReplicatedStorageDescendant(descendant)) then
+					if
+						not (
+							skipSet ~= nil
+							and skipService ~= nil
+							and isSkippedServiceDescendant(skipService, skipSet, descendant)
+						)
+					then
 						scheduleWorldSync()
 					end
 				end)

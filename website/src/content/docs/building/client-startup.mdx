@@ -1,0 +1,143 @@
+---
+title: Client Startup & ReplicatedFirst
+description: Coordinate client startup with @rogrid/boot, gate gameplay on async profile loading, and run early ReplicatedFirst code in src/first/.
+slug: building/client-startup
+---
+
+RoGrid gives you two independent, composable building blocks for client startup:
+
+1. **`@rogrid/boot`** - A tree-shaken client startup coordinator (`Boot.hold`, `Boot.onReady`, `Boot.phase`, `Boot.onPhase`, `Boot.waitUntilReady`). Works in `src/client/` with or without `src/first/`.
+2. **`src/first/` (`ReplicatedFirst`)** - An optional early-client realm that activates automatically whenever `src/first/` contains `.luau` files (or `[paths] first` is set in `rogrid.toml`). If `src/first/main.luau` exists, it auto-runs in `ReplicatedFirst`.
+
+Projects that import neither emit zero extra files and leave `ReplicatedFirst` completely empty.
+
+## Client-only startup gating (no `src/first/`)
+
+When you import `@rogrid/boot` from `src/client/` without a `src/first/` folder, RoGrid emits `boot.luau` under `ReplicatedStorage/RoGrid/Modules/boot` and leaves `ReplicatedFirst` untouched (preserving Roblox's default loading screen behavior).
+
+Use `Boot.hold(fn)` for async startup work (such as waiting for a DataStore-backed [`savedState`](/docs/building/persistence/) profile or loading saved keybinds), and `Boot.onReady(fn)` to start gameplay systems once every hold finishes:
+
+```luau title="src/client/main.luau"
+--!strict
+local Boot = require("@rogrid/boot")
+local Profile = require("@net/server/Profile")
+local Spawn = require("@net/server/Spawn")
+local Input = require("@client/Input")
+
+Boot.hold(function()
+	local save = Profile.data.get()
+	Input.applyKeybinds(save.bindings)
+end)
+
+Boot.onReady(function()
+	Input.enable()
+	Spawn.clientReady.fire()
+end)
+```
+
+Anywhere inside client input or render callbacks, check readiness synchronously with `Boot.phase()`:
+
+```luau title="src/client/Input.luau"
+--!strict
+local Boot = require("@rogrid/boot")
+
+local function onAction()
+	if Boot.phase() ~= "ready" then
+		return
+	end
+	-- handle gameplay input
+end
+```
+
+## Early execution in `ReplicatedFirst` (`src/first/`)
+
+Create `src/first/main.luau` when you need code to run before `game:IsLoaded()` and `StarterPlayerScripts` (for example custom loading screens, teleport arrival handoffs, or hiding default CoreGui before frame 1).
+
+:::caution[Roblox's default loading screen behavior]
+Roblox automatically dismisses its default loading screen after a few seconds whenever any object exists in `ReplicatedFirst`, even if you never call `ReplicatedFirst:RemoveDefaultLoadingScreen()`. RoGrid never calls `RemoveDefaultLoadingScreen()` for you. If you do not need early pre-`game.Loaded` execution, use `@rogrid/boot` from `src/client/` alone.
+:::
+
+### Custom loading screen
+
+```luau title="src/first/main.luau"
+--!strict
+local ContentProvider = game:GetService("ContentProvider")
+local ReplicatedFirst = game:GetService("ReplicatedFirst")
+local Boot = require("@rogrid/boot")
+local Screen = require("@first/Screen")
+
+Screen.show()
+ReplicatedFirst:RemoveDefaultLoadingScreen()
+
+Boot.onPhase(Screen.setStatus)
+ContentProvider:PreloadAsync(Screen.ASSETS)
+
+local ok, reason = Boot.waitUntilReady(20)
+if ok then
+	Screen.fadeOut()
+else
+	Screen.showRetry(reason)
+end
+```
+
+When `src/first/main.luau` exists and either realm imports `@rogrid/boot`, RoGrid emits one shared `ReplicatedFirst/RoGrid/boot` singleton module so `src/first/` can import it safely at frame 0 before `ReplicatedStorage` has replicated.
+
+### Sharing `@first/*` helpers with `src/client/`
+
+Modules in `src/first/` (other than `main.luau`) can be imported from both `src/first/` and `src/client/` using `@first/<Path>`. This is useful for shared theme constants, loading UI controllers, or typed `TeleportService:GetLocalPlayerTeleportData()` handoffs:
+
+```luau title="src/first/MatchInfo.luau"
+--!strict
+local TeleportService = game:GetService("TeleportService")
+
+return TeleportService:GetLocalPlayerTeleportData()
+```
+
+```luau title="src/client/Arena.luau"
+--!strict
+local Boot = require("@rogrid/boot")
+local MatchInfo = require("@first/MatchInfo")
+
+Boot.onReady(function()
+	print("Arrived with teleport data:", MatchInfo)
+end)
+```
+
+### Non-script `ReplicatedFirst` assets
+
+RoGrid maps `ReplicatedFirst` using named children (`First`, `RoGridFirst`, `RoGrid`), never a service-root `$path`. Studio-authored `ScreenGui` prefabs in your place file and `[tree.ReplicatedFirst.<Asset>]` entries in `rogrid.toml` stay untouched:
+
+```toml title="rogrid.toml"
+[tree.ReplicatedFirst.LoadingGui]
+"$path" = "assets/LoadingGui"
+```
+
+## Compile-time safety rules for `src/first/`
+
+Because `ReplicatedFirst` executes before `ReplicatedStorage` and `StarterPlayerScripts` finish replicating on live Roblox servers, `rogrid check` enforces:
+
+- **Allowed in `src/first/`:** `@first/*` (except `@first/main`), `@rogrid/boot`, and relative `./` / `../` imports inside `src/first/`.
+- **Rejected in `src/first/`:** `@rogrid`, `@rogrid/{react,fusion,vide,...}`, `@shared/*`, `@packages/*`, `@server/*`, `@serverpackages/*`, `@client/*`, `@net/*`, and Rojo script suffixes (`*.client.luau` / `*.server.luau`).
+- **Deadlock protection:** Importing `@first/main` from any module is rejected, and calling `Boot.waitUntilReady()` at the top level of a `src/client/` module is a compile error (use `Boot.onReady(fn)` instead).
+
+## `@rogrid/boot` API reference
+
+```luau
+export type Phase = "loading" | "connecting" | "hydrating" | "starting" | "ready" | "failed"
+export type Failure = "error"
+export type WaitReason = "error" | "timeout"
+
+export type Connection = {
+	Disconnect: (self: Connection) -> (),
+}
+```
+
+| Function | Behavior |
+| :--- | :--- |
+| `Boot.phase()` | Returns the current `Phase` synchronously. |
+| `Boot.hold(fn)` | Runs `fn` immediately in a new thread and keeps boot in `"starting"` until `fn` returns. Uncaught errors log a traceback and transition boot to `"failed"` (`"error"`). Wrap optional work in `pcall`. Throws if called after `"ready"`. |
+| `Boot.onPhase(fn)` | Calls `fn(phase, failure?, detail?)` immediately with the current phase and on each subsequent transition. Observer errors are warned and never fail boot. |
+| `Boot.onReady(fn)` | Calls `fn()` once when boot reaches `"ready"` (immediately if already `"ready"`). Never fires on `"failed"`. |
+| `Boot.waitUntilReady(timeout?)` | Yields until `"ready"` (`true, nil, nil`), `"failed"` (`false, "error", detail`), or `timeout` seconds pass (`false, "timeout", detail`). A caller timeout does not fail global boot. |
+
+Phases advance strictly forward (`"loading"` -> `"connecting"` -> `"hydrating"` -> `"starting"` -> `"ready"` or `"failed"`). `"loading"` is skipped when `@rogrid/boot` lives in `ReplicatedStorage` (no `src/first/`), and `"hydrating"` is skipped when your project declares no replicated state.

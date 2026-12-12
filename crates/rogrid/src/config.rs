@@ -129,6 +129,8 @@ pub struct PathsConfig {
     pub server: String,
     pub client: String,
     pub shared: String,
+    /// Optional `ReplicatedFirst` early-client realm directory (active whenever it contains `.luau` files).
+    pub first: String,
     /// Optional override for shared packages folder (defaults based on `package_manager`).
     pub packages: Option<String>,
     /// Optional override for server-only packages folder (defaults based on `package_manager`).
@@ -190,6 +192,7 @@ impl Default for PathsConfig {
             server: "src/server".to_string(),
             client: "src/client".to_string(),
             shared: "src/shared".to_string(),
+            first: "src/first".to_string(),
             packages: None,
             server_packages: None,
         }
@@ -241,6 +244,12 @@ impl RoGridConfig {
             "paths.shared",
             &config_path,
         )?;
+        validate_relative_project_path(
+            project_root,
+            &cfg.paths.first,
+            "paths.first",
+            &config_path,
+        )?;
         if let Some(pkg) = &cfg.paths.packages {
             validate_relative_project_path(project_root, pkg, "paths.packages", &config_path)?;
         }
@@ -262,8 +271,11 @@ impl RoGridConfig {
             validate_tree_paths(project_root, tree, "tree", &config_path)?;
         }
 
-        // Enforce strictly disjoint server / client / shared realms
+        // Enforce strictly disjoint server / client / shared / first realms
         validate_disjoint_realms(project_root, &cfg.paths, &config_path)?;
+        if cfg.is_first_realm_active(project_root) {
+            validate_first_tree_conflict(project_root, &cfg, &config_path)?;
+        }
 
         // Validate network & world settings
         if cfg.network.max_packet_bytes < MIN_MAX_PACKET_BYTES
@@ -314,6 +326,17 @@ impl RoGridConfig {
         }
 
         Ok(cfg)
+    }
+
+    /// Relative path to optional `ReplicatedFirst` early-client realm (`src/first` by default).
+    pub fn resolved_first_rel(&self) -> &str {
+        &self.paths.first
+    }
+
+    /// Returns true when the configured `first` realm directory exists and contains `.luau` files.
+    pub fn is_first_realm_active(&self, project_root: &Path) -> bool {
+        let dir = project_root.join(&self.paths.first);
+        dir.is_dir() && !fs_util::collect_luau_files(&dir).is_empty()
     }
 
     /// Relative path to shared packages directory (used for `@packages/*`).
@@ -618,53 +641,116 @@ fn validate_tree_path_value(
     }
 }
 
+fn normalize_overlap_path(project_root: &Path, rel: &str) -> String {
+    let joined = project_root.join(rel);
+    let resolved = if joined.exists() {
+        fs_util::canonicalize_clean(&joined)
+    } else {
+        fs_util::normalize_lexical(&fs_util::canonicalize_clean(project_root).join(rel))
+    };
+    let p = fs_util::to_posix(&resolved);
+    let trimmed = p.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+fn paths_overlap(path_a: &str, path_b: &str) -> bool {
+    path_a == path_b
+        || path_a.starts_with(&format!("{path_b}/"))
+        || path_b.starts_with(&format!("{path_a}/"))
+}
+
 fn validate_disjoint_realms(
     project_root: &Path,
     paths: &PathsConfig,
     config_path: &Path,
 ) -> Result<(), Diagnostic> {
-    let resolve_realm = |rel: &str| -> String {
-        let joined = project_root.join(rel);
-        let resolved = if joined.exists() {
-            fs_util::canonicalize_clean(&joined)
-        } else {
-            fs_util::normalize_lexical(&fs_util::canonicalize_clean(project_root).join(rel))
-        };
-        let p = fs_util::to_posix(&resolved);
-        let trimmed = p.trim_end_matches('/');
-        #[cfg(windows)]
-        {
-            trimmed.to_ascii_lowercase()
-        }
-        #[cfg(not(windows))]
-        {
-            trimmed.to_string()
-        }
-    };
-
     let realms = [
-        ("paths.server", resolve_realm(&paths.server)),
-        ("paths.client", resolve_realm(&paths.client)),
-        ("paths.shared", resolve_realm(&paths.shared)),
+        (
+            "paths.server",
+            normalize_overlap_path(project_root, &paths.server),
+        ),
+        (
+            "paths.client",
+            normalize_overlap_path(project_root, &paths.client),
+        ),
+        (
+            "paths.shared",
+            normalize_overlap_path(project_root, &paths.shared),
+        ),
+        (
+            "paths.first",
+            normalize_overlap_path(project_root, &paths.first),
+        ),
     ];
 
     for i in 0..realms.len() {
         for j in (i + 1)..realms.len() {
             let (name_a, path_a) = &realms[i];
             let (name_b, path_b) = &realms[j];
-            let overlaps = path_a == path_b
-                || path_a.starts_with(&format!("{path_b}/"))
-                || path_b.starts_with(&format!("{path_a}/"));
-            if overlaps {
+            if paths_overlap(path_a, path_b) {
                 return Err(Diagnostic::error(
                     codes::CONFIG_INVALID,
                     format!(
-                        "realm directories `{name_a}` and `{name_b}` overlap; server, client, and shared paths must be strictly disjoint"
+                        "realm directories `{name_a}` and `{name_b}` overlap; realm paths must be strictly disjoint"
                     ),
                 )
                 .with_file(config_path.to_path_buf())
-                .with_help("configure separate sibling folders such as `src/server`, `src/client`, and `src/shared`"));
+                .with_help("configure separate sibling folders such as `src/server`, `src/client`, `src/shared`, and `src/first`"));
             }
+        }
+    }
+
+    Ok(())
+}
+
+/// Rejects `[tree.ReplicatedFirst]` `$path` mappings that collide with an active compiled
+/// `first` realm (preserving `[tree.ReplicatedFirst.<AssetChild>]` GUI/asset nodes cleanly).
+fn validate_first_tree_conflict(
+    project_root: &Path,
+    cfg: &RoGridConfig,
+    config_path: &Path,
+) -> Result<(), Diagnostic> {
+    let Some(toml::Value::Table(tree_map)) = &cfg.tree else {
+        return Ok(());
+    };
+    let first_rel = cfg.resolved_first_rel();
+    let first_norm = normalize_overlap_path(project_root, first_rel);
+
+    if let Some(toml::Value::Table(rf_map)) = tree_map.get("ReplicatedFirst")
+        && rf_map.contains_key("$path")
+    {
+        return Err(Diagnostic::error(
+            codes::CONFIG_INVALID,
+            format!(
+                "`[tree.ReplicatedFirst]` sets `$path` while the compiled `first` realm (`{first_rel}`) is active"
+            ),
+        )
+        .with_file(config_path.to_path_buf())
+        .with_help(format!(
+            "remove `[tree.ReplicatedFirst] \"$path\" = ...` from `rogrid.toml` (RoGrid compiles `{first_rel}/main.luau` into `ReplicatedFirst` automatically; put non-script assets under named children like `[tree.ReplicatedFirst.LoadingGui]`)"
+        )));
+    }
+
+    for tree_rel in cfg.all_tree_paths() {
+        let tree_norm = normalize_overlap_path(project_root, &tree_rel);
+        if paths_overlap(&first_norm, &tree_norm) {
+            return Err(Diagnostic::error(
+                codes::CONFIG_INVALID,
+                format!(
+                    "`[tree]` path `{tree_rel}` overlaps active `first` realm `{first_rel}`"
+                ),
+            )
+            .with_file(config_path.to_path_buf())
+            .with_help(format!(
+                "remove the overlapping `[tree]` entry or move non-script assets outside `{first_rel}`"
+            )));
         }
     }
 

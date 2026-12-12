@@ -7,7 +7,7 @@ use crate::check_project_with_wire_override;
 use crate::config::WireEncoding;
 use crate::diagnostics::{Diagnostic, codes};
 use crate::emitter::EmitMode;
-use crate::emitter::project::build_rojo_project_json_value;
+use crate::emitter::project::{ReplicatedFirstLayout, build_rojo_project_json_value};
 use crate::fs_util;
 
 #[derive(Debug, Clone, Default)]
@@ -80,6 +80,7 @@ pub fn eject_project(
         &check.config,
         "ejected",
         "",
+        ReplicatedFirstLayout::from_ir(&check.ir),
     );
     let pretty = serde_json::to_string_pretty(&standalone_json).map_err(|e| {
         vec![Diagnostic::error(

@@ -34,7 +34,7 @@ Env.onReset(function()
 	clientReliableConnection = nil
 end)
 
-function Client.initClient(schema: RuntimeSchema)
+function Client.initClient(schema: RuntimeSchema, onHydrating: (() -> ())?)
 	assert(type(schema) == "table", "RoGrid.initClient expects a schema table")
 	assert(type(schema.revision) == "string", "RoGrid schema must include a string revision")
 
@@ -302,6 +302,9 @@ function Client.initClient(schema: RuntimeSchema)
 		Batch.connectClientHeartbeat()
 	end
 
+	if onHydrating ~= nil and StateWire.hasAnySchemaState(schema) then
+		onHydrating()
+	end
 	StateWire.initClientState(schema, root)
 end
 

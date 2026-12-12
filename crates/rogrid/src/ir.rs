@@ -14,6 +14,7 @@ pub enum Realm {
     Server,
     Client,
     Shared,
+    First,
 }
 
 impl Realm {
@@ -22,6 +23,7 @@ impl Realm {
             Realm::Server => "server",
             Realm::Client => "client",
             Realm::Shared => "shared",
+            Realm::First => "first",
         }
     }
 }
@@ -698,6 +700,35 @@ impl ProjectIR {
         self.modules
             .iter()
             .any(|m| m.realm == Realm::Client && m.module_path == "main")
+    }
+
+    pub fn has_first_main(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.realm == Realm::First && m.module_path == "main")
+    }
+
+    pub fn first_modules(&self) -> Vec<&ModuleIR> {
+        self.modules
+            .iter()
+            .filter(|m| m.realm == Realm::First)
+            .collect()
+    }
+
+    pub fn has_first_modules(&self) -> bool {
+        self.modules.iter().any(|m| m.realm == Realm::First)
+    }
+
+    pub fn uses_boot_submodule(&self) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.rogrid_submodules.iter().any(|s| s == "boot"))
+    }
+
+    /// True when `@rogrid/boot` must live in `ReplicatedFirst/RoGrid/boot` (shared across
+    /// `src/first/*` and `src/client/*`) rather than `ReplicatedStorage/RoGrid/Modules/boot`.
+    pub fn boot_in_replicated_first(&self) -> bool {
+        self.uses_boot_submodule() && self.has_first_modules()
     }
 
     pub fn server_tag_modules(&self) -> Vec<&ModuleIR> {

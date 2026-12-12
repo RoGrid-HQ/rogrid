@@ -60,7 +60,7 @@ pub fn format_endpoint_summary(ir: &ProjectIR) -> String {
         let direction = match m.realm {
             Realm::Server => "client -> server",
             Realm::Client => "server -> client",
-            Realm::Shared => continue,
+            Realm::Shared | Realm::First => continue,
         };
         for ep in &m.endpoints {
             let params = ep
@@ -161,7 +161,7 @@ fn append_replicated_state_summary(ir: &ProjectIR, out: &mut String) {
 fn append_world_tags_summary(ir: &ProjectIR, out: &mut String) {
     let mut tag_rows: Vec<[String; 4]> = Vec::new();
     for m in &ir.modules {
-        if m.realm == Realm::Shared {
+        if matches!(m.realm, Realm::Shared | Realm::First) {
             continue;
         }
         for tb in &m.tags {

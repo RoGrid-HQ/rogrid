@@ -339,9 +339,10 @@ pub struct StudioScriptSyncAdapter;
 impl StudioScriptSyncAdapter {
     pub fn instructions(out_dir: &Path) -> String {
         let rep = out_dir.join("ReplicatedStorage");
+        let rf = out_dir.join("ReplicatedFirst");
         let sss = out_dir.join("ServerScriptService");
         let sps = out_dir.join("StarterPlayer").join("StarterPlayerScripts");
-        format!(
+        let mut msg = format!(
             "Sync: Native Roblox Studio Script Sync (zero plugins required)\n\
              In Roblox Studio Explorer, right-click each service -> Script Sync -> Sync with Directory...:\n\
                - ReplicatedStorage      -> {}\n\
@@ -350,7 +351,11 @@ impl StudioScriptSyncAdapter {
             rep.display(),
             sss.display(),
             sps.display()
-        )
+        );
+        if rf.exists() {
+            msg.push_str(&format!("\n  - ReplicatedFirst        -> {}", rf.display()));
+        }
+        msg
     }
 }
 

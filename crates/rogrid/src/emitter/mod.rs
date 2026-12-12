@@ -309,6 +309,12 @@ pub fn emit_project_with_packages(
             .join("StarterPlayerScripts")
             .join("Client"),
     )?;
+    if ir.has_first_modules() {
+        fs_util::safe_create_dir_all(
+            project_root,
+            &stage_out.join("ReplicatedFirst").join("First"),
+        )?;
+    }
     if mode == EmitMode::Dev {
         fs_util::safe_create_dir_all(project_root, &stage_stubs)?;
     }
@@ -322,16 +328,21 @@ pub fn emit_project_with_packages(
                 .join("StarterPlayer")
                 .join("StarterPlayerScripts")
                 .join("Client"),
+            Realm::First => stage_out.join("ReplicatedFirst").join("First"),
         };
 
         let dest = stubs::module_file_path(&realm_out_base, &m.module_path, m.is_init);
 
-        // Entry scripts (`src/server/main.luau` / `src/client/main.luau`), tag behavior modules,
-        // `RoGrid.onPlayer(...)` hook modules, and modules importing auto-boot `@rogrid/*` submodules
-        // are required as ModuleScripts by `RoGridBoot.*`. Append `\nreturn nil\n` at the VERY END
-        // if they don't already end with a return statement — preserving line numbers 1..N 1:1 with `src/`.
-        let is_auto_booted = (m.realm == Realm::Server || m.realm == Realm::Client)
-            && (m.module_path == "main" || m.is_auto_booted());
+        // Entry scripts (`src/server/main.luau` / `src/client/main.luau` / `src/first/main.luau`),
+        // tag behavior modules, `RoGrid.onPlayer(...)` hook modules, and modules importing auto-boot
+        // `@rogrid/*` submodules are required as ModuleScripts by `RoGridBoot.*` / `RoGridFirst`.
+        // Append `\nreturn nil\n` at the VERY END if they don't already end with a return statement
+        // — preserving line numbers 1..N 1:1 with `src/`.
+        let is_auto_booted = match m.realm {
+            Realm::Server | Realm::Client => m.module_path == "main" || m.is_auto_booted(),
+            Realm::First => m.module_path == "main",
+            Realm::Shared => false,
+        };
         let content = if is_auto_booted && !m.has_top_level_return {
             if m.rewritten_source.ends_with('\n') {
                 format!("{}return nil\n", m.rewritten_source)
@@ -487,10 +498,14 @@ fn emit_submodules(ir: &ProjectIR, config: &RoGridConfig, out_dir: &Path) -> any
             continue;
         }
         let raw = assets::submodule_source(sub);
-        let mut rewritten = assets::rewrite_submodule_runtime_require(
-            raw.as_ref(),
-            "@game/ReplicatedStorage/RoGrid",
-        );
+        let mut rewritten = if sub.uses_runtime {
+            assets::rewrite_submodule_runtime_require(
+                raw.as_ref(),
+                "@game/ReplicatedStorage/RoGrid",
+            )
+        } else {
+            raw.into_owned()
+        };
 
         // Compile-time library auto-resolution for first-party DataStore adapters:
         // when the library exists in `ServerPackages/`, emit a static lazy require so
@@ -520,6 +535,16 @@ fn emit_submodules(ir: &ProjectIR, config: &RoGridConfig, out_dir: &Path) -> any
                 .join("ReplicatedStorage")
                 .join("RoGrid")
                 .join("Modules"),
+            assets::SubmoduleRealm::ClientAndFirst => {
+                if ir.boot_in_replicated_first() {
+                    out_dir.join("ReplicatedFirst").join("RoGrid")
+                } else {
+                    out_dir
+                        .join("ReplicatedStorage")
+                        .join("RoGrid")
+                        .join("Modules")
+                }
+            }
             assets::SubmoduleRealm::Server => {
                 out_dir.join("ServerScriptService").join("RoGridModules")
             }

@@ -504,6 +504,9 @@ fn match_roblox_prefix(s: &str, idx: usize) -> Option<(Realm, usize, bool)> {
     if let Some(after) = rest.strip_prefix("ReplicatedStorage.Shared.") {
         return Some((Realm::Shared, s.len() - after.len(), true));
     }
+    if let Some(after) = rest.strip_prefix("ReplicatedFirst.First.") {
+        return Some((Realm::First, s.len() - after.len(), true));
+    }
     if let Some(after_players) = rest.strip_prefix("Players.") {
         // Match `<playerName>.PlayerScripts.Client.` where `<playerName>` has no `.`, `:`, `/`, or whitespace
         let mut name_len = 0usize;
@@ -595,6 +598,7 @@ fn format_source_path(
         Realm::Server => config.paths.server.trim_end_matches('/'),
         Realm::Client => config.paths.client.trim_end_matches('/'),
         Realm::Shared => config.paths.shared.trim_end_matches('/'),
+        Realm::First => config.resolved_first_rel().trim_end_matches('/'),
     };
 
     let is_init = if let Some(init_set) = init_modules {
