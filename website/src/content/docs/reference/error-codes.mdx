@@ -16,7 +16,7 @@ Common causes:
 - `rogrid.toml` is missing, unreadable, or contains invalid TOML syntax.
 - `project.name` is empty, longer than 128 characters, or contains `/`, `\`, `..`, or control characters.
 - Any path in `[paths]`, `project.out`, `project.place`, or `[tree]` `$path` is empty, absolute, contains `..`, or uses an unsupported key inside a `$path` object (only `optional` is allowed).
-- `paths.server`, `paths.client`, and `paths.shared` overlap or nest inside each other.
+- `paths.server`, `paths.client`, `paths.shared`, and `paths.first` overlap each other, overlap package/generated directories (`Packages`, `ServerPackages`, `.rogrid`, `ejected`), or a `[tree]` entry overwrites a RoGrid-managed container or exposes server files under a replicated service.
 - `rogrid init` was run in a directory that already has `rogrid.toml`, received an invalid backend/package manager choice, or failed to create/write starter files.
 
 **Fix:** Run `rogrid init` if starting a new project, or fix the reported field in [`rogrid.toml`](/docs/reference/config/).
@@ -50,11 +50,11 @@ Common causes:
 
 Common causes:
 - Unknown `@alias` prefix (for example `require("@utils/Math")`).
-- Unknown or nested `@rogrid/*` submodule path (for example `require("@rogrid/foo")` or `require("@rogrid/react/extra")`). Valid submodules are `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`, `@rogrid/profilestore`, `@rogrid/lapis`, and `@rogrid/lyra`.
-- Missing module path after `@shared/`, `@server/`, `@client/`, `@packages/`, or `@serverpackages/`.
+- Unknown or nested `@rogrid/*` submodule path (for example `require("@rogrid/foo")` or `require("@rogrid/react/extra")`). Valid submodules are `@rogrid/boot`, `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`, `@rogrid/profilestore`, `@rogrid/lapis`, and `@rogrid/lyra`.
+- Missing module path after `@shared/`, `@server/`, `@client/`, `@first/`, `@packages/`, or `@serverpackages/`.
 - Invalid `@net` path that does not start with `@net/server/` or `@net/client/`.
 
-**Fix:** Use one of the supported aliases: `@rogrid`, `@rogrid/<submodule>`, `@shared/*`, `@server/*`, `@client/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
+**Fix:** Use one of the supported aliases: `@rogrid`, `@rogrid/<submodule>`, `@shared/*`, `@server/*`, `@client/*`, `@first/*`, `@net/server/*`, `@net/client/*`, `@packages/*`, `@serverpackages/*`, or native `@game/...` / `@self/...`.
 
 ### `import/not-found`
 
@@ -72,8 +72,10 @@ Common causes:
 
 Common causes:
 - Client code importing `@server/*`, `@net/client/*`, `@serverpackages/*`, or server-only submodules (`@rogrid/profilestore`, `@rogrid/lapis`, `@rogrid/lyra`).
-- Server code importing `@client/*`, `@net/server/*`, or client-only submodules (`@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`).
-- Shared code importing `@server/*`, `@client/*`, `@net/*`, `@serverpackages/*`, or any realm-specific `@rogrid/*` submodule.
+- Server code importing `@client/*`, `@first/*`, `@net/server/*`, or client-only submodules (`@rogrid/boot`, `@rogrid/react`, `@rogrid/fusion`, `@rogrid/vide`).
+- Shared code importing `@server/*`, `@client/*`, `@first/*`, `@net/*`, `@serverpackages/*`, or any realm-specific `@rogrid/*` submodule.
+- `src/first/` (`ReplicatedFirst`) code importing anything outside `@first/*` (excluding `@first/main`) and `@rogrid/boot`, or importing `@game/ReplicatedStorage`, `@game/ServerScriptService`, `@game/ServerStorage`, or `@game/StarterPlayer`.
+- Importing `@first/main` from any module.
 - A relative require (`../...`) escaping its realm directory.
 
 **Fix:**
@@ -108,8 +110,9 @@ Common causes:
 
 Common causes:
 - Declaring `RoGrid.request(...)` inside `src/client/`. Invoking a client from the server (`InvokeClient`) is disallowed because it can hang server threads indefinitely.
-- Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.onPlayer`, or `RoGrid.tag` inside `src/shared/`.
-- Declaring `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.checks`, or `<Adapter>.store(...)` (`ProfileStore.store`, `Lapis.store`, `Lyra.store`) outside `src/server/` (in `src/client/` or `src/shared/`).
+- Declaring `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.onPlayer`, or `RoGrid.tag` inside `src/shared/` or `src/first/`.
+- Declaring `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.checks`, or `<Adapter>.store(...)` (`ProfileStore.store`, `Lapis.store`, `Lyra.store`) outside `src/server/` (in `src/client/`, `src/shared/`, or `src/first/`).
+- Calling `Boot.waitUntilReady(...)` at the top level of a `src/client/` module (which deadlocks client startup; use `Boot.onReady(fn)` instead), or placing Rojo script suffixes (`*.client.luau`, `*.server.luau`, `*.plugin.luau`) inside `src/first/`.
 
 **Fix:** Move endpoints, `RoGrid.onPlayer`, and `RoGrid.tag` bindings into `src/server/` or `src/client/`. For server-to-client communication, use `RoGrid.event` on the client and reply via a server `RoGrid.event` if needed. Move state, DataStore `.store(...)`, and `RoGrid.checks` declarations into `src/server/`.
 

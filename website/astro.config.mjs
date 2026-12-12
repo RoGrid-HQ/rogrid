@@ -205,15 +205,25 @@ export default defineConfig({
           ],
         },
         {
-          label: 'Building Your Game',
+          label: 'Networking & Security',
           items: [
-            { label: 'Client-Server Networking', slug: 'building/networking' },
+            { label: 'Events & Requests', slug: 'building/networking' },
             { label: 'Server Checks & Guards', slug: 'building/server-checks' },
-            { label: 'Validating Client Input', slug: 'building/validation' },
+            { label: 'Input Validation', slug: 'building/validation' },
+          ],
+        },
+        {
+          label: 'State & Persistence',
+          items: [
             { label: 'Game & Player State', slug: 'building/state' },
             { label: 'UI Framework Bindings', slug: 'building/ui-bindings' },
             { label: 'DataStores & Saved State', slug: 'building/persistence' },
             { label: 'Custom DataStore Adapters', slug: 'building/custom-datastores' },
+          ],
+        },
+        {
+          label: 'World & Lifecycle',
+          items: [
             { label: 'Tagged World Objects', slug: 'building/world-tags' },
             { label: 'Client Startup & ReplicatedFirst', slug: 'building/client-startup' },
           ],

@@ -22,7 +22,7 @@
   --rg-muted: #94949e;
   --rg-faint: #63636e;
 
-  /* Accent & semantic realm colors (green=server, blue=client, violet=shared) */
+  /* Accent & semantic realm colors (green=server, blue=client, violet=shared, amber=first) */
   --rg-accent: #3b82f6;
   --rg-accent-text: #60a5fa;
   --rg-focus: color-mix(in srgb, var(--rg-accent) 65%, transparent);
@@ -1035,6 +1035,7 @@ rg-theme-toggle button[aria-pressed='true'] {
 .expressive-code .frame.has-title:not(.is-terminal)[data-realm='server'] .header::before { content: 'SERVER'; color: var(--rg-green); }
 .expressive-code .frame.has-title:not(.is-terminal)[data-realm='client'] .header::before { content: 'CLIENT'; color: var(--rg-blue); }
 .expressive-code .frame.has-title:not(.is-terminal)[data-realm='shared'] .header::before { content: 'SHARED'; color: var(--rg-violet); }
+.expressive-code .frame.has-title:not(.is-terminal)[data-realm='first'] .header::before { content: 'FIRST'; color: var(--rg-amber); }
 .expressive-code .frame.is-terminal .header::before { content: 'TERMINAL'; }
 
 .expressive-code .frame:is(.has-title, .is-terminal) .copy {
