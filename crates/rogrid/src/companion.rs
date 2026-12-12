@@ -1438,8 +1438,7 @@ fn handle_connection(
             };
             let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let result = payload.get("result").cloned();
-            if req.body.len() > 256 * 1024
-                && let Some(ref res_val) = result
+            if let Some(ref res_val) = result
                 && serde_json::to_vec(res_val).map(|b| b.len()).unwrap_or(0) > 256 * 1024
             {
                 write_error(

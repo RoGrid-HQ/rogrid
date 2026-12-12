@@ -5423,6 +5423,140 @@ test("v0.8.0 feedback fixes: buffer-wire callEndpoint args, client log bridge, w
 	RoGrid._internal.resetEnv()
 end)
 
+test("State.deepClone: buffers nested inside RoGrid.state and RoGrid.playerState never alias and replicate in-place updates", function()
+	local env = createMockEnv()
+	local alice = env.addPlayer("Alice")
+	local bob = env.addPlayer("Bob")
+	env.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(env)
+
+	local recordValidator = Validators.record({
+		blob = Validators.buffer,
+		nested = Validators.record({
+			raw = Validators.buffer,
+		}),
+	})
+
+	local schema = {
+		revision = "rev-nested-buffer-clone-1",
+		server = {},
+		client = {},
+		state = {
+			World = {
+				chunks = {
+					kind = "state" :: "state",
+					validateValue = recordValidator,
+				},
+			},
+		},
+		playerState = {
+			Profile = {
+				data = {
+					kind = "playerState" :: "playerState",
+					validateValue = recordValidator,
+				},
+			},
+		},
+	}
+
+	RoGrid._internal.initServer(schema)
+
+	local globalBlob = buffer.create(4)
+	buffer.writeu8(globalBlob, 0, 11)
+	local globalRaw = buffer.create(4)
+	buffer.writeu8(globalRaw, 0, 22)
+
+	local playerBlob = buffer.create(4)
+	buffer.writeu8(playerBlob, 0, 33)
+	local playerRaw = buffer.create(4)
+	buffer.writeu8(playerRaw, 0, 44)
+
+	local World = {
+		chunks = RoGrid.state({
+			blob = globalBlob,
+			nested = { raw = globalRaw },
+		}),
+	}
+	local Profile = {
+		data = RoGrid.playerState({
+			blob = playerBlob,
+			nested = { raw = playerRaw },
+		}),
+	}
+	RoGrid._internal.registerServerModule("World", World, schema)
+	RoGrid._internal.registerServerModule("Profile", Profile, schema)
+	RoGrid._internal.markServerReady()
+
+	-- Mutating the caller's original buffers after construction must not affect stored state
+	buffer.writeu8(globalBlob, 0, 250)
+	buffer.writeu8(playerBlob, 0, 251)
+	assertEqual(buffer.readu8(World.chunks.get().blob, 0), 11, "global state must clone initial nested buffer")
+	assertEqual(buffer.readu8(Profile.data.get(alice).blob, 0), 33, "playerState must clone template nested buffer")
+	assertEqual(buffer.readu8(Profile.data.get(bob).blob, 0), 33, "Bob must receive unmutated template nested buffer")
+
+	-- Hydrate Alice client
+	RoGrid._internal.initClient(schema)
+	local WorldClient = {
+		chunks = RoGrid._internal.createGlobalStateProxy("World", "chunks"),
+	}
+	local ProfileClient = {
+		data = RoGrid._internal.createPlayerStateProxy("Profile", "data"),
+	}
+	assertEqual(buffer.readu8(WorldClient.chunks.get().blob, 0), 11)
+	assertEqual(buffer.readu8(WorldClient.chunks.get().nested.raw, 0), 22)
+	assertEqual(buffer.readu8(ProfileClient.data.get().blob, 0), 33)
+	assertEqual(buffer.readu8(ProfileClient.data.get().nested.raw, 0), 44)
+
+	-- 1. In-place buffer.writeu8 in RoGrid.state.update() must not mutate prior snapshot and must replicate
+	local prevGlobal = World.chunks.get()
+	World.chunks.update(function(d: any)
+		buffer.writeu8(d.blob, 0, 77)
+		buffer.writeu8(d.nested.raw, 0, 88)
+	end)
+	assertEqual(buffer.readu8(prevGlobal.blob, 0), 11, "prior global snapshot buffer must not be mutated in place")
+	assertEqual(buffer.readu8(prevGlobal.nested.raw, 0), 22, "prior global nested buffer must not be mutated in place")
+	assertEqual(buffer.readu8(World.chunks.get().blob, 0), 77)
+	assertEqual(buffer.readu8(World.chunks.get().nested.raw, 0), 88)
+
+	RoGrid._internal.flushStates()
+	task.wait()
+	assertEqual(
+		buffer.readu8(WorldClient.chunks.get().blob, 0),
+		77,
+		"in-place buffer.writeu8 in global state.update() must produce a patch and replicate"
+	)
+	assertEqual(
+		buffer.readu8(WorldClient.chunks.get().nested.raw, 0),
+		88,
+		"in-place nested buffer.writeu8 in global state.update() must replicate"
+	)
+
+	-- 2. In-place buffer.writeu8 in RoGrid.playerState.update(alice) must not mutate Bob or prior snapshot and must replicate
+	local prevAlice = Profile.data.get(alice)
+	Profile.data.update(alice, function(d: any)
+		buffer.writeu8(d.blob, 0, 99)
+		buffer.writeu8(d.nested.raw, 0, 123)
+	end)
+	assertEqual(buffer.readu8(prevAlice.blob, 0), 33, "prior Alice snapshot buffer must not be mutated in place")
+	assertEqual(buffer.readu8(Profile.data.get(bob).blob, 0), 33, "Bob's nested buffer must not alias Alice's buffer")
+	assertEqual(buffer.readu8(Profile.data.get(bob).nested.raw, 0), 44, "Bob's deep nested buffer must not alias Alice")
+
+	RoGrid._internal.flushStates()
+	task.wait()
+	assertEqual(
+		buffer.readu8(ProfileClient.data.get().blob, 0),
+		99,
+		"in-place buffer.writeu8 in playerState.update() must produce a patch and replicate"
+	)
+	assertEqual(
+		buffer.readu8(ProfileClient.data.get().nested.raw, 0),
+		123,
+		"in-place deep nested buffer.writeu8 in playerState.update() must replicate"
+	)
+
+	RoGrid._internal.resetEnv()
+end)
+
 test("All runtime Luau modules compile cleanly at optimizationLevel = 2 and debugLevel = 2", function()
 	local runtimeDir = "crates/rogrid/luau/runtime"
 	local entries = fs.readDir(runtimeDir)
