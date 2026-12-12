@@ -197,7 +197,7 @@ impl EndpointIndex {
                 let key = format!("{}::{}", m.module_path, ep.name);
                 let direction = match m.realm {
                     Realm::Server | Realm::Shared => "c2s",
-                    Realm::Client => "s2c",
+                    Realm::Client | Realm::First => "s2c",
                 };
                 let params = ep
                     .params
@@ -294,6 +294,7 @@ fn rel_source_path(
         Realm::Server => config.paths.server.trim_end_matches('/'),
         Realm::Client => config.paths.client.trim_end_matches('/'),
         Realm::Shared => config.paths.shared.trim_end_matches('/'),
+        Realm::First => config.resolved_first_rel().trim_end_matches('/'),
     };
     if is_init {
         format!("{base}/{module_path}/init.luau")

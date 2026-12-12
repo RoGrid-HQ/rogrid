@@ -78,7 +78,7 @@ function realmBadgePlugin() {
     hooks: {
       postprocessRenderedBlock: ({ codeBlock, renderData }) => {
         const title = String(codeBlock.props?.title ?? '');
-        const match = /^src\/(server|client|shared)\//.exec(title);
+        const match = /^src\/(server|client|shared|first)\//.exec(title);
         if (match) {
           renderData.blockAst.properties = {
             ...renderData.blockAst.properties,
@@ -215,6 +215,7 @@ export default defineConfig({
             { label: 'DataStores & Saved State', slug: 'building/persistence' },
             { label: 'Custom DataStore Adapters', slug: 'building/custom-datastores' },
             { label: 'Tagged World Objects', slug: 'building/world-tags' },
+            { label: 'Client Startup & ReplicatedFirst', slug: 'building/client-startup' },
           ],
         },
         {

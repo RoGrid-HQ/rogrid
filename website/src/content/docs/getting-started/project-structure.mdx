@@ -28,6 +28,7 @@ Inside each folder, nest modules however you like. Both `ShopUI.luau` and `ShopU
 | `src/server/` | `ServerScriptService/Server` | Game rules, DataStores, server events/requests, synced state, server world tags |
 | `src/client/` | `StarterPlayer/StarterPlayerScripts/Client` | UI, input, camera, audio, client events, client world tags |
 | `src/shared/` | `ReplicatedStorage/Shared` | Shared `export type` definitions, item tables, constants, pure math helpers |
+| `src/first/` *(optional)* | `ReplicatedFirst/First` | Early pre-`game.Loaded` scripts (`main.luau` auto-runs), loading screens, teleport handoffs. See [Client Startup & ReplicatedFirst](/docs/building/client-startup/). |
 
 You can rename these folders under `[paths]` in [`rogrid.toml`](/docs/reference/config/#paths).
 
@@ -47,10 +48,11 @@ Instead of long `script.Parent.Parent` chains, import modules using `@` aliases 
 | Alias | Allowed in | What it imports |
 | :--- | :--- | :--- |
 | `@rogrid` | Anywhere | Core RoGrid API (`event`, `request`, `state`, `tag`, etc.) |
-| `@rogrid/<name>` | Client (UI) or Server (DataStore) | Bundled, tree-shaken submodules (`react`, `fusion`, `vide`, `profilestore`, `lapis`, `lyra`) |
-| `@shared/<Path>` | Anywhere | Modules in `src/shared/` |
+| `@rogrid/<name>` | Client, First (`boot`), or Server | Bundled, tree-shaken submodules (`boot`, `react`, `fusion`, `vide`, `profilestore`, `lapis`, `lyra`) |
+| `@shared/<Path>` | Server, Client, Shared | Modules in `src/shared/` |
 | `@server/<Path>` | Server only | Modules in `src/server/` (direct calls, no network) |
 | `@client/<Path>` | Client only | Modules in `src/client/` (direct calls, no network) |
+| `@first/<Path>` | First and Client | Modules in `src/first/` (excluding `main.luau`) |
 | `@net/server/<Path>` | Client only | Typed network view of a server module's events, requests, and state |
 | `@net/client/<Path>` | Server only | Typed network view of a client module's events |
 | `@packages/<Path>` | Anywhere | Pesde or Wally packages (`ReplicatedStorage/Packages`) |

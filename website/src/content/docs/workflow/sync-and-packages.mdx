@@ -107,11 +107,11 @@ You can override either folder under `[paths]` in [`rogrid.toml`](/docs/referenc
 
 ## Including extra folders & assets (`[tree]`)
 
-Need extra models, audio folders, `ReplicatedFirst` loading screens, or service properties in `.rogrid/default.project.json`, `.rogrid/sourcemap.json`, and `rogrid eject`? Add a `[tree]` section in `rogrid.toml`:
+Need extra models, audio folders, `ReplicatedFirst` GUI prefabs, or service properties in `.rogrid/default.project.json`, `.rogrid/sourcemap.json`, and `rogrid eject`? Add a `[tree]` section in `rogrid.toml` (for compiled `ReplicatedFirst` scripts with `@rogrid/boot`, create `src/first/main.luau` instead - see [Client Startup & ReplicatedFirst](/docs/building/client-startup/)):
 
 ```toml title="rogrid.toml"
-[tree.ReplicatedFirst]
-"$path" = "src/first"
+[tree.ReplicatedFirst.LoadingGui]
+"$path" = "assets/LoadingGui"
 
 [tree.ReplicatedStorage.Assets]
 "$path" = "assets/shared"

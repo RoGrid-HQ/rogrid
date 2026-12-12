@@ -1420,7 +1420,7 @@ fn sourcemap_includes_tree_paths_services_models_guards_and_rojo_parity() {
 name = "tree-sourcemap"
 
 [tree.ReplicatedFirst]
-"$path" = "src/first"
+"$path" = "assets/first"
 
 [tree.StarterPlayer.StarterCharacterScripts]
 "$path" = "src/character"
@@ -1449,12 +1449,12 @@ name = "tree-sourcemap"
     );
     write_file(
         root,
-        "src/first/Loading.client.luau",
+        "assets/first/Loading.client.luau",
         "--!strict\nlocal Bridge = require(script.Parent.LoadingBridge)\nlocal _ = Bridge\n",
     );
     write_file(
         root,
-        "src/first/LoadingBridge.luau",
+        "assets/first/LoadingBridge.luau",
         "--!strict\nreturn {}\n",
     );
     write_file(
@@ -1495,11 +1495,11 @@ name = "tree-sourcemap"
     assert_eq!(rf["className"], "ReplicatedFirst");
     let loading = find_sourcemap_path(rf, &["Loading"]).expect("Loading.client.luau in sourcemap");
     assert_eq!(loading["className"], "LocalScript");
-    assert_eq!(loading["filePaths"][0], "src/first/Loading.client.luau");
+    assert_eq!(loading["filePaths"][0], "assets/first/Loading.client.luau");
     let bridge =
         find_sourcemap_path(rf, &["LoadingBridge"]).expect("LoadingBridge.luau in sourcemap");
     assert_eq!(bridge["className"], "ModuleScript");
-    assert_eq!(bridge["filePaths"][0], "src/first/LoadingBridge.luau");
+    assert_eq!(bridge["filePaths"][0], "assets/first/LoadingBridge.luau");
 
     // 2. Nested [tree.StarterPlayer.StarterCharacterScripts] merges alongside StarterPlayerScripts
     let char_scripts = find_sourcemap_path(&sm, &["StarterPlayer", "StarterCharacterScripts"])
@@ -1580,7 +1580,7 @@ name = "tree-sourcemap"
             .unwrap();
     assert_eq!(
         find_sourcemap_path(&sm_merged, &["ReplicatedFirst", "Loading"]).unwrap()["filePaths"][0],
-        "src/first/Loading.client.luau"
+        "assets/first/Loading.client.luau"
     );
     assert_eq!(
         find_sourcemap_path(&sm_merged, &["ReplicatedFirst", "LoadingGui"]).unwrap()["className"],
@@ -1595,7 +1595,7 @@ name = "tree-sourcemap"
     ));
     assert!(rogrid::dev::event_touches_tree(
         root,
-        &root.join("src/first/Loading.client.luau"),
+        &root.join("assets/first/Loading.client.luau"),
         Some(&res.config)
     ));
     assert!(!rogrid::dev::event_touches_tree(
@@ -1623,14 +1623,14 @@ name = "tree-sourcemap"
 name = "tree-parity"
 
 [tree.ReplicatedFirst]
-"$path" = "src/first"
+"$path" = "assets/first"
 
 [tree.Workspace.World]
 "$path" = "assets/world"
 "#,
         );
-        write_file(proot, "src/first/Loading.client.luau", "print(1)\n");
-        write_file(proot, "src/first/LoadingBridge.luau", "return {}\n");
+        write_file(proot, "assets/first/Loading.client.luau", "print(1)\n");
+        write_file(proot, "assets/first/LoadingBridge.luau", "return {}\n");
         write_file(
             proot,
             "assets/world/Door.model.json",

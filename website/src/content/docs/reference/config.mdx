@@ -22,6 +22,7 @@ extra_tags = ["RuntimeSpawned"]
 server = "src/server"
 client = "src/client"
 shared = "src/shared"
+# first = "src/first"
 # packages = "Packages"
 # server_packages = "ServerPackages"
 
@@ -63,7 +64,8 @@ All paths must be relative paths strictly inside the project root ([`config/inva
 | :--- | :--- | :--- | :--- |
 | `server` | `string` | `"src/server"` | Server realm directory (`@server/*`). Must be strictly disjoint from `client` and `shared`. |
 | `client` | `string` | `"src/client"` | Client realm directory (`@client/*`). Must be strictly disjoint from `server` and `shared`. |
-| `shared` | `string` | `"src/shared"` | Shared realm directory (`@shared/*`). Must be strictly disjoint from `server` and `client`. |
+| `shared` | `string` | `"src/shared"` | Shared realm directory (`@shared/*`). Must be strictly disjoint from `server`, `client`, and `first`. |
+| `first` | `string` (optional) | `"src/first"` (auto-detected when `src/first/` has `.luau` files) | Optional `ReplicatedFirst` early-client realm (`@first/*`). See [Client Startup & ReplicatedFirst](/docs/building/client-startup/). |
 | `packages` | `string` (optional) | `"roblox_packages"` (`pesde`) or `"Packages"` (`wally` / `none`) | Shared packages directory (`@packages/*`, mapped to `ReplicatedStorage/Packages`). |
 | `server_packages` | `string` (optional) | `"roblox_server_packages"` (`pesde`) or `"ServerPackages"` (`wally` / `none`) | Server-only packages directory (`@serverpackages/*`, mapped to `ServerStorage/ServerPackages`). |
 

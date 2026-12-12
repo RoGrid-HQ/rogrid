@@ -21,6 +21,7 @@ pub const PLUGIN_SOURCE: &str = include_str!("../luau/plugin/init.server.luau");
 pub const MODULE_REACT: &str = include_str!("../luau/modules/react.luau");
 pub const MODULE_FUSION: &str = include_str!("../luau/modules/fusion.luau");
 pub const MODULE_VIDE: &str = include_str!("../luau/modules/vide.luau");
+pub const MODULE_BOOT: &str = include_str!("../luau/modules/boot.luau");
 pub const MODULE_PROFILESTORE: &str = include_str!("../luau/modules/profilestore.luau");
 pub const MODULE_LAPIS: &str = include_str!("../luau/modules/lapis.luau");
 pub const MODULE_LYRA: &str = include_str!("../luau/modules/lyra.luau");
@@ -28,6 +29,7 @@ pub const MODULE_LYRA: &str = include_str!("../luau/modules/lyra.luau");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubmoduleRealm {
     Client,
+    ClientAndFirst,
     Server,
 }
 
@@ -35,6 +37,7 @@ impl SubmoduleRealm {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Client => "client",
+            Self::ClientAndFirst => "client/first",
             Self::Server => "server",
         }
     }
@@ -45,6 +48,7 @@ pub struct SubmoduleDef {
     pub name: &'static str,
     pub realm: SubmoduleRealm,
     pub auto_boot: bool,
+    pub uses_runtime: bool,
     pub embedded_source: &'static str,
 }
 
@@ -54,36 +58,49 @@ pub const SUBMODULES: &[SubmoduleDef] = &[
         name: "react",
         realm: SubmoduleRealm::Client,
         auto_boot: false,
+        uses_runtime: true,
         embedded_source: MODULE_REACT,
     },
     SubmoduleDef {
         name: "fusion",
         realm: SubmoduleRealm::Client,
         auto_boot: false,
+        uses_runtime: true,
         embedded_source: MODULE_FUSION,
     },
     SubmoduleDef {
         name: "vide",
         realm: SubmoduleRealm::Client,
         auto_boot: false,
+        uses_runtime: true,
         embedded_source: MODULE_VIDE,
+    },
+    SubmoduleDef {
+        name: "boot",
+        realm: SubmoduleRealm::ClientAndFirst,
+        auto_boot: false,
+        uses_runtime: false,
+        embedded_source: MODULE_BOOT,
     },
     SubmoduleDef {
         name: "profilestore",
         realm: SubmoduleRealm::Server,
         auto_boot: true,
+        uses_runtime: true,
         embedded_source: MODULE_PROFILESTORE,
     },
     SubmoduleDef {
         name: "lapis",
         realm: SubmoduleRealm::Server,
         auto_boot: true,
+        uses_runtime: true,
         embedded_source: MODULE_LAPIS,
     },
     SubmoduleDef {
         name: "lyra",
         realm: SubmoduleRealm::Server,
         auto_boot: true,
+        uses_runtime: true,
         embedded_source: MODULE_LYRA,
     },
 ];
@@ -199,11 +216,19 @@ mod tests {
         }
 
         for sub in SUBMODULES {
-            assert!(
-                sub.embedded_source.contains("require(\"../runtime\")"),
-                "luau/modules/{}.luau must import runtime via require(\"../runtime\")",
-                sub.name
-            );
+            if sub.uses_runtime {
+                assert!(
+                    sub.embedded_source.contains("require(\"../runtime\")"),
+                    "luau/modules/{}.luau must import runtime via require(\"../runtime\")",
+                    sub.name
+                );
+            } else {
+                assert!(
+                    !sub.embedded_source.contains("require(\"../runtime\")"),
+                    "standalone luau/modules/{}.luau must not import ../runtime",
+                    sub.name
+                );
+            }
             for line in sub.embedded_source.lines() {
                 let trimmed = line.trim_start();
                 assert!(

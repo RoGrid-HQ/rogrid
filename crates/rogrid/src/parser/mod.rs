@@ -70,6 +70,7 @@ struct ParsedFile {
     ast: Ast,
     requires: Vec<rewriter::RequireOccurrence>,
     rogrid_alias: Option<String>,
+    boot_aliases: Vec<String>,
     datastore_aliases: Vec<(String, DataStoreAdapter)>,
     returned_ident: Option<String>,
     returns_inline_table: bool,
@@ -86,15 +87,40 @@ pub fn parse_project_with_wire_override(
     let mut parsed_files: Vec<ParsedFile> = Vec::new();
     let mut type_index = TypeIndex::default();
 
-    let realms = [
+    let mut realms = vec![
         (Realm::Shared, project_root.join(&config.paths.shared)),
         (Realm::Server, project_root.join(&config.paths.server)),
         (Realm::Client, project_root.join(&config.paths.client)),
     ];
+    if config.is_first_realm_active(project_root) {
+        realms.push((Realm::First, project_root.join(config.resolved_first_rel())));
+    }
 
     // Pass 1: Read & parse every Luau source file and build the project-wide TypeIndex.
     for (realm, root_dir) in &realms {
         for file in fs_util::collect_luau_files(root_dir) {
+            if *realm == Realm::First
+                && let Some(file_name) = file.file_name().and_then(|n| n.to_str())
+                && (file_name.ends_with(".client.luau")
+                    || file_name.ends_with(".server.luau")
+                    || file_name.ends_with(".plugin.luau"))
+            {
+                diagnostics.push(
+                    Diagnostic::error(
+                        codes::API_DISALLOWED_REALM,
+                        format!(
+                            "Rojo script suffix `{file_name}` is not allowed inside `{}/`",
+                            config.paths.first
+                        ),
+                    )
+                    .with_file(file)
+                    .with_help(format!(
+                        "use `{}/main.luau` as the single ReplicatedFirst entry point and plain `.luau` modules for helpers",
+                        config.paths.first
+                    )),
+                );
+                continue;
+            }
             let Some((module_path, is_init)) = fs_util::module_path_from_file(root_dir, &file)
             else {
                 continue;
@@ -133,11 +159,14 @@ pub fn parse_project_with_wire_override(
             let top_requires = rewriter::extract_top_level_requires(&ast);
 
             let mut rogrid_alias: Option<String> = None;
+            let mut boot_aliases: Vec<String> = Vec::new();
             let mut canonical_special_bytes: HashSet<usize> = HashSet::new();
             let mut datastore_aliases: Vec<(String, DataStoreAdapter)> = Vec::new();
             let mut imports = BTreeMap::new();
             for (local_name, req_path, req_byte, req_span) in top_requires {
-                if req_path == "@rogrid" {
+                if req_path == "@rogrid/boot" {
+                    boot_aliases.push(local_name);
+                } else if req_path == "@rogrid" {
                     canonical_special_bytes.insert(req_byte);
                     if rogrid_alias.is_some() {
                         diagnostics.push(
@@ -255,6 +284,7 @@ pub fn parse_project_with_wire_override(
                 ast,
                 requires,
                 rogrid_alias,
+                boot_aliases,
                 datastore_aliases,
                 returned_ident,
                 returns_inline_table,
@@ -263,10 +293,16 @@ pub fn parse_project_with_wire_override(
         }
     }
 
+    let has_first_modules = parsed_files.iter().any(|pf| pf.realm == Realm::First);
+
     // Pass 2: Rewrite `@alias` requires and strictly extract & validate all `RoGrid.*` endpoints.
     let mut modules: Vec<ModuleIR> = Vec::with_capacity(parsed_files.len());
     let mut all_net_imports: Vec<(PathBuf, rewriter::NetImportRef)> = Vec::new();
     for pf in parsed_files {
+        if pf.realm == Realm::Client && !pf.boot_aliases.is_empty() {
+            check_top_level_boot_wait_deadlock(&pf, &mut diagnostics);
+        }
+
         let rw = rewriter::rewrite_module_with_requires(
             &pf.source,
             &pf.requires,
@@ -276,6 +312,7 @@ pub fn parse_project_with_wire_override(
             &pf.source_file,
             project_root,
             config,
+            has_first_modules,
         );
         diagnostics.extend(rw.diagnostics);
         for net_ref in rw.net_imports {
@@ -1278,11 +1315,14 @@ fn extract_module_declarations(
     let mut has_player_hooks = false;
     for call in on_player_candidates {
         let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
-        if pf.realm == Realm::Shared {
+        if matches!(pf.realm, Realm::Shared | Realm::First) {
             diagnostics.push(
                 Diagnostic::error(
                     codes::API_DISALLOWED_REALM,
-                    "cannot declare `RoGrid.onPlayer` inside `src/shared/`".to_string(),
+                    format!(
+                        "cannot declare `RoGrid.onPlayer` inside `src/{}/`",
+                        pf.realm.as_str()
+                    ),
                 )
                 .with_file(pf.source_file.clone())
                 .with_span(call_span)
@@ -1327,11 +1367,14 @@ fn extract_module_declarations(
     let current_key = (pf.realm, pf.module_path.clone());
     for call in tag_candidates {
         let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
-        if pf.realm == Realm::Shared {
+        if matches!(pf.realm, Realm::Shared | Realm::First) {
             diagnostics.push(
                 Diagnostic::error(
                     codes::API_DISALLOWED_REALM,
-                    "cannot declare `RoGrid.tag` inside `src/shared/`".to_string(),
+                    format!(
+                        "cannot declare `RoGrid.tag` inside `src/{}/`",
+                        pf.realm.as_str()
+                    ),
                 )
                 .with_file(pf.source_file.clone())
                 .with_span(call_span)
@@ -1557,11 +1600,14 @@ fn extract_module_declarations(
         saw_endpoint_declaration = true;
 
         // Realm restrictions
-        if pf.realm == Realm::Shared {
+        if matches!(pf.realm, Realm::Shared | Realm::First) {
             diagnostics.push(
                 Diagnostic::error(
                     codes::API_DISALLOWED_REALM,
-                    format!("cannot declare `RoGrid.{method_name}` inside `src/shared/`"),
+                    format!(
+                        "cannot declare `RoGrid.{method_name}` inside `src/{}/`",
+                        pf.realm.as_str()
+                    ),
                 )
                 .with_file(pf.source_file.clone())
                 .with_span(call_span)
@@ -1909,7 +1955,7 @@ fn validate_state_declaration<'a>(
             Realm::Client => {
                 "declare replicated state under `src/server/` and read/watch it from the client via `@net/server/...`"
             }
-            Realm::Shared => "move replicated state declarations into `src/server/`",
+            Realm::Shared | Realm::First => "move replicated state declarations into `src/server/`",
             Realm::Server => unreachable!(),
         };
         diagnostics.push(
@@ -3184,4 +3230,403 @@ fn validate_checks_table_constructor(
 
 fn clean_type_display(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Detects syntactically top-level `Boot.waitUntilReady(...)` calls (and aliases / value uses
+/// such as `local B2 = Boot; B2.waitUntilReady()`, `local w = Boot.waitUntilReady; w()`, or
+/// `pcall(Boot.waitUntilReady)`) inside `src/client/*` modules (excluding function bodies), which
+/// would deadlock client startup because `"ready"` waits for the client module require chain to finish.
+fn check_top_level_boot_wait_deadlock(pf: &ParsedFile, diagnostics: &mut Vec<Diagnostic>) {
+    fn emit_deadlock_diag(
+        pf: &ParsedFile,
+        span: SourceSpan,
+        alias: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        diagnostics.push(
+            Diagnostic::error(
+                codes::API_DISALLOWED_REALM,
+                format!(
+                    "calling `{alias}.waitUntilReady()` at module top level inside `src/client/` deadlocks client startup"
+                ),
+            )
+            .with_file(pf.source_file.clone())
+            .with_span(span)
+            .with_help(format!(
+                "use `{alias}.onReady(function() ... end)` inside `src/client/`, or call `{alias}.waitUntilReady()` from `src/first/main.luau`"
+            )),
+        );
+    }
+
+    fn is_boot_wait_expr(expr: &Expression, boot_aliases: &[String]) -> Option<String> {
+        let Expression::Var(Var::Expression(var_expr)) = expr else {
+            return None;
+        };
+        let Prefix::Name(tok) = var_expr.prefix() else {
+            return None;
+        };
+        let name = extract_ident(tok);
+        if !boot_aliases.iter().any(|a| a == &name) {
+            return None;
+        }
+        let mut suffixes = var_expr.suffixes();
+        if let Some(Suffix::Index(Index::Dot { name: field, .. })) = suffixes.next()
+            && extract_ident(field) == "waitUntilReady"
+            && suffixes.next().is_none()
+        {
+            return Some(name);
+        }
+        None
+    }
+
+    fn is_boot_alias_expr(expr: &Expression, boot_aliases: &[String]) -> bool {
+        let Expression::Var(Var::Name(tok)) = expr else {
+            return false;
+        };
+        let name = extract_ident(tok);
+        boot_aliases.iter().any(|a| a == &name)
+    }
+
+    fn is_boot_wait_call(
+        call: &FunctionCall,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+    ) -> Option<String> {
+        let Prefix::Name(tok) = call.prefix() else {
+            return None;
+        };
+        let prefix_name = extract_ident(tok);
+        if wait_fn_aliases.iter().any(|a| a == &prefix_name)
+            && matches!(call.suffixes().next(), Some(Suffix::Call(_)))
+        {
+            return Some(boot_aliases.first().cloned().unwrap_or(prefix_name));
+        }
+        if !boot_aliases.iter().any(|a| a == &prefix_name) {
+            return None;
+        }
+        let mut suffixes = call.suffixes();
+        match suffixes.next()? {
+            Suffix::Index(Index::Dot { name, .. }) if extract_ident(name) == "waitUntilReady" => {
+                if matches!(suffixes.next(), Some(Suffix::Call(_))) {
+                    return Some(prefix_name);
+                }
+            }
+            Suffix::Call(Call::MethodCall(mc)) if extract_ident(mc.name()) == "waitUntilReady" => {
+                return Some(prefix_name);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn scan_expr(
+        expr: &Expression,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(alias) = is_boot_wait_expr(expr, boot_aliases) {
+            let span = node_span(expr).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+            emit_deadlock_diag(pf, span, &alias, diagnostics);
+            return;
+        }
+        match expr {
+            Expression::Function(_) => {}
+            Expression::FunctionCall(call) => {
+                scan_call(call, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Expression::Parentheses { expression, .. } => {
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Expression::UnaryOperator { expression, .. } => {
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Expression::BinaryOperator { lhs, rhs, .. } => {
+                scan_expr(lhs, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                scan_expr(rhs, pf, boot_aliases, wait_fn_aliases, diagnostics);
+            }
+            Expression::TableConstructor(tbl) => {
+                for field in tbl.fields() {
+                    match field {
+                        Field::ExpressionKey { key, value, .. } => {
+                            scan_expr(key, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                        }
+                        Field::NameKey { value, .. } => {
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                        }
+                        Field::NoKey(value) => {
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expression::IfExpression(if_expr) => {
+                scan_expr(
+                    if_expr.condition(),
+                    pf,
+                    boot_aliases,
+                    wait_fn_aliases,
+                    diagnostics,
+                );
+                scan_expr(
+                    if_expr.if_expression(),
+                    pf,
+                    boot_aliases,
+                    wait_fn_aliases,
+                    diagnostics,
+                );
+                if let Some(else_ifs) = if_expr.else_if_expressions() {
+                    for ei in else_ifs {
+                        scan_expr(
+                            ei.condition(),
+                            pf,
+                            boot_aliases,
+                            wait_fn_aliases,
+                            diagnostics,
+                        );
+                        scan_expr(
+                            ei.expression(),
+                            pf,
+                            boot_aliases,
+                            wait_fn_aliases,
+                            diagnostics,
+                        );
+                    }
+                }
+                scan_expr(
+                    if_expr.else_expression(),
+                    pf,
+                    boot_aliases,
+                    wait_fn_aliases,
+                    diagnostics,
+                );
+            }
+            Expression::TypeAssertion { expression, .. } => {
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Expression::InterpolatedString(interp) => {
+                for seg in interp.segments() {
+                    scan_expr(
+                        &seg.expression,
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                }
+            }
+            Expression::Var(Var::Expression(var_expr)) => {
+                if let Prefix::Expression(inner) = var_expr.prefix() {
+                    scan_expr(inner, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+                for suf in var_expr.suffixes() {
+                    scan_suffix(suf, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_suffix(
+        suf: &Suffix,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        match suf {
+            Suffix::Index(Index::Brackets { expression, .. }) => {
+                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics);
+            }
+            Suffix::Call(Call::AnonymousCall(args)) => {
+                scan_args(args, pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            Suffix::Call(Call::MethodCall(mc)) => {
+                scan_args(mc.args(), pf, boot_aliases, wait_fn_aliases, diagnostics)
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_args(
+        args: &FunctionArgs,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        match args {
+            FunctionArgs::Parentheses { arguments, .. } => {
+                for arg in arguments {
+                    scan_expr(arg, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+            }
+            FunctionArgs::TableConstructor(tbl) => {
+                for field in tbl.fields() {
+                    match field {
+                        Field::ExpressionKey { key, value, .. } => {
+                            scan_expr(key, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                        }
+                        Field::NameKey { value, .. } => {
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                        }
+                        Field::NoKey(value) => {
+                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_call(
+        call: &FunctionCall,
+        pf: &ParsedFile,
+        boot_aliases: &[String],
+        wait_fn_aliases: &[String],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(alias) = is_boot_wait_call(call, boot_aliases, wait_fn_aliases) {
+            let span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+            emit_deadlock_diag(pf, span, &alias, diagnostics);
+        }
+        if let Prefix::Expression(inner) = call.prefix() {
+            scan_expr(inner, pf, boot_aliases, wait_fn_aliases, diagnostics);
+        }
+        for suf in call.suffixes() {
+            scan_suffix(suf, pf, boot_aliases, wait_fn_aliases, diagnostics);
+        }
+    }
+
+    fn scan_block(
+        block: &full_moon::ast::Block,
+        pf: &ParsedFile,
+        boot_aliases: &mut Vec<String>,
+        wait_fn_aliases: &mut Vec<String>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for stmt in block.stmts() {
+            match stmt {
+                Stmt::LocalFunction(_) | Stmt::FunctionDeclaration(_) => {}
+                Stmt::FunctionCall(call) => {
+                    scan_call(call, pf, boot_aliases, wait_fn_aliases, diagnostics)
+                }
+                Stmt::LocalAssignment(la) => {
+                    let names: Vec<String> = la.names().iter().map(extract_ident).collect();
+                    let exprs: Vec<&Expression> = la.expressions().iter().collect();
+                    for (idx, expr) in exprs.iter().enumerate() {
+                        if let Some(lhs) = names.get(idx) {
+                            if is_boot_alias_expr(expr, boot_aliases) {
+                                boot_aliases.push(lhs.clone());
+                                continue;
+                            }
+                            if is_boot_wait_expr(expr, boot_aliases).is_some() {
+                                wait_fn_aliases.push(lhs.clone());
+                                continue;
+                            }
+                        }
+                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    }
+                }
+                Stmt::Assignment(assign) => {
+                    for expr in assign.expressions() {
+                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    }
+                }
+                Stmt::CompoundAssignment(ca) => {
+                    scan_expr(ca.rhs(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+                Stmt::Do(do_stmt) => {
+                    scan_block(
+                        do_stmt.block(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                }
+                Stmt::If(if_stmt) => {
+                    scan_expr(
+                        if_stmt.condition(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                    scan_block(
+                        if_stmt.block(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                    if let Some(else_ifs) = if_stmt.else_if() {
+                        for ei in else_ifs {
+                            scan_expr(
+                                ei.condition(),
+                                pf,
+                                boot_aliases,
+                                wait_fn_aliases,
+                                diagnostics,
+                            );
+                            scan_block(ei.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                        }
+                    }
+                    if let Some(else_blk) = if_stmt.else_block() {
+                        scan_block(else_blk, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    }
+                }
+                Stmt::NumericFor(nf) => {
+                    scan_expr(nf.start(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    scan_expr(nf.end(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    if let Some(step) = nf.step() {
+                        scan_expr(step, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    }
+                    scan_block(nf.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+                Stmt::GenericFor(gf) => {
+                    for expr in gf.expressions() {
+                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    }
+                    scan_block(gf.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+                Stmt::While(w) => {
+                    scan_expr(
+                        w.condition(),
+                        pf,
+                        boot_aliases,
+                        wait_fn_aliases,
+                        diagnostics,
+                    );
+                    scan_block(w.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+                Stmt::Repeat(r) => {
+                    scan_block(r.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    scan_expr(r.until(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                }
+                _ => {}
+            }
+        }
+        if let Some(LastStmt::Return(ret)) = block.last_stmt() {
+            for expr in ret.returns() {
+                scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
+            }
+        }
+    }
+
+    let mut boot_aliases = pf.boot_aliases.clone();
+    let mut wait_fn_aliases: Vec<String> = Vec::new();
+    scan_block(
+        pf.ast.nodes(),
+        pf,
+        &mut boot_aliases,
+        &mut wait_fn_aliases,
+        diagnostics,
+    );
 }
