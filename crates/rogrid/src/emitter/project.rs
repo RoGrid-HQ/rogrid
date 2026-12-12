@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
@@ -330,21 +331,27 @@ fn build_net_stub_tree(modules: &[&ModuleIR], prefix: &str) -> Vec<Value> {
 
 const MAX_SOURCEMAP_FS_DEPTH: usize = 32;
 const MAX_SOURCEMAP_PACKAGE_NODES: usize = 50_000;
+const MAX_SOURCEMAP_JSON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SOURCEMAP_TOTAL_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Pre-scanned sourcemap subtrees for `ReplicatedStorage.Packages` and `ServerStorage.ServerPackages`,
-/// cached across `rogrid dev` rebuilds and live Studio world updates until package directories change.
+/// Pre-scanned sourcemap subtrees for `ReplicatedStorage.Packages`, `ServerStorage.ServerPackages`,
+/// and `[tree.*]` entries from `rogrid.toml`, cached across `rogrid dev` rebuilds and live Studio
+/// world updates until package or `[tree.*]` directories change.
 #[derive(Debug, Clone, Default)]
 pub struct CachedPackageNodes {
-    pub packages: Option<Value>,
-    pub server_packages: Option<Value>,
+    pub packages: Option<Arc<Value>>,
+    pub server_packages: Option<Arc<Value>>,
+    pub tree_nodes: Arc<Vec<Value>>,
 }
 
 struct WalkCtx<'a> {
     project_root: &'a Path,
     canon_root: Option<&'a Path>,
     canon_pkg_root: Option<&'a Path>,
+    active_dirs: HashSet<PathBuf>,
     visited_symlinks: HashSet<PathBuf>,
     remaining_nodes: usize,
+    remaining_json_bytes: u64,
 }
 
 impl<'a> WalkCtx<'a> {
@@ -538,10 +545,212 @@ fn sort_sourcemap_children(children: &mut [Value]) {
     });
 }
 
+fn is_path_within_bound(path: &Path, ctx: &WalkCtx<'_>) -> bool {
+    let bound = ctx.canon_pkg_root.or(ctx.canon_root);
+    match (bound, fs::canonicalize(path).ok()) {
+        (Some(b), Some(canon)) => canon.starts_with(b),
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
+fn read_bounded_json_file(path: &Path, ctx: &mut WalkCtx<'_>) -> Option<String> {
+    let len = fs::metadata(path).ok()?.len();
+    if len > MAX_SOURCEMAP_JSON_BYTES || len > ctx.remaining_json_bytes {
+        return None;
+    }
+    ctx.remaining_json_bytes -= len;
+    fs::read_to_string(path).ok()
+}
+
+fn model_json_stem(file_name: &str) -> Option<&str> {
+    for suffix in [".model.json", ".model.jsonc"] {
+        if let Some(stem) = file_name.strip_suffix(suffix)
+            && !stem.is_empty()
+        {
+            return Some(stem);
+        }
+    }
+    None
+}
+
+fn build_model_json_child(val: &Value, ctx: &mut WalkCtx<'_>, depth: usize) -> Option<Value> {
+    if depth > MAX_SOURCEMAP_FS_DEPTH || !ctx.take_node() {
+        return None;
+    }
+    let map = val.as_object()?;
+    let class_name = map
+        .get("ClassName")
+        .or_else(|| map.get("className"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let name = map
+        .get("Name")
+        .or_else(|| map.get("name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(class_name);
+
+    let mut obj = Map::new();
+    obj.insert("name".to_string(), json!(name));
+    obj.insert("className".to_string(), json!(class_name));
+    if let Some(raw_children) = map
+        .get("Children")
+        .or_else(|| map.get("children"))
+        .and_then(Value::as_array)
+    {
+        let mut children: Vec<Value> = Vec::new();
+        for child_val in raw_children {
+            if let Some(child_node) = build_model_json_child(child_val, ctx, depth + 1) {
+                children.push(child_node);
+            }
+        }
+        if !children.is_empty() {
+            sort_sourcemap_children(&mut children);
+            obj.insert("children".to_string(), Value::Array(children));
+        }
+    }
+    Some(Value::Object(obj))
+}
+
+fn build_rojo_model_json_node(
+    path: &Path,
+    node_name: &str,
+    ctx: &mut WalkCtx<'_>,
+    depth: usize,
+) -> Option<Value> {
+    if depth > MAX_SOURCEMAP_FS_DEPTH || !ctx.take_node() {
+        return None;
+    }
+    let raw = read_bounded_json_file(path, ctx)?;
+    let Value::Object(map) = parse_jsonc(&raw)? else {
+        return None;
+    };
+    let class_name = map
+        .get("ClassName")
+        .or_else(|| map.get("className"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+
+    let mut obj = Map::new();
+    obj.insert("name".to_string(), json!(node_name));
+    obj.insert("className".to_string(), json!(class_name));
+    obj.insert("filePaths".to_string(), json!([rel_posix_path(path, ctx)]));
+    if let Some(raw_children) = map
+        .get("Children")
+        .or_else(|| map.get("children"))
+        .and_then(Value::as_array)
+    {
+        let mut children: Vec<Value> = Vec::new();
+        for child_val in raw_children {
+            if let Some(child_node) = build_model_json_child(child_val, ctx, depth + 1) {
+                children.push(child_node);
+            }
+        }
+        if !children.is_empty() {
+            sort_sourcemap_children(&mut children);
+            obj.insert("children".to_string(), Value::Array(children));
+        }
+    }
+    Some(Value::Object(obj))
+}
+
+/// Infers Rojo's built-in `className` for well-known Roblox DataModel services and
+/// built-in service children (`StarterPlayer.*`, `Workspace.Terrain`) when `$className` is omitted.
+fn infer_rojo_builtin_class<'a>(parent_name: Option<&str>, node_name: &'a str) -> Option<&'a str> {
+    match parent_name {
+        None => {
+            if (node_name.ends_with("Service") && crate::roblox_api::is_class(node_name))
+                || matches!(
+                    node_name,
+                    "Chat"
+                        | "ContentProvider"
+                        | "CoreGui"
+                        | "Debris"
+                        | "KeyframeSequenceProvider"
+                        | "Lighting"
+                        | "NetworkClient"
+                        | "NetworkServer"
+                        | "Players"
+                        | "ReplicatedFirst"
+                        | "ReplicatedStorage"
+                        | "ScriptContext"
+                        | "Selection"
+                        | "ServerStorage"
+                        | "StarterGui"
+                        | "StarterPack"
+                        | "StarterPlayer"
+                        | "Stats"
+                        | "StudioData"
+                        | "Teams"
+                        | "Workspace"
+                )
+            {
+                Some(node_name)
+            } else {
+                None
+            }
+        }
+        Some("StarterPlayer") => match node_name {
+            "StarterPlayerScripts" | "StarterCharacterScripts" => Some(node_name),
+            _ => None,
+        },
+        Some("Workspace") => match node_name {
+            "Terrain" => Some("Terrain"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn merge_sourcemap_child(children: &mut Vec<Value>, incoming: Value) {
+    let Some(incoming_name) = incoming.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(existing) = children
+        .iter_mut()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(incoming_name))
+    {
+        if let (Some(existing_obj), Some(mut incoming_obj)) =
+            (existing.as_object_mut(), incoming.as_object().cloned())
+        {
+            let existing_has_fp = existing_obj.get("filePaths").is_some();
+            let incoming_fp = incoming_obj.remove("filePaths");
+            if let Some(fp) = incoming_fp {
+                existing_obj.insert("filePaths".to_string(), fp);
+                if let Some(cls) = incoming_obj.remove("className") {
+                    existing_obj.insert("className".to_string(), cls);
+                }
+            } else if !existing_has_fp
+                && let Some(cls) = incoming_obj.remove("className")
+                && cls.as_str() != Some("Folder")
+            {
+                existing_obj.insert("className".to_string(), cls);
+            }
+            if let Some(Value::Array(incoming_children)) = incoming_obj.remove("children") {
+                let mut merged_children = match existing_obj.remove("children") {
+                    Some(Value::Array(arr)) => arr,
+                    _ => Vec::new(),
+                };
+                for child in incoming_children {
+                    merge_sourcemap_child(&mut merged_children, child);
+                }
+                if !merged_children.is_empty() {
+                    sort_sourcemap_children(&mut merged_children);
+                    existing_obj.insert("children".to_string(), Value::Array(merged_children));
+                }
+            }
+        }
+    } else {
+        children.push(incoming);
+    }
+}
+
 fn build_rojo_project_tree_node(
     tree: &Map<String, Value>,
     base_dir: &Path,
     node_name: &str,
+    datamodel_parent: Option<Option<&str>>,
     ctx: &mut WalkCtx<'_>,
     depth: usize,
 ) -> Option<Value> {
@@ -560,7 +769,8 @@ fn build_rojo_project_tree_node(
     let mut obj = if let Some(path_val) = tree.get("$path")
         && let Some((raw_rel, is_optional)) = resolve_project_tree_path(path_val)
     {
-        let target = base_dir.join(raw_rel);
+        let normalized_rel = raw_rel.trim().replace('\\', "/");
+        let target = base_dir.join(&normalized_rel);
         let canon_target = fs::canonicalize(&target).ok();
         let bound = ctx.canon_pkg_root.or(ctx.canon_root);
         let within_bound = match (bound, &canon_target) {
@@ -595,7 +805,18 @@ fn build_rojo_project_tree_node(
 
     if let Some(cls) = tree.get("$className").and_then(Value::as_str) {
         obj.insert("className".to_string(), json!(cls));
+    } else if obj.get("className").and_then(Value::as_str) == Some("Folder")
+        && obj.get("filePaths").is_none()
+        && let Some(parent_opt) = datamodel_parent
+        && let Some(inferred) = infer_rojo_builtin_class(parent_opt, node_name)
+    {
+        obj.insert("className".to_string(), json!(inferred));
     }
+
+    let next_datamodel_parent = match datamodel_parent {
+        Some(None) => Some(Some(node_name)),
+        _ => None,
+    };
 
     let mut children: Vec<Value> = match obj.remove("children") {
         Some(Value::Array(arr)) => arr,
@@ -607,10 +828,16 @@ fn build_rojo_project_tree_node(
             continue;
         }
         if let Some(sub_tree) = val.as_object()
-            && let Some(child_node) =
-                build_rojo_project_tree_node(sub_tree, base_dir, key, ctx, depth + 1)
+            && let Some(child_node) = build_rojo_project_tree_node(
+                sub_tree,
+                base_dir,
+                key,
+                next_datamodel_parent,
+                ctx,
+                depth + 1,
+            )
         {
-            children.push(child_node);
+            merge_sourcemap_child(&mut children, child_node);
         }
     }
 
@@ -645,11 +872,11 @@ fn build_rojo_dir_contents(
     };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let is_regular_or_file = |p: &Path, ft: &fs::FileType| -> bool {
+    let is_regular_or_file = |p: &Path, ft: &fs::FileType, ctx: &WalkCtx<'_>| -> bool {
         if ft.is_file() {
             true
         } else if ft.is_symlink() {
-            p.is_file()
+            p.is_file() && is_path_within_bound(p, ctx)
         } else {
             false
         }
@@ -668,7 +895,7 @@ fn build_rojo_dir_contents(
     ] {
         if let Some((_, p, _)) = entries
             .iter()
-            .find(|(n, p, ft)| n == init_name && is_regular_or_file(p, ft))
+            .find(|(n, p, ft)| n == init_name && is_regular_or_file(p, ft, ctx))
         {
             class_name = init_cls.to_string();
             init_file = Some(p.clone());
@@ -679,8 +906,8 @@ fn build_rojo_dir_contents(
         for meta_name in ["init.meta.json", "init.meta.jsonc"] {
             if let Some((_, meta_path, _)) = entries
                 .iter()
-                .find(|(n, p, ft)| n == meta_name && is_regular_or_file(p, ft))
-                && let Ok(raw) = fs::read_to_string(meta_path)
+                .find(|(n, p, ft)| n == meta_name && is_regular_or_file(p, ft, ctx))
+                && let Some(raw) = read_bounded_json_file(meta_path, ctx)
                 && let Some(meta) = parse_jsonc(&raw)
                 && let Some(cls) = meta.get("className").and_then(Value::as_str)
             {
@@ -726,19 +953,26 @@ fn build_rojo_dir_contents(
             let is_file = if ft.is_file() {
                 true
             } else if is_symlink {
-                entry_path.is_file()
+                entry_path.is_file() && is_path_within_bound(&entry_path, ctx)
             } else {
                 false
             };
-            if is_file
-                && let Some((stem, child_cls)) = classify_rojo_file(&name)
-                && ctx.take_node()
-            {
-                children.push(json!({
-                    "name": stem,
-                    "className": child_cls,
-                    "filePaths": [rel_posix_path(&entry_path, ctx)],
-                }));
+            if is_file {
+                if let Some(stem) = model_json_stem(&name) {
+                    if let Some(model_node) =
+                        build_rojo_model_json_node(&entry_path, stem, ctx, depth + 1)
+                    {
+                        children.push(model_node);
+                    }
+                } else if let Some((stem, child_cls)) = classify_rojo_file(&name)
+                    && ctx.take_node()
+                {
+                    children.push(json!({
+                        "name": stem,
+                        "className": child_cls,
+                        "filePaths": [rel_posix_path(&entry_path, ctx)],
+                    }));
+                }
             }
         }
     }
@@ -769,10 +1003,16 @@ fn build_rojo_fs_node(
     }
 
     if path.is_file() {
-        if !ctx.take_node() {
+        if check_symlink_target && !is_path_within_bound(path, ctx) {
             return None;
         }
         let file_name = path.file_name()?.to_str()?;
+        if model_json_stem(file_name).is_some() {
+            return build_rojo_model_json_node(path, node_name, ctx, depth);
+        }
+        if !ctx.take_node() {
+            return None;
+        }
         let (_, class_name) = classify_rojo_file(file_name)?;
         return Some(json!({
             "name": node_name,
@@ -786,7 +1026,8 @@ fn build_rojo_fs_node(
     }
 
     // Only canonicalize symlinked directories or `$path` targets to avoid an O(N) syscall per
-    // regular directory while still preventing symlink escapes and diamond-symlink blowups.
+    // regular directory while preventing symlink escapes, `$path` ancestor cycles, and diamond-symlink blowups.
+    let mut tracked_active_dir: Option<PathBuf> = None;
     if check_symlink_target {
         let canon_dir = fs::canonicalize(path).ok()?;
         let bound = ctx.canon_pkg_root.or(ctx.canon_root);
@@ -795,17 +1036,32 @@ fn build_rojo_fs_node(
         {
             return None;
         }
-        if !ctx.visited_symlinks.insert(canon_dir) {
+        let is_symlink = fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink());
+        // Deduplicate all symlink hops (preventing diamond-symlink blowups) and also deduplicate
+        // repeated `$path` targets inside package scans (bounding hostile nested project files),
+        // while allowing intentional duplicate plain `$path` entries under user `[tree.*]`.
+        if (is_symlink || ctx.canon_pkg_root.is_some())
+            && !ctx.visited_symlinks.insert(canon_dir.clone())
+        {
             return None;
         }
+        if !ctx.active_dirs.insert(canon_dir.clone()) {
+            return None;
+        }
+        tracked_active_dir = Some(canon_dir);
     }
 
     // Respect nested Rojo `default.project.json` / `.jsonc` inside Pesde/Wally packages
     // (e.g. `"name": "Roact"`, `"tree": { "$path": "src" }`).
+    let mut nested_result: Option<Value> = None;
+    let mut matched_nested_project = false;
     for proj_name in ["default.project.json", "default.project.jsonc"] {
         let nested_project = path.join(proj_name);
         if nested_project.is_file()
-            && let Ok(raw) = fs::read_to_string(&nested_project)
+            && is_path_within_bound(&nested_project, ctx)
+            && let Some(raw) = read_bounded_json_file(&nested_project, ctx)
             && let Some(Value::Object(proj_doc)) = parse_jsonc(&raw)
             && let Some(tree) = proj_doc.get("tree").and_then(Value::as_object)
         {
@@ -818,14 +1074,70 @@ fn build_rojo_fs_node(
             } else {
                 node_name
             };
-            return build_rojo_project_tree_node(tree, path, effective_name, ctx, depth + 1);
+            nested_result =
+                build_rojo_project_tree_node(tree, path, effective_name, None, ctx, depth + 1);
+            matched_nested_project = true;
+            break;
         }
     }
 
-    build_rojo_dir_contents(path, node_name, ctx, depth)
+    let result = if matched_nested_project {
+        nested_result
+    } else {
+        build_rojo_dir_contents(path, node_name, ctx, depth)
+    };
+
+    if let Some(canon_dir) = tracked_active_dir {
+        ctx.active_dirs.remove(&canon_dir);
+    }
+
+    result
 }
 
-/// Scans `Packages` and `ServerPackages` directories into Rojo-compatible sourcemap JSON subtrees.
+/// Scans `[tree.*]` entries from `rogrid.toml` into Rojo-compatible sourcemap JSON subtrees.
+pub fn scan_tree_sourcemap_nodes(project_root: &Path, config: &RoGridConfig) -> Vec<Value> {
+    let Some(toml_tree) = &config.tree else {
+        return Vec::new();
+    };
+    let Ok(Value::Object(json_tree)) = serde_json::to_value(toml_tree) else {
+        return Vec::new();
+    };
+
+    let canon_root = fs::canonicalize(project_root).ok();
+    let mut remaining_nodes = MAX_SOURCEMAP_PACKAGE_NODES;
+    let mut remaining_json_bytes = MAX_SOURCEMAP_TOTAL_JSON_BYTES;
+    let mut out = Vec::new();
+
+    for (key, val) in &json_tree {
+        if key.starts_with('$') {
+            continue;
+        }
+        let Some(sub_tree) = val.as_object() else {
+            continue;
+        };
+        let mut ctx = WalkCtx {
+            project_root,
+            canon_root: canon_root.as_deref(),
+            canon_pkg_root: None,
+            active_dirs: HashSet::new(),
+            visited_symlinks: HashSet::new(),
+            remaining_nodes,
+            remaining_json_bytes,
+        };
+        if let Some(node) =
+            build_rojo_project_tree_node(sub_tree, project_root, key, Some(None), &mut ctx, 0)
+        {
+            out.push(node);
+        }
+        remaining_nodes = ctx.remaining_nodes;
+        remaining_json_bytes = ctx.remaining_json_bytes;
+    }
+
+    sort_sourcemap_children(&mut out);
+    out
+}
+
+/// Scans `Packages`, `ServerPackages`, and `[tree.*]` directories into Rojo-compatible sourcemap JSON subtrees.
 pub fn scan_package_sourcemap_nodes(
     project_root: &Path,
     config: &RoGridConfig,
@@ -833,19 +1145,22 @@ pub fn scan_package_sourcemap_nodes(
     let pm = crate::adapters::create_package_manager(config.package_manager);
     let canon_root = fs::canonicalize(project_root).ok();
 
-    let scan_one = |dir: PathBuf, node_name: &str| -> Option<Value> {
+    let scan_one = |dir: PathBuf, node_name: &str| -> Option<Arc<Value>> {
         let canon_pkg = fs::canonicalize(&dir).ok();
         let mut ctx = WalkCtx {
             project_root,
             canon_root: canon_root.as_deref(),
             canon_pkg_root: canon_pkg.as_deref(),
+            active_dirs: HashSet::new(),
             visited_symlinks: HashSet::new(),
             remaining_nodes: MAX_SOURCEMAP_PACKAGE_NODES,
+            remaining_json_bytes: MAX_SOURCEMAP_TOTAL_JSON_BYTES,
         };
         if let Some(cp) = &canon_pkg {
+            ctx.active_dirs.insert(cp.clone());
             ctx.visited_symlinks.insert(cp.clone());
         }
-        build_rojo_fs_node(&dir, node_name, false, false, &mut ctx, 0)
+        build_rojo_fs_node(&dir, node_name, false, false, &mut ctx, 0).map(Arc::new)
     };
 
     let packages = pm
@@ -854,10 +1169,12 @@ pub fn scan_package_sourcemap_nodes(
     let server_packages = pm
         .server_packages_dir(project_root, config)
         .and_then(|d| scan_one(d, "ServerPackages"));
+    let tree_nodes = Arc::new(scan_tree_sourcemap_nodes(project_root, config));
 
     CachedPackageNodes {
         packages,
         server_packages,
+        tree_nodes,
     }
 }
 
@@ -933,7 +1250,7 @@ pub fn emit_sourcemap_json_with_packages(
     ];
 
     let has_packages_node = if let Some(pkg_node) = &pkg_nodes.packages {
-        rep_children.push(pkg_node.clone());
+        rep_children.push(pkg_node.as_ref().clone());
         true
     } else {
         false
@@ -979,12 +1296,24 @@ pub fn emit_sourcemap_json_with_packages(
         root_children.push(json!({
             "name": "ServerStorage",
             "className": "ServerStorage",
-            "children": [spkg_node.clone()]
+            "children": [spkg_node.as_ref().clone()]
         }));
         true
     } else {
         false
     };
+
+    // Merge `[tree.*]` entries from `rogrid.toml` without overwriting RoGrid's managed script
+    // or package containers (`RoGrid`, `Shared`, `Net`, `Packages`, `Server`, `Client`, `ServerPackages`).
+    for tree_node in pkg_nodes.tree_nodes.iter() {
+        merge_tree_node_into_children(
+            &mut root_children,
+            tree_node,
+            &[],
+            has_packages_node,
+            has_server_packages_node,
+        );
+    }
 
     // Merge Studio place DataModel services (Workspace, StarterGui, ServerStorage, user assets in
     // ReplicatedStorage, etc.) without overwriting RoGrid's own `src/` script or package trees.
@@ -1017,6 +1346,79 @@ pub fn emit_sourcemap_json_with_packages(
         format!("{pretty}\n"),
     )?;
     Ok(())
+}
+
+fn is_rogrid_managed_tree_path(
+    ancestors: &[&str],
+    name: &str,
+    has_packages_node: bool,
+    has_server_packages_node: bool,
+) -> bool {
+    match ancestors {
+        ["ReplicatedStorage"] => {
+            matches!(name, "RoGrid" | "Shared" | "Net") || (has_packages_node && name == "Packages")
+        }
+        ["ServerScriptService"] => name == "Server",
+        ["StarterPlayer", "StarterPlayerScripts"] => name == "Client",
+        ["ServerStorage"] => has_server_packages_node && name == "ServerPackages",
+        _ => false,
+    }
+}
+
+fn merge_tree_node_into_children(
+    existing_children: &mut Vec<Value>,
+    tree_node: &Value,
+    ancestors: &[&str],
+    has_packages_node: bool,
+    has_server_packages_node: bool,
+) {
+    let Some(node_name) = tree_node.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    if is_rogrid_managed_tree_path(
+        ancestors,
+        node_name,
+        has_packages_node,
+        has_server_packages_node,
+    ) {
+        return;
+    }
+
+    if let Some(existing) = existing_children
+        .iter_mut()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(node_name))
+    {
+        if existing.get("filePaths").is_some() {
+            return;
+        }
+        let Some(incoming_children) = tree_node.get("children").and_then(Value::as_array) else {
+            return;
+        };
+        if incoming_children.is_empty() {
+            return;
+        }
+        let mut next_ancestors = Vec::with_capacity(ancestors.len() + 1);
+        next_ancestors.extend_from_slice(ancestors);
+        next_ancestors.push(node_name);
+        if let Some(obj) = existing.as_object_mut() {
+            let children_val = obj
+                .entry("children".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = children_val.as_array_mut() {
+                for child in incoming_children {
+                    merge_tree_node_into_children(
+                        arr,
+                        child,
+                        &next_ancestors,
+                        has_packages_node,
+                        has_server_packages_node,
+                    );
+                }
+            }
+        }
+    } else {
+        existing_children.push(tree_node.clone());
+    }
 }
 
 fn merge_world_node_into_children(

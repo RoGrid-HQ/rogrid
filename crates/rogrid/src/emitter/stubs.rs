@@ -365,9 +365,9 @@ export type RoGridApi = {{
 		(<T>(keyKind: "Player", defaultRow: T) -> PrivatePlayerMapHandle<T>)
 		& (<T>(keyKind: "string", defaultRow: T) -> PrivateKeyedMapHandle<string, T>)
 		& (<T>(keyKind: "number", defaultRow: T) -> PrivateKeyedMapHandle<number, T>),
-	tag: <T>(tag: WorldTag, handler: (instance: T) -> Cleanable?) -> (),
+	tag: <T>(tag: WorldTag, handler: (instance: T) -> ...Cleanable?) -> (),
 	--- Runs `handler` for every player already in the game and each player who joins (auto-booted in `src/server/` and `src/client/`).
-	onPlayer: (handler: (player: Player) -> Cleanable?) -> (),
+	onPlayer: (handler: (player: Player) -> ...Cleanable?) -> (),
 	--- Registers a connection, Instance, Destroyable object, thread, or cleanup function to run when `player` leaves (or immediately if they already left). Returns a function that cancels the registration.
 	onLeave: (player: Player, resource: Cleanable) -> () -> (),
 	--- Runs two-phase detach across all `savedState` / `mirrorState` stores for `player` (all `beforeDetach` hooks, then lock all, then each unique `release()` once).

@@ -398,6 +398,23 @@ fn main() -> ExitCode {
                     if dir != *"." {
                         println!("  cd {}", dir.display());
                     }
+                    match res.pm {
+                        PackageManagerKind::Pesde
+                            if !res.project_root.join("pesde.toml").exists() =>
+                        {
+                            println!(
+                                "  pesde init       # create pesde.toml (choose Rojo / pesde/scripts_rojo)"
+                            );
+                            println!("  pesde install");
+                        }
+                        PackageManagerKind::Wally
+                            if !res.project_root.join("wally.toml").exists() =>
+                        {
+                            println!("  wally init       # create wally.toml");
+                            println!("  wally install");
+                        }
+                        _ => {}
+                    }
                     println!("  rogrid dev");
                     println!("  rogrid build");
                     if should_show_plugin_install_tip() {

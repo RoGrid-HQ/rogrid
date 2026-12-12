@@ -359,7 +359,16 @@ impl RoGridConfig {
     pub fn non_optional_tree_paths(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(tree) = &self.tree {
-            collect_non_optional_tree_paths(tree, "tree", &mut out);
+            collect_tree_paths(tree, "tree", false, &mut out);
+        }
+        out.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Returns normalized project-relative paths for all `[tree]` `$path` entries (including optional paths).
+    pub fn all_tree_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(tree) = &self.tree {
+            collect_tree_paths(tree, "tree", true, &mut out);
         }
         out.into_iter().map(|(_, p)| p).collect()
     }
@@ -370,7 +379,7 @@ impl RoGridConfig {
     pub fn validate_tree_targets_exist(&self, project_root: &Path) -> Vec<Diagnostic> {
         let mut entries = Vec::new();
         if let Some(tree) = &self.tree {
-            collect_non_optional_tree_paths(tree, "tree", &mut entries);
+            collect_tree_paths(tree, "tree", false, &mut entries);
         }
         let config_path = project_root.join("rogrid.toml");
         let mut diags = Vec::new();
@@ -392,9 +401,10 @@ impl RoGridConfig {
     }
 }
 
-fn collect_non_optional_tree_paths(
+fn collect_tree_paths(
     val: &toml::Value,
     key_path: &str,
+    include_optional: bool,
     out: &mut Vec<(String, String)>,
 ) {
     match val {
@@ -402,21 +412,32 @@ fn collect_non_optional_tree_paths(
             for (k, v) in map {
                 let child_key = format!("{key_path}.{k}");
                 if k == "$path" {
-                    if let toml::Value::String(raw) = v {
-                        let normalized = raw.trim().replace('\\', "/");
-                        if !normalized.is_empty() {
-                            out.push((child_key, normalized));
+                    match v {
+                        toml::Value::String(raw) => {
+                            let normalized = raw.trim().replace('\\', "/");
+                            if !normalized.is_empty() {
+                                out.push((child_key, normalized));
+                            }
                         }
+                        toml::Value::Table(obj) if include_optional => {
+                            if let Some(raw) = obj.get("optional").and_then(toml::Value::as_str) {
+                                let normalized = raw.trim().replace('\\', "/");
+                                if !normalized.is_empty() {
+                                    out.push((child_key, normalized));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 } else {
-                    collect_non_optional_tree_paths(v, &child_key, out);
+                    collect_tree_paths(v, &child_key, include_optional, out);
                 }
             }
         }
         toml::Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {
                 let child_key = format!("{key_path}[{idx}]");
-                collect_non_optional_tree_paths(item, &child_key, out);
+                collect_tree_paths(item, &child_key, include_optional, out);
             }
         }
         _ => {}

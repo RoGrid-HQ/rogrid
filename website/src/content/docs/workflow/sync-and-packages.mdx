@@ -64,15 +64,29 @@ Import shared packages via `@packages/<Name>` (anywhere) and server-only package
 <Tabs syncKey="pkg-manager">
 <TabItem label="Pesde">
 
-1. Set `package_manager = "pesde"` in `rogrid.toml`.
-2. Run `pesde install`.
-3. RoGrid maps `roblox_packages` (or `luau_packages`) to `@packages/*` and `roblox_server_packages` to `@serverpackages/*`.
+1. Set `package_manager = "pesde"` in `rogrid.toml` (or pass `--pm pesde` to `rogrid init`).
+2. Create a `pesde.toml` manifest if you do not have one yet:
+
+```sh
+pesde init
+```
+
+When prompted for a Roblox sync scripts package, select `pesde/scripts_rojo` so `roblox_sync_config_generator` is configured in `pesde.toml` and packages link cleanly without warnings. RoGrid already emits `roblox_packages/` and `roblox_server_packages/` in `.rogrid/sourcemap.json`, so you do not need to run a separate sourcemap generator.
+
+3. Add and install packages:
+
+```sh
+pesde add <scope>/<package> -t roblox
+pesde install
+```
+
+RoGrid maps `roblox_packages` (or `luau_packages`) to `@packages/*` and `roblox_server_packages` to `@serverpackages/*`.
 
 </TabItem>
 <TabItem label="Wally">
 
-1. Set `package_manager = "wally"` in `rogrid.toml`.
-2. Run `wally install`.
+1. Set `package_manager = "wally"` in `rogrid.toml` (or pass `--pm wally` to `rogrid init`).
+2. Run `wally init` (if you do not have a `wally.toml` yet), add your dependencies, and run `wally install`.
 3. Install `wally-package-types` (recommended for `luau-lsp` types):
 
 ```sh
@@ -93,9 +107,12 @@ You can override either folder under `[paths]` in [`rogrid.toml`](/docs/referenc
 
 ## Including extra folders & assets (`[tree]`)
 
-Need extra models, audio folders, or service properties in `.rogrid/default.project.json` (and `rogrid eject`)? Add a `[tree]` section in `rogrid.toml`:
+Need extra models, audio folders, `ReplicatedFirst` loading screens, or service properties in `.rogrid/default.project.json`, `.rogrid/sourcemap.json`, and `rogrid eject`? Add a `[tree]` section in `rogrid.toml`:
 
 ```toml title="rogrid.toml"
+[tree.ReplicatedFirst]
+"$path" = "src/first"
+
 [tree.ReplicatedStorage.Assets]
 "$path" = "assets/shared"
 
@@ -107,4 +124,4 @@ Need extra models, audio folders, or service properties in `.rogrid/default.proj
 "$properties" = { ClockTime = 14 }
 ```
 
-Paths are written relative to your project root (RoGrid rebases them for `.rogrid/default.project.json` and keeps them root-relative on `rogrid eject`).
+Paths are written relative to your project root (RoGrid rebases them for `.rogrid/default.project.json`, includes scripts, folders, data files, and `.model.json` entries in `.rogrid/sourcemap.json` for `luau-lsp`, and keeps them root-relative on `rogrid eject`). Scripts placed under `[tree.*]` are synced verbatim by Rojo rather than compiled by RoGrid, so use relative requires (`./Helper`) or Roblox instance requires (`script.Parent.Helper`) instead of RoGrid `@` aliases inside them.

@@ -16,8 +16,10 @@ use crate::companion::{
 use crate::config::RoGridConfig;
 use crate::diagnostics::{Diagnostic, render_diagnostics, render_diagnostics_client_safe};
 use crate::emitter::EmitMode;
-use crate::emitter::project::build_rojo_project_json_value;
-use crate::emitter::project::{CachedPackageNodes, scan_package_sourcemap_nodes};
+use crate::emitter::project::{
+    CachedPackageNodes, build_rojo_project_json_value, emit_sourcemap_json_with_packages,
+    scan_package_sourcemap_nodes, scan_tree_sourcemap_nodes,
+};
 use crate::fs_util;
 use crate::inspector::{EndpointIndex, InspectorStore, generate_session_token};
 use crate::inspector_commands::DevInspectorKeys;
@@ -329,6 +331,116 @@ fn event_touches_packages(
     )
 }
 
+/// Returns true when a filesystem event touches `rogrid.toml` or any configured `[tree]` `$path`
+/// target (including nested files/folders) so `rogrid dev` keeps `.rogrid/sourcemap.json` in sync.
+pub fn event_touches_tree(
+    project_root: &Path,
+    changed_path: &Path,
+    config: Option<&RoGridConfig>,
+) -> bool {
+    let rel_buf = match changed_path.strip_prefix(project_root) {
+        Ok(r) => r.to_path_buf(),
+        Err(_) => {
+            let clean_root = crate::fs_util::canonicalize_clean(project_root);
+            let clean_changed = crate::fs_util::canonicalize_clean(changed_path);
+            match clean_changed.strip_prefix(&clean_root) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => return false,
+            }
+        }
+    };
+    let Some(first) = rel_buf.components().next() else {
+        return false;
+    };
+    let first_str = first.as_os_str().to_string_lossy();
+    if matches!(
+        first_str.as_ref(),
+        ".rogrid" | ".git" | "target" | ".vscode" | "ejected" | "node_modules"
+    ) {
+        return false;
+    }
+    if first_str == "rogrid.toml" {
+        return true;
+    }
+    if let Some(ext) = rel_buf.extension().and_then(|e| e.to_str())
+        && matches!(ext, "tmp" | "swp" | "bak")
+    {
+        return false;
+    }
+    if let Some(name) = rel_buf.file_name().and_then(|n| n.to_str())
+        && (name.ends_with('~') || matches!(name, ".DS_Store" | "Thumbs.db"))
+    {
+        return false;
+    }
+    if let Some(cfg) = config {
+        let norm_changed = crate::fs_util::normalize_lexical(&project_root.join(&rel_buf));
+        for rel_tree in cfg.all_tree_paths() {
+            let norm_tree = crate::fs_util::normalize_lexical(&project_root.join(&rel_tree));
+            if norm_changed == norm_tree
+                || norm_changed.starts_with(&norm_tree)
+                || norm_tree.starts_with(&norm_changed)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Refreshes `[tree.*]` nodes in `shared_state` and re-emits `.rogrid/sourcemap.json` when a
+/// `[tree]` file changes outside a full compiler rebuild. Clears `cached_packages` if no valid IR
+/// is loaded yet or if re-emitting fails so the next rebuild never reuses stale `tree_nodes`.
+pub fn refresh_tree_sourcemap_cache(
+    project_root: &Path,
+    shared_state: &Mutex<CompanionSharedState>,
+) -> Result<(), Diagnostic> {
+    let snapshot = {
+        let mut state = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.latest_ir.as_ref() {
+            Some(ir) => Some((
+                Arc::clone(ir),
+                Arc::clone(&state.config),
+                state.cached_packages.clone(),
+            )),
+            None => {
+                // Build is currently failing (`latest_ir == None`), so invalidate any seeded cache
+                // so the next successful rebuild rescans `[tree.*]` fresh.
+                state.cached_packages = None;
+                None
+            }
+        }
+    };
+
+    let Some((ir, cfg, existing_packages)) = snapshot else {
+        return Ok(());
+    };
+
+    let next_arc = match existing_packages.as_deref() {
+        Some(existing) => {
+            let mut next = existing.clone();
+            next.tree_nodes = Arc::new(scan_tree_sourcemap_nodes(project_root, &cfg));
+            Arc::new(next)
+        }
+        None => Arc::new(scan_package_sourcemap_nodes(project_root, &cfg)),
+    };
+
+    let rogrid_dir = project_root.join(".rogrid");
+    match emit_sourcemap_json_with_packages(&ir, &cfg, &rogrid_dir, Some(&next_arc)) {
+        Ok(()) => {
+            if let Ok(mut state) = shared_state.lock() {
+                state.cached_packages = Some(next_arc);
+            }
+            Ok(())
+        }
+        Err(diag) => {
+            if let Ok(mut state) = shared_state.lock() {
+                state.cached_packages = None;
+            }
+            Err(diag)
+        }
+    }
+}
+
 fn should_trigger_rel(rel: &Path) -> bool {
     let mut comps = rel.components();
     let Some(first) = comps.next() else {
@@ -429,6 +541,7 @@ fn print_cycle_outcome(
 pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     let mut last_revision: Option<String> = None;
     let mut dev_build_id: u64 = 1;
+    let mut rescan_pending = false;
 
     // Generate per-run Studio <-> Companion command/poll keys BEFORE the first dev build
     // so `RoGridBoot.server.luau` stamps them into dev-only `SERVER_INSPECTOR_META`.
@@ -449,6 +562,9 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     // 1. Initial build cycle
     let initial = run_build_cycle_with_keys(project_root, None, dev_build_id, dev_keys.as_ref());
     let initial_ok = matches!(initial, BuildCycleOutcome::Ok { .. });
+    if !initial_ok {
+        rescan_pending = true;
+    }
     print_cycle_outcome(&initial, &mut last_revision, true);
 
     if !options.no_plugin {
@@ -645,6 +761,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
             Ok(Ok(batch)) => {
                 let mut rebuild_project = false;
                 let mut packages_dirty = false;
+                let mut tree_dirty = false;
                 let mut update_plugin = false;
 
                 match batch {
@@ -680,6 +797,9 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                             ) {
                                 packages_dirty = true;
                             }
+                            if event_touches_tree(project_root, &ev.path, batch_config.as_deref()) {
+                                tree_dirty = true;
+                            }
                             if should_trigger_rebuild_with_config(
                                 project_root,
                                 &ev.path,
@@ -692,6 +812,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                     DebouncedEventBatch::Rescan => {
                         rebuild_project = true;
                         packages_dirty = true;
+                        tree_dirty = true;
                     }
                     _ => {}
                 }
@@ -727,9 +848,23 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                             .ok()
                             .map(|s| (s.live_world.clone(), s.cached_packages.clone()))
                             .unwrap_or((None, None));
-                        let packages_for_build = if packages_dirty {
+                        let packages_for_build = if packages_dirty || rescan_pending {
                             RoGridConfig::load_from_dir(project_root).ok().map(|cfg| {
                                 Arc::new(scan_package_sourcemap_nodes(project_root, &cfg))
+                            })
+                        } else if tree_dirty {
+                            RoGridConfig::load_from_dir(project_root).ok().map(|cfg| {
+                                match existing_packages.as_deref() {
+                                    Some(existing) => {
+                                        let mut next = existing.clone();
+                                        next.tree_nodes =
+                                            Arc::new(scan_tree_sourcemap_nodes(project_root, &cfg));
+                                        Arc::new(next)
+                                    }
+                                    None => {
+                                        Arc::new(scan_package_sourcemap_nodes(project_root, &cfg))
+                                    }
+                                }
                             })
                         } else {
                             existing_packages
@@ -744,6 +879,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                         (res, packages_for_build)
                     };
                     if let BuildCycleOutcome::Ok { ref check, .. } = outcome {
+                        rescan_pending = false;
                         if let Ok(mut state) = shared_state.lock() {
                             state.config = Arc::new(check.config.clone());
                             state.project_name = check.ir.project_name.clone();
@@ -758,14 +894,26 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                         if let Ok(mut store) = inspector_store.lock() {
                             store.update_index(next_index);
                         }
-                    } else if packages_dirty && let Ok(mut state) = shared_state.lock() {
-                        state.cached_packages = None;
+                    } else if packages_dirty || tree_dirty {
+                        rescan_pending = true;
+                        if let Ok(mut state) = shared_state.lock() {
+                            state.cached_packages = None;
+                        }
                     }
                     print_cycle_outcome(&outcome, &mut last_revision, false);
                     if sync_stopped_unexpectedly {
                         eprintln!(
                             "[rogrid] warning: `{}` sync backend is stopped - changes are on disk only; restart `rogrid dev` to resume syncing.",
                             sync_proc.label()
+                        );
+                    }
+                } else if tree_dirty {
+                    let _guard = emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(diag) = refresh_tree_sourcemap_cache(project_root, &shared_state) {
+                        rescan_pending = true;
+                        eprintln!(
+                            "[rogrid] warning: failed to refresh sourcemap.json for [tree] change: {}",
+                            diag.message
                         );
                     }
                 }
