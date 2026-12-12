@@ -40,99 +40,26 @@ local DEFAULT_SESSION_END_MSG = "Your data session ended. Please rejoin."
 local boundStates: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 local boundStores: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 
-local function logWarn(msg: string)
-	if internal ~= nil and type(internal.logWarn) == "function" then
-		(internal.logWarn :: any)(msg)
-	else
-		warn(msg)
-	end
-end
+local TAG = "@rogrid/profilestore"
+local logWarn = internal.logWarn
+local isServerClosing = internal.isClosing
+local isPlayerConnected = internal.isPlayerConnected
 
-local function isServerClosing(): boolean
-	return internal ~= nil and type(internal.isClosing) == "function" and (internal.isClosing :: any)() == true
-end
-
-local function isPlayerConnected(player: any, left: boolean): boolean
-	if left then
-		return false
-	end
-	local players: any = if internal ~= nil and type(internal.getPlayers) == "function"
-		then (internal.getPlayers :: any)()
-		else game:GetService("Players")
-	return player.Parent == players
-end
-
-local function assertOptionalFn(name: string, value: any)
-	if value ~= nil then
-		assert(
-			type(value) == "function",
-			string.format("RoGrid (@rogrid/profilestore): options.%s must be a function", name)
-		)
-	end
-end
-
-local function isStudioEnv(): boolean
-	return internal ~= nil and type(internal.isStudioEnv) == "function" and (internal.isStudioEnv :: any)() == true
-end
-
-local function findChildCaseInsensitive(container: any, name: string): any?
-	if container == nil then
-		return nil
-	end
-	local okExact, exact = pcall(function()
-		return container:FindFirstChild(name)
-	end)
-	if okExact and exact ~= nil then
-		return exact
-	end
-	local okChildren, children = pcall(function()
-		return container:GetChildren()
-	end)
-	if okChildren and type(children) == "table" then
-		local lower = string.lower(name)
-		for _, child in ipairs(children) do
-			if string.lower(tostring(child.Name)) == lower then
-				return child
-			end
+local function makeGetSession(owner: any, activeProfiles: { [Player]: any }): (player: Player) -> any?
+	return function(player: Player): any?
+		if (player :: any) == owner then
+			error("RoGrid (@rogrid/profilestore): use .getSession(player) with a dot (.), not a colon (:)", 2)
 		end
+		return activeProfiles[player]
 	end
-	return nil
 end
 
-local function resolveProfileStoreLib(optsLib: any): any
-	if optsLib ~= nil then
-		return optsLib
-	end
-	if _loadDefaultLib ~= nil then
-		return _loadDefaultLib()
-	end
-	local serverStorage = if internal ~= nil and type(internal.getServerStorage) == "function"
-		then (internal.getServerStorage :: any)()
-		else nil
-	if serverStorage ~= nil then
-		local sp = findChildCaseInsensitive(serverStorage, "ServerPackages")
-		local found = findChildCaseInsensitive(sp, "ProfileStore")
-			or findChildCaseInsensitive(serverStorage, "ProfileStore")
-		if found ~= nil then
-			return (require :: any)(found)
-		end
-	end
-	local repStorage = if internal ~= nil and type(internal.getReplicatedStorage) == "function"
-		then (internal.getReplicatedStorage :: any)()
-		else nil
-	if repStorage ~= nil then
-		local pkgs = findChildCaseInsensitive(repStorage, "Packages")
-		if findChildCaseInsensitive(pkgs, "ProfileStore") ~= nil then
-			error(
-				"RoGrid (@rogrid/profilestore): found ProfileStore in ReplicatedStorage.Packages; move it to ServerPackages so server DataStore code is not replicated to clients, or pass { lib = ... }",
-				3
-			)
-		end
-	end
-	error(
-		"RoGrid (@rogrid/profilestore): could not find ProfileStore in ServerStorage.ServerPackages; install it via Wally/Pesde, place it in ServerPackages/, or pass { lib = require(...) }",
-		3
-	)
+local function validateBindOptions(opts: any)
+	assert(type(opts) == "table", "RoGrid (@rogrid/profilestore): options must be a table")
+	internal.assertOptionalFn(TAG, "key", opts.key)
+	internal.assertOptionalFn(TAG, "beforeAttach", opts.beforeAttach)
+	internal.assertOptionalFn(TAG, "onAttached", opts.onAttached)
+	internal.assertOptionalFn(TAG, "onSessionEnd", opts.onSessionEnd)
 end
 
 local function bindWithProfiles<T>(
@@ -150,11 +77,7 @@ local function bindWithProfiles<T>(
 		"RoGrid (@rogrid/profilestore): expected a ProfileStore store with StartSessionAsync as the 2nd argument"
 	)
 	if opts ~= nil then
-		assert(type(opts) == "table", "RoGrid (@rogrid/profilestore): options must be a table")
-		assertOptionalFn("key", opts.key)
-		assertOptionalFn("beforeAttach", opts.beforeAttach)
-		assertOptionalFn("onAttached", opts.onAttached)
-		assertOptionalFn("onSessionEnd", opts.onSessionEnd)
+		validateBindOptions(opts)
 	end
 	assert(
 		not boundStates[state],
@@ -389,12 +312,7 @@ local function bindWithProfiles<T>(
 	end)
 
 	local binding: any = {}
-	function binding.getSession(player: Player): any?
-		if (player :: any) == binding then
-			error("RoGrid (@rogrid/profilestore): use .getSession(player) with a dot (.), not a colon (:)", 2)
-		end
-		return activeProfiles[player]
-	end
+	binding.getSession = makeGetSession(binding, activeProfiles)
 	return (table.freeze(binding) :: any) :: ProfileStoreBinding
 end
 
@@ -421,20 +339,13 @@ local function store<T>(
 		"RoGrid (@rogrid/profilestore): store() expects a defaults table as the 2nd argument, not a function"
 	)
 	if opts ~= nil then
-		assert(type(opts) == "table", "RoGrid (@rogrid/profilestore): options must be a table")
-		assertOptionalFn("key", opts.key)
-		assertOptionalFn("beforeAttach", opts.beforeAttach)
-		assertOptionalFn("onAttached", opts.onAttached)
-		assertOptionalFn("onSessionEnd", opts.onSessionEnd)
+		validateBindOptions(opts)
 		if opts.mock ~= nil and type(opts.mock) ~= "boolean" and opts.mock ~= "studio" then
-			error(
-				"RoGrid (@rogrid/profilestore): options.mock must be a boolean or \"studio\"",
-				2
-			)
+			error("RoGrid (@rogrid/profilestore): options.mock must be a boolean or \"studio\"", 2)
 		end
 	end
 
-	local lib = resolveProfileStoreLib(if opts ~= nil then opts.lib else nil)
+	local lib = internal.resolveServerLib(TAG, "ProfileStore", if opts ~= nil then opts.lib else nil, _loadDefaultLib)
 	assert(
 		type(lib) == "table" and type(lib.New) == "function",
 		"RoGrid (@rogrid/profilestore): expected ProfileStore library with .New(name, template)"
@@ -446,18 +357,7 @@ local function store<T>(
 		"RoGrid (@rogrid/profilestore): ProfileStore.New did not return a store table"
 	)
 
-	local mockOpt = if opts ~= nil then opts.mock else nil
-	local inStudio = isStudioEnv()
-	if mockOpt == true and not inStudio then
-		error(
-			string.format(
-				"RoGrid (@rogrid/profilestore): store '%s' has mock = true outside Studio; use mock = \"studio\" or mock = RunService:IsStudio() instead so live player data is never silently dropped",
-				name
-			),
-			2
-		)
-	end
-	local shouldMock = if mockOpt == "studio" then inStudio else mockOpt == true
+	local shouldMock = internal.resolveMockOption(TAG, name, if opts ~= nil then opts.mock else nil)
 
 	local activeStore = rawStore
 	if shouldMock then
@@ -474,12 +374,7 @@ local function store<T>(
 		defaults,
 		function(h: any)
 			h.store = activeStore
-			h.getSession = function(player: Player): any?
-				if (player :: any) == h then
-					error("RoGrid (@rogrid/profilestore): use .getSession(player) with a dot (.), not a colon (:)", 2)
-				end
-				return activeProfiles[player]
-			end
+			h.getSession = makeGetSession(h, activeProfiles)
 		end,
 		function(h: any)
 			bindWithProfiles(h, activeStore, opts :: any, activeProfiles)

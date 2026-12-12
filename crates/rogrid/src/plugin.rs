@@ -447,78 +447,7 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {
 }
 
 fn write_file_atomically_no_symlink(dest: &Path, content: &[u8]) -> Result<(), Diagnostic> {
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if fs_util::is_symlink_or_reparse(&meta) {
-            return Err(Diagnostic::error(
-                codes::FS_UNSAFE_PATH,
-                format!(
-                    "refusing to overwrite symlink/junction `{}`",
-                    fs_util::to_posix(dest)
-                ),
-            ));
-        }
-        if meta.is_dir() {
-            return Err(Diagnostic::error(
-                codes::FS_UNSAFE_PATH,
-                format!(
-                    "refusing to overwrite directory `{}`",
-                    fs_util::to_posix(dest)
-                ),
-            ));
-        }
-    }
-
-    let parent = match dest.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    if let Ok(meta) = fs::symlink_metadata(parent)
-        && fs_util::is_symlink_or_reparse(&meta)
-    {
-        return Err(Diagnostic::error(
-            codes::FS_UNSAFE_PATH,
-            format!(
-                "refusing to write inside symlink/junction `{}`",
-                fs_util::to_posix(parent)
-            ),
-        ));
-    }
-
-    let tmp_path = fs_util::write_exclusive_temp_file(parent, ".rogrid-plugin-tmp", content)?;
-
-    if let Ok(meta) = fs::symlink_metadata(dest)
-        && fs_util::is_symlink_or_reparse(&meta)
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Diagnostic::error(
-            codes::FS_UNSAFE_PATH,
-            format!(
-                "refusing to overwrite symlink/junction `{}`",
-                fs_util::to_posix(dest)
-            ),
-        ));
-    }
-
-    if let Err(rename_err) = fs::rename(&tmp_path, dest) {
-        if let Ok(meta) = fs::symlink_metadata(dest)
-            && !fs_util::is_symlink_or_reparse(&meta)
-            && meta.is_file()
-            && fs::remove_file(dest).is_ok()
-            && fs::rename(&tmp_path, dest).is_ok()
-        {
-            return Ok(());
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Diagnostic::error(
-            codes::FS_UNSAFE_PATH,
-            format!(
-                "failed to replace `{}`: {rename_err}",
-                fs_util::to_posix(dest)
-            ),
-        ));
-    }
-
-    Ok(())
+    fs_util::atomic_write_no_symlink(dest, ".rogrid-plugin-tmp", content)
 }
 
 fn extract_plugin_script_source(dom: &WeakDom) -> Option<String> {

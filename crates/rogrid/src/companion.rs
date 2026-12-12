@@ -465,7 +465,9 @@ fn map_studio_log_message_inner(
     let bytes = clean.as_bytes();
 
     while i < bytes.len() {
-        if let Some((realm, after_prefix_idx, strip_game_prefix)) = match_roblox_prefix(&clean, i)
+        if matches!(bytes[i], b'S' | b'R' | b'P')
+            && let Some((realm, after_prefix_idx, strip_game_prefix)) =
+                match_roblox_prefix(&clean, i)
             && let Some((mod_path, line_num, end_idx)) =
                 parse_module_and_line(&clean, after_prefix_idx)
         {
@@ -1002,13 +1004,17 @@ fn write_asset_response(
     let _ = stream.flush();
 }
 
-fn write_method_not_allowed(stream: &mut TcpStream) {
+fn write_error(stream: &mut TcpStream, status_code: u16, reason: &str, msg: impl AsRef<str>) {
     write_json_response(
         stream,
-        405,
-        "Method Not Allowed",
-        &json!({ "ok": false, "error": "method not allowed" }),
+        status_code,
+        reason,
+        &json!({ "ok": false, "error": msg.as_ref() }),
     );
+}
+
+fn write_method_not_allowed(stream: &mut TcpStream) {
+    write_error(stream, 405, "Method Not Allowed", "method not allowed");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1031,39 +1037,24 @@ fn handle_connection(
     let req = match read_http_request(&mut stream, expected_port, deadline) {
         Ok(r) => r,
         Err(HttpParseError::PayloadTooLarge) => {
-            write_json_response(
+            write_error(
                 &mut stream,
                 413,
                 "Payload Too Large",
-                &json!({ "ok": false, "error": format!("request body exceeds {MAX_BODY_BYTES} byte limit") }),
+                format!("request body exceeds {MAX_BODY_BYTES} byte limit"),
             );
             return;
         }
         Err(HttpParseError::Forbidden(msg)) => {
-            write_json_response(
-                &mut stream,
-                403,
-                "Forbidden",
-                &json!({ "ok": false, "error": msg }),
-            );
+            write_error(&mut stream, 403, "Forbidden", msg);
             return;
         }
         Err(HttpParseError::UnsupportedMediaType(msg)) => {
-            write_json_response(
-                &mut stream,
-                415,
-                "Unsupported Media Type",
-                &json!({ "ok": false, "error": msg }),
-            );
+            write_error(&mut stream, 415, "Unsupported Media Type", msg);
             return;
         }
         Err(HttpParseError::BadRequest(msg)) => {
-            write_json_response(
-                &mut stream,
-                400,
-                "Bad Request",
-                &json!({ "ok": false, "error": msg }),
-            );
+            write_error(&mut stream, 400, "Bad Request", msg);
             return;
         }
         Err(HttpParseError::Io) => return,
@@ -1113,11 +1104,11 @@ fn handle_connection(
             let payload: LiveWorldPayload = match serde_json::from_slice(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
-                    write_json_response(
+                    write_error(
                         &mut stream,
                         400,
                         "Bad Request",
-                        &json!({ "ok": false, "error": format!("invalid world JSON: {e}") }),
+                        format!("invalid world JSON: {e}"),
                     );
                     return;
                 }
@@ -1130,12 +1121,7 @@ fn handle_connection(
             let live_world = match parse_live_world_with_limit(payload, max_world_nodes) {
                 Ok(w) => w,
                 Err(msg) => {
-                    write_json_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, 400, "Bad Request", msg);
                     return;
                 }
             };
@@ -1177,12 +1163,7 @@ fn handle_connection(
                     );
                 }
                 Err(diag) => {
-                    write_json_response(
-                        &mut stream,
-                        500,
-                        "Internal Server Error",
-                        &json!({ "ok": false, "error": diag.message }),
-                    );
+                    write_error(&mut stream, 500, "Internal Server Error", diag.message);
                 }
             }
         }
@@ -1195,25 +1176,24 @@ fn handle_connection(
             let payload: StudioLogsPayload = match serde_json::from_slice(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
-                    write_json_response(
+                    write_error(
                         &mut stream,
                         400,
                         "Bad Request",
-                        &json!({ "ok": false, "error": format!("invalid logs JSON: {e}") }),
+                        format!("invalid logs JSON: {e}"),
                     );
                     return;
                 }
             };
 
             if payload.entries.len() > MAX_LOG_ENTRIES_PER_REQUEST {
-                write_json_response(
+                write_error(
                     &mut stream,
                     400,
                     "Bad Request",
-                    &json!({
-                        "ok": false,
-                        "error": format!("log batch exceeds maximum entry count ({MAX_LOG_ENTRIES_PER_REQUEST})")
-                    }),
+                    format!(
+                        "log batch exceeds maximum entry count ({MAX_LOG_ENTRIES_PER_REQUEST})"
+                    ),
                 );
                 return;
             }
@@ -1268,11 +1248,11 @@ fn handle_connection(
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json_response(
+                    write_error(
                         &mut stream,
                         400,
                         "Bad Request",
-                        &json!({ "ok": false, "error": format!("invalid telemetry JSON: {e}") }),
+                        format!("invalid telemetry JSON: {e}"),
                     );
                     return;
                 }
@@ -1307,17 +1287,12 @@ fn handle_connection(
                     );
                 }
                 Err(msg) => {
-                    let status = if msg.contains("project mismatch") {
+                    let (code, reason) = if msg.contains("project mismatch") {
                         (409, "Conflict")
                     } else {
                         (400, "Bad Request")
                     };
-                    write_json_response(
-                        &mut stream,
-                        status.0,
-                        status.1,
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, code, reason, msg);
                 }
             }
         }
@@ -1328,22 +1303,22 @@ fn handle_connection(
                 return;
             }
             if req.origin.is_some() {
-                write_json_response(
+                write_error(
                     &mut stream,
                     403,
                     "Forbidden",
-                    &json!({ "ok": false, "error": "Origin header not allowed on plugin routes" }),
+                    "Origin header not allowed on plugin routes",
                 );
                 return;
             }
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json_response(
+                    write_error(
                         &mut stream,
                         400,
                         "Bad Request",
-                        &json!({ "ok": false, "error": format!("invalid commands poll JSON: {e}") }),
+                        format!("invalid commands poll JSON: {e}"),
                     );
                     return;
                 }
@@ -1367,21 +1342,21 @@ fn handle_connection(
                 && !expected_proj.is_empty()
                 && proj != expected_proj
             {
-                write_json_response(
+                write_error(
                     &mut stream,
                     409,
                     "Conflict",
-                    &json!({ "ok": false, "error": format!("project mismatch: expected '{expected_proj}', got '{proj}'") }),
+                    format!("project mismatch: expected '{expected_proj}', got '{proj}'"),
                 );
                 return;
             }
 
             if !try_acquire_bounded(active_long_polls, MAX_LONG_POLL_CONNECTIONS) {
-                write_json_response(
+                write_error(
                     &mut stream,
                     429,
                     "Too Many Requests",
-                    &json!({ "ok": false, "error": "too many concurrent command pollers" }),
+                    "too many concurrent command pollers",
                 );
                 return;
             }
@@ -1425,12 +1400,7 @@ fn handle_connection(
                     );
                 }
                 Err(msg) => {
-                    write_json_response(
-                        &mut stream,
-                        403,
-                        "Forbidden",
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, 403, "Forbidden", msg);
                 }
             }
         }
@@ -1441,46 +1411,42 @@ fn handle_connection(
                 return;
             }
             if req.origin.is_some() {
-                write_json_response(
+                write_error(
                     &mut stream,
                     403,
                     "Forbidden",
-                    &json!({ "ok": false, "error": "Origin header not allowed on plugin routes" }),
+                    "Origin header not allowed on plugin routes",
                 );
                 return;
             }
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json_response(
+                    write_error(
                         &mut stream,
                         400,
                         "Bad Request",
-                        &json!({ "ok": false, "error": format!("invalid command result JSON: {e}") }),
+                        format!("invalid command result JSON: {e}"),
                     );
                     return;
                 }
             };
             let poll_key = payload.get("pollKey").and_then(Value::as_str);
             let Some(id) = payload.get("id").and_then(Value::as_str) else {
-                write_json_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    &json!({ "ok": false, "error": "missing command `id`" }),
-                );
+                write_error(&mut stream, 400, "Bad Request", "missing command `id`");
                 return;
             };
             let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let result = payload.get("result").cloned();
-            if let Some(ref res_val) = result
+            if req.body.len() > 256 * 1024
+                && let Some(ref res_val) = result
                 && serde_json::to_vec(res_val).map(|b| b.len()).unwrap_or(0) > 256 * 1024
             {
-                write_json_response(
+                write_error(
                     &mut stream,
                     413,
                     "Payload Too Large",
-                    &json!({ "ok": false, "error": "command result exceeds 256 KiB limit" }),
+                    "command result exceeds 256 KiB limit",
                 );
                 return;
             }
@@ -1498,12 +1464,7 @@ fn handle_connection(
                     );
                 }
                 Err(msg) => {
-                    write_json_response(
-                        &mut stream,
-                        403,
-                        "Forbidden",
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, 403, "Forbidden", msg);
                 }
             }
         }
@@ -1514,22 +1475,22 @@ fn handle_connection(
                 return;
             }
             if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
-                write_json_response(
+                write_error(
                     &mut stream,
                     401,
                     "Unauthorized",
-                    &json!({ "ok": false, "error": "missing or invalid bearer token" }),
+                    "missing or invalid bearer token",
                 );
                 return;
             }
             let submit_req: SubmitCommandRequest = match serde_json::from_slice(&req.body) {
                 Ok(r) => r,
                 Err(e) => {
-                    write_json_response(
+                    write_error(
                         &mut stream,
                         400,
                         "Bad Request",
-                        &json!({ "ok": false, "error": format!("invalid command JSON: {e}") }),
+                        format!("invalid command JSON: {e}"),
                     );
                     return;
                 }
@@ -1549,38 +1510,18 @@ fn handle_connection(
                     );
                 }
                 Err(CommandSubmitError::ReadOnly(msg)) => {
-                    write_json_response(
-                        &mut stream,
-                        403,
-                        "Forbidden",
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, 403, "Forbidden", msg);
                 }
                 Err(
                     CommandSubmitError::NoLiveSession(msg) | CommandSubmitError::StaleBuild(msg),
                 ) => {
-                    write_json_response(
-                        &mut stream,
-                        409,
-                        "Conflict",
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, 409, "Conflict", msg);
                 }
                 Err(CommandSubmitError::QueueFull(msg)) => {
-                    write_json_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, 503, "Service Unavailable", msg);
                 }
                 Err(CommandSubmitError::BadRequest(msg)) => {
-                    write_json_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        &json!({ "ok": false, "error": msg }),
-                    );
+                    write_error(&mut stream, 400, "Bad Request", msg);
                 }
             }
         }
@@ -1591,22 +1532,22 @@ fn handle_connection(
                 return;
             }
             if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
-                write_json_response(
+                write_error(
                     &mut stream,
                     401,
                     "Unauthorized",
-                    &json!({ "ok": false, "error": "missing or invalid bearer token" }),
+                    "missing or invalid bearer token",
                 );
                 return;
             }
             let cmd_id = &path["/v1/inspect/command/".len()..];
             match command_hub.get_command_status(cmd_id) {
                 Some(st) => write_json_response(&mut stream, 200, "OK", &st),
-                None => write_json_response(
+                None => write_error(
                     &mut stream,
                     404,
                     "Not Found",
-                    &json!({ "ok": false, "error": format!("unknown command `{cmd_id}`") }),
+                    format!("unknown command `{cmd_id}`"),
                 ),
             }
         }
@@ -1661,11 +1602,11 @@ fn handle_connection(
                 return;
             }
             if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
-                write_json_response(
+                write_error(
                     &mut stream,
                     401,
                     "Unauthorized",
-                    &json!({ "ok": false, "error": "missing or invalid bearer token" }),
+                    "missing or invalid bearer token",
                 );
                 return;
             }
@@ -1751,12 +1692,7 @@ fn handle_connection(
         }
 
         _ => {
-            write_json_response(
-                &mut stream,
-                404,
-                "Not Found",
-                &json!({ "ok": false, "error": "not found" }),
-            );
+            write_error(&mut stream, 404, "Not Found", "not found");
         }
     }
 }

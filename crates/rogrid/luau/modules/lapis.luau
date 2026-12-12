@@ -44,42 +44,28 @@ local DEFAULT_SESSION_END_MSG = "Your data session ended. Please rejoin."
 local boundStates: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 local boundCollections: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 
-local function logWarn(msg: string)
-	if internal ~= nil and type(internal.logWarn) == "function" then
-		(internal.logWarn :: any)(msg)
-	else
-		warn(msg)
+local TAG = "@rogrid/lapis"
+local logWarn = internal.logWarn
+local isServerClosing = internal.isClosing
+local getTask = internal.getTask
+local isPlayerConnected = internal.isPlayerConnected
+
+local function makeGetSession(owner: any, activeDocs: { [Player]: any }): (player: Player) -> any?
+	return function(player: Player): any?
+		if (player :: any) == owner then
+			error("RoGrid (@rogrid/lapis): use .getSession(player) with a dot (.), not a colon (:)", 2)
+		end
+		return activeDocs[player]
 	end
 end
 
-local function isServerClosing(): boolean
-	return internal ~= nil and type(internal.isClosing) == "function" and (internal.isClosing :: any)() == true
-end
-
-local function getTask(): any
-	if internal ~= nil and type(internal.getTask) == "function" then
-		return (internal.getTask :: any)()
-	end
-	return task
-end
-
-local function isPlayerConnected(player: any, left: boolean): boolean
-	if left then
-		return false
-	end
-	local players: any = if internal ~= nil and type(internal.getPlayers) == "function"
-		then (internal.getPlayers :: any)()
-		else game:GetService("Players")
-	return player.Parent == players
-end
-
-local function assertOptionalFn(name: string, value: any)
-	if value ~= nil then
-		assert(
-			type(value) == "function",
-			string.format("RoGrid (@rogrid/lapis): options.%s must be a function", name)
-		)
-	end
+local function validateBindOptions(opts: any)
+	assert(type(opts) == "table", "RoGrid (@rogrid/lapis): options must be a table")
+	internal.assertOptionalFn(TAG, "key", opts.key)
+	internal.assertOptionalFn(TAG, "beforeAttach", opts.beforeAttach)
+	internal.assertOptionalFn(TAG, "onAttached", opts.onAttached)
+	internal.assertOptionalFn(TAG, "beforeClose", opts.beforeClose)
+	internal.assertOptionalFn(TAG, "onSessionEnd", opts.onSessionEnd)
 end
 
 local function closeDocumentAsync(doc: any, playerName: string)
@@ -93,66 +79,6 @@ local function closeDocumentAsync(doc: any, playerName: string)
 			logWarn(string.format("[RoGrid/lapis] doc:close() rejected for %s: %s", playerName, tostring(err)))
 		end)
 	end
-end
-
-local function findChildCaseInsensitive(container: any, name: string): any?
-	if container == nil then
-		return nil
-	end
-	local okExact, exact = pcall(function()
-		return container:FindFirstChild(name)
-	end)
-	if okExact and exact ~= nil then
-		return exact
-	end
-	local okChildren, children = pcall(function()
-		return container:GetChildren()
-	end)
-	if okChildren and type(children) == "table" then
-		local lower = string.lower(name)
-		for _, child in ipairs(children) do
-			if string.lower(tostring(child.Name)) == lower then
-				return child
-			end
-		end
-	end
-	return nil
-end
-
-local function resolveLapisLib(optsLib: any): any
-	if optsLib ~= nil then
-		return optsLib
-	end
-	if _loadDefaultLib ~= nil then
-		return _loadDefaultLib()
-	end
-	local serverStorage = if internal ~= nil and type(internal.getServerStorage) == "function"
-		then (internal.getServerStorage :: any)()
-		else nil
-	if serverStorage ~= nil then
-		local sp = findChildCaseInsensitive(serverStorage, "ServerPackages")
-		local found = findChildCaseInsensitive(sp, "Lapis")
-			or findChildCaseInsensitive(serverStorage, "Lapis")
-		if found ~= nil then
-			return (require :: any)(found)
-		end
-	end
-	local repStorage = if internal ~= nil and type(internal.getReplicatedStorage) == "function"
-		then (internal.getReplicatedStorage :: any)()
-		else nil
-	if repStorage ~= nil then
-		local pkgs = findChildCaseInsensitive(repStorage, "Packages")
-		if findChildCaseInsensitive(pkgs, "Lapis") ~= nil then
-			error(
-				"RoGrid (@rogrid/lapis): found Lapis in ReplicatedStorage.Packages; move it to ServerPackages so server DataStore code is not replicated to clients, or pass { lib = ... }",
-				3
-			)
-		end
-	end
-	error(
-		"RoGrid (@rogrid/lapis): could not find Lapis in ServerStorage.ServerPackages; install it via Wally/Pesde, place it in ServerPackages/, or pass { lib = require(...) }",
-		3
-	)
 end
 
 local function bindWithDocs<T>(
@@ -170,12 +96,7 @@ local function bindWithDocs<T>(
 		"RoGrid (@rogrid/lapis): expected a Lapis collection with load as the 2nd argument"
 	)
 	if opts ~= nil then
-		assert(type(opts) == "table", "RoGrid (@rogrid/lapis): options must be a table")
-		assertOptionalFn("key", opts.key)
-		assertOptionalFn("beforeAttach", opts.beforeAttach)
-		assertOptionalFn("onAttached", opts.onAttached)
-		assertOptionalFn("beforeClose", opts.beforeClose)
-		assertOptionalFn("onSessionEnd", opts.onSessionEnd)
+		validateBindOptions(opts)
 	end
 	assert(
 		not boundStates[state],
@@ -456,12 +377,7 @@ local function bindWithDocs<T>(
 	end)
 
 	local binding: any = {}
-	function binding.getSession(player: Player): any?
-		if (player :: any) == binding then
-			error("RoGrid (@rogrid/lapis): use .getSession(player) with a dot (.), not a colon (:)", 2)
-		end
-		return activeDocs[player]
-	end
+	binding.getSession = makeGetSession(binding, activeDocs)
 	return (table.freeze(binding) :: any) :: LapisBinding
 end
 
@@ -488,19 +404,14 @@ local function store<T>(
 		"RoGrid (@rogrid/lapis): store() expects a defaults table as the 2nd argument, not a function"
 	)
 	if opts ~= nil then
-		assert(type(opts) == "table", "RoGrid (@rogrid/lapis): options must be a table")
-		assertOptionalFn("key", opts.key)
-		assertOptionalFn("beforeAttach", opts.beforeAttach)
-		assertOptionalFn("onAttached", opts.onAttached)
-		assertOptionalFn("beforeClose", opts.beforeClose)
-		assertOptionalFn("onSessionEnd", opts.onSessionEnd)
-		assertOptionalFn("validate", opts.validate)
+		validateBindOptions(opts)
+		internal.assertOptionalFn(TAG, "validate", opts.validate)
 		if opts.migrations ~= nil then
 			assert(type(opts.migrations) == "table", "RoGrid (@rogrid/lapis): options.migrations must be a table")
 		end
 	end
 
-	local lib = resolveLapisLib(if opts ~= nil then opts.lib else nil)
+	local lib = internal.resolveServerLib(TAG, "Lapis", if opts ~= nil then opts.lib else nil, _loadDefaultLib)
 	assert(
 		type(lib) == "table" and type(lib.createCollection) == "function",
 		"RoGrid (@rogrid/lapis): expected Lapis library with .createCollection(name, options)"
@@ -533,12 +444,7 @@ local function store<T>(
 		defaults,
 		function(h: any)
 			h.collection = collection
-			h.getSession = function(player: Player): any?
-				if (player :: any) == h then
-					error("RoGrid (@rogrid/lapis): use .getSession(player) with a dot (.), not a colon (:)", 2)
-				end
-				return activeDocs[player]
-			end
+			h.getSession = makeGetSession(h, activeDocs)
 		end,
 		function(h: any)
 			bindWithDocs(h, collection, opts :: any, activeDocs)

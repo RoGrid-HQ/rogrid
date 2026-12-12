@@ -40,100 +40,20 @@ local DEFAULT_LOAD_FAIL_MSG = "Failed to load your saved data. Please rejoin."
 local boundStates: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 local boundStores: { [any]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 
-local function logWarn(msg: string)
-	if internal ~= nil and type(internal.logWarn) == "function" then
-		(internal.logWarn :: any)(msg)
-	else
-		warn(msg)
-	end
-end
+local TAG = "@rogrid/lyra"
+local logWarn = internal.logWarn
+local isServerClosing = internal.isClosing
+local getPlayersService = internal.getPlayers
+local isPlayerConnected = internal.isPlayerConnected
+local getTask = internal.getTask
 
-local function isServerClosing(): boolean
-	return internal ~= nil and type(internal.isClosing) == "function" and (internal.isClosing :: any)() == true
-end
-
-local function getPlayersService(): any
-	return if internal ~= nil and type(internal.getPlayers) == "function"
-		then (internal.getPlayers :: any)()
-		else game:GetService("Players")
-end
-
-local function isPlayerConnected(player: any, left: boolean): boolean
-	if left then
-		return false
-	end
-	return player.Parent == getPlayersService()
-end
-
-local function isStudioEnv(): boolean
-	return internal ~= nil and type(internal.isStudioEnv) == "function" and (internal.isStudioEnv :: any)() == true
-end
-
-local function getTask(): any
-	if internal ~= nil and type(internal.getTask) == "function" then
-		return (internal.getTask :: any)()
-	end
-	return task
-end
-
-local function findChildCaseInsensitive(container: any, name: string): any?
-	if container == nil then
-		return nil
-	end
-	local okExact, exact = pcall(function()
-		return container:FindFirstChild(name)
-	end)
-	if okExact and exact ~= nil then
-		return exact
-	end
-	local okChildren, children = pcall(function()
-		return container:GetChildren()
-	end)
-	if okChildren and type(children) == "table" then
-		local lower = string.lower(name)
-		for _, child in ipairs(children) do
-			if string.lower(tostring(child.Name)) == lower then
-				return child
-			end
+local function makeUpdateFn<T>(owner: any, storeObj: any): (player: Player, mutator: (draft: T) -> boolean) -> boolean
+	return function(player: Player, mutator: (draft: T) -> boolean): boolean
+		if (player :: any) == owner then
+			error("RoGrid (@rogrid/lyra): use .update(player, mutator) with a dot (.), not a colon (:)", 2)
 		end
+		return storeObj:updateAsync(player, mutator)
 	end
-	return nil
-end
-
-local function resolveLyraLib(optsLib: any): any
-	if optsLib ~= nil then
-		return optsLib
-	end
-	if _loadDefaultLib ~= nil then
-		return _loadDefaultLib()
-	end
-	local serverStorage = if internal ~= nil and type(internal.getServerStorage) == "function"
-		then (internal.getServerStorage :: any)()
-		else nil
-	if serverStorage ~= nil then
-		local sp = findChildCaseInsensitive(serverStorage, "ServerPackages")
-		local found = findChildCaseInsensitive(sp, "Lyra")
-			or findChildCaseInsensitive(serverStorage, "Lyra")
-		if found ~= nil then
-			return (require :: any)(found)
-		end
-	end
-	local repStorage = if internal ~= nil and type(internal.getReplicatedStorage) == "function"
-		then (internal.getReplicatedStorage :: any)()
-		else nil
-	if repStorage ~= nil then
-		local pkgs = findChildCaseInsensitive(repStorage, "Packages")
-		if findChildCaseInsensitive(pkgs, "Lyra") ~= nil then
-			error(
-				"RoGrid (@rogrid/lyra): found Lyra in ReplicatedStorage.Packages; move it to ServerPackages so server DataStore code is not replicated to clients, or pass { lib = ... }",
-				3
-			)
-		end
-	end
-	error(
-		"RoGrid (@rogrid/lyra): could not find Lyra in ServerStorage.ServerPackages; install it via Wally/Pesde, place it in ServerPackages/, or pass { lib = require(...) }",
-		3
-	)
 end
 
 local function setupLyraStore<T>(
@@ -344,12 +264,7 @@ local function createPlayerStore<T>(
 	local handle: any = {
 		store = storeObj,
 	}
-	function handle.update(player: Player, mutator: (draft: T) -> boolean): boolean
-		if (player :: any) == handle then
-			error("RoGrid (@rogrid/lyra): use .update(player, mutator) with a dot (.), not a colon (:)", 2)
-		end
-		return storeObj:updateAsync(player, mutator)
-	end
+	handle.update = makeUpdateFn(handle, storeObj)
 	return (table.freeze(handle) :: any) :: LyraStoreHandle<T>
 end
 
@@ -373,24 +288,13 @@ local function store<T>(
 		end
 	end
 
-	local lib = resolveLyraLib(if opts ~= nil then opts.lib else nil)
+	local lib = internal.resolveServerLib(TAG, "Lyra", if opts ~= nil then opts.lib else nil, _loadDefaultLib)
 	assert(
 		type(lib) == "table" and type(lib.createPlayerStore) == "function",
 		"RoGrid (@rogrid/lyra): expected Lyra library with .createPlayerStore(config)"
 	)
 
-	local mockOpt = if opts ~= nil then opts.mock else nil
-	local inStudio = isStudioEnv()
-	if mockOpt == true and not inStudio then
-		error(
-			string.format(
-				"RoGrid (@rogrid/lyra): store '%s' has mock = true outside Studio; use mock = \"studio\" or mock = RunService:IsStudio() instead so live player data is never silently dropped",
-				name
-			),
-			2
-		)
-	end
-	local shouldMock = if mockOpt == "studio" then inStudio else mockOpt == true
+	local shouldMock = internal.resolveMockOption(TAG, name, if opts ~= nil then opts.mock else nil)
 
 	local lyraConfig: { [string]: any } = {
 		name = name,
@@ -453,12 +357,7 @@ local function store<T>(
 			local createdStore, startFn = setupLyraStore(lib, h, lyraConfig, lifecycleOpts)
 			startLifecycleFn = startFn
 			h.store = createdStore
-			h.update = function(player: Player, mutator: (draft: T) -> boolean): boolean
-				if (player :: any) == h then
-					error("RoGrid (@rogrid/lyra): use .update(player, mutator) with a dot (.), not a colon (:)", 2)
-				end
-				return createdStore:updateAsync(player, mutator)
-			end
+			h.update = makeUpdateFn(h, createdStore)
 		end,
 		function()
 			if startLifecycleFn ~= nil then

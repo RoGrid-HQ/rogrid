@@ -323,6 +323,84 @@ pub fn write_exclusive_temp_file(
     ))
 }
 
+/// Atomically writes `content` to `dest` via an exclusive temporary file in `dest`'s parent,
+/// refusing to follow or overwrite symlinks/junctions (or existing directories).
+pub fn atomic_write_no_symlink(
+    dest: &Path,
+    tmp_prefix: &str,
+    content: &[u8],
+) -> Result<(), Diagnostic> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if is_symlink_or_reparse(&meta) {
+            return Err(Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!(
+                    "refusing to overwrite symlink/junction `{}`",
+                    to_posix(dest)
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(Diagnostic::error(
+                codes::FS_UNSAFE_PATH,
+                format!("refusing to overwrite directory `{}`", to_posix(dest)),
+            ));
+        }
+    }
+
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && is_symlink_or_reparse(&meta)
+    {
+        return Err(Diagnostic::error(
+            codes::FS_UNSAFE_PATH,
+            format!(
+                "refusing to write inside symlink/junction `{}`",
+                to_posix(parent)
+            ),
+        ));
+    }
+
+    let tmp_path = write_exclusive_temp_file(parent, tmp_prefix, content)?;
+
+    // Final non-symlink check immediately before replacing destination
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && is_symlink_or_reparse(&meta)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            codes::FS_UNSAFE_PATH,
+            format!(
+                "refusing to overwrite symlink/junction `{}`",
+                to_posix(dest)
+            ),
+        ));
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, dest) {
+        // On Windows, replacing an existing file can fail if destination is read-only;
+        // verify it is still a regular non-symlink file before retrying.
+        if let Ok(meta) = fs::symlink_metadata(dest)
+            && !is_symlink_or_reparse(&meta)
+            && meta.is_file()
+            && fs::remove_file(dest).is_ok()
+            && fs::rename(&tmp_path, dest).is_ok()
+        {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            codes::FS_UNSAFE_PATH,
+            format!("failed to replace `{}`: {rename_err}", to_posix(dest)),
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn safe_write_file(
     project_root: &Path,
     path: &Path,
@@ -336,55 +414,28 @@ pub fn safe_write_file(
         )
     })?;
     safe_create_dir_all(project_root, parent)?;
+    atomic_write_no_symlink(&safe_path, ".rogrid-tmp", content.as_ref())
+}
 
-    // Re-check target itself before staging
+/// Like `safe_write_file`, but skips the atomic temp-file write and rename when the existing
+/// regular non-symlink file already contains byte-identical content.
+pub fn safe_write_file_if_changed(
+    project_root: &Path,
+    path: &Path,
+    content: impl AsRef<[u8]>,
+) -> Result<bool, Diagnostic> {
+    let bytes = content.as_ref();
+    let safe_path = ensure_no_symlink_or_escape(project_root, path)?;
     if let Ok(meta) = fs::symlink_metadata(&safe_path)
-        && is_symlink_or_reparse(&meta)
+        && !is_symlink_or_reparse(&meta)
+        && meta.is_file()
+        && meta.len() == bytes.len() as u64
+        && fs::read(&safe_path).is_ok_and(|old| old == bytes)
     {
-        return Err(Diagnostic::error(
-            codes::FS_UNSAFE_PATH,
-            format!(
-                "refusing to overwrite symlink/junction `{}`",
-                to_posix(&safe_path)
-            ),
-        ));
+        return Ok(false);
     }
-
-    let tmp_path = write_exclusive_temp_file(parent, ".rogrid-tmp", content.as_ref())?;
-
-    // Final non-symlink check immediately before replacing destination
-    if let Ok(meta) = fs::symlink_metadata(&safe_path)
-        && is_symlink_or_reparse(&meta)
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Diagnostic::error(
-            codes::FS_UNSAFE_PATH,
-            format!(
-                "refusing to overwrite symlink/junction `{}`",
-                to_posix(&safe_path)
-            ),
-        ));
-    }
-
-    if let Err(rename_err) = fs::rename(&tmp_path, &safe_path) {
-        // On Windows, replacing an existing file can fail if destination is read-only;
-        // verify it is still a regular non-symlink file before retrying.
-        if let Ok(meta) = fs::symlink_metadata(&safe_path)
-            && !is_symlink_or_reparse(&meta)
-            && meta.is_file()
-            && fs::remove_file(&safe_path).is_ok()
-            && fs::rename(&tmp_path, &safe_path).is_ok()
-        {
-            return Ok(());
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Diagnostic::error(
-            codes::FS_UNSAFE_PATH,
-            format!("failed to replace `{}`: {rename_err}", to_posix(&safe_path)),
-        ));
-    }
-
-    Ok(())
+    safe_write_file(project_root, path, bytes)?;
+    Ok(true)
 }
 
 fn path_starts_with_clean(path: &Path, base: &Path) -> bool {

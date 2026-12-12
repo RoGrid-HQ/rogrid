@@ -240,21 +240,7 @@ function ServerState.playerState<T>(initial: T): PlayerStateHandle<T>
 	end
 
 	local function resolveWritableEntry(player: any, methodName: string): PlayerEntry?
-		if
-			playerLifecycle[player] == "leaving"
-			or (entries[player] == nil and not Lifecycle.isPlayerCurrentlyInGame(player))
-		then
-			Env.logWarn(
-				string.format(
-					"[RoGrid] Ignoring %s.%s() for player '%s' who has already left",
-					stateLabel,
-					methodName,
-					tostring(player)
-				)
-			)
-			return nil
-		end
-		local entry = ensureEntry(player)
+		local entry = if playerLifecycle[player] == "leaving" then nil else ensureEntry(player)
 		if entry == nil then
 			Env.logWarn(
 				string.format(
@@ -270,11 +256,11 @@ function ServerState.playerState<T>(initial: T): PlayerStateHandle<T>
 	end
 
 	function handle.get(player: any): T
-		assertDotAndPlayer(player, "get")
-		local existing = entries[player]
+		local existing = if player ~= nil then entries[player] else nil
 		if existing ~= nil then
 			return existing.current
 		end
+		assertDotAndPlayer(player, "get")
 		local entry = ensureEntry(player)
 		if entry == nil then
 			error(
@@ -290,7 +276,9 @@ function ServerState.playerState<T>(initial: T): PlayerStateHandle<T>
 	end
 
 	function handle.set(player: any, nextState: T)
-		assertDotAndPlayer(player, "set")
+		if player == nil or entries[player] == nil then
+			assertDotAndPlayer(player, "set")
+		end
 		local entry = resolveWritableEntry(player, "set")
 		if entry == nil then
 			return
@@ -312,7 +300,9 @@ function ServerState.playerState<T>(initial: T): PlayerStateHandle<T>
 	end
 
 	function handle.update(player: any, mutator: (draft: T) -> ())
-		assertDotAndPlayer(player, "update")
+		if player == nil or entries[player] == nil then
+			assertDotAndPlayer(player, "update")
+		end
 		assert(type(mutator) == "function", "RoGrid: playerState.update expects a function")
 		local entry = resolveWritableEntry(player, "update")
 		if entry == nil then

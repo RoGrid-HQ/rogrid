@@ -19,22 +19,39 @@ local function makeCleanup(conn: RoGrid.StateConnection): () -> ()
 	end
 end
 
-local function bindState<T>(
+local function bindWith<T>(
+	fnName: string,
 	scope: any,
-	proxy: RoGrid.ClientStateProxy<T>,
-	onChange: (value: T?, ready: boolean) -> ()
+	onChange: (value: T?, ready: boolean) -> (),
+	subscribeFn: () -> RoGrid.StateConnection,
+	readInitial: () -> (T?, boolean)
 ): () -> ()
 	assertScope(scope)
-	assert(type(onChange) == "function", "RoGrid (@rogrid/fusion): bindState expects an onChange callback function")
-	local conn = proxy.subscribe(onChange)
+	assert(
+		type(onChange) == "function",
+		string.format("RoGrid (@rogrid/fusion): %s expects an onChange callback function", fnName)
+	)
+	local conn = subscribeFn()
 	local cleanup = makeCleanup(conn)
 	local okInsert, errInsert = pcall(table.insert :: any, scope, cleanup)
 	if not okInsert then
 		cleanup()
 		error(errInsert, 2)
 	end
-	onChange(proxy.peek(), proxy.isReady())
+	onChange(readInitial())
 	return cleanup
+end
+
+local function bindState<T>(
+	scope: any,
+	proxy: RoGrid.ClientStateProxy<T>,
+	onChange: (value: T?, ready: boolean) -> ()
+): () -> ()
+	return bindWith("bindState", scope, onChange, function()
+		return proxy.subscribe(onChange)
+	end, function()
+		return proxy.peek(), proxy.isReady()
+	end)
 end
 
 local function bindManagedState<T>(
@@ -42,20 +59,11 @@ local function bindManagedState<T>(
 	proxy: RoGrid.ClientManagedStateProxy<T>,
 	onChange: (value: T?, ready: boolean) -> ()
 ): () -> ()
-	assertScope(scope)
-	assert(
-		type(onChange) == "function",
-		"RoGrid (@rogrid/fusion): bindManagedState expects an onChange callback function"
-	)
-	local conn = proxy.subscribe(onChange)
-	local cleanup = makeCleanup(conn)
-	local okInsert, errInsert = pcall(table.insert :: any, scope, cleanup)
-	if not okInsert then
-		cleanup()
-		error(errInsert, 2)
-	end
-	onChange(proxy.peek(), proxy.isReady())
-	return cleanup
+	return bindWith("bindManagedState", scope, onChange, function()
+		return proxy.subscribe(onChange)
+	end, function()
+		return proxy.peek(), proxy.isReady()
+	end)
 end
 
 local function bindMap<K, T>(
@@ -63,17 +71,11 @@ local function bindMap<K, T>(
 	map: RoGrid.ClientMapProxy<K, T>,
 	onChange: (all: { [K]: T }?, ready: boolean) -> ()
 ): () -> ()
-	assertScope(scope)
-	assert(type(onChange) == "function", "RoGrid (@rogrid/fusion): bindMap expects an onChange callback function")
-	local conn = map.subscribe(onChange)
-	local cleanup = makeCleanup(conn)
-	local okInsert, errInsert = pcall(table.insert :: any, scope, cleanup)
-	if not okInsert then
-		cleanup()
-		error(errInsert, 2)
-	end
-	onChange(map.peekAll(), map.isReady())
-	return cleanup
+	return bindWith("bindMap", scope, onChange, function()
+		return map.subscribe(onChange)
+	end, function()
+		return map.peekAll(), map.isReady()
+	end)
 end
 
 local function bindMapEntry<K, T>(
@@ -82,20 +84,11 @@ local function bindMapEntry<K, T>(
 	key: K,
 	onChange: (value: T?, ready: boolean) -> ()
 ): () -> ()
-	assertScope(scope)
-	assert(
-		type(onChange) == "function",
-		"RoGrid (@rogrid/fusion): bindMapEntry expects an onChange callback function"
-	)
-	local conn = map.subscribeKey(key, onChange)
-	local cleanup = makeCleanup(conn)
-	local okInsert, errInsert = pcall(table.insert :: any, scope, cleanup)
-	if not okInsert then
-		cleanup()
-		error(errInsert, 2)
-	end
-	onChange(map.peek(key), map.isReady())
-	return cleanup
+	return bindWith("bindMapEntry", scope, onChange, function()
+		return map.subscribeKey(key, onChange)
+	end, function()
+		return map.peek(key), map.isReady()
+	end)
 end
 
 return table.freeze({

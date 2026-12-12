@@ -68,6 +68,7 @@ struct ParsedFile {
     is_init: bool,
     source: String,
     ast: Ast,
+    requires: Vec<rewriter::RequireOccurrence>,
     rogrid_alias: Option<String>,
     datastore_aliases: Vec<(String, DataStoreAdapter)>,
     returned_ident: Option<String>,
@@ -191,10 +192,14 @@ pub fn parse_project_with_wire_override(
                 }
             }
 
+            // Collect all `require(...)` occurrences once for both validation here and Pass 2 rewriting.
+            let requires = rewriter::find_requires(&ast);
+
             // Flag any non-canonical `require("@rogrid")` or `require("@rogrid/{profilestore,lapis,lyra}")`
             // (type cast `:: any`, inline `.event(...)` / `.store(...)`, or nested inside a block/function)
             // so endpoints and DataStore states are never silently dropped.
-            for (req_path, req_byte, req_span) in rewriter::find_rogrid_and_datastore_requires(&ast)
+            for (req_path, req_byte, req_span) in
+                rewriter::filter_rogrid_and_datastore_requires(&requires)
             {
                 if canonical_special_bytes.contains(&req_byte) {
                     continue;
@@ -248,6 +253,7 @@ pub fn parse_project_with_wire_override(
                 is_init,
                 source,
                 ast,
+                requires,
                 rogrid_alias,
                 datastore_aliases,
                 returned_ident,
@@ -261,9 +267,9 @@ pub fn parse_project_with_wire_override(
     let mut modules: Vec<ModuleIR> = Vec::with_capacity(parsed_files.len());
     let mut all_net_imports: Vec<(PathBuf, rewriter::NetImportRef)> = Vec::new();
     for pf in parsed_files {
-        let rw = rewriter::rewrite_module(
+        let rw = rewriter::rewrite_module_with_requires(
             &pf.source,
-            &pf.ast,
+            &pf.requires,
             pf.realm,
             &pf.module_path,
             pf.is_init,
@@ -395,58 +401,25 @@ pub fn parse_project_with_wire_override(
     for m in &mut modules {
         for ep in &mut m.endpoints {
             ep.wire = resolve_endpoint_wire(ep, config.network.wire, force_wire_override);
+            let mut validated_buffer_wire = false;
             if ep.wire == EndpointWire::Buffer {
-                for p in &ep.params {
-                    validate_buffer_wire_type(
-                        &p.ty,
-                        &m.source_file,
-                        ep.line,
-                        &ep.name,
-                        &mut diagnostics,
-                    );
-                }
-                if let Some(ret) = &ep.return_type {
-                    validate_buffer_wire_type(
-                        ret,
-                        &m.source_file,
-                        ep.line,
-                        &ep.name,
-                        &mut diagnostics,
-                    );
-                }
+                validate_endpoint_buffer_wire_types(ep, &m.source_file, &mut diagnostics);
+                validated_buffer_wire = true;
             }
             if project_batch == BatchMode::Auto
                 && ep.kind != EndpointKind::Unreliable
                 && ep.options.batch != Some(false)
             {
-                let codable = ep
-                    .params
-                    .iter()
-                    .all(|p| !crate::emitter::codecs::has_unsupported_buffer_key(&p.ty))
+                let codable = ep.params.iter().all(|p| !p.ty.has_unsupported_buffer_key())
                     && ep
                         .return_type
                         .as_ref()
-                        .is_none_or(|t| !crate::emitter::codecs::has_unsupported_buffer_key(t));
+                        .is_none_or(|t| !t.has_unsupported_buffer_key());
                 if codable {
                     ep.batched = true;
                 } else if ep.options.batch == Some(true) {
-                    for p in &ep.params {
-                        validate_buffer_wire_type(
-                            &p.ty,
-                            &m.source_file,
-                            ep.line,
-                            &ep.name,
-                            &mut diagnostics,
-                        );
-                    }
-                    if let Some(ret) = &ep.return_type {
-                        validate_buffer_wire_type(
-                            ret,
-                            &m.source_file,
-                            ep.line,
-                            &ep.name,
-                            &mut diagnostics,
-                        );
+                    if !validated_buffer_wire {
+                        validate_endpoint_buffer_wire_types(ep, &m.source_file, &mut diagnostics);
                     }
                 } else {
                     ep.batched = false;
@@ -485,6 +458,19 @@ pub fn parse_project_with_wire_override(
     })
 }
 
+fn validate_endpoint_buffer_wire_types(
+    ep: &EndpointDef,
+    source_file: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for p in &ep.params {
+        validate_buffer_wire_type(&p.ty, source_file, ep.line, &ep.name, diagnostics);
+    }
+    if let Some(ret) = &ep.return_type {
+        validate_buffer_wire_type(ret, source_file, ep.line, &ep.name, diagnostics);
+    }
+}
+
 fn validate_buffer_wire_type(
     ty: &TypeIR,
     source_file: &Path,
@@ -497,7 +483,7 @@ fn validate_buffer_wire_type(
             validate_buffer_wire_type(inner, source_file, line, endpoint_name, diagnostics);
         }
         TypeIR::Map { key, value } => {
-            if is_unusable_buffer_map_key(key) {
+            if key.is_unusable_buffer_map_key() {
                 diagnostics.push(
                     Diagnostic::error(
                         codes::TYPE_UNSUPPORTED,
@@ -527,15 +513,6 @@ fn validate_buffer_wire_type(
             }
         }
         _ => {}
-    }
-}
-
-fn is_unusable_buffer_map_key(ty: &TypeIR) -> bool {
-    match ty {
-        TypeIR::Record(_) | TypeIR::Array(_) | TypeIR::Map { .. } => true,
-        TypeIR::Optional(inner) => is_unusable_buffer_map_key(inner),
-        TypeIR::Union(variants) => variants.iter().any(is_unusable_buffer_map_key),
-        _ => false,
     }
 }
 

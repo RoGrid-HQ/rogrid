@@ -468,6 +468,106 @@ end
 
 --- Flushes all pending global and per-player state deltas to hydrated clients.
 --- Automatically called on Heartbeat and synchronously before any reliable RoGrid event/request send.
+local consumedManagedScratch: { { rec: any, op: string, prevLastSent: any } } = {}
+
+local function encodePlayerDelta(
+	player: any,
+	scratchBuf: buffer,
+	refs: { any }?,
+	totalStates: number,
+	consumedManaged: { { rec: any, op: string, prevLastSent: any } }
+): (buffer, buffer?, { buffer }?, number)
+	local buf = scratchBuf
+	local off = 2
+	local rc = 0
+	local changedCount = 0
+	for id = serverBinaryGlobalCount + 1, totalStates do
+		local st = serverBinaryStatesById[id]
+		if st ~= nil and st.key ~= nil then
+			local record = playerStates[st.key]
+			if record ~= nil then
+				if st.managed and record._consumeManagedForPlayer ~= nil then
+					local managedOp, prevVal, curVal = record._consumeManagedForPlayer(player)
+					if managedOp ~= nil then
+						table.insert(consumedManaged, {
+							rec = record,
+							op = managedOp,
+							prevLastSent = prevVal,
+						})
+					end
+					if managedOp == "detach" then
+						buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
+						buf = Codec.ensure(buf, off, 1, Env.STATE_MAX_BUFFER_BYTES)
+						buffer.writeu8(buf, off, Env.MANAGED_DELTA_DETACH)
+						off += 1
+						changedCount += 1
+					elseif managedOp == "attach" and st.writeValue ~= nil then
+						buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
+						buf = Codec.ensure(buf, off, 1, Env.STATE_MAX_BUFFER_BYTES)
+						buffer.writeu8(buf, off, Env.MANAGED_DELTA_ATTACH)
+						off += 1
+						buf, off, rc = (st.writeValue :: any)(
+							buf,
+							off,
+							refs,
+							rc,
+							curVal,
+							Env.STATE_MAX_BUFFER_BYTES
+						)
+						changedCount += 1
+					elseif managedOp == "delta" and st.writeDelta ~= nil then
+						local entryOff = off
+						buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
+						buf = Codec.ensure(buf, off, 1, Env.STATE_MAX_BUFFER_BYTES)
+						buffer.writeu8(buf, off, Env.MANAGED_DELTA_PATCH)
+						off += 1
+						local ch: boolean
+						ch, buf, off, rc = (st.writeDelta :: any)(
+							buf,
+							off,
+							refs,
+							rc,
+							prevVal,
+							curVal,
+							Env.STATE_MAX_BUFFER_BYTES
+						)
+						if ch then
+							changedCount += 1
+						else
+							off = entryOff
+						end
+					end
+				elseif st.writeDelta ~= nil then
+					local wasDirty, prevVal, curVal = record._consumePairForPlayer(player)
+					if wasDirty then
+						local entryOff = off
+						buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
+						local ch: boolean
+						ch, buf, off, rc = (st.writeDelta :: any)(
+							buf,
+							off,
+							refs,
+							rc,
+							prevVal,
+							curVal,
+							Env.STATE_MAX_BUFFER_BYTES
+						)
+						if ch then
+							changedCount += 1
+						else
+							off = entryOff
+						end
+					end
+				end
+			end
+		end
+	end
+	local singleBuf: buffer?
+	local chunks: { buffer }?
+	buf, singleBuf, chunks = finalizeDeltaFrame(buf, off, changedCount)
+	return buf, singleBuf, chunks, rc
+end
+
 function StateWire.flushStates()
 	if not anyGlobalDirty and not anyPlayerDirty then
 		return
@@ -503,124 +603,42 @@ function StateWire.flushStates()
 			end
 			if hasAnyDirtyPlayer then
 				local totalStates = #serverBinaryStatesById
+				local scratchBuf = Codec.acquireScratch()
 				for player in dirtyPlayers do
 					if hydratedPlayers[player] and playerLifecycle[player] ~= "leaving" then
-						local scratchBuf = Codec.acquireScratch()
 						local refs: { any }? = if serverBinaryHasRefs then {} else nil
-						local rc = 0
-						local singleBuf: buffer? = nil
-						local chunks: { buffer }? = nil
-						local consumedManaged: { { rec: any, op: string, prevLastSent: any } } = {}
-						local encOk, encErr = pcall(function()
-							local buf = scratchBuf
-							local off = 2
-							local changedCount = 0
-							for id = serverBinaryGlobalCount + 1, totalStates do
-								local st = serverBinaryStatesById[id]
-								if st ~= nil and st.key ~= nil then
-									local record = playerStates[st.key]
-									if record ~= nil then
-										if st.managed and record._consumeManagedForPlayer ~= nil then
-											local managedOp, prevVal, curVal =
-												record._consumeManagedForPlayer(player)
-											if managedOp ~= nil then
-												table.insert(consumedManaged, {
-													rec = record,
-													op = managedOp,
-													prevLastSent = prevVal,
-												})
-											end
-											if managedOp == "detach" then
-												buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
-												buf = Codec.ensure(buf, off, 1, Env.STATE_MAX_BUFFER_BYTES)
-												buffer.writeu8(buf, off, Env.MANAGED_DELTA_DETACH)
-												off += 1
-												changedCount += 1
-											elseif managedOp == "attach" and st.writeValue ~= nil then
-												buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
-												buf = Codec.ensure(buf, off, 1, Env.STATE_MAX_BUFFER_BYTES)
-												buffer.writeu8(buf, off, Env.MANAGED_DELTA_ATTACH)
-												off += 1
-												buf, off, rc = (st.writeValue :: any)(
-													buf,
-													off,
-													refs,
-													rc,
-													curVal,
-													Env.STATE_MAX_BUFFER_BYTES
-												)
-												changedCount += 1
-											elseif managedOp == "delta" and st.writeDelta ~= nil then
-												local entryOff = off
-												buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
-												buf = Codec.ensure(buf, off, 1, Env.STATE_MAX_BUFFER_BYTES)
-												buffer.writeu8(buf, off, Env.MANAGED_DELTA_PATCH)
-												off += 1
-												local ch: boolean
-												ch, buf, off, rc = (st.writeDelta :: any)(
-													buf,
-													off,
-													refs,
-													rc,
-													prevVal,
-													curVal,
-													Env.STATE_MAX_BUFFER_BYTES
-												)
-												if ch then
-													changedCount += 1
-												else
-													off = entryOff
-												end
-											end
-										elseif st.writeDelta ~= nil then
-											local wasDirty, prevVal, curVal = record._consumePairForPlayer(player)
-											if wasDirty then
-												local entryOff = off
-												buf, off = Codec.writeU32Compact(buf, off, id, Env.STATE_MAX_BUFFER_BYTES)
-												local ch: boolean
-												ch, buf, off, rc = (st.writeDelta :: any)(
-													buf,
-													off,
-													refs,
-													rc,
-													prevVal,
-													curVal,
-													Env.STATE_MAX_BUFFER_BYTES
-												)
-												if ch then
-													changedCount += 1
-												else
-													off = entryOff
-												end
-											end
-										end
-									end
-								end
+						if #consumedManagedScratch > 0 then
+							table.clear(consumedManagedScratch)
+						end
+						local encOk, outBufOrErr, singleBuf, chunks, rc =
+							pcall(encodePlayerDelta, player, scratchBuf, refs, totalStates, consumedManagedScratch)
+						if encOk then
+							scratchBuf = outBufOrErr :: buffer
+							if singleBuf ~= nil or chunks ~= nil then
+								sendBinaryStateFrames(remote, player, singleBuf, chunks, refs, rc :: number)
 							end
-							buf, singleBuf, chunks = finalizeDeltaFrame(buf, off, changedCount)
-							scratchBuf = buf
-						end)
-						Codec.releaseScratch(scratchBuf)
-						if not encOk then
-							for _, item in ipairs(consumedManaged) do
+						else
+							for _, item in ipairs(consumedManagedScratch) do
 								if item.rec._restoreManagedOpForPlayer ~= nil then
 									item.rec._restoreManagedOpForPlayer(player, item.op, item.prevLastSent)
 								end
 							end
-							if #consumedManaged > 0 then
+							if #consumedManagedScratch > 0 then
 								anyPlayerDirty = true
 							end
 							Env.logWarn(
 								"[RoGrid] Failed to encode player state delta for "
 									.. tostring(player)
 									.. ": "
-									.. tostring(encErr)
+									.. tostring(outBufOrErr)
 							)
-						elseif singleBuf ~= nil or chunks ~= nil then
-							sendBinaryStateFrames(remote, player, singleBuf, chunks, refs, rc)
 						end
 					end
 				end
+				if #consumedManagedScratch > 0 then
+					table.clear(consumedManagedScratch)
+				end
+				Codec.releaseScratch(scratchBuf)
 			end
 		end
 		return
@@ -698,16 +716,17 @@ end
 
 StateWire.runWatcher = runWatcher
 
-function StateWire.addWatcher(
+local function registerListener<E>(
+	map: { [string]: { E } },
 	watchKey: string,
-	fn: (value: any, previous: any?) -> ()
-): (WatcherEntry, StateConnection)
-	local list = clientWatchers[watchKey]
+	fn: any
+): (E, StateConnection)
+	local list = map[watchKey]
 	if list == nil then
 		list = {}
-		clientWatchers[watchKey] = list
+		map[watchKey] = list
 	end
-	local entry: WatcherEntry = {
+	local entry: any = {
 		fn = fn,
 		active = true,
 	}
@@ -719,19 +738,26 @@ function StateWire.addWatcher(
 				return
 			end
 			entry.active = false
-			local currentList = clientWatchers[watchKey]
+			local currentList = map[watchKey]
 			if currentList ~= nil then
 				local idx = table.find(currentList, entry)
 				if idx ~= nil then
 					table.remove(currentList, idx)
 				end
 				if #currentList == 0 then
-					clientWatchers[watchKey] = nil
+					map[watchKey] = nil
 				end
 			end
 		end,
 	})
-	return entry, conn
+	return entry :: E, conn
+end
+
+function StateWire.addWatcher(
+	watchKey: string,
+	fn: (value: any, previous: any?) -> ()
+): (WatcherEntry, StateConnection)
+	return registerListener(clientWatchers, watchKey, fn)
 end
 
 local function runSubscriber(entry: SubscriberEntry, storeKey: string, nextVal: any, ready: boolean)
@@ -768,35 +794,8 @@ function StateWire.addSubscriber(
 	watchKey: string,
 	fn: (value: any, ready: boolean) -> ()
 ): StateConnection
-	local list = clientSubscribers[watchKey]
-	if list == nil then
-		list = {}
-		clientSubscribers[watchKey] = list
-	end
-	local entry: SubscriberEntry = {
-		fn = fn,
-		active = true,
-	}
-	table.insert(list, entry)
-
-	return table.freeze({
-		Disconnect = function(_self: any)
-			if not entry.active then
-				return
-			end
-			entry.active = false
-			local currentList = clientSubscribers[watchKey]
-			if currentList ~= nil then
-				local idx = table.find(currentList, entry)
-				if idx ~= nil then
-					table.remove(currentList, idx)
-				end
-				if #currentList == 0 then
-					clientSubscribers[watchKey] = nil
-				end
-			end
-		end,
-	})
+	local _entry, conn = registerListener(clientSubscribers, watchKey, fn)
+	return conn
 end
 
 local function dispatchWatcherList(
@@ -862,6 +861,59 @@ local function flushInitialMapHydrations()
 		if view.onInitialHydration ~= nil then
 			view.onInitialHydration()
 		end
+	end
+end
+
+local function finalizeClientHydration(
+	alreadyHydrated: boolean,
+	pendingInitialSubs: { { key: string, val: any } },
+	pendingWatcherEvents: { { key: string, nextVal: any, prevVal: any } },
+	pendingDetachSubs: { string },
+	pendingManagedWake: { string }
+)
+	clientHydrated = true
+	-- Capture watcher lists BEFORE any subscriber/watcher callback runs so newly
+	-- registered watchers inside callbacks (which fire their own initial value)
+	-- are never double-fired by this hydration pass.
+	local initialWatcherSnaps: { [string]: { WatcherEntry } } = {}
+	if not alreadyHydrated then
+		for _, item in ipairs(pendingInitialSubs) do
+			local wList = clientWatchers[item.key]
+			if wList ~= nil and #wList > 0 then
+				initialWatcherSnaps[item.key] = table.clone(wList)
+			end
+		end
+	end
+	local eventWatcherSnaps: { { WatcherEntry }? } = {}
+	for i, ev in ipairs(pendingWatcherEvents) do
+		local wList = clientWatchers[ev.key]
+		if wList ~= nil and #wList > 0 then
+			eventWatcherSnaps[i] = table.clone(wList)
+		end
+	end
+	if not alreadyHydrated then
+		flushInitialMapHydrations()
+		for _, item in ipairs(pendingInitialSubs) do
+			dispatchWatcherList(initialWatcherSnaps[item.key], item.key, item.val, nil)
+			notifySubscribers(item.key, item.val, true)
+		end
+	end
+	for i, ev in ipairs(pendingWatcherEvents) do
+		local mapView = clientMapViews[ev.key]
+		if mapView ~= nil and mapView.onWireUpdate ~= nil then
+			mapView.onWireUpdate(ev.nextVal)
+		end
+		dispatchWatcherList(eventWatcherSnaps[i], ev.key, ev.nextVal, ev.prevVal)
+		notifySubscribers(ev.key, ev.nextVal, true)
+	end
+	for _, dKey in ipairs(pendingDetachSubs) do
+		notifySubscribers("player:" .. dKey, nil, false)
+	end
+	if not alreadyHydrated then
+		resumeHydrationWaiters()
+	end
+	for _, mKey in ipairs(pendingManagedWake) do
+		wakeManagedWaiters(mKey)
 	end
 end
 
@@ -1084,50 +1136,13 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 				if off ~= len then
 					error("trailing bytes in state snapshot", 0)
 				end
-				clientHydrated = true
-				-- Capture watcher lists BEFORE any subscriber/watcher callback runs so newly
-				-- registered watchers inside callbacks (which fire their own initial value)
-				-- are never double-fired by this hydration pass.
-				local initialWatcherSnaps: { [string]: { WatcherEntry } } = {}
-				if not alreadyHydrated then
-					for _, item in ipairs(pendingInitialSubs) do
-						local wList = clientWatchers[item.key]
-						if wList ~= nil and #wList > 0 then
-							initialWatcherSnaps[item.key] = table.clone(wList)
-						end
-					end
-				end
-				local eventWatcherSnaps: { { WatcherEntry }? } = {}
-				for i, ev in ipairs(pendingWatcherEvents) do
-					local wList = clientWatchers[ev.key]
-					if wList ~= nil and #wList > 0 then
-						eventWatcherSnaps[i] = table.clone(wList)
-					end
-				end
-				if not alreadyHydrated then
-					flushInitialMapHydrations()
-					for _, item in ipairs(pendingInitialSubs) do
-						dispatchWatcherList(initialWatcherSnaps[item.key], item.key, item.val, nil)
-						notifySubscribers(item.key, item.val, true)
-					end
-				end
-				for i, ev in ipairs(pendingWatcherEvents) do
-					local mapView = clientMapViews[ev.key]
-					if mapView ~= nil and mapView.onWireUpdate ~= nil then
-						mapView.onWireUpdate(ev.nextVal)
-					end
-					dispatchWatcherList(eventWatcherSnaps[i], ev.key, ev.nextVal, ev.prevVal)
-					notifySubscribers(ev.key, ev.nextVal, true)
-				end
-				for _, dKey in ipairs(pendingDetachSubs) do
-					notifySubscribers("player:" .. dKey, nil, false)
-				end
-				if not alreadyHydrated then
-					resumeHydrationWaiters()
-				end
-				for _, mKey in ipairs(pendingManagedWake) do
-					wakeManagedWaiters(mKey)
-				end
+				finalizeClientHydration(
+					alreadyHydrated,
+					pendingInitialSubs,
+					pendingWatcherEvents,
+					pendingDetachSubs,
+					pendingManagedWake
+				)
 			end)
 			if not ok then
 				Env.logWarn("[RoGrid] Failed to decode binary state snapshot: " .. tostring(err))
@@ -1371,50 +1386,13 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 						end
 					end
 				end
-				clientHydrated = true
-				-- Capture watcher lists BEFORE any subscriber/watcher callback runs so newly
-				-- registered watchers inside callbacks (which fire their own initial value)
-				-- are never double-fired by this hydration pass.
-				local initialWatcherSnaps: { [string]: { WatcherEntry } } = {}
-				if not alreadyHydrated then
-					for _, item in ipairs(pendingInitialSubs) do
-						local wList = clientWatchers[item.key]
-						if wList ~= nil and #wList > 0 then
-							initialWatcherSnaps[item.key] = table.clone(wList)
-						end
-					end
-				end
-				local eventWatcherSnaps: { { WatcherEntry }? } = {}
-				for i, ev in ipairs(pendingWatcherEvents) do
-					local wList = clientWatchers[ev.key]
-					if wList ~= nil and #wList > 0 then
-						eventWatcherSnaps[i] = table.clone(wList)
-					end
-				end
-				if not alreadyHydrated then
-					flushInitialMapHydrations()
-					for _, item in ipairs(pendingInitialSubs) do
-						dispatchWatcherList(initialWatcherSnaps[item.key], item.key, item.val, nil)
-						notifySubscribers(item.key, item.val, true)
-					end
-				end
-				for i, ev in ipairs(pendingWatcherEvents) do
-					local mapView = clientMapViews[ev.key]
-					if mapView ~= nil and mapView.onWireUpdate ~= nil then
-						mapView.onWireUpdate(ev.nextVal)
-					end
-					dispatchWatcherList(eventWatcherSnaps[i], ev.key, ev.nextVal, ev.prevVal)
-					notifySubscribers(ev.key, ev.nextVal, true)
-				end
-				for _, dKey in ipairs(pendingDetachSubs) do
-					notifySubscribers("player:" .. dKey, nil, false)
-				end
-				if not alreadyHydrated then
-					resumeHydrationWaiters()
-				end
-				for _, mKey in ipairs(pendingManagedWake) do
-					wakeManagedWaiters(mKey)
-				end
+				finalizeClientHydration(
+					alreadyHydrated,
+					pendingInitialSubs,
+					pendingWatcherEvents,
+					pendingDetachSubs,
+					pendingManagedWake
+				)
 			elseif msgType == "delta" and type(payload) == "table" then
 				if not clientHydrated then
 					return

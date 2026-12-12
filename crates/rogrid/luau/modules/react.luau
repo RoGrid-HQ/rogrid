@@ -24,181 +24,72 @@ local function assertReact(React: any)
 	)
 end
 
-local function useState<T>(React: any, proxy: RoGrid.ClientStateProxy<T>): T?
+local function useSubscription<T>(
+	React: any,
+	proxy: any,
+	key: any,
+	hasKey: boolean,
+	readValue: () -> T?,
+	subscribeFn: ((T?, boolean) -> ()) -> RoGrid.StateConnection
+): (T?, boolean)
 	assertReact(React)
 	local snap: Snapshot<T>, setSnap = React.useState(function(): Snapshot<T>
 		return {
 			proxy = proxy,
-			key = nil,
-			value = proxy.peek(),
+			key = key,
+			value = readValue(),
 			ready = proxy.isReady(),
 		}
 	end)
 
-	React.useEffect(function()
-		local conn = proxy.subscribe(function(nextValue: T?, nextReady: boolean)
+	local deps: { any } = if hasKey then { proxy, key } else { proxy }
+	React.useEffect(function(): (() -> ())?
+		local function update(nextValue: T?, nextReady: boolean)
 			setSnap(function(prev: Snapshot<T>): Snapshot<T>
-				if prev.proxy == proxy and prev.value == nextValue and prev.ready == nextReady then
+				if prev.proxy == proxy and prev.key == key and prev.value == nextValue and prev.ready == nextReady then
 					return prev
 				end
-				return { proxy = proxy, key = nil, value = nextValue, ready = nextReady }
+				return { proxy = proxy, key = key, value = nextValue, ready = nextReady }
 			end)
-		end)
-		local latestVal = proxy.peek()
-		local latestReady = proxy.isReady()
-		setSnap(function(prev: Snapshot<T>): Snapshot<T>
-			if prev.proxy == proxy and prev.value == latestVal and prev.ready == latestReady then
-				return prev
-			end
-			return { proxy = proxy, key = nil, value = latestVal, ready = latestReady }
-		end)
+		end
+		if hasKey and key == nil then
+			update(nil, proxy.isReady())
+			return nil
+		end
+		local conn = subscribeFn(update)
+		update(readValue(), proxy.isReady())
 		return function()
 			conn:Disconnect()
 		end
-	end, { proxy })
+	end, deps)
 
-	if snap.proxy ~= proxy then
-		return proxy.peek()
-	end
-	return snap.value
-end
-
-local function useManagedState<T>(React: any, proxy: RoGrid.ClientManagedStateProxy<T>): (T?, boolean)
-	assertReact(React)
-	local snap: Snapshot<T>, setSnap = React.useState(function(): Snapshot<T>
-		return {
-			proxy = proxy,
-			key = nil,
-			value = proxy.peek(),
-			ready = proxy.isReady(),
-		}
-	end)
-
-	React.useEffect(function()
-		local conn = proxy.subscribe(function(nextValue: T?, nextReady: boolean)
-			setSnap(function(prev: Snapshot<T>): Snapshot<T>
-				if prev.proxy == proxy and prev.value == nextValue and prev.ready == nextReady then
-					return prev
-				end
-				return { proxy = proxy, key = nil, value = nextValue, ready = nextReady }
-			end)
-		end)
-		local latestVal = proxy.peek()
-		local latestReady = proxy.isReady()
-		setSnap(function(prev: Snapshot<T>): Snapshot<T>
-			if prev.proxy == proxy and prev.value == latestVal and prev.ready == latestReady then
-				return prev
-			end
-			return { proxy = proxy, key = nil, value = latestVal, ready = latestReady }
-		end)
-		return function()
-			conn:Disconnect()
-		end
-	end, { proxy })
-
-	if snap.proxy ~= proxy then
-		return proxy.peek(), proxy.isReady()
+	if snap.proxy ~= proxy or snap.key ~= key then
+		return readValue(), proxy.isReady()
 	end
 	return snap.value, snap.ready
 end
 
+local function useState<T>(React: any, proxy: RoGrid.ClientStateProxy<T>): T?
+	local value = useSubscription(React, proxy, nil, false, proxy.peek, proxy.subscribe)
+	return value
+end
+
+local function useManagedState<T>(React: any, proxy: RoGrid.ClientManagedStateProxy<T>): (T?, boolean)
+	return useSubscription(React, proxy, nil, false, proxy.peek, proxy.subscribe)
+end
+
 local function useMap<K, T>(React: any, map: RoGrid.ClientMapProxy<K, T>): { [K]: T }?
-	assertReact(React)
-	local snap: Snapshot<{ [K]: T }>, setSnap = React.useState(function(): Snapshot<{ [K]: T }>
-		return {
-			proxy = map,
-			key = nil,
-			value = map.peekAll(),
-			ready = map.isReady(),
-		}
-	end)
-
-	React.useEffect(function()
-		local conn = map.subscribe(function(nextAll: { [K]: T }?, nextReady: boolean)
-			setSnap(function(prev: Snapshot<{ [K]: T }>): Snapshot<{ [K]: T }>
-				if prev.proxy == map and prev.value == nextAll and prev.ready == nextReady then
-					return prev
-				end
-				return { proxy = map, key = nil, value = nextAll, ready = nextReady }
-			end)
-		end)
-		local latestAll = map.peekAll()
-		local latestReady = map.isReady()
-		setSnap(function(prev: Snapshot<{ [K]: T }>): Snapshot<{ [K]: T }>
-			if prev.proxy == map and prev.value == latestAll and prev.ready == latestReady then
-				return prev
-			end
-			return { proxy = map, key = nil, value = latestAll, ready = latestReady }
-		end)
-		return function()
-			conn:Disconnect()
-		end
-	end, { map })
-
-	if snap.proxy ~= map then
-		return map.peekAll()
-	end
-	return snap.value
+	local value = useSubscription(React, map, nil, false, map.peekAll, map.subscribe)
+	return value
 end
 
 local function useMapEntry<K, T>(React: any, map: RoGrid.ClientMapProxy<K, T>, key: K?): T?
-	assertReact(React)
-	local snap: Snapshot<T>, setSnap = React.useState(function(): Snapshot<T>
-		return {
-			proxy = map,
-			key = key,
-			value = if key ~= nil then map.peek(key) else nil,
-			ready = map.isReady(),
-		}
-	end)
-
-	React.useEffect(function(): (() -> ())?
-		if key == nil then
-			local latestReady = map.isReady()
-			setSnap(function(prev: Snapshot<T>): Snapshot<T>
-				if prev.proxy == map and prev.key == nil and prev.value == nil and prev.ready == latestReady then
-					return prev
-				end
-				return { proxy = map, key = nil, value = nil, ready = latestReady }
-			end)
-			return nil
-		end
-		local activeKey = key
-		local conn = map.subscribeKey(activeKey, function(nextValue: T?, nextReady: boolean)
-			setSnap(function(prev: Snapshot<T>): Snapshot<T>
-				if
-					prev.proxy == map
-					and prev.key == activeKey
-					and prev.value == nextValue
-					and prev.ready == nextReady
-				then
-					return prev
-				end
-				return { proxy = map, key = activeKey, value = nextValue, ready = nextReady }
-			end)
-		end)
-		local latestVal = map.peek(activeKey)
-		local latestReady = map.isReady()
-		setSnap(function(prev: Snapshot<T>): Snapshot<T>
-			if
-				prev.proxy == map
-				and prev.key == activeKey
-				and prev.value == latestVal
-				and prev.ready == latestReady
-			then
-				return prev
-			end
-			return { proxy = map, key = activeKey, value = latestVal, ready = latestReady }
-		end)
-		return function()
-			conn:Disconnect()
-		end
-	end, { map :: any, key :: any })
-
-	if snap.proxy ~= map or snap.key ~= key then
+	local value = useSubscription(React, map, key, true, function(): T?
 		return if key ~= nil then map.peek(key) else nil
-	end
-	return snap.value
+	end, function(onChange: (T?, boolean) -> ())
+		return map.subscribeKey(key :: K, onChange)
+	end)
+	return value
 end
 
 local function create(React: any): ReactHooks

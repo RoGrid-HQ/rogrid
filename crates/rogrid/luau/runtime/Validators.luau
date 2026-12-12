@@ -43,6 +43,14 @@ local function formatPreview(v: any): string
 	return sanitized
 end
 
+local function callGetComponents(cf: any)
+	return cf:GetComponents()
+end
+
+local function getField(obj: any, field: string): any
+	return obj[field]
+end
+
 local function checkFiniteCFrame(cf: any): boolean
 	if type(cf) == "table" and type(cf.GetComponents) ~= "function" then
 		-- Minimal mock CFrame table without GetComponents
@@ -57,9 +65,7 @@ local function checkFiniteCFrame(cf: any): boolean
 		end
 		return true
 	end
-	local ok, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12 = pcall(function()
-		return cf:GetComponents()
-	end)
+	local ok, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12 = pcall(callGetComponents, cf)
 	if not ok then
 		return false
 	end
@@ -417,7 +423,9 @@ function Validators.instance(className: string): Validator
 	return fn
 end
 
-local function matchesEnumType(v: any, enumType: any, enumName: string): boolean
+local cachedEnumValidators: { [string]: Validator } = {}
+
+local function matchesEnumType(v: any, enumType: any, enumName: string, robloxEnum: any): boolean
 	if enumType == nil then
 		return false
 	end
@@ -426,16 +434,12 @@ local function matchesEnumType(v: any, enumType: any, enumName: string): boolean
 		return enumType == enumName or enumType == "Enum." .. enumName
 	end
 
-	local okGlobal, robloxEnum = pcall(function()
-		return (Enum :: any)[enumName]
-	end)
-	if okGlobal and robloxEnum ~= nil and enumType == robloxEnum then
+	if robloxEnum ~= nil and enumType == robloxEnum then
 		return true
 	end
 
 	if type(enumType) == "table" then
-		local tableName = (enumType :: any).Name
-		if tableName == enumName then
+		if (enumType :: any).Name == enumName then
 			return true
 		end
 	end
@@ -445,9 +449,7 @@ local function matchesEnumType(v: any, enumType: any, enumName: string): boolean
 		return true
 	end
 
-	local okItemName, itemName = pcall(function()
-		return (v :: any).Name
-	end)
+	local okItemName, itemName = pcall(getField, v, "Name")
 	if okItemName and type(itemName) == "string" then
 		if tostring(v) == "Enum." .. enumName .. "." .. itemName then
 			return true
@@ -458,7 +460,13 @@ local function matchesEnumType(v: any, enumType: any, enumName: string): boolean
 end
 
 function Validators.enum(enumName: string): Validator
-	return function(v: any): (boolean, string?)
+	local cached = cachedEnumValidators[enumName]
+	if cached ~= nil then
+		return cached
+	end
+	local okGlobal, robloxEnum = pcall(getField, Enum, enumName)
+	local resolvedEnum = if okGlobal then robloxEnum else nil
+	local fn = function(v: any): (boolean, string?)
 		local actualType = getTypeName(v)
 		local isMockEnumItem = customTypeof ~= nil
 			and type(v) == "table"
@@ -468,15 +476,15 @@ function Validators.enum(enumName: string): Validator
 			return false, "expected Enum." .. enumName .. ", got " .. actualType
 		end
 
-		local okEnumType, enumType = pcall(function()
-			return (v :: any).EnumType
-		end)
-		if not okEnumType or not matchesEnumType(v, enumType, enumName) then
+		local okEnumType, enumType = pcall(getField, v, "EnumType")
+		if not okEnumType or not matchesEnumType(v, enumType, enumName, resolvedEnum) then
 			return false, "expected Enum." .. enumName .. ", got " .. formatPreview(v)
 		end
 
 		return true, nil
 	end
+	cachedEnumValidators[enumName] = fn
+	return fn
 end
 
 function Validators.enumItem(enumName: string, itemName: string): Validator
@@ -486,9 +494,7 @@ function Validators.enumItem(enumName: string, itemName: string): Validator
 		if not ok then
 			return false, err
 		end
-		local okName, actualName = pcall(function()
-			return (v :: any).Name
-		end)
+		local okName, actualName = pcall(getField, v, "Name")
 		if not okName or actualName ~= itemName then
 			return false,
 				"expected Enum." .. enumName .. "." .. itemName .. ", got " .. formatPreview(actualName)
@@ -503,71 +509,6 @@ function Validators.optional(inner: Validator): Validator
 			return true, nil
 		end
 		return inner(v)
-	end
-end
-
-function Validators.array(elemValidator: Validator): Validator
-	return function(v: any): (boolean, string?)
-		if type(v) ~= "table" then
-			return false, "expected array table, got " .. type(v)
-		end
-		local count = 0
-		for k in pairs(v) do
-			if type(k) ~= "number" or k ~= k or k < 1 or k % 1 ~= 0 or k == math.huge then
-				return false, "expected dense array, invalid key: " .. formatPreview(k)
-			end
-			count += 1
-		end
-		for i = 1, count do
-			local elem = (v :: { [any]: any })[i]
-			if elem == nil then
-				return false, "expected dense array, hole at index " .. tostring(i)
-			end
-			local ok, err = elemValidator(elem)
-			if not ok then
-				return false, "array[" .. tostring(i) .. "]: " .. (err or "invalid")
-			end
-		end
-		return true, nil
-	end
-end
-
-function Validators.map(keyValidator: Validator, valValidator: Validator): Validator
-	return function(v: any): (boolean, string?)
-		if type(v) ~= "table" then
-			return false, "expected map table, got " .. type(v)
-		end
-		for k, val in pairs(v) do
-			local okKey, errKey = keyValidator(k)
-			if not okKey then
-				return false, "map key: " .. (errKey or "invalid")
-			end
-			local okVal, errVal = valValidator(val)
-			if not okVal then
-				return false, "map[" .. formatPreview(k) .. "]: " .. (errVal or "invalid")
-			end
-		end
-		return true, nil
-	end
-end
-
-function Validators.record(fields: { [string]: Validator }): Validator
-	return function(v: any): (boolean, string?)
-		if type(v) ~= "table" then
-			return false, "expected record table, got " .. type(v)
-		end
-		for k in pairs(v) do
-			if type(k) ~= "string" or fields[k] == nil then
-				return false, "unexpected field: " .. formatPreview(k)
-			end
-		end
-		for fieldName, fieldValidator in pairs(fields) do
-			local ok, err = fieldValidator((v :: { [string]: any })[fieldName])
-			if not ok then
-				return false, "field '" .. fieldName .. "': " .. (err or "invalid")
-			end
-		end
-		return true, nil
 	end
 end
 
@@ -608,16 +549,22 @@ local function callChildValidator(validator: Validator, value: any): (boolean, s
 	return validOk == true, validErr
 end
 
-function Validators.plainArray(elemValidator: Validator): Validator
+local function makeArray(elemValidator: Validator, plain: boolean): Validator
 	return function(v: any): (boolean, string?)
-		local okEnter, errEnter = enterPlainTable(v, "array")
-		if not okEnter then
-			return false, errEnter
+		if plain then
+			local okEnter, errEnter = enterPlainTable(v, "array")
+			if not okEnter then
+				return false, errEnter
+			end
+		elseif type(v) ~= "table" then
+			return false, "expected array table, got " .. type(v)
 		end
 		local count = 0
 		for k in pairs(v) do
 			if type(k) ~= "number" or k ~= k or k < 1 or k % 1 ~= 0 or k == math.huge then
-				leavePlainTable(v)
+				if plain then
+					leavePlainTable(v)
+				end
 				return false, "expected dense array, invalid key: " .. formatPreview(k)
 			end
 			count += 1
@@ -625,65 +572,116 @@ function Validators.plainArray(elemValidator: Validator): Validator
 		for i = 1, count do
 			local elem = (v :: { [any]: any })[i]
 			if elem == nil then
-				leavePlainTable(v)
+				if plain then
+					leavePlainTable(v)
+				end
 				return false, "expected dense array, hole at index " .. tostring(i)
 			end
-			local ok, err = callChildValidator(elemValidator, elem)
+			local ok, err = if plain then callChildValidator(elemValidator, elem) else elemValidator(elem)
 			if not ok then
-				leavePlainTable(v)
+				if plain then
+					leavePlainTable(v)
+				end
 				return false, "array[" .. tostring(i) .. "]: " .. (err or "invalid")
 			end
 		end
-		leavePlainTable(v)
+		if plain then
+			leavePlainTable(v)
+		end
 		return true, nil
 	end
 end
 
-function Validators.plainMap(keyValidator: Validator, valValidator: Validator): Validator
+local function makeMap(keyValidator: Validator, valValidator: Validator, plain: boolean): Validator
 	return function(v: any): (boolean, string?)
-		local okEnter, errEnter = enterPlainTable(v, "map")
-		if not okEnter then
-			return false, errEnter
+		if plain then
+			local okEnter, errEnter = enterPlainTable(v, "map")
+			if not okEnter then
+				return false, errEnter
+			end
+		elseif type(v) ~= "table" then
+			return false, "expected map table, got " .. type(v)
 		end
 		for k, val in pairs(v) do
-			local okKey, errKey = callChildValidator(keyValidator, k)
+			local okKey, errKey = if plain then callChildValidator(keyValidator, k) else keyValidator(k)
 			if not okKey then
-				leavePlainTable(v)
+				if plain then
+					leavePlainTable(v)
+				end
 				return false, "map key: " .. (errKey or "invalid")
 			end
-			local okVal, errVal = callChildValidator(valValidator, val)
+			local okVal, errVal = if plain then callChildValidator(valValidator, val) else valValidator(val)
 			if not okVal then
-				leavePlainTable(v)
+				if plain then
+					leavePlainTable(v)
+				end
 				return false, "map[" .. formatPreview(k) .. "]: " .. (errVal or "invalid")
 			end
 		end
-		leavePlainTable(v)
+		if plain then
+			leavePlainTable(v)
+		end
 		return true, nil
 	end
 end
 
-function Validators.plainRecord(fields: { [string]: Validator }): Validator
+local function makeRecord(fields: { [string]: Validator }, plain: boolean): Validator
 	return function(v: any): (boolean, string?)
-		local okEnter, errEnter = enterPlainTable(v, "record")
-		if not okEnter then
-			return false, errEnter
+		if plain then
+			local okEnter, errEnter = enterPlainTable(v, "record")
+			if not okEnter then
+				return false, errEnter
+			end
+		elseif type(v) ~= "table" then
+			return false, "expected record table, got " .. type(v)
 		end
 		for k in pairs(v) do
 			if type(k) ~= "string" or fields[k] == nil then
-				leavePlainTable(v)
+				if plain then
+					leavePlainTable(v)
+				end
 				return false, "unexpected field: " .. formatPreview(k)
 			end
 		end
 		for fieldName, fieldValidator in pairs(fields) do
-			local ok, err = callChildValidator(fieldValidator, (v :: { [string]: any })[fieldName])
+			local fieldVal = (v :: { [string]: any })[fieldName]
+			local ok, err = if plain then callChildValidator(fieldValidator, fieldVal) else fieldValidator(fieldVal)
 			if not ok then
-				leavePlainTable(v)
+				if plain then
+					leavePlainTable(v)
+				end
 				return false, "field '" .. fieldName .. "': " .. (err or "invalid")
 			end
 		end
-		leavePlainTable(v)
+		if plain then
+			leavePlainTable(v)
+		end
 		return true, nil
 	end
+end
+
+function Validators.array(elemValidator: Validator): Validator
+	return makeArray(elemValidator, false)
+end
+
+function Validators.map(keyValidator: Validator, valValidator: Validator): Validator
+	return makeMap(keyValidator, valValidator, false)
+end
+
+function Validators.record(fields: { [string]: Validator }): Validator
+	return makeRecord(fields, false)
+end
+
+function Validators.plainArray(elemValidator: Validator): Validator
+	return makeArray(elemValidator, true)
+end
+
+function Validators.plainMap(keyValidator: Validator, valValidator: Validator): Validator
+	return makeMap(keyValidator, valValidator, true)
+end
+
+function Validators.plainRecord(fields: { [string]: Validator }): Validator
+	return makeRecord(fields, true)
 end
 
 function Validators.union(variants: { Validator }): Validator

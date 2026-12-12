@@ -102,17 +102,9 @@ fn compute_client_relative_path(
     // - Regular file `ui/Notifications.luau` -> parent is `Client/ui` (dir = ["ui"])
     // - Init file `ui/init.luau` -> `script` IS `Client/ui`, so `script.Parent` is `Client` (dir = [])
     let from_parts: Vec<&str> = from_module.split('/').filter(|s| !s.is_empty()).collect();
-    let base_dir: &[&str] = if from_is_init {
-        if from_parts.len() <= 1 {
-            &[]
-        } else {
-            &from_parts[..from_parts.len() - 1]
-        }
-    } else if from_parts.len() <= 1 {
-        &[]
-    } else {
-        &from_parts[..from_parts.len() - 1]
-    };
+    let base_dir: &[&str] = from_parts
+        .split_last()
+        .map_or(&[][..], |(_, parent)| parent);
 
     let target_parts: Vec<&str> = target_module.split('/').filter(|s| !s.is_empty()).collect();
 
@@ -172,6 +164,13 @@ pub struct RewriteOutput {
     pub rogrid_submodules: Vec<String>,
 }
 
+/// Walks `ast` once to collect every string-literal `require(...)` call.
+pub fn find_requires(ast: &Ast) -> Vec<RequireOccurrence> {
+    let mut finder = RequireFinder { found: Vec::new() };
+    finder.visit_ast(ast);
+    finder.found
+}
+
 /// Rewrites all `@alias` string literals inside `require("...")` while preserving
 /// exact line numbers, comments, and formatting 1:1 with `src/`.
 #[allow(clippy::too_many_arguments)]
@@ -185,9 +184,31 @@ pub fn rewrite_module(
     project_root: &Path,
     config: &RoGridConfig,
 ) -> RewriteOutput {
-    let mut finder = RequireFinder { found: Vec::new() };
-    finder.visit_ast(ast);
+    rewrite_module_with_requires(
+        source,
+        &find_requires(ast),
+        realm,
+        module_path,
+        is_init,
+        source_file,
+        project_root,
+        config,
+    )
+}
 
+/// Like `rewrite_module`, reusing pre-collected `require(...)` occurrences from Pass 1
+/// to avoid a second full-AST traversal.
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_module_with_requires(
+    source: &str,
+    found: &[RequireOccurrence],
+    realm: Realm,
+    module_path: &str,
+    is_init: bool,
+    source_file: &Path,
+    project_root: &Path,
+    config: &RoGridConfig,
+) -> RewriteOutput {
     let mut edits: Vec<ByteEdit> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut net_imports: Vec<NetImportRef> = Vec::new();
@@ -204,7 +225,7 @@ pub fn rewrite_module(
         .server_packages_dir(project_root, config)
         .unwrap_or_else(|| project_root.join(config.resolved_server_packages_rel()));
 
-    for occ in finder.found {
+    for occ in found {
         let req = occ.raw_literal.as_str();
         let span = token_span(&occ.token);
 
@@ -909,26 +930,26 @@ pub fn extract_top_level_requires(
     out
 }
 
-/// Finds every `require("@rogrid")` and `require("@rogrid/{profilestore,lapis,lyra}")`
-/// occurrence anywhere in the AST so non-canonical or duplicate bindings
-/// (`require("@rogrid") :: any`, inline `require("@rogrid/profilestore").store(...)`, nested requires)
-/// are diagnosed instead of silently dropping endpoints or DataStore state declarations.
-pub fn find_rogrid_and_datastore_requires(
-    ast: &Ast,
-) -> Vec<(String, usize, crate::diagnostics::SourceSpan)> {
-    let mut finder = RequireFinder { found: Vec::new() };
-    finder.visit_ast(ast);
-    finder
-        .found
-        .into_iter()
+/// Filters pre-collected `require(...)` occurrences for `@rogrid` and bundled DataStore
+/// submodules so non-canonical bindings are diagnosed without a second AST traversal.
+pub fn filter_rogrid_and_datastore_requires(
+    requires: &[RequireOccurrence],
+) -> impl Iterator<Item = (&str, usize, crate::diagnostics::SourceSpan)> {
+    requires
+        .iter()
         .filter(|occ| {
             matches!(
                 occ.raw_literal.as_str(),
                 "@rogrid" | "@rogrid/profilestore" | "@rogrid/lapis" | "@rogrid/lyra"
             )
         })
-        .map(|occ| (occ.raw_literal, occ.start_byte, token_span(&occ.token)))
-        .collect()
+        .map(|occ| {
+            (
+                occ.raw_literal.as_str(),
+                occ.start_byte,
+                token_span(&occ.token),
+            )
+        })
 }
 
 pub fn resolve_alias_to_key(raw: &str) -> Option<(Realm, String)> {
