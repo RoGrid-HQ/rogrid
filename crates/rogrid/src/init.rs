@@ -264,8 +264,8 @@ name = "{project_name}"
     // 2. .gitignore (merge cleanly if already present)
     update_gitignore(&project_root, pm)?;
 
-    // 3. .vscode/settings.json (hide .rogrid/out/ and point Luau-LSP at .rogrid/sourcemap.json)
-    write_vscode_settings(&project_root)?;
+    // 3. .vscode/settings.json (hide .rogrid/out/, ignore package internals, and point Luau-LSP at .rogrid/sourcemap.json)
+    write_vscode_settings(&project_root, pm)?;
 
     // 4. Starter src/ files (only write if absent so existing code is never clobbered)
     write_if_missing(
@@ -421,7 +421,10 @@ fn update_gitignore(project_root: &Path, pm: PackageManagerKind) -> Result<(), V
     write_init_file(&gitignore_path, &out)
 }
 
-fn write_vscode_settings(project_root: &Path) -> Result<(), Vec<Diagnostic>> {
+fn write_vscode_settings(
+    project_root: &Path,
+    pm: PackageManagerKind,
+) -> Result<(), Vec<Diagnostic>> {
     let settings_path = project_root.join(".vscode").join("settings.json");
     let mut obj: Map<String, Value> = if settings_path.exists() {
         fs::read_to_string(&settings_path)
@@ -440,13 +443,26 @@ fn write_vscode_settings(project_root: &Path) -> Result<(), Vec<Diagnostic>> {
         json!(".rogrid/sourcemap.json"),
     );
 
-    // Ensure `.rogrid/out/**` is ignored by Luau-LSP without clobbering existing globs
+    // Ensure generated output and third-party package internals are ignored by Luau-LSP
+    // without clobbering existing globs (package types still resolve via the sourcemap).
     let mut ignore_globs: Vec<Value> = obj
         .get("luau-lsp.ignoreGlobs")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    for glob in [".rogrid/out/**", ".rogrid/.staging-*/**"] {
+    let mut required_globs = vec![".rogrid/out/**", ".rogrid/.staging-*/**"];
+    match pm {
+        PackageManagerKind::Pesde => {
+            required_globs.push("roblox_packages/**");
+            required_globs.push("roblox_server_packages/**");
+            required_globs.push("luau_packages/**");
+        }
+        PackageManagerKind::Wally | PackageManagerKind::None => {
+            required_globs.push("Packages/**");
+            required_globs.push("ServerPackages/**");
+        }
+    }
+    for glob in required_globs {
         if !ignore_globs.iter().any(|v| v.as_str() == Some(glob)) {
             ignore_globs.push(json!(glob));
         }

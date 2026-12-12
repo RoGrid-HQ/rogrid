@@ -49,6 +49,15 @@ fn init_scaffolds_project_vscode_settings_stubs_and_builds_rbxl() {
         ".rogrid/sourcemap.json"
     );
     assert_eq!(vscode["luau-lsp.sourcemap.autogenerate"], false);
+    assert_eq!(
+        vscode["luau-lsp.ignoreGlobs"],
+        serde_json::json!([
+            ".rogrid/out/**",
+            ".rogrid/.staging-*/**",
+            "Packages/**",
+            "ServerPackages/**"
+        ])
+    );
     assert_eq!(vscode["search.exclude"]["**/.rogrid/out"], true);
     assert_eq!(vscode["files.watcherExclude"]["**/.rogrid/out/**"], true);
 
@@ -70,6 +79,74 @@ fn init_scaffolds_project_vscode_settings_stubs_and_builds_rbxl() {
     let built = build_project(&target, None).expect("initialized project should build .rbxl");
     assert!(built.output_path.exists());
     assert!(fs::metadata(&built.output_path).unwrap().len() > 1000);
+}
+
+#[test]
+fn init_writes_package_manager_luau_lsp_ignore_globs_without_clobbering_existing() {
+    // 1. Pesde project merges package ignoreGlobs with existing user entries
+    let pesde_tmp = TempDir::new().unwrap();
+    let pesde_target = pesde_tmp.path().join("pesde-app");
+    write_file(
+        &pesde_target,
+        ".vscode/settings.json",
+        r#"{
+  "editor.tabSize": 2,
+  "luau-lsp.ignoreGlobs": ["custom_vendor/**", "roblox_packages/**"]
+}
+"#,
+    );
+
+    init_project(InitOptions {
+        target_dir: pesde_target.clone(),
+        name: Some("pesde-app".to_string()),
+        sync: Some(SyncBackendKind::Rojo),
+        pm: Some(PackageManagerKind::Pesde),
+        yes: true,
+    })
+    .expect("pesde init should succeed");
+
+    let pesde_vscode: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pesde_target.join(".vscode/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pesde_vscode["editor.tabSize"], 2);
+    assert_eq!(
+        pesde_vscode["luau-lsp.ignoreGlobs"],
+        serde_json::json!([
+            "custom_vendor/**",
+            "roblox_packages/**",
+            ".rogrid/out/**",
+            ".rogrid/.staging-*/**",
+            "roblox_server_packages/**",
+            "luau_packages/**"
+        ])
+    );
+
+    // 2. Wally project adds Packages/** and ServerPackages/**
+    let wally_tmp = TempDir::new().unwrap();
+    let wally_target = wally_tmp.path().join("wally-app");
+    init_project(InitOptions {
+        target_dir: wally_target.clone(),
+        name: Some("wally-app".to_string()),
+        sync: Some(SyncBackendKind::Rojo),
+        pm: Some(PackageManagerKind::Wally),
+        yes: true,
+    })
+    .expect("wally init should succeed");
+
+    let wally_vscode: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(wally_target.join(".vscode/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        wally_vscode["luau-lsp.ignoreGlobs"],
+        serde_json::json!([
+            ".rogrid/out/**",
+            ".rogrid/.staging-*/**",
+            "Packages/**",
+            "ServerPackages/**"
+        ])
+    );
 }
 
 #[test]

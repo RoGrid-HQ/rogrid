@@ -79,7 +79,12 @@ Install the [Luau Language Server](https://marketplace.visualstudio.com/items?it
   "luau-lsp.sourcemap.enabled": true,
   "luau-lsp.sourcemap.autogenerate": false,
   "luau-lsp.sourcemap.sourcemapFile": ".rogrid/sourcemap.json",
-  "luau-lsp.ignoreGlobs": [".rogrid/out/**", ".rogrid/.staging-*/**"],
+  "luau-lsp.ignoreGlobs": [
+    ".rogrid/out/**",
+    ".rogrid/.staging-*/**",
+    "Packages/**",
+    "ServerPackages/**"
+  ],
   "search.exclude": {
     "**/.rogrid/out": true,
     "**/.rogrid/.staging-*": true
@@ -149,7 +154,7 @@ sourcemapFile = ".rogrid/sourcemap.json"
 </TabItem>
 </Tabs>
 
-Turning `autogenerate` off prevents `luau-lsp` from overwriting RoGrid's sourcemap, and ignoring `.rogrid/out/**` hides duplicate compiled files from search and diagnostics.
+Turning `autogenerate` off prevents `luau-lsp` from overwriting RoGrid's sourcemap. Ignoring `.rogrid/out/**` hides duplicate compiled files, and ignoring package directories (`Packages/**`, `ServerPackages/**` for Wally/none, or `roblox_packages/**`, `roblox_server_packages/**`, `luau_packages/**` for Pesde) keeps diagnostics focused on your game code while preserving package type resolution. When running `luau-lsp analyze` from the CLI, pass matching `--ignore` flags (for example, `--ignore="roblox_packages/**"`).
 
 ## 4. Optional: Install the Studio Companion Plugin
 
