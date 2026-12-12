@@ -1724,14 +1724,16 @@ fn extract_module_declarations(
                     let type_info = type_spec.type_info();
                     match resolve_type_info(type_index, &current_key, type_info, &pf.source_file) {
                         Ok(res) => {
-                            let display_type = if res.used_local_alias {
-                                res.ty.to_luau_type()
-                            } else {
-                                for (k, v) in res.used_shared_imports {
-                                    used_imports.insert(k, v);
-                                }
-                                clean_type_display(&type_info.to_string())
-                            };
+                            let raw_type_str = type_info.to_string();
+                            let display_type =
+                                if res.used_local_alias || raw_type_str.contains("--") {
+                                    res.ty.to_luau_type()
+                                } else {
+                                    for (k, v) in res.used_shared_imports {
+                                        used_imports.insert(k, v);
+                                    }
+                                    clean_type_display(&raw_type_str)
+                                };
                             all_params.push((param_name, res.ty, display_type, p_span));
                         }
                         Err(diag) => {
@@ -1820,13 +1822,14 @@ fn extract_module_declarations(
             let ret_info = ret_spec.type_info();
             match resolve_type_info(type_index, &current_key, ret_info, &pf.source_file) {
                 Ok(res) => {
-                    let display = if res.used_local_alias {
+                    let raw_type_str = ret_info.to_string();
+                    let display = if res.used_local_alias || raw_type_str.contains("--") {
                         res.ty.to_luau_type()
                     } else {
                         for (k, v) in res.used_shared_imports {
                             used_imports.insert(k, v);
                         }
-                        clean_type_display(&ret_info.to_string())
+                        clean_type_display(&raw_type_str)
                     };
                     (Some(res.ty), Some(display))
                 }

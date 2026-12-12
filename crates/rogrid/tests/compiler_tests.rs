@@ -405,7 +405,7 @@ return Lobby
 }
 
 #[test]
-fn rejects_missing_annotation_and_any_and_generics() {
+fn rejects_missing_annotation_any_and_generic_packs() {
     // Missing parameter annotation
     let dir1 = create_minimal_project();
     write_file(
@@ -436,16 +436,16 @@ return Lobby
     let d2 = check_project(dir2.path()).err().unwrap();
     expect_error_code(&d2, codes::TYPE_UNSUPPORTED);
 
-    // Generic type
+    // Generic pack (`T...`) remains unsupported
     let dir3 = create_minimal_project();
     write_file(
         dir3.path(),
         "src/server/Lobby.luau",
         r#"--!strict
 local RoGrid = require("@rogrid")
-type Box<T> = { value: T }
+type Packed<T...> = { value: number }
 local Lobby = {}
-Lobby.send = RoGrid.event(function(player: Player, b: Box<number>) end)
+Lobby.send = RoGrid.event(function(player: Player, b: Packed<number>) end)
 return Lobby
 "#,
     );
@@ -862,4 +862,695 @@ return Shop
         Some(custom.path()),
     );
     assert_eq!(mapped, "app/srv/Shop.luau:5 error");
+}
+
+#[test]
+fn supports_record_intersections_and_generic_aliases() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        r#"[project]
+name = "intersections-generics"
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/shared/Base.luau",
+        r#"--!strict
+export type Result<T, E = string> = { ok: true, data: T } | { ok: false, reason: E }
+export type Page<T> = { items: { T }, nextCursor: string? }
+export type WithMeta<T> = T & { serverTime: number }
+return {}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/shared/Types.luau",
+        r#"--!strict
+local Base = require("@shared/Base")
+
+export type BaseItem = {
+    id: number,
+    name: string,
+    stats: { hp: number },
+}
+
+export type Weapon = BaseItem & {
+    damage: number,
+    stats: { mp: number },
+}
+
+export type ShopResult<T> = Base.Result<T>
+export type Box<T = number> = { value: T }
+return {}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/server/Shop.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Base = require("@shared/Base")
+local Types = require("@shared/Types")
+
+type LocalTag = { label: string }
+type LocalPair<K, V> = { key: K, val: V }
+type LocalNested = Types.Box<Types.Box<string>>
+type DefaultProfile = Types.BaseItem & { coins: number }
+
+local Shop = {}
+
+Shop.profile = RoGrid.savedState({
+    id = 1,
+    name = "Starter",
+    stats = { hp = 100 },
+    coins = 0,
+} :: DefaultProfile)
+
+Shop.buy = RoGrid.request(function(
+    player: Player,
+    weapon: Types.Weapon,
+    inlineItem: Types.BaseItem & { bonus: number }
+): Types.ShopResult<Base.Page<Base.WithMeta<Types.Weapon>>>
+    local _ = player
+    local _2 = inlineItem
+    return {
+        ok = true,
+        data = {
+            items = {
+                {
+                    id = weapon.id,
+                    name = weapon.name,
+                    stats = { hp = weapon.stats.hp, mp = weapon.stats.mp },
+                    damage = weapon.damage,
+                    serverTime = 1,
+                },
+            },
+            nextCursor = nil,
+        },
+    }
+end)
+
+Shop.withLocal = RoGrid.request(function(
+    player: Player,
+    pair: LocalPair<string, number>,
+    nested: LocalNested,
+    defaultBox: Types.Box,
+    customErr: Base.Result<LocalTag, number>,
+    localInter: LocalTag & { weight: number }
+): Base.Result<LocalTag>
+    local _ = { player, pair, nested, defaultBox, customErr, localInter }
+    return { ok = true, data = { label = "ok" } }
+end)
+
+return Shop
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/client/main.luau",
+        r#"--!strict
+local _Shop = require("@net/server/Shop")
+"#,
+    );
+
+    let res = check_project(dir.path()).expect("intersections and generics should compile");
+    let shop = res
+        .ir
+        .modules
+        .iter()
+        .find(|m| m.module_path == "Shop")
+        .expect("Shop module");
+
+    // Verify merged Weapon record (including recursive nested stats merge)
+    let buy = shop
+        .endpoints
+        .iter()
+        .find(|e| e.name == "buy")
+        .expect("buy endpoint");
+    assert_eq!(
+        buy.params[0].ty.to_luau_type(),
+        "{ id: number, name: string, stats: { hp: number, mp: number }, damage: number }"
+    );
+    assert_eq!(
+        buy.params[1].ty.to_luau_type(),
+        "{ id: number, name: string, stats: { hp: number }, bonus: number }"
+    );
+    let ret_luau = buy.return_type.as_ref().unwrap().to_luau_type();
+    assert!(
+        ret_luau.contains("serverTime: number") && ret_luau.contains("nextCursor: string?"),
+        "expected instantiated ShopResult<Page<WithMeta<Weapon>>>, got:\n{ret_luau}"
+    );
+
+    // Verify local generics, nested Box<Box<string>>, default type arg Types.Box, and custom E
+    let with_local = shop
+        .endpoints
+        .iter()
+        .find(|e| e.name == "withLocal")
+        .expect("withLocal endpoint");
+    assert_eq!(
+        with_local.params[0].ty.to_luau_type(),
+        "{ key: string, val: number }"
+    );
+    assert_eq!(
+        with_local.params[1].ty.to_luau_type(),
+        "{ value: { value: string } }"
+    );
+    assert_eq!(with_local.params[2].ty.to_luau_type(), "{ value: number }");
+    assert_eq!(
+        with_local.params[3].ty.to_luau_type(),
+        "{ ok: true, data: { label: string } } | { ok: false, reason: number }"
+    );
+    assert_eq!(
+        with_local.params[4].ty.to_luau_type(),
+        "{ label: string, weight: number }"
+    );
+
+    // Verify generated @net/server/Shop.luau stub preserves shared generic/intersection spellings
+    // and expands local aliases so no dangling local type names leak into stubs.
+    let stub = fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Shop.luau")).unwrap();
+    assert!(
+        stub.contains("local Base = require(\"@shared/Base\")")
+            && stub.contains("local Types = require(\"@shared/Types\")"),
+        "stub must import shared type modules:\n{stub}"
+    );
+    assert!(
+        stub.contains("weapon: Types.Weapon, inlineItem: Types.BaseItem & { bonus: number }"),
+        "stub must preserve shared intersection spelling:\n{stub}"
+    );
+    assert!(
+        stub.contains("-> Types.ShopResult<Base.Page<Base.WithMeta<Types.Weapon>>>"),
+        "stub must preserve shared generic spelling:\n{stub}"
+    );
+    assert!(
+        !stub.contains("LocalTag") && !stub.contains("LocalPair") && !stub.contains("LocalNested"),
+        "stub must expand local aliases instead of leaking them:\n{stub}"
+    );
+    assert!(
+        full_moon::parse(&stub).is_ok(),
+        "generated Shop stub must parse as valid Luau:\n{stub}"
+    );
+
+    // Verify generated Schema.luau parses cleanly
+    let schema = fs::read_to_string(
+        dir.path()
+            .join(".rogrid/out/ReplicatedStorage/RoGrid/Schema.luau"),
+    )
+    .unwrap();
+    assert!(
+        full_moon::parse(&schema).is_ok(),
+        "generated Schema.luau must parse as valid Luau"
+    );
+
+    // Verify savedState resolved the intersected record cleanly
+    let profile_state = shop
+        .states
+        .iter()
+        .find(|s| s.name == "profile")
+        .expect("profile state");
+    assert_eq!(
+        profile_state.value_type.to_luau_type(),
+        "{ id: number, name: string, stats: { hp: number }, coins: number }"
+    );
+}
+
+#[test]
+fn rejects_invalid_intersections_and_generics() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "non-record primitive intersection",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: number & string) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "non-record map intersection",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: { [string]: number } & { a: number }) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "conflicting field type in intersection",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type A = { id: number }
+type B = { id: string }
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: A & B) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "conflicting nested record field in intersection",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type A = { stats: { hp: number } }
+type B = { stats: { hp: string } }
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: A & B) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "recursive generic alias",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Node<T> = { value: T, next: Node<T>? }
+local M = {}
+M.f = RoGrid.event(function(player: Player, n: Node<number>) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "polymorphic recursive generic alias",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Bad<T> = Bad<{ T }>
+local M = {}
+M.f = RoGrid.event(function(player: Player, n: Bad<number>) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "generic missing required type argument",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Box<T> = { value: T }
+local M = {}
+M.f = RoGrid.event(function(player: Player, b: Box) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "generic too many type arguments",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Box<T> = { value: T }
+local M = {}
+M.f = RoGrid.event(function(player: Player, b: Box<number, string>) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "type arguments on non-generic alias",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Plain = { id: number }
+local M = {}
+M.f = RoGrid.event(function(player: Player, b: Plain<number>) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "type arguments on primitive",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local M = {}
+M.f = RoGrid.event(function(player: Player, b: number<string>) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "disallowed any passed as generic argument",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Box<T> = { value: T }
+local M = {}
+M.f = RoGrid.event(function(player: Player, b: Box<any>) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "generic intersection with non-record arg",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type WithTs<T> = T & { ts: number }
+local M = {}
+M.f = RoGrid.event(function(player: Player, b: WithTs<number>) end)
+return M
+"#,
+            codes::TYPE_UNSUPPORTED,
+        ),
+        (
+            "unknown generic alias",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local M = {}
+M.f = RoGrid.event(function(player: Player, b: Missing<number>) end)
+return M
+"#,
+            codes::TYPE_UNRESOLVED,
+        ),
+    ];
+
+    for (label, server_src, expected_code) in cases {
+        let dir = create_minimal_project();
+        write_file(dir.path(), "src/server/M.luau", server_src);
+        let diags = check_project(dir.path())
+            .err()
+            .unwrap_or_else(|| panic!("case `{label}` must fail"));
+        expect_error_code(&diags, expected_code);
+    }
+}
+
+#[test]
+fn mythos_intersections_and_generics_regressions() {
+    // M1: comments inside endpoint param/return types fall back to expanded TypeIR so stubs parse
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/shared/Parts.luau",
+            r#"--!strict
+export type Base = { id: number }
+export type Extra = { name: string }
+return {}
+"#,
+        );
+        write_file(
+            dir.path(),
+            "src/server/Comments.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local Parts = require("@shared/Parts")
+
+local Comments = {}
+Comments.echo = RoGrid.request(function(
+    player: Player,
+    item: Parts.Base -- base fields
+        & Parts.Extra
+): Parts.Base -- return base
+    & Parts.Extra
+    local _ = player
+    return item
+end)
+return Comments
+"#,
+        );
+        write_file(
+            dir.path(),
+            "src/client/main.luau",
+            r#"--!strict
+local _Comments = require("@net/server/Comments")
+"#,
+        );
+        check_project(dir.path()).expect("commented endpoint types should compile");
+        let stub =
+            fs::read_to_string(dir.path().join(".rogrid/stubs/net/server/Comments.luau")).unwrap();
+        assert!(
+            full_moon::parse(&stub).is_ok(),
+            "stub with commented endpoint types must parse as valid Luau:\n{stub}"
+        );
+        assert!(
+            !stub.contains("-- base fields") && !stub.contains("-- return base"),
+            "stub must not embed inline type comments:\n{stub}"
+        );
+        assert!(
+            !stub.contains("local Parts = require"),
+            "stub must not emit unused shared import when falling back:\n{stub}"
+        );
+    }
+
+    // M2: order-insensitive union comparison in intersections + compact numeric conflict diagnostics
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/server/UnionMerge.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type A = { id: number | string, extra: boolean }
+type B = { id: string | number, label: string }
+local M = {}
+M.send = RoGrid.event(function(player: Player, x: A & B)
+    local _ = { player, x }
+end)
+return M
+"#,
+        );
+        let res = check_project(dir.path())
+            .expect("intersection with reordered identical union fields should merge");
+        let m = res
+            .ir
+            .modules
+            .iter()
+            .find(|m| m.module_path == "UnionMerge")
+            .unwrap();
+        assert_eq!(
+            m.endpoints[0].params[0].ty.to_luau_type(),
+            "{ id: number | string, extra: boolean, label: string }"
+        );
+    }
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/server/CompactConflict.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type A = { id: RoGrid.u8 }
+type B = { id: number }
+local M = {}
+M.send = RoGrid.event(function(player: Player, x: A & B)
+    local _ = { player, x }
+end)
+return M
+"#,
+        );
+        let diags = check_project(dir.path())
+            .err()
+            .expect("RoGrid.u8 vs number must conflict");
+        expect_error_code(&diags, codes::TYPE_UNSUPPORTED);
+        assert!(
+            diags[0].message.contains("`RoGrid.u8` vs `number`"),
+            "expected compact numeric type in conflict diagnostic, got: {}",
+            diags[0].message
+        );
+    }
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/server/CompactConflict2.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type A = { id: RoGrid.u8 }
+type B = { id: RoGrid.u16 }
+local M = {}
+M.send = RoGrid.event(function(player: Player, x: A & B)
+    local _ = { player, x }
+end)
+return M
+"#,
+        );
+        let diags = check_project(dir.path())
+            .err()
+            .expect("RoGrid.u8 vs RoGrid.u16 must conflict");
+        expect_error_code(&diags, codes::TYPE_UNSUPPORTED);
+        assert!(
+            diags[0].message.contains("`RoGrid.u8` vs `RoGrid.u16`"),
+            "expected compact numeric types in conflict diagnostic, got: {}",
+            diags[0].message
+        );
+    }
+
+    // L1: generic type parameter named after a builtin shadows the builtin inside the alias
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/server/ShadowBuiltin.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Wrap<string> = { v: string }
+local M = {}
+M.send = RoGrid.event(function(player: Player, x: Wrap<number>)
+    local _ = { player, x }
+end)
+return M
+"#,
+        );
+        let res = check_project(dir.path()).expect("generic param shadowing builtin should work");
+        let m = res
+            .ir
+            .modules
+            .iter()
+            .find(|m| m.module_path == "ShadowBuiltin")
+            .unwrap();
+        assert_eq!(m.endpoints[0].params[0].ty.to_luau_type(), "{ v: number }");
+    }
+
+    // L2: substitution errors include instantiation site note; duplicate param points at declaration file
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/shared/GenErr.luau",
+            r#"--!strict
+export type WithTs<T> = T & { ts: number }
+export type BadDefault<T, E = any> = { ok: T, err: E }
+export type Dup<T, T> = { a: T }
+return {}
+"#,
+        );
+        write_file(
+            dir.path(),
+            "src/server/UseBodyErr.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local GenErr = require("@shared/GenErr")
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: GenErr.WithTs<number>) end)
+return M
+"#,
+        );
+        let diags = check_project(dir.path())
+            .err()
+            .expect("body error must fail");
+        expect_error_code(&diags, codes::TYPE_UNSUPPORTED);
+        let note = diags[0]
+            .note
+            .as_deref()
+            .expect("body error should include instantiation note");
+        assert!(
+            note.contains("while instantiating `GenErr.WithTs`")
+                && note.contains("UseBodyErr.luau:5"),
+            "unexpected note: {note}"
+        );
+
+        fs::remove_file(dir.path().join("src/server/UseBodyErr.luau")).unwrap();
+        write_file(
+            dir.path(),
+            "src/server/UseDefaultErr.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local GenErr = require("@shared/GenErr")
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: GenErr.BadDefault<number>) end)
+return M
+"#,
+        );
+        let diags = check_project(dir.path())
+            .err()
+            .expect("default type error must fail");
+        expect_error_code(&diags, codes::TYPE_UNSUPPORTED);
+        let note = diags[0]
+            .note
+            .as_deref()
+            .expect("default error should include instantiation note");
+        assert!(
+            note.contains("while instantiating `GenErr.BadDefault`")
+                && note.contains("UseDefaultErr.luau:5"),
+            "unexpected note: {note}"
+        );
+
+        fs::remove_file(dir.path().join("src/server/UseDefaultErr.luau")).unwrap();
+        write_file(
+            dir.path(),
+            "src/server/UseDup.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+local GenErr = require("@shared/GenErr")
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: GenErr.Dup<number, string>) end)
+return M
+"#,
+        );
+        let diags = check_project(dir.path())
+            .err()
+            .expect("duplicate type param must fail");
+        expect_error_code(&diags, codes::TYPE_UNSUPPORTED);
+        let file = diags[0]
+            .file
+            .as_deref()
+            .expect("duplicate param error must have file");
+        assert!(
+            file.ends_with("GenErr.luau"),
+            "duplicate param error must point at declaration file, got: {}",
+            file.display()
+        );
+        let note = diags[0]
+            .note
+            .as_deref()
+            .expect("duplicate param error should include instantiation note");
+        assert!(
+            note.contains("while instantiating `GenErr.Dup`") && note.contains("UseDup.luau:5"),
+            "unexpected note: {note}"
+        );
+    }
+
+    // L3: exponential diamond generic expansion fails fast with TYPE_UNSUPPORTED
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/server/Diamond.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type D0<T> = { a: T, b: T }
+type D1<T> = D0<D0<T>>
+type D2<T> = D1<D1<T>>
+type D3<T> = D2<D2<T>>
+type D4<T> = D3<D3<T>>
+local M = {}
+M.f = RoGrid.event(function(player: Player, x: D4<number>) end)
+return M
+"#,
+        );
+        let diags = check_project(dir.path())
+            .err()
+            .expect("diamond generic blowup must fail fast");
+        expect_error_code(&diags, codes::TYPE_UNSUPPORTED);
+        assert!(
+            diags[0].message.contains("complexity limit"),
+            "expected complexity limit diagnostic, got: {}",
+            diags[0].message
+        );
+    }
+
+    // L4: leading `&` on a single type resolves to that sole member
+    {
+        let dir = create_minimal_project();
+        write_file(
+            dir.path(),
+            "src/server/LeadingAmp.luau",
+            r#"--!strict
+local RoGrid = require("@rogrid")
+type Single =
+    & number
+local M = {}
+M.f = RoGrid.event(function(player: Player, a: Single, b: & string)
+    local _ = { player, a, b }
+end)
+return M
+"#,
+        );
+        let res = check_project(dir.path()).expect("leading & on a single type should compile");
+        let m = res
+            .ir
+            .modules
+            .iter()
+            .find(|m| m.module_path == "LeadingAmp")
+            .unwrap();
+        assert_eq!(m.endpoints[0].params[0].ty.to_luau_type(), "number");
+        assert_eq!(m.endpoints[0].params[1].ty.to_luau_type(), "string");
+    }
 }

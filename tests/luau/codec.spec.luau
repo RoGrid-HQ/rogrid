@@ -692,6 +692,17 @@ export type PackedState = {
 export type ArrFirstUnion = { number } | { x: number? }
 export type RecFirstUnion = { x: number? } | { number }
 
+export type BaseItem = {
+	id: RoGrid.u16,
+	name: string,
+}
+
+export type Weapon = BaseItem & {
+	damage: RoGrid.u16,
+}
+
+export type Result<T, E = string> = { ok: true, data: T } | { ok: false, reason: E }
+
 return {}
 ]]
 	)
@@ -796,6 +807,21 @@ Lab.syncCFrames = RoGrid.unreliable(function(_player: Player, frames: { CFrame }
 end)
 
 return Lab
+]]
+	)
+	writeText(
+		`{TMP_DIR}/src/server/Shop.luau`,
+		[[--!strict
+local RoGrid = require("@rogrid")
+local Types = require("@shared/Types")
+
+local Shop = {}
+
+Shop.buyWeapon = RoGrid.request(function(_player: Player, weapon: Types.Weapon): Types.Result<Types.Weapon>
+	return { ok = true, data = weapon }
+end)
+
+return Shop
 ]]
 	)
 	writeText(
@@ -2704,6 +2730,78 @@ test("Batched S->C event arriving after initClient and before registerClientModu
 	mock.Heartbeat:_fire()
 	expectEq(#received, 3, "live event delivered after drain")
 	expectEq(received[3].text, "Live event", "live event text preserved")
+
+	RoGrid._internal.resetEnv()
+end)
+
+test("Record intersections and generic aliases validate and round-trip over buffer wire", function()
+	local mock = createMockEnv()
+	local alice = mock.addPlayer("Alice", 902)
+	mock.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(mock)
+
+	local epSchema = GeneratedSchema.server.Shop.buyWeapon
+	expect(epSchema ~= nil, "Shop.buyWeapon schema compiled")
+
+	-- Compiled buffer codec validates merged fields from BaseItem & { damage: RoGrid.u16 }
+	local okValid = epSchema.encodeArgs({ id = 7, name = "Claymore", damage = 45 })
+	expectEq(okValid, true, "valid intersected Weapon passes encodeArgs")
+	local okMissing = epSchema.encodeArgs({ id = 7, name = "Claymore" })
+	expectEq(okMissing, false, "Weapon missing intersected damage field rejected")
+	local okExtra = epSchema.encodeArgs({ id = 7, name = "Claymore", damage = 45, extra = true })
+	expectEq(okExtra, false, "Weapon with extra unknown key rejected")
+	local okRange = epSchema.encodeArgs({ id = 7, name = "Claymore", damage = 70000 })
+	expectEq(okRange, false, "Weapon with out-of-range u16 damage rejected")
+
+	-- Compiled return codec validates generic union Result<Weapon>
+	local okRet1 = epSchema.encodeReturn({ ok = true, data = { id = 7, name = "Claymore", damage = 45 } })
+	expectEq(okRet1, true, "Result ok branch passes encodeReturn")
+	local okRet2 = epSchema.encodeReturn({ ok = false, reason = "out_of_stock" })
+	expectEq(okRet2, true, "Result err branch passes encodeReturn")
+	local okRetBad = epSchema.encodeReturn({ ok = true, data = { id = 7, name = "Claymore" } })
+	expectEq(okRetBad, false, "Result ok branch missing damage rejected")
+
+	-- End-to-end request/reply round-trip over compiled buffer wire for both Result<Weapon> branches
+	RoGrid._internal.initServer(GeneratedSchema)
+	RoGrid._internal.registerServerModule("Shop", {
+		buyWeapon = RoGrid.request(function(_p: any, weapon: any)
+			if weapon.damage > 100 then
+				return { ok = false, reason = "too_strong" }
+			end
+			return { ok = true, data = weapon }
+		end),
+	}, GeneratedSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(GeneratedSchema)
+
+	local buyProxy = RoGrid._internal.createServerRequestProxy("Shop", "buyWeapon", epSchema)
+	local function callBuy(w: any): (boolean, any)
+		local done, okRes, outVal = false, false, nil
+		mock.task.spawn(function()
+			okRes, outVal = pcall(buyProxy.invoke, w)
+			done = true
+		end)
+		if not done then
+			mock.Heartbeat:_fire()
+		end
+		if not done then
+			mock.Heartbeat:_fire()
+		end
+		expect(done, "buyWeapon invoke completed")
+		return okRes, outVal
+	end
+
+	local ok1, res1 = callBuy({ id = 7, name = "Claymore", damage = 45 })
+	expectEq(ok1, true, "buyWeapon ok branch succeeded")
+	expectEq(res1.ok, true, "Result.ok == true")
+	expectEq(res1.data.id, 7, "Result.data.id preserved")
+	expectEq(res1.data.name, "Claymore", "Result.data.name preserved")
+	expectEq(res1.data.damage, 45, "Result.data.damage preserved")
+
+	local ok2, res2 = callBuy({ id = 8, name = "BFG", damage = 999 })
+	expectEq(ok2, true, "buyWeapon err branch succeeded")
+	expectEq(res2.ok, false, "Result.ok == false")
+	expectEq(res2.reason, "too_strong", "Result.reason preserved")
 
 	RoGrid._internal.resetEnv()
 end)
