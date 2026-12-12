@@ -604,6 +604,8 @@ function StateWire.flushStates()
 			if hasAnyDirtyPlayer then
 				local totalStates = #serverBinaryStatesById
 				local scratchBuf = Codec.acquireScratch()
+				local sendErr: any = nil
+				local hasSendErr = false
 				for player in dirtyPlayers do
 					if hydratedPlayers[player] and playerLifecycle[player] ~= "leaving" then
 						local refs: { any }? = if serverBinaryHasRefs then {} else nil
@@ -615,7 +617,13 @@ function StateWire.flushStates()
 						if encOk then
 							scratchBuf = outBufOrErr :: buffer
 							if singleBuf ~= nil or chunks ~= nil then
-								sendBinaryStateFrames(remote, player, singleBuf, chunks, refs, rc :: number)
+								local sendOk, err =
+									pcall(sendBinaryStateFrames, remote, player, singleBuf, chunks, refs, rc :: number)
+								if not sendOk then
+									sendErr = err
+									hasSendErr = true
+									break
+								end
 							end
 						else
 							for _, item in ipairs(consumedManagedScratch) do
@@ -639,6 +647,9 @@ function StateWire.flushStates()
 					table.clear(consumedManagedScratch)
 				end
 				Codec.releaseScratch(scratchBuf)
+				if hasSendErr then
+					error(sendErr, 0)
+				end
 			end
 		end
 		return
