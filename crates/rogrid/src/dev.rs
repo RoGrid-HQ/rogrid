@@ -584,7 +584,10 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
 
                 match batch {
                     DebouncedEventBatch::Events(events) => {
-                        let cached_config = shared_state.lock().ok().map(|s| s.config.clone());
+                        let batch_config = RoGridConfig::load_from_dir(project_root)
+                            .ok()
+                            .map(Arc::new)
+                            .or_else(|| shared_state.lock().ok().map(|s| s.config.clone()));
                         for ev in &events {
                             if let Some(ref luau_dir) = dev_luau_dir {
                                 let clean = fs_util::canonicalize_clean(&ev.path);
@@ -608,7 +611,7 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                             if should_trigger_rebuild_with_config(
                                 project_root,
                                 &ev.path,
-                                cached_config.as_deref(),
+                                batch_config.as_deref(),
                             ) {
                                 rebuild_project = true;
                             }

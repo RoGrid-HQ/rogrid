@@ -728,6 +728,7 @@ local lastTagCount: number? = nil
 local lastSyncAt: number? = nil
 local syncInFlight = false
 local syncPending = false
+local syncForcePending = false
 local tickerGeneration = 0
 local settingsOpen = false
 
@@ -1672,6 +1673,7 @@ local function resetTelemetry()
 	lastWorldJson = nil
 	syncInFlight = false
 	syncPending = false
+	syncForcePending = false
 end
 
 local function applyStreaming()
@@ -1705,24 +1707,42 @@ local function disconnect(markFailed: boolean?)
 end
 
 -- Coalesces overlapping sync requests and cleanly drops connection if `rogrid dev` has stopped.
-local function pushWorldSnapshot()
+local function pushWorldSnapshot(force: boolean?)
 	if connectionState ~= "connected" then
 		return
 	end
 	if syncInFlight then
 		syncPending = true
+		if force then
+			syncForcePending = true
+		end
 		return
 	end
 
 	syncInFlight = true
 	applyState(true)
 
+	local forceCurrent = force == true
 	repeat
 		syncPending = false
+		local shouldForce = forceCurrent or syncForcePending
+		syncForcePending = false
+		forceCurrent = false
 		local snapshot, nodeCount = buildWorldSnapshot()
 		local encodeOk, encoded = pcall(HttpService.JSONEncode, HttpService, snapshot)
-		if encodeOk and encoded == lastWorldJson then
-			break
+		if encodeOk and not shouldForce and encoded == lastWorldJson then
+			local alive, projectName = pingServer(activeHost, activePort)
+			if connectionState ~= "connected" or unloading then
+				break
+			end
+			if not alive then
+				disconnect(true)
+				return
+			end
+			if projectName == connectedProject then
+				continue
+			end
+			connectedProject = projectName
 		end
 		local ok = if encodeOk
 			then (postRawJsonWithResponse(`{baseUrl(activeHost, activePort)}/v1/world`, encoded))
@@ -1871,7 +1891,12 @@ local function commitPort(raw: string): boolean
 	return changed
 end
 
-local function connect(silent: boolean, preVerifiedProject: string?)
+local function connect(
+	silent: boolean,
+	preVerifiedProject: string?,
+	preVerifiedHost: string?,
+	preVerifiedPort: number?
+)
 	if connectionState == "connecting" or unloading then
 		return
 	end
@@ -1887,7 +1912,7 @@ local function connect(silent: boolean, preVerifiedProject: string?)
 	applyState(true)
 
 	local ok, projectName
-	if preVerifiedProject ~= nil then
+	if preVerifiedProject ~= nil and preVerifiedHost == host and preVerifiedPort == port then
 		ok, projectName = true, preVerifiedProject
 	else
 		ok, projectName = pingServer(host, port)
@@ -1918,7 +1943,7 @@ local function connect(silent: boolean, preVerifiedProject: string?)
 	startSyncTicker()
 	layoutPage()
 	applyState(true)
-	task.spawn(pushWorldSnapshot)
+	task.spawn(pushWorldSnapshot, true)
 end
 
 local function cancelConnect()
@@ -1947,7 +1972,7 @@ handlePrimaryClick = function()
 	if settingsOpen then
 		setSettingsOpen(false)
 	elseif connectionState == "connected" then
-		task.spawn(pushWorldSnapshot)
+		task.spawn(pushWorldSnapshot, true)
 	elseif connectionState == "disconnected" then
 		manualDisconnect = false
 		task.spawn(connect, false)
@@ -1995,15 +2020,20 @@ local function startAutoReconnectLoop()
 			then
 				continue
 			end
-			local ok, projectName = pingServer(currentHost, currentPort)
+			local pingedHost, pingedPort = currentHost, currentPort
+			local ok, projectName = pingServer(pingedHost, pingedPort)
 			if
 				ok
 				and not unloading
 				and autoConnect
 				and not manualDisconnect
 				and connectionState == "disconnected"
+				and not hostField.box:IsFocused()
+				and not portField.box:IsFocused()
+				and currentHost == pingedHost
+				and currentPort == pingedPort
 			then
-				connect(true, projectName or "RoGrid")
+				connect(true, projectName or "RoGrid", pingedHost, pingedPort)
 			end
 		end
 	end)

@@ -62,11 +62,17 @@ function State.deepClone(value: any, seen: { [any]: any }?): any
 		visited[value] = copy
 	end
 	for k, v in value do
-		if type(v) == "table" and isPlainTable(v) then
+		local tv = type(v)
+		if tv == "table" and isPlainTable(v) then
 			if visited == nil then
 				visited = { [value] = copy }
 			end
 			copy[k] = State.deepClone(v, visited)
+		elseif tv == "buffer" then
+			local len = buffer.len(v)
+			local bufCopy = buffer.create(len)
+			buffer.copy(bufCopy, 0, v, 0)
+			copy[k] = bufCopy
 		else
 			copy[k] = v
 		end
