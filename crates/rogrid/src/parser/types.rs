@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use full_moon::ast::luau::{IndexedTypeInfo, TypeDeclaration, TypeFieldKey, TypeInfo};
+use full_moon::ast::luau::{
+    GenericParameterInfo, IndexedTypeInfo, TypeDeclaration, TypeFieldKey, TypeInfo,
+};
+use full_moon::ast::punctuated::Punctuated;
 use full_moon::ast::{Expression, Field, Index, Prefix, Suffix, UnOp, Var};
 use full_moon::node::Node;
 use full_moon::tokenizer::{Symbol, TokenReference, TokenType};
@@ -10,10 +13,35 @@ use crate::diagnostics::{Diagnostic, SourceSpan, codes};
 use crate::ir::{CompactNumberKind, PropertyAccess, Realm, RecordField, TypeIR};
 use crate::roblox_api;
 
+const MAX_RESOLVED_TYPE_NODES: usize = 10_000;
+
+fn type_ir_node_count(ty: &TypeIR) -> usize {
+    match ty {
+        TypeIR::Optional(inner) | TypeIR::Array(inner) => 1 + type_ir_node_count(inner),
+        TypeIR::Map { key, value } => 1 + type_ir_node_count(key) + type_ir_node_count(value),
+        TypeIR::Record(fields) => {
+            1 + fields
+                .iter()
+                .map(|f| type_ir_node_count(&f.ty))
+                .sum::<usize>()
+        }
+        TypeIR::Union(variants) => 1 + variants.iter().map(type_ir_node_count).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GenericParamDecl {
+    pub name: String,
+    pub default: Option<TypeInfo>,
+    pub span: SourceSpan,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredTypeDecl {
     pub is_exported: bool,
-    pub has_generics: bool,
+    pub generic_params: Vec<GenericParamDecl>,
+    pub has_generic_pack: bool,
     pub type_info: TypeInfo,
 }
 
@@ -74,12 +102,30 @@ pub fn unquote_string_token(tok: &TokenReference) -> Option<String> {
 
 pub fn register_type_decl(table: &mut ModuleTypeTable, decl: &TypeDeclaration, is_exported: bool) {
     let name = extract_ident(decl.type_name());
-    let has_generics = decl.generics().is_some();
+    let mut generic_params = Vec::new();
+    let mut has_generic_pack = false;
+    if let Some(generics) = decl.generics() {
+        for param in generics.generics().iter() {
+            match param.parameter() {
+                GenericParameterInfo::Name(tok) => {
+                    generic_params.push(GenericParamDecl {
+                        name: extract_ident(tok),
+                        default: param.default_type().cloned(),
+                        span: token_span(tok),
+                    });
+                }
+                _ => {
+                    has_generic_pack = true;
+                }
+            }
+        }
+    }
     table.types.insert(
         name,
         StoredTypeDecl {
             is_exported,
-            has_generics,
+            generic_params,
+            has_generic_pack,
             type_info: decl.type_definition().clone(),
         },
     );
@@ -94,15 +140,19 @@ pub fn resolve_type_info(
     let mut visiting = HashSet::new();
     let mut used_shared_imports = BTreeMap::new();
     let mut used_local_alias = false;
+    let mut budget = MAX_RESOLVED_TYPE_NODES;
+    let empty_env = BTreeMap::new();
     let ty = resolve_inner(
         index,
         current_key,
         type_info,
         source_file,
+        &empty_env,
         &mut visiting,
         &mut used_shared_imports,
         &mut used_local_alias,
         true,
+        &mut budget,
     )?;
     Ok(TypeResolveResult {
         ty,
@@ -134,16 +184,325 @@ fn try_resolve_roblox_datatype(
     None
 }
 
+fn merge_property_access(a: PropertyAccess, b: PropertyAccess) -> PropertyAccess {
+    if a == b { a } else { PropertyAccess::ReadWrite }
+}
+
+fn canonicalize_union_order(ty: TypeIR) -> TypeIR {
+    match ty {
+        TypeIR::Optional(inner) => TypeIR::Optional(Box::new(canonicalize_union_order(*inner))),
+        TypeIR::Array(elem) => TypeIR::Array(Box::new(canonicalize_union_order(*elem))),
+        TypeIR::Map { key, value } => TypeIR::Map {
+            key: Box::new(canonicalize_union_order(*key)),
+            value: Box::new(canonicalize_union_order(*value)),
+        },
+        TypeIR::Record(fields) => TypeIR::Record(
+            fields
+                .into_iter()
+                .map(|f| RecordField {
+                    name: f.name,
+                    ty: canonicalize_union_order(f.ty),
+                    access: f.access,
+                })
+                .collect(),
+        ),
+        TypeIR::Union(variants) => {
+            let mut keyed: Vec<(String, TypeIR)> = variants
+                .into_iter()
+                .map(|v| {
+                    let v = canonicalize_union_order(v);
+                    let key = serde_json::to_string(&v).unwrap_or_default();
+                    (key, v)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            TypeIR::Union(keyed.into_iter().map(|(_, v)| v).collect())
+        }
+        other => other,
+    }
+}
+
+fn types_equivalent(a: &TypeIR, b: &TypeIR) -> bool {
+    canonicalize_union_order(crate::emitter::codecs::normalize_type(a))
+        == canonicalize_union_order(crate::emitter::codecs::normalize_type(b))
+}
+
+fn format_diagnostic_type(ty: &TypeIR) -> String {
+    match ty {
+        TypeIR::CompactNumber(kind) => format!("RoGrid.{}", kind.as_str()),
+        TypeIR::Optional(inner) => match inner.as_ref() {
+            TypeIR::Union(_) => format!("({})?", format_diagnostic_type(inner)),
+            _ => format!("{}?", format_diagnostic_type(inner)),
+        },
+        TypeIR::Array(elem) => format!("{{ {} }}", format_diagnostic_type(elem)),
+        TypeIR::Map { key, value } => format!(
+            "{{ [{}]: {} }}",
+            format_diagnostic_type(key),
+            format_diagnostic_type(value)
+        ),
+        TypeIR::Record(fields) => {
+            if fields.is_empty() {
+                return "{}".to_string();
+            }
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    let prefix = match f.access {
+                        PropertyAccess::ReadWrite => "",
+                        PropertyAccess::Read => "read ",
+                        PropertyAccess::Write => "write ",
+                    };
+                    format!("{prefix}{}: {}", f.name, format_diagnostic_type(&f.ty))
+                })
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        TypeIR::Union(variants) => variants
+            .iter()
+            .map(format_diagnostic_type)
+            .collect::<Vec<_>>()
+            .join(" | "),
+        other => other.to_luau_type(),
+    }
+}
+
+fn merge_record_fields(
+    target: &mut Vec<RecordField>,
+    incoming: Vec<RecordField>,
+    prefix: &str,
+) -> Result<(), String> {
+    for field in incoming {
+        if let Some(existing) = target.iter_mut().find(|f| f.name == field.name) {
+            existing.access = merge_property_access(existing.access, field.access);
+            match (&mut existing.ty, field.ty) {
+                (TypeIR::Record(existing_nested), TypeIR::Record(incoming_nested)) => {
+                    let nested_prefix = if prefix.is_empty() {
+                        existing.name.clone()
+                    } else {
+                        format!("{prefix}.{}", existing.name)
+                    };
+                    merge_record_fields(existing_nested, incoming_nested, &nested_prefix)?;
+                }
+                (existing_ty, incoming_ty) => {
+                    if types_equivalent(existing_ty, &incoming_ty) {
+                        continue;
+                    }
+                    let path = if prefix.is_empty() {
+                        existing.name.clone()
+                    } else {
+                        format!("{prefix}.{}", existing.name)
+                    };
+                    return Err(format!(
+                        "conflicting field `{path}` in intersection type (`{}` vs `{}`)",
+                        format_diagnostic_type(existing_ty),
+                        format_diagnostic_type(&incoming_ty)
+                    ));
+                }
+            }
+        } else {
+            target.push(field);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_decl_instantiation(
+    index: &TypeIndex,
+    caller_key: &(Realm, String),
+    caller_file: &PathBuf,
+    caller_env: &BTreeMap<String, TypeIR>,
+    target_key: &(Realm, String),
+    target_file: &PathBuf,
+    decl: &StoredTypeDecl,
+    type_name: &str,
+    display_name: &str,
+    type_args: Option<&Punctuated<TypeInfo>>,
+    span: Option<SourceSpan>,
+    visiting: &mut HashSet<String>,
+    used_shared_imports: &mut BTreeMap<String, String>,
+    used_local_alias: &mut bool,
+    record_imports: bool,
+    budget: &mut usize,
+) -> Result<TypeIR, Diagnostic> {
+    let make_err = |code: &'static str, msg: String, help: Option<&str>| {
+        let mut d = Diagnostic::error(code, msg).with_file(caller_file.clone());
+        if let Some(s) = span {
+            d = d.with_span(s);
+        }
+        if let Some(h) = help {
+            d = d.with_help(h);
+        }
+        d
+    };
+    let attach_instantiation_note = |diag: Diagnostic| -> Diagnostic {
+        let caller_path = caller_file.display().to_string().replace('\\', "/");
+        let loc = match span {
+            Some(s) => format!("{caller_path}:{}", s.line),
+            None => caller_path,
+        };
+        let inst_note = format!("while instantiating `{display_name}` at {loc}");
+        match diag.note.as_deref() {
+            Some(existing) => {
+                let combined = format!("{existing}; {inst_note}");
+                diag.with_note(combined)
+            }
+            None => diag.with_note(inst_note),
+        }
+    };
+
+    if decl.has_generic_pack {
+        return Err(make_err(
+            codes::TYPE_UNSUPPORTED,
+            format!(
+                "generic pack parameters (`T...`) on type `{display_name}` are not supported in RoGrid network endpoints"
+            ),
+            Some("use fixed generic type parameters like `Result<T>` instead"),
+        ));
+    }
+
+    let provided: Vec<&TypeInfo> = type_args.map(|g| g.iter().collect()).unwrap_or_default();
+
+    if decl.generic_params.is_empty() {
+        if type_args.is_some() {
+            return Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                format!("type `{display_name}` does not take generic type arguments"),
+                Some("remove the `<...>` type arguments"),
+            ));
+        }
+    } else {
+        let mut seen_params = HashSet::with_capacity(decl.generic_params.len());
+        for p in &decl.generic_params {
+            if !seen_params.insert(p.name.as_str()) {
+                let diag = Diagnostic::error(
+                    codes::TYPE_UNSUPPORTED,
+                    format!(
+                        "generic type `{display_name}` declares duplicate type parameter `{}`",
+                        p.name
+                    ),
+                )
+                .with_file(target_file.clone())
+                .with_span(p.span);
+                return Err(attach_instantiation_note(diag));
+            }
+        }
+        if provided.len() > decl.generic_params.len() {
+            return Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                format!(
+                    "generic type `{display_name}` expects at most {} type argument(s), found {}",
+                    decl.generic_params.len(),
+                    provided.len()
+                ),
+                None,
+            ));
+        }
+    }
+
+    // Resolve caller-supplied type arguments in the caller's scope BEFORE inserting
+    // `visit_key` into `visiting`, so nested non-recursive instantiations like
+    // `Box<Box<number>>` resolve cleanly while true recursion is still rejected.
+    let mut resolved_args = Vec::with_capacity(provided.len());
+    for arg in provided {
+        resolved_args.push(resolve_inner(
+            index,
+            caller_key,
+            arg,
+            caller_file,
+            caller_env,
+            visiting,
+            used_shared_imports,
+            used_local_alias,
+            record_imports,
+            budget,
+        )?);
+    }
+
+    let visit_key = format!("{}:{}::{}", target_key.0.as_str(), target_key.1, type_name);
+    if !visiting.insert(visit_key.clone()) {
+        return Err(make_err(
+            codes::TYPE_UNSUPPORTED,
+            format!("recursive type alias `{display_name}` is not supported in RoGrid endpoints"),
+            None,
+        ));
+    }
+
+    let mut callee_env = BTreeMap::new();
+    for (idx, param) in decl.generic_params.iter().enumerate() {
+        if let Some(arg_ty) = resolved_args.get(idx) {
+            callee_env.insert(param.name.clone(), arg_ty.clone());
+        } else if let Some(default_ty) = &param.default {
+            match resolve_inner(
+                index,
+                target_key,
+                default_ty,
+                target_file,
+                &callee_env,
+                visiting,
+                used_shared_imports,
+                used_local_alias,
+                false,
+                budget,
+            ) {
+                Ok(ty) => {
+                    callee_env.insert(param.name.clone(), ty);
+                }
+                Err(err) => {
+                    visiting.remove(&visit_key);
+                    return Err(attach_instantiation_note(err));
+                }
+            }
+        } else {
+            visiting.remove(&visit_key);
+            let required = decl
+                .generic_params
+                .iter()
+                .filter(|p| p.default.is_none())
+                .count();
+            return Err(make_err(
+                codes::TYPE_UNSUPPORTED,
+                format!(
+                    "generic type `{display_name}` requires at least {required} type argument(s), found {}",
+                    resolved_args.len()
+                ),
+                Some("supply the required type arguments, e.g. `Result<MyType>`"),
+            ));
+        }
+    }
+
+    let res = resolve_inner(
+        index,
+        target_key,
+        &decl.type_info,
+        target_file,
+        &callee_env,
+        visiting,
+        used_shared_imports,
+        used_local_alias,
+        false,
+        budget,
+    );
+    visiting.remove(&visit_key);
+    if !decl.generic_params.is_empty() {
+        res.map_err(attach_instantiation_note)
+    } else {
+        res
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_inner(
     index: &TypeIndex,
     current_key: &(Realm, String),
     type_info: &TypeInfo,
     source_file: &PathBuf,
+    type_env: &BTreeMap<String, TypeIR>,
     visiting: &mut HashSet<String>,
     used_shared_imports: &mut BTreeMap<String, String>,
     used_local_alias: &mut bool,
     record_imports: bool,
+    budget: &mut usize,
 ) -> Result<TypeIR, Diagnostic> {
     let span = node_span(type_info);
     let make_err = |code: &'static str, msg: String, help: Option<&str>| {
@@ -157,9 +516,35 @@ fn resolve_inner(
         d
     };
 
+    if *budget == 0 {
+        return Err(make_err(
+            codes::TYPE_UNSUPPORTED,
+            format!(
+                "type expansion exceeded maximum complexity limit ({MAX_RESOLVED_TYPE_NODES} nodes)"
+            ),
+            Some("simplify deeply nested generic or intersection type aliases"),
+        ));
+    }
+    *budget -= 1;
+
     match type_info {
         TypeInfo::Basic(tok) => {
             let name = extract_ident(tok);
+            // 0. Bound generic type parameter in current type alias scope (shadows builtins)
+            if let Some(bound) = type_env.get(&name) {
+                let extra_cost = type_ir_node_count(bound).saturating_sub(1);
+                if *budget < extra_cost {
+                    return Err(make_err(
+                        codes::TYPE_UNSUPPORTED,
+                        format!(
+                            "type expansion exceeded maximum complexity limit ({MAX_RESOLVED_TYPE_NODES} nodes)"
+                        ),
+                        Some("simplify deeply nested generic or intersection type aliases"),
+                    ));
+                }
+                *budget -= extra_cost;
+                return Ok(bound.clone());
+            }
             match name.as_str() {
                 "boolean" => Ok(TypeIR::Boolean),
                 "number" => Ok(TypeIR::Number),
@@ -176,41 +561,27 @@ fn resolve_inner(
                     if let Some(mod_table) = index.modules.get(current_key)
                         && let Some(decl) = mod_table.types.get(&name)
                     {
-                        if decl.has_generics {
-                            return Err(make_err(
-                                codes::TYPE_UNSUPPORTED,
-                                format!(
-                                    "generic type `{name}` is not supported in RoGrid network endpoints"
-                                ),
-                                Some("use a concrete non-generic type alias instead"),
-                            ));
-                        }
-                        let visit_key =
-                            format!("{}:{}::{}", current_key.0.as_str(), current_key.1, name);
-                        if !visiting.insert(visit_key.clone()) {
-                            return Err(make_err(
-                                codes::TYPE_UNSUPPORTED,
-                                format!(
-                                    "recursive type alias `{name}` is not supported in RoGrid endpoints"
-                                ),
-                                None,
-                            ));
-                        }
                         if record_imports {
                             *used_local_alias = true;
                         }
-                        let res = resolve_inner(
+                        return resolve_decl_instantiation(
                             index,
                             current_key,
-                            &decl.type_info,
+                            source_file,
+                            type_env,
+                            current_key,
                             &mod_table.file,
+                            decl,
+                            &name,
+                            &name,
+                            None,
+                            span,
                             visiting,
                             used_shared_imports,
                             used_local_alias,
-                            false,
+                            record_imports,
+                            budget,
                         );
-                        visiting.remove(&visit_key);
-                        return res;
                     }
 
                     // 2. Roblox DataType (Vector3, CFrame, Color3, Content, UDim2, etc.)
@@ -250,10 +621,12 @@ fn resolve_inner(
                 current_key,
                 base,
                 source_file,
+                type_env,
                 visiting,
                 used_shared_imports,
                 used_local_alias,
                 record_imports,
+                budget,
             )?;
             Ok(match inner {
                 TypeIR::Optional(_) => inner,
@@ -267,10 +640,12 @@ fn resolve_inner(
                 current_key,
                 type_info,
                 source_file,
+                type_env,
                 visiting,
                 used_shared_imports,
                 used_local_alias,
                 record_imports,
+                budget,
             )?;
             Ok(TypeIR::Array(Box::new(elem)))
         }
@@ -305,10 +680,12 @@ fn resolve_inner(
                             current_key,
                             field.value(),
                             source_file,
+                            type_env,
                             visiting,
                             used_shared_imports,
                             used_local_alias,
                             record_imports,
+                            budget,
                         )?;
                         record_fields.push(RecordField {
                             name: field_name,
@@ -329,20 +706,24 @@ fn resolve_inner(
                             current_key,
                             inner,
                             source_file,
+                            type_env,
                             visiting,
                             used_shared_imports,
                             used_local_alias,
                             record_imports,
+                            budget,
                         )?;
                         let val_ty = resolve_inner(
                             index,
                             current_key,
                             field.value(),
                             source_file,
+                            type_env,
                             visiting,
                             used_shared_imports,
                             used_local_alias,
                             record_imports,
+                            budget,
                         )?;
                         map_sig = Some((key_ty, val_ty));
                     }
@@ -375,10 +756,12 @@ fn resolve_inner(
                     current_key,
                     item,
                     source_file,
+                    type_env,
                     visiting,
                     used_shared_imports,
                     used_local_alias,
                     record_imports,
+                    budget,
                 )?;
                 match resolved {
                     TypeIR::Nil => has_nil = true,
@@ -417,10 +800,12 @@ fn resolve_inner(
                     current_key,
                     only,
                     source_file,
+                    type_env,
                     visiting,
                     used_shared_imports,
                     used_local_alias,
                     record_imports,
+                    budget,
                 )
             } else {
                 Err(make_err(
@@ -435,17 +820,10 @@ fn resolve_inner(
             module, type_info, ..
         } => {
             let mod_name = extract_ident(module);
-            let item_name = match type_info.as_ref() {
-                IndexedTypeInfo::Basic(tok) => extract_ident(tok),
-                IndexedTypeInfo::Generic { base, .. } => {
-                    return Err(make_err(
-                        codes::TYPE_UNSUPPORTED,
-                        format!(
-                            "generic type `{mod_name}.{}` is not supported in RoGrid network endpoints",
-                            extract_ident(base)
-                        ),
-                        Some("define a concrete non-generic type alias instead"),
-                    ));
+            let (item_name, type_args) = match type_info.as_ref() {
+                IndexedTypeInfo::Basic(tok) => (extract_ident(tok), None),
+                IndexedTypeInfo::Generic { base, generics, .. } => {
+                    (extract_ident(base), Some(generics))
                 }
                 _ => {
                     return Err(make_err(
@@ -458,6 +836,15 @@ fn resolve_inner(
 
             // Special case: Roblox `Enum.<EnumName>`
             if mod_name == "Enum" {
+                if type_args.is_some() {
+                    return Err(make_err(
+                        codes::TYPE_UNSUPPORTED,
+                        format!(
+                            "Roblox enum `Enum.{item_name}` does not take generic type arguments"
+                        ),
+                        None,
+                    ));
+                }
                 if roblox_api::is_enum(&item_name) {
                     return Ok(TypeIR::RobloxEnum(item_name));
                 }
@@ -479,6 +866,15 @@ fn resolve_inner(
 
             // Built-in RoGrid compact numeric type aliases (`RoGrid.u8`..`f32`)
             if mod_table.rogrid_alias.as_deref() == Some(mod_name.as_str()) {
+                if type_args.is_some() {
+                    return Err(make_err(
+                        codes::TYPE_UNSUPPORTED,
+                        format!(
+                            "RoGrid wire type `{mod_name}.{item_name}` does not take generic type arguments"
+                        ),
+                        None,
+                    ));
+                }
                 if let Some(kind) = CompactNumberKind::from_name(&item_name) {
                     if record_imports {
                         used_shared_imports.insert(mod_name, "@rogrid".to_string());
@@ -527,15 +923,6 @@ fn resolve_inner(
                     Some("change `type` to `export type`"),
                 ));
             }
-            if decl.has_generics {
-                return Err(make_err(
-                    codes::TYPE_UNSUPPORTED,
-                    format!(
-                        "generic type `{mod_name}.{item_name}` is not supported in RoGrid endpoints"
-                    ),
-                    None,
-                ));
-            }
 
             if record_imports {
                 if *target_realm == Realm::Shared {
@@ -545,36 +932,79 @@ fn resolve_inner(
                 }
             }
 
-            let visit_key = format!("{}:{}::{}", target_key.0.as_str(), target_key.1, item_name);
-            if !visiting.insert(visit_key.clone()) {
-                return Err(make_err(
-                    codes::TYPE_UNSUPPORTED,
-                    format!("recursive type alias `{mod_name}.{item_name}` is not supported"),
-                    None,
-                ));
-            }
-            let res = resolve_inner(
+            let display_name = format!("{mod_name}.{item_name}");
+            resolve_decl_instantiation(
                 index,
+                current_key,
+                source_file,
+                type_env,
                 &target_key,
-                &decl.type_info,
                 &target_table.file,
+                decl,
+                &item_name,
+                &display_name,
+                type_args,
+                span,
                 visiting,
                 used_shared_imports,
                 used_local_alias,
-                false,
-            );
-            visiting.remove(&visit_key);
-            res
+                record_imports,
+                budget,
+            )
         }
 
-        TypeInfo::Generic { base, .. } => Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            format!(
-                "generic type `{}<...>` is not supported in RoGrid network endpoints",
-                extract_ident(base)
-            ),
-            Some("use concrete types in network endpoint signatures"),
-        )),
+        TypeInfo::Generic { base, generics, .. } => {
+            let name = extract_ident(base);
+            if type_env.contains_key(&name) {
+                return Err(make_err(
+                    codes::TYPE_UNSUPPORTED,
+                    format!("type parameter `{name}` does not take generic type arguments"),
+                    None,
+                ));
+            }
+            if let Some(mod_table) = index.modules.get(current_key)
+                && let Some(decl) = mod_table.types.get(&name)
+            {
+                if record_imports {
+                    *used_local_alias = true;
+                }
+                return resolve_decl_instantiation(
+                    index,
+                    current_key,
+                    source_file,
+                    type_env,
+                    current_key,
+                    &mod_table.file,
+                    decl,
+                    &name,
+                    &name,
+                    Some(generics),
+                    span,
+                    visiting,
+                    used_shared_imports,
+                    used_local_alias,
+                    record_imports,
+                    budget,
+                );
+            }
+            if matches!(
+                name.as_str(),
+                "boolean" | "number" | "string" | "buffer" | "nil"
+            ) || roblox_api::is_datatype(&name)
+                || roblox_api::is_class(&name)
+            {
+                return Err(make_err(
+                    codes::TYPE_UNSUPPORTED,
+                    format!("type `{name}` does not take generic type arguments"),
+                    Some("remove the `<...>` type arguments"),
+                ));
+            }
+            Err(make_err(
+                codes::TYPE_UNRESOLVED,
+                format!("unknown or unresolved generic type `{name}`"),
+                Some("define a local generic `type`, or import an `export type` from `@shared/*`"),
+            ))
+        }
 
         TypeInfo::Callback { .. } => Err(make_err(
             codes::TYPE_UNSUPPORTED,
@@ -582,11 +1012,66 @@ fn resolve_inner(
             None,
         )),
 
-        TypeInfo::Intersection(_) => Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            "intersection types (`&`) are not supported in RoGrid network endpoints".to_string(),
-            Some("combine fields into a single record table type instead"),
-        )),
+        TypeInfo::Intersection(inter) => {
+            if inter.types().len() == 1 {
+                let only = inter.types().iter().next().unwrap();
+                return resolve_inner(
+                    index,
+                    current_key,
+                    only,
+                    source_file,
+                    type_env,
+                    visiting,
+                    used_shared_imports,
+                    used_local_alias,
+                    record_imports,
+                    budget,
+                );
+            }
+            let mut merged_fields: Vec<RecordField> = Vec::new();
+            for item in inter.types().iter() {
+                let resolved = resolve_inner(
+                    index,
+                    current_key,
+                    item,
+                    source_file,
+                    type_env,
+                    visiting,
+                    used_shared_imports,
+                    used_local_alias,
+                    record_imports,
+                    budget,
+                )?;
+                match resolved {
+                    TypeIR::Record(fields) => {
+                        if let Err(conflict_msg) =
+                            merge_record_fields(&mut merged_fields, fields, "")
+                        {
+                            return Err(make_err(
+                                codes::TYPE_UNSUPPORTED,
+                                conflict_msg,
+                                Some(
+                                    "make sure intersected record types agree on shared field types",
+                                ),
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(make_err(
+                            codes::TYPE_UNSUPPORTED,
+                            format!(
+                                "intersection type (`&`) only supports record tables (found `{}`)",
+                                other.to_luau_type()
+                            ),
+                            Some(
+                                "intersect record table types, e.g. `BaseItem & { damage: number }`",
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ok(TypeIR::Record(merged_fields))
+        }
 
         TypeInfo::Typeof { .. } => Err(make_err(
             codes::TYPE_UNSUPPORTED,

@@ -45,6 +45,7 @@ Invalid payloads are dropped immediately with a rate-limited server warning.
 | **Primitives** | `boolean`, `number`, `string`, `buffer`, literals (`"coins" \| "gems"`), optional (`T?`) |
 | **Compact numeric aliases** | `RoGrid.u8`, `u16`, `u32`, `i8`, `i16`, `i32`, `f32` (enforces integer & range bounds automatically) |
 | **Collections** | Arrays (`{ string }`), maps (`{ [string]: number }`), records (`{ id: number, name: string }`), unions (`number \| string`), empty `{}` |
+| **Type composition** | Record intersections (`BaseItem & { damage: number }`, shared fields must have identical types), non-recursive generic aliases with optional defaults (`Result<T, E = string>`, `Page<Item>`) |
 | **Roblox types** | `Vector2`, `Vector3`, `CFrame`, `Color3`, `BrickColor`, `UDim`, `UDim2`, `Content`, `Rect`, `Ray`, `DateTime`, `Font`, Instances (`BasePart`, `Player`, `Model`, ...), Enums (`Enum.KeyCode`, ...) |
 
 ### Sharing types between server and client
@@ -84,8 +85,8 @@ To guarantee every remote has a sound runtime check, RoGrid rejects a few constr
 | Untyped parameters or missing `request` return types | Add explicit type annotations |
 | `any`, `unknown`, `never`, `thread`, `userdata` | Concrete types or a union |
 | Functions / callbacks (`(number) -> ()`) | Functions cannot cross Roblox remotes |
-| Generic types (`Box<T>`) or recursive types | Concrete non-generic alias or flat ID map |
-| Intersections (`A & B`) or mixed record + map tables | Single record table or nested map field |
+| Recursive types or generic packs (`T...`) | Flat ID map or fixed generic type parameters (`Result<T>`) |
+| Non-record or conflicting intersections (`number & string`), mixed record + map tables | Record intersections (`A & B`) where shared fields have identical types, or a nested map field |
 | Multi-value tuple returns (`(boolean, string)`) | Record table `{ ok: boolean, reason: string }` |
 | Variadic parameters (`...string`) | Array parameter `{ string }` |
 | Unreplicable Roblox types (`TweenInfo`, `RaycastParams`, `Random`) | Pass plain fields and construct on the receiving side |
