@@ -12,7 +12,7 @@ This page documents RoGrid's compiler architecture, generated runtime artifacts,
 
 ## Source compilation
 
-For every `.luau` file under `src/server/`, `src/client/`, and `src/shared/`, the compiler:
+For every `.luau` file under `src/server/`, `src/client/`, `src/shared/`, and (when present) `src/first/`, the compiler:
 
 1. Parses the file with `full_moon`.
 2. Extracts top-level `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.onPlayer`, and `RoGrid.tag` declarations, plus `ProfileStore.store(...)` / `Lapis.store(...)` / `Lyra.store(...)` adapter calls and local `type` / `export type` aliases.
@@ -51,9 +51,13 @@ Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageM
     net/server/<Module>.luau         # Client-facing read-only network stubs
     net/client/<Module>.luau         # Server-facing read-only network stubs
   out/                               # Dev emit (release-out/ uses the same layout minus RoGridInspector.luau)
+    ReplicatedFirst/                 # Only emitted when src/first/ contains .luau files
+      RoGridFirst.client.luau        # Auto-runs src/first/main.luau (if present)
+      RoGrid/boot.luau               # Shared @rogrid/boot singleton (when src/first/ is active and boot is imported)
+      First/                         # Compiled src/first/
     ReplicatedStorage/
       RoGrid/                        # Bundled runtime modules + Schema.luau
-        Modules/                     # Tree-shaken client @rogrid/* submodules (only if imported)
+        Modules/                     # Tree-shaken client @rogrid/* submodules (only if imported; includes boot when src/first/ is unused)
       Shared/                        # Compiled src/shared/
       Net/Server/                    # Runtime client->server proxies
       Net/Client/                    # Runtime server->client proxies
@@ -69,9 +73,11 @@ Running `rogrid check` or `rogrid dev` emits a single root `.luaurc` (`languageM
 
 Alias rewriting targets in `.rogrid/out/` (and `.rogrid/release-out/`):
 - `@rogrid` -> `@game/ReplicatedStorage/RoGrid`
+- `@rogrid/boot` -> `@game/ReplicatedFirst/RoGrid/boot` (when `src/first/` is active) or `@game/ReplicatedStorage/RoGrid/Modules/boot` (client-only)
 - `@rogrid/<client-submodule>` -> `@game/ReplicatedStorage/RoGrid/Modules/<name>`
 - `@rogrid/<server-submodule>` -> `@game/ServerScriptService/RoGridModules/<name>`
 - `@shared/<Path>` -> `@game/ReplicatedStorage/Shared/<Path>`
+- `@first/<Path>` -> `@game/ReplicatedFirst/First/<Path>`
 - `@server/<Path>` -> `@game/ServerScriptService/Server/<Path>`
 - `@client/<Path>` -> Relative path inside `Client/` (`./...`, `../...`, or `@self/...`) so modules always resolve inside `Players.<Name>.PlayerScripts`
 - `@net/server/<Path>` -> `@game/ReplicatedStorage/Net/Server/<Path>`
@@ -112,11 +118,15 @@ ReplicatedStorage/
 5. Auto-requires every server module containing `RoGrid.tag(...)`, `RoGrid.onPlayer(...)`, or importing `@rogrid/profilestore`, `@rogrid/lapis`, or `@rogrid/lyra` (excluding `main.luau` and already-registered modules).
 6. Requires `src/server/main.luau` last (if present).
 
+**`ReplicatedFirst/RoGridFirst.client.luau`** (only emitted when `src/first/main.luau` exists):
+1. Waits briefly for compiled sibling modules under `ReplicatedFirst/First` to replicate.
+2. Requires `src/first/main.luau` immediately, before `game:IsLoaded()` and `StarterPlayerScripts`.
+
 **`StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau`:**
-1. Calls `RoGrid._internal.initClient(Schema)`, waits for `Ready == true`, verifies `Revision`, waits for `__RoGridReliable` when batching is enabled, and hydrates replicated state.
+1. Calls `RoGrid._internal.initClient(Schema)`, waits for `Ready == true`, verifies `Revision`, waits for `__RoGridReliable` when batching is enabled, and hydrates replicated state. When `@rogrid/boot` is imported, advances Boot phases across `"connecting"` -> `"hydrating"` -> `"starting"` -> `"ready"` (or `"failed"` on error).
 2. Registers every client module declaring endpoints.
 3. Auto-requires every client module containing `RoGrid.tag(...)` or `RoGrid.onPlayer(...)` (excluding `main.luau` and already-registered modules).
-4. Requires `src/client/main.luau` last (if present).
+4. Requires `src/client/main.luau` last (if present), then waits for any `Boot.hold(...)` tasks before transitioning to `"ready"`.
 
 ## Wire encoding and batching
 
@@ -259,7 +269,7 @@ Resource limits enforced on the companion server and plugin:
 
 When a build fails during `rogrid dev`:
 
-1. RoGrid pauses `RoGridBoot.server.luau` and `RoGridBoot.client.luau` so stale gameplay scripts do not execute.
+1. RoGrid pauses `RoGridBoot.server.luau`, `RoGridBoot.client.luau`, and (when present) `RoGridFirst.client.luau` so stale gameplay or loading scripts do not execute.
 2. RoGrid writes `.rogrid/out/ServerScriptService/RoGridDevError.server.luau` with full sanitized diagnostics (including `= docs:` links).
 3. RoGrid writes `.rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridDevError.client.luau` using client-safe redaction (`render_client_safe`): project-relative paths only (stripping local machine absolute paths), no server source code snippets, and all ANSI CSI/OSC escape sequences and Unicode bidirectional override characters stripped.
 4. On the next clean compile, both `RoGridDevError` scripts are removed and normal boot scripts are restored.
