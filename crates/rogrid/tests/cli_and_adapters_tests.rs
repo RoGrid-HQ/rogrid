@@ -716,3 +716,618 @@ name = "tree-world-build"
         &root.join("assets/world/TestPart.model.json")
     ));
 }
+
+fn find_sourcemap_path<'a>(
+    node: &'a serde_json::Value,
+    path: &[&str],
+) -> Option<&'a serde_json::Value> {
+    let mut current = node;
+    for seg in path {
+        let children = current.get("children")?.as_array()?;
+        current = children
+            .iter()
+            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(*seg))?;
+    }
+    Some(current)
+}
+
+#[test]
+fn client_boot_guards_loaded_and_client_folder() {
+    // 1. Project with client modules waits for game.Loaded and PlayerScripts.Client before requires
+    let with_client = TempDir::new().unwrap();
+    write_file(
+        with_client.path(),
+        "rogrid.toml",
+        "[project]\nname = \"boot-guard\"\n",
+    );
+    write_file(
+        with_client.path(),
+        "src/client/Banner.luau",
+        r#"--!strict
+local RoGrid = require("@rogrid")
+local Banner = {}
+Banner.show = RoGrid.event(function(msg: string)
+    local _ = msg
+end)
+return Banner
+"#,
+    );
+    check_project(with_client.path()).expect("project with client module should compile");
+
+    let boot = fs::read_to_string(
+        with_client
+            .path()
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+    )
+    .unwrap();
+    assert!(
+        full_moon::parse(&boot).is_ok(),
+        "generated RoGridBoot.client.luau must parse cleanly:\n{boot}"
+    );
+    let idx_loaded = boot
+        .find("game.Loaded:Wait()")
+        .expect("must wait for game.Loaded");
+    let idx_wait_client = boot
+        .find(":WaitForChild(\"Client\")")
+        .expect("must wait for Client folder");
+    let idx_req_rogrid = boot
+        .find("require(\"@game/ReplicatedStorage/RoGrid\")")
+        .expect("must require RoGrid");
+    let idx_init = boot
+        .find("RoGrid._internal.initClient(Schema)")
+        .expect("must call initClient");
+    let idx_req_banner = boot
+        .find("require(\"./Client/Banner\")")
+        .expect("must require Banner");
+    assert!(idx_loaded < idx_wait_client);
+    assert!(idx_wait_client < idx_req_rogrid);
+    assert!(idx_req_rogrid < idx_init);
+    assert!(idx_init < idx_req_banner);
+
+    // 2. Server-only project (no client modules) waits for game.Loaded but does NOT WaitForChild("Client")
+    let server_only = TempDir::new().unwrap();
+    write_file(
+        server_only.path(),
+        "rogrid.toml",
+        "[project]\nname = \"server-only-boot\"\n",
+    );
+    write_file(
+        server_only.path(),
+        "src/server/Ping.luau",
+        "--!strict\nlocal RoGrid = require(\"@rogrid\")\nreturn { ping = RoGrid.event(function(_p: Player) end) }\n",
+    );
+    check_project(server_only.path()).expect("server-only project should compile");
+    let server_only_boot = fs::read_to_string(
+        server_only
+            .path()
+            .join(".rogrid/out/StarterPlayer/StarterPlayerScripts/RoGridBoot.client.luau"),
+    )
+    .unwrap();
+    assert!(server_only_boot.contains("game.Loaded:Wait()"));
+    assert!(!server_only_boot.contains("WaitForChild(\"Client\")"));
+}
+
+#[test]
+fn sourcemap_includes_pesde_and_wally_package_trees_with_nested_projects() {
+    // 1. Pesde layout with `.pesde/` dot-folder, nested `default.project.json` (`$path: "src"` and `$path: "."`),
+    //    and `roblox_server_packages/`.
+    let pesde_dir = TempDir::new().unwrap();
+    write_file(
+        pesde_dir.path(),
+        "rogrid.toml",
+        r#"package_manager = "pesde"
+[project]
+name = "pesde-sourcemap"
+"#,
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/vide.luau",
+        "return require(script.Parent[\".pesde\"][\"centau+vide@0.3.1\"][\"vide\"])\n",
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/.pesde/centau+vide@0.3.1/vide/default.project.json",
+        r#"{"name":"vide","tree":{"$path":"src"}}"#,
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/.pesde/centau+vide@0.3.1/vide/src/init.luau",
+        "return {}\n",
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/.pesde/centau+vide@0.3.1/vide/src/source.luau",
+        "return {}\n",
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/.pesde/selfpkg@1.0.0/selfpkg/default.project.json",
+        r#"{"name":"selfpkg","tree":{"$path":"."}}"#,
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/.pesde/selfpkg@1.0.0/selfpkg/init.luau",
+        "return {}\n",
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_packages/.pesde/selfpkg@1.0.0/selfpkg/helper.luau",
+        "return {}\n",
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_server_packages/lapis.luau",
+        "return {}\n",
+    );
+    write_file(
+        pesde_dir.path(),
+        "roblox_server_packages/.pesde/lapis@0.3.0/lapis/init.luau",
+        "return {}\n",
+    );
+    write_file(
+        pesde_dir.path(),
+        "src/client/main.luau",
+        "--!strict\nlocal _Vide = require(\"@packages/vide\")\n",
+    );
+
+    let res = check_project(pesde_dir.path()).expect("pesde project should compile");
+    let sm: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pesde_dir.path().join(".rogrid/sourcemap.json")).unwrap(),
+    )
+    .unwrap();
+
+    let vide_entry = find_sourcemap_path(&sm, &["ReplicatedStorage", "Packages", "vide"])
+        .expect("ReplicatedStorage.Packages.vide in sourcemap");
+    assert_eq!(vide_entry["className"], "ModuleScript");
+    assert_eq!(vide_entry["filePaths"][0], "roblox_packages/vide.luau");
+
+    let vide_impl = find_sourcemap_path(
+        &sm,
+        &[
+            "ReplicatedStorage",
+            "Packages",
+            ".pesde",
+            "centau+vide@0.3.1",
+            "vide",
+        ],
+    )
+    .expect("nested default.project.json vide node in sourcemap");
+    assert_eq!(vide_impl["className"], "ModuleScript");
+    assert_eq!(
+        vide_impl["filePaths"][0],
+        "roblox_packages/.pesde/centau+vide@0.3.1/vide/src/init.luau"
+    );
+    let vide_source = find_sourcemap_path(
+        &sm,
+        &[
+            "ReplicatedStorage",
+            "Packages",
+            ".pesde",
+            "centau+vide@0.3.1",
+            "vide",
+            "source",
+        ],
+    )
+    .expect("vide/src/source child promoted under vide");
+    assert_eq!(
+        vide_source["filePaths"][0],
+        "roblox_packages/.pesde/centau+vide@0.3.1/vide/src/source.luau"
+    );
+
+    let self_pkg = find_sourcemap_path(
+        &sm,
+        &[
+            "ReplicatedStorage",
+            "Packages",
+            ".pesde",
+            "selfpkg@1.0.0",
+            "selfpkg",
+        ],
+    )
+    .expect("self-referential $path '.' package node");
+    assert_eq!(self_pkg["className"], "ModuleScript");
+    assert_eq!(
+        self_pkg["filePaths"][0],
+        "roblox_packages/.pesde/selfpkg@1.0.0/selfpkg/init.luau"
+    );
+    assert!(
+        find_sourcemap_path(
+            &sm,
+            &[
+                "ReplicatedStorage",
+                "Packages",
+                ".pesde",
+                "selfpkg@1.0.0",
+                "selfpkg",
+                "helper",
+            ],
+        )
+        .is_some(),
+        "helper child under $path '.' package"
+    );
+
+    let lapis_impl = find_sourcemap_path(
+        &sm,
+        &[
+            "ServerStorage",
+            "ServerPackages",
+            ".pesde",
+            "lapis@0.3.0",
+            "lapis",
+        ],
+    )
+    .expect("ServerStorage.ServerPackages nested package in sourcemap");
+    assert_eq!(lapis_impl["className"], "ModuleScript");
+    assert_eq!(
+        lapis_impl["filePaths"][0],
+        "roblox_server_packages/.pesde/lapis@0.3.0/lapis/init.luau"
+    );
+
+    // World merge must preserve filesystem-backed Packages/ServerPackages while still adding user ServerStorage assets
+    let mut ir_with_world = res.ir.clone();
+    ir_with_world.world.services = vec![
+        rogrid::world::WorldNode {
+            name: "ReplicatedStorage".to_string(),
+            class_name: "ReplicatedStorage".to_string(),
+            children: vec![rogrid::world::WorldNode {
+                name: "Packages".to_string(),
+                class_name: "Folder".to_string(),
+                children: vec![rogrid::world::WorldNode {
+                    name: "StaleStudioOnly".to_string(),
+                    class_name: "ModuleScript".to_string(),
+                    children: vec![],
+                }],
+            }],
+        },
+        rogrid::world::WorldNode {
+            name: "ServerStorage".to_string(),
+            class_name: "ServerStorage".to_string(),
+            children: vec![
+                rogrid::world::WorldNode {
+                    name: "ServerPackages".to_string(),
+                    class_name: "Folder".to_string(),
+                    children: vec![rogrid::world::WorldNode {
+                        name: "StaleServerPkg".to_string(),
+                        class_name: "ModuleScript".to_string(),
+                        children: vec![],
+                    }],
+                },
+                rogrid::world::WorldNode {
+                    name: "Maps".to_string(),
+                    class_name: "Folder".to_string(),
+                    children: vec![],
+                },
+            ],
+        },
+    ];
+    rogrid::emitter::project::emit_sourcemap_json(
+        &ir_with_world,
+        &res.config,
+        &pesde_dir.path().join(".rogrid"),
+    )
+    .unwrap();
+    let sm_merged: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(pesde_dir.path().join(".rogrid/sourcemap.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        find_sourcemap_path(
+            &sm_merged,
+            &["ReplicatedStorage", "Packages", "StaleStudioOnly"]
+        )
+        .is_none(),
+        "Studio snapshot must not overwrite or pollute filesystem Packages tree"
+    );
+    assert!(
+        find_sourcemap_path(&sm_merged, &["ReplicatedStorage", "Packages", "vide"]).is_some(),
+        "filesystem Packages entries must remain intact after world merge"
+    );
+    assert!(
+        find_sourcemap_path(
+            &sm_merged,
+            &["ServerStorage", "ServerPackages", "StaleServerPkg"]
+        )
+        .is_none(),
+        "Studio snapshot must not pollute filesystem ServerPackages tree"
+    );
+    assert!(
+        find_sourcemap_path(&sm_merged, &["ServerStorage", "Maps"]).is_some(),
+        "user ServerStorage.Maps must merge alongside ServerPackages"
+    );
+
+    // 2. Wally layout with `_Index/` and `.lua` files
+    let wally_dir = TempDir::new().unwrap();
+    write_file(
+        wally_dir.path(),
+        "rogrid.toml",
+        r#"package_manager = "wally"
+[project]
+name = "wally-sourcemap"
+"#,
+    );
+    write_file(wally_dir.path(), "Packages/Promise.lua", "return {}\n");
+    write_file(
+        wally_dir.path(),
+        "Packages/_Index/evaera_promise@4.0.0/promise/default.project.json",
+        r#"{"name":"promise","tree":{"$path":"lib"}}"#,
+    );
+    write_file(
+        wally_dir.path(),
+        "Packages/_Index/evaera_promise@4.0.0/promise/lib/init.lua",
+        "return {}\n",
+    );
+    write_file(
+        wally_dir.path(),
+        "ServerPackages/ProfileStore.luau",
+        "return {}\n",
+    );
+    write_file(
+        wally_dir.path(),
+        "src/server/main.luau",
+        "--!strict\nlocal _P = require(\"@packages/Promise\")\n",
+    );
+    check_project(wally_dir.path()).expect("wally project should compile");
+    let wally_sm: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(wally_dir.path().join(".rogrid/sourcemap.json")).unwrap(),
+    )
+    .unwrap();
+    let promise_impl = find_sourcemap_path(
+        &wally_sm,
+        &[
+            "ReplicatedStorage",
+            "Packages",
+            "_Index",
+            "evaera_promise@4.0.0",
+            "promise",
+        ],
+    )
+    .expect("Wally _Index nested package in sourcemap");
+    assert_eq!(promise_impl["className"], "ModuleScript");
+    assert_eq!(
+        promise_impl["filePaths"][0],
+        "Packages/_Index/evaera_promise@4.0.0/promise/lib/init.lua"
+    );
+    let ps_entry = find_sourcemap_path(
+        &wally_sm,
+        &["ServerStorage", "ServerPackages", "ProfileStore"],
+    )
+    .expect("Wally ServerPackages entry in sourcemap");
+    assert_eq!(ps_entry["filePaths"][0], "ServerPackages/ProfileStore.luau");
+}
+
+#[test]
+fn sourcemap_package_scanner_handles_names_jsonc_symlinks_escape_and_rojo_parity() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "rogrid.toml",
+        r#"package_manager = "wally"
+[project]
+name = "scanner-hardening"
+"#,
+    );
+    write_file(
+        dir.path(),
+        "src/server/Secret.luau",
+        "--!strict\nreturn { secret = true }\n",
+    );
+    // M1: Nested default.project.json `name` overrides folder name when traversed
+    write_file(
+        dir.path(),
+        "Packages/_Index/roblox_roact@1.4.4/roact/default.project.json",
+        r#"{
+            // JSONC comment + trailing comma (M2)
+            "name": "Roact",
+            /* block comment */
+            "tree": {
+                "$path": "src",
+                "OptionalMissing": { "$path": { "optional": "does_not_exist" } },
+            },
+        }"#,
+    );
+    write_file(
+        dir.path(),
+        "Packages/_Index/roblox_roact@1.4.4/roact/src/init.lua",
+        "return {}\n",
+    );
+    write_file(
+        dir.path(),
+        "Packages/_Index/roblox_roact@1.4.4/roact/src/Config.toml",
+        "enabled = true\n",
+    );
+    write_file(
+        dir.path(),
+        "Packages/_Index/roblox_roact@1.4.4/roact/src/Tool.plugin.luau",
+        "return nil\n",
+    );
+    // M2: default.project.jsonc + init.meta.jsonc
+    write_file(
+        dir.path(),
+        "Packages/_Index/acme_ui@1.0.0/ui/default.project.jsonc",
+        r#"{ "name": "AcmeUI", "tree": { "$path": "lib", }, }"#,
+    );
+    write_file(
+        dir.path(),
+        "Packages/_Index/acme_ui@1.0.0/ui/lib/init.meta.jsonc",
+        r#"{ "className": "Configuration", }"#,
+    );
+    // L5: Package `$path` escaping packages dir into `src/server` must be blocked
+    write_file(
+        dir.path(),
+        "Packages/_Index/evil_pkg@1.0.0/evil/default.project.json",
+        r#"{"name":"Evil","tree":{"$path":"../../../../src/server"}}"#,
+    );
+    write_file(
+        dir.path(),
+        "Packages/Roact.lua",
+        "local REQUIRED_MODULE = require(script.Parent._Index[\"roblox_roact@1.4.4\"][\"Roact\"])\nreturn REQUIRED_MODULE\n",
+    );
+
+    // M4: Diamond symlink graph (Unix) must not blow up
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_root = dir.path().join("Packages/_Index/diamond");
+        for i in 0..=10 {
+            fs::create_dir_all(sym_root.join(format!("l{i}"))).unwrap();
+        }
+        write_file(
+            dir.path(),
+            "Packages/_Index/diamond/l10/leaf.luau",
+            "return {}\n",
+        );
+        for i in 0..10 {
+            let src = sym_root.join(format!("l{}", i + 1));
+            symlink(&src, sym_root.join(format!("l{i}/a"))).unwrap();
+            symlink(&src, sym_root.join(format!("l{i}/b"))).unwrap();
+        }
+    }
+
+    check_project(dir.path()).expect("hardened package fixture should compile");
+    let sm: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join(".rogrid/sourcemap.json")).unwrap(),
+    )
+    .unwrap();
+
+    // M1 + M2 + L2 + L3 assertions
+    let roact = find_sourcemap_path(
+        &sm,
+        &[
+            "ReplicatedStorage",
+            "Packages",
+            "_Index",
+            "roblox_roact@1.4.4",
+            "Roact",
+        ],
+    )
+    .expect("nested project name 'Roact' must be used");
+    assert_eq!(roact["className"], "ModuleScript");
+    assert_eq!(
+        roact["filePaths"][0],
+        "Packages/_Index/roblox_roact@1.4.4/roact/src/init.lua"
+    );
+    assert!(
+        find_sourcemap_path(roact, &["OptionalMissing"]).is_none(),
+        "missing optional $path must be omitted"
+    );
+    let cfg_mod =
+        find_sourcemap_path(roact, &["Config"]).expect(".toml file mapped as ModuleScript");
+    assert_eq!(cfg_mod["className"], "ModuleScript");
+    let plugin_mod =
+        find_sourcemap_path(roact, &["Tool"]).expect(".plugin.luau mapped as Script named Tool");
+    assert_eq!(plugin_mod["className"], "Script");
+
+    let acme = find_sourcemap_path(
+        &sm,
+        &[
+            "ReplicatedStorage",
+            "Packages",
+            "_Index",
+            "acme_ui@1.0.0",
+            "AcmeUI",
+        ],
+    )
+    .expect("default.project.jsonc + init.meta.jsonc supported");
+    assert_eq!(acme["className"], "Configuration");
+
+    // L5 assertion: Secret.luau must NOT appear under ReplicatedStorage.Packages
+    let evil = find_sourcemap_path(
+        &sm,
+        &[
+            "ReplicatedStorage",
+            "Packages",
+            "_Index",
+            "evil_pkg@1.0.0",
+            "Evil",
+        ],
+    )
+    .expect("Evil placeholder node exists");
+    assert!(
+        find_sourcemap_path(evil, &["Secret"]).is_none(),
+        "package $path escaping packages dir must not leak src/server"
+    );
+
+    // L8: Parity check against real `rojo sourcemap` on a clean Pesde fixture
+    if let Ok(rojo_check) = std::process::Command::new("rojo").arg("--version").output()
+        && rojo_check.status.success()
+    {
+        let parity_dir = TempDir::new().unwrap();
+        write_file(
+            parity_dir.path(),
+            "rogrid.toml",
+            "package_manager = \"pesde\"\n[project]\nname = \"parity\"\n",
+        );
+        write_file(
+            parity_dir.path(),
+            "roblox_packages/vide.luau",
+            "return {}\n",
+        );
+        write_file(
+            parity_dir.path(),
+            "roblox_packages/.pesde/centau+vide@0.3.1/vide/default.project.json",
+            r#"{"name":"Vide","tree":{"$path":"src"}}"#,
+        );
+        write_file(
+            parity_dir.path(),
+            "roblox_packages/.pesde/centau+vide@0.3.1/vide/src/init.luau",
+            "return {}\n",
+        );
+        write_file(
+            parity_dir.path(),
+            "roblox_packages/.pesde/centau+vide@0.3.1/vide/src/source.luau",
+            "return {}\n",
+        );
+        write_file(
+            parity_dir.path(),
+            "src/client/main.luau",
+            "--!strict\nlocal _V = require(\"@packages/vide\")\n",
+        );
+        let res = check_project(parity_dir.path()).expect("parity fixture compiles");
+        let rogrid_sm: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(parity_dir.path().join(".rogrid/sourcemap.json")).unwrap(),
+        )
+        .unwrap();
+        let rojo_out = std::process::Command::new("rojo")
+            .current_dir(parity_dir.path())
+            .arg("sourcemap")
+            .arg(&res.emitted.project_json)
+            .output()
+            .expect("run rojo sourcemap");
+        assert!(
+            rojo_out.status.success(),
+            "rojo sourcemap failed: {}",
+            String::from_utf8_lossy(&rojo_out.stderr)
+        );
+        let rojo_sm: serde_json::Value = serde_json::from_slice(&rojo_out.stdout).unwrap();
+
+        let rogrid_vide = find_sourcemap_path(
+            &rogrid_sm,
+            &[
+                "ReplicatedStorage",
+                "Packages",
+                ".pesde",
+                "centau+vide@0.3.1",
+                "Vide",
+            ],
+        )
+        .expect("RoGrid sourcemap has Vide");
+        let rojo_vide = find_sourcemap_path(
+            &rojo_sm,
+            &[
+                "ReplicatedStorage",
+                "Packages",
+                ".pesde",
+                "centau+vide@0.3.1",
+                "Vide",
+            ],
+        )
+        .expect("Rojo sourcemap has Vide");
+        assert_eq!(rogrid_vide["name"], rojo_vide["name"]);
+        assert_eq!(rogrid_vide["className"], rojo_vide["className"]);
+        assert_eq!(
+            find_sourcemap_path(rogrid_vide, &["source"]).unwrap()["className"],
+            find_sourcemap_path(rojo_vide, &["source"]).unwrap()["className"]
+        );
+    }
+}

@@ -246,6 +246,18 @@ pub fn emit_project_with_options(
     dev_build_id: u64,
     dev_keys: Option<&crate::inspector_commands::DevInspectorKeys>,
 ) -> Result<EmitOutput, Diagnostic> {
+    emit_project_with_packages(ir, config, mode, dev_build_id, dev_keys, None)
+}
+
+/// Emits compiled project artifacts with optional pre-scanned package sourcemap nodes.
+pub fn emit_project_with_packages(
+    ir: &ProjectIR,
+    config: &RoGridConfig,
+    mode: EmitMode,
+    dev_build_id: u64,
+    dev_keys: Option<&crate::inspector_commands::DevInspectorKeys>,
+    cached_packages: Option<&project::CachedPackageNodes>,
+) -> Result<EmitOutput, Diagnostic> {
     let project_root = &ir.project_root;
     let rogrid_dir = project_root.join(".rogrid");
     let (out_name, project_json_name) = match mode {
@@ -406,7 +418,7 @@ pub fn emit_project_with_options(
     // 6. Emit project files (Release writes isolated `.rogrid/release.project.json` without clobbering dev files)
     match mode {
         EmitMode::Dev => {
-            project::emit_project_files(ir, config, &rogrid_dir)?;
+            project::emit_project_files_with_packages(ir, config, &rogrid_dir, cached_packages)?;
         }
         EmitMode::Release => {
             project::emit_rojo_project_json_to(
