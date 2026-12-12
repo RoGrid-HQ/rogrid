@@ -1289,7 +1289,6 @@ name = "scanner-hardening"
         )
         .unwrap();
         let rojo_out = std::process::Command::new("rojo")
-            .current_dir(parity_dir.path())
             .arg("sourcemap")
             .arg(&res.emitted.project_json)
             .output()
