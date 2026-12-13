@@ -405,6 +405,8 @@ fn update_gitignore(project_root: &Path, pm: PackageManagerKind) -> Result<(), V
             required.push("roblox_packages/");
             required.push("roblox_server_packages/");
             required.push("luau_packages/");
+            required.push("/lune_packages/");
+            required.push("/.pesde/");
         }
         PackageManagerKind::None => {}
     }
@@ -462,6 +464,8 @@ fn write_vscode_settings(
             required_globs.push("roblox_packages/**");
             required_globs.push("roblox_server_packages/**");
             required_globs.push("luau_packages/**");
+            required_globs.push("lune_packages/**");
+            required_globs.push(".pesde/**");
         }
         PackageManagerKind::Wally | PackageManagerKind::None => {
             required_globs.push("Packages/**");
