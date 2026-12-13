@@ -191,19 +191,24 @@ mod tests {
             &format!("\"{}\"", d.inspector.bindable_name),
         );
 
-        // Verify plugin SYNCED_SERVICES table contains every service from defaults.toml in order
-        let plugin_synced_block = assets::PLUGIN_SOURCE
-            .split("local SYNCED_SERVICES = {")
-            .nth(1)
-            .and_then(|s| s.split('}').next())
-            .expect("plugin/init.server.luau must declare SYNCED_SERVICES");
-        let plugin_services: Vec<&str> = plugin_synced_block
-            .lines()
-            .filter_map(|line| {
-                let t = line.trim().trim_end_matches(',');
-                t.strip_prefix('"')?.strip_suffix('"')
-            })
-            .collect();
+        let parse_plugin_service_list = |const_name: &str| -> Vec<&str> {
+            let marker = format!("local {const_name} = {{");
+            let block = assets::PLUGIN_SOURCE
+                .split(&marker)
+                .nth(1)
+                .and_then(|s| s.split('}').next())
+                .unwrap_or_else(|| panic!("plugin/init.server.luau must declare {const_name}"));
+            block
+                .lines()
+                .filter_map(|line| {
+                    let t = line.trim().trim_end_matches(',');
+                    t.strip_prefix('"')?.strip_suffix('"')
+                })
+                .collect()
+        };
+
+        // Verify plugin SYNCED_SERVICES and TAG_SERVICES stay strictly in sync with defaults.toml
+        let plugin_services = parse_plugin_service_list("SYNCED_SERVICES");
         let toml_live_services: Vec<&str> = d
             .world
             .live_synced_services
@@ -213,6 +218,12 @@ mod tests {
         assert_eq!(
             plugin_services, toml_live_services,
             "plugin/init.server.luau SYNCED_SERVICES drifted from defaults.toml"
+        );
+
+        let plugin_tag_services = parse_plugin_service_list("TAG_SERVICES");
+        assert_eq!(
+            plugin_tag_services, toml_place_services,
+            "plugin/init.server.luau TAG_SERVICES drifted from defaults.toml"
         );
     }
 }

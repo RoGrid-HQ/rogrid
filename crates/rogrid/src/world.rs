@@ -100,6 +100,15 @@ pub fn load_world_data_for_place(
     config: &RoGridConfig,
     place: &ResolvedPlaceConfig,
 ) -> Result<WorldData, Diagnostic> {
+    load_world_data_for_place_inner(project_root, config, place, true)
+}
+
+fn load_world_data_for_place_inner(
+    project_root: &Path,
+    config: &RoGridConfig,
+    place: &ResolvedPlaceConfig,
+    collect_services: bool,
+) -> Result<WorldData, Diagnostic> {
     let mut tag_set: BTreeSet<String> = BTreeSet::new();
     for extra in &place.extra_tags {
         let trimmed = extra.trim();
@@ -113,7 +122,9 @@ pub fn load_world_data_for_place(
     let Some(world_path) = place.world_path(project_root) else {
         // Also try persisted live cache if available
         if let Some(cached) = load_cached_world(project_root, place) {
-            data.services = cached.services;
+            if collect_services {
+                data.services = cached.services;
+            }
             for t in cached.tags {
                 tag_set.insert(t);
             }
@@ -141,26 +152,31 @@ pub fn load_world_data_for_place(
 
     collect_tags_recursive(&dom, root, &mut tag_set, 0, &world_path)?;
 
-    let service_allowed = |cls: &str| -> bool {
-        match &config.world.services {
-            Some(custom) => custom.iter().any(|s| s.trim() == cls),
-            None => SYNCED_SERVICES.contains(&cls),
-        }
-    };
-    for &child_ref in root.children() {
-        if let Some(child) = dom.get_by_ref(child_ref) {
-            if child.class.as_str() == "DataModel" {
-                for &nested_ref in child.children() {
-                    if let Some(nested) = dom.get_by_ref(nested_ref)
-                        && service_allowed(nested.class.as_str())
-                    {
-                        data.services
-                            .push(build_service_world_node(&dom, nested, &world_path)?);
+    if collect_services {
+        let service_allowed = |cls: &str| -> bool {
+            match &config.world.services {
+                Some(custom) => custom.iter().any(|s| s.trim() == cls),
+                None => SYNCED_SERVICES.contains(&cls),
+            }
+        };
+        for &child_ref in root.children() {
+            if let Some(child) = dom.get_by_ref(child_ref) {
+                if child.class.as_str() == "DataModel" {
+                    for &nested_ref in child.children() {
+                        if let Some(nested) = dom.get_by_ref(nested_ref)
+                            && service_allowed(nested.class.as_str())
+                        {
+                            data.services.push(build_service_world_node(
+                                &dom,
+                                nested,
+                                &world_path,
+                            )?);
+                        }
                     }
+                } else if service_allowed(child.class.as_str()) {
+                    data.services
+                        .push(build_service_world_node(&dom, child, &world_path)?);
                 }
-            } else if service_allowed(child.class.as_str()) {
-                data.services
-                    .push(build_service_world_node(&dom, child, &world_path)?);
             }
         }
     }
@@ -176,13 +192,32 @@ pub fn load_union_world_tags(
     project_root: &Path,
     config: &RoGridConfig,
 ) -> Result<(Vec<String>, Vec<String>), Diagnostic> {
+    load_union_world_tags_with_override(project_root, config, None)
+}
+
+/// Like [`load_union_world_tags`], but replaces the tag set for one active place (when a live
+/// Studio snapshot is connected) so removed live tags are never resurrected from a stale cached
+/// snapshot or static place file while sibling places' tags remain preserved.
+pub fn load_union_world_tags_with_override(
+    project_root: &Path,
+    config: &RoGridConfig,
+    active_place_override: Option<(&str, &[String])>,
+) -> Result<(Vec<String>, Vec<String>), Diagnostic> {
     let mut tags = BTreeSet::new();
     let mut warnings = Vec::new();
     for t in config.all_extra_tags() {
         tags.insert(t);
     }
     for place in config.resolved_places() {
-        let wd = load_world_data_for_place(project_root, config, &place)?;
+        if let Some((active_id, override_tags)) = active_place_override
+            && place.id == active_id
+        {
+            for t in override_tags {
+                tags.insert(t.clone());
+            }
+            continue;
+        }
+        let wd = load_world_data_for_place_inner(project_root, config, &place, false)?;
         for t in wd.tags {
             tags.insert(t);
         }

@@ -1328,7 +1328,6 @@ fn handle_connection(
                 state.latest_ir.as_mut().map(|ir_arc| {
                     let ir = Arc::make_mut(ir_arc);
                     merge_live_world(&mut ir.world, &live_world, &extra_tags);
-                    let _ = crate::world::save_cached_world(&ir.project_root, &place, &ir.world);
                     (
                         ir.clone(),
                         full_ir_updated,
@@ -1351,6 +1350,7 @@ fn handle_connection(
                 cached_packages,
             )) = emit_snapshot
             {
+                let _ = crate::world::save_cached_world(&ir.project_root, &place, &live_world);
                 let pkg_nodes = match cached_packages {
                     Some(pkgs) => pkgs,
                     None => {
@@ -1367,15 +1367,15 @@ fn handle_connection(
                     }
                 };
                 // Union tags across all places before re-emitting `WorldTag` in `.rogrid/stubs/rogrid/init.luau`
-                // so a live update for one place never deletes sibling places' tags.
+                // so a live update for one place never deletes sibling places' tags or resurrects removed live tags.
                 if config.is_multi_place()
-                    && let Ok((union_tags, _)) =
-                        crate::world::load_union_world_tags(&ir.project_root, &config)
+                    && let Ok((union_tags, _)) = crate::world::load_union_world_tags_with_override(
+                        &ir.project_root,
+                        &config,
+                        Some((&place.id, &ir.world.tags)),
+                    )
                 {
-                    append_unique_sorted(&mut ir.world.tags, &union_tags);
-                    if let Some(full) = full_ir_opt.as_mut() {
-                        append_unique_sorted(&mut full.world.tags, &union_tags);
-                    }
+                    full_ir_opt.as_mut().unwrap_or(&mut ir).world.tags = union_tags;
                 }
                 let root_ir = full_ir_opt.as_ref().unwrap_or(&ir);
                 emit_project::emit_sourcemap_json_to(
@@ -1956,14 +1956,4 @@ fn check_place_guard(
         return false;
     }
     true
-}
-
-fn append_unique_sorted(tags: &mut Vec<String>, extra: &[String]) {
-    for t in extra {
-        if !tags.iter().any(|existing| existing == t) {
-            tags.push(t.clone());
-        }
-    }
-    tags.sort();
-    tags.dedup();
 }
