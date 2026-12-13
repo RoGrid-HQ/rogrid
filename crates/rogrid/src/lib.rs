@@ -513,23 +513,35 @@ pub fn check_place_with_packages(
 
     let mut full_ir =
         parser::parse_project_with_wire_override(project_root, &config, wire_override)?;
-    let mut place_world =
-        world::load_world_data_for_place(project_root, &config, &place).map_err(|d| vec![d])?;
-    if let Some(live) = live_world {
-        companion::merge_live_world(&mut place_world, live, &place.extra_tags);
-        let _ = world::save_cached_world(project_root, &place, &place_world);
-        // Merge live tags + active place's world services into `full_ir.world` for editor stubs/sourcemap.
-        full_ir.world.services = place_world.services.clone();
-        for tag in &place_world.tags {
-            if !full_ir.world.tags.iter().any(|existing| existing == tag) {
-                full_ir.world.tags.push(tag.clone());
-            }
+    let place_world = if let Some(live) = live_world {
+        let mut world = world::WorldData::default();
+        companion::merge_live_world(&mut world, live, &place.extra_tags);
+        if mode == EmitMode::Dev {
+            let _ = world::save_cached_world(project_root, &place, live);
         }
-        full_ir.world.tags.sort();
-        full_ir.world.tags.dedup();
-    } else if place.is_multi_place {
-        full_ir.world.services = place_world.services.clone();
-    }
+        // Replace active place's world services and tags in `full_ir.world` for editor stubs/sourcemap,
+        // preserving sibling places' tags in multi-place projects without resurrecting removed live tags.
+        if config.is_multi_place() {
+            full_ir.world.services = world.services.clone();
+            full_ir.world.tags = world::load_union_world_tags_with_override(
+                project_root,
+                &config,
+                Some((&place.id, &world.tags)),
+            )
+            .map(|(tags, _)| tags)
+            .unwrap_or_else(|_| world.tags.clone());
+        } else {
+            full_ir.world = world.clone();
+        }
+        world
+    } else if config.is_multi_place() {
+        let world =
+            world::load_world_data_for_place(project_root, &config, &place).map_err(|d| vec![d])?;
+        full_ir.world.services = world.services.clone();
+        world
+    } else {
+        full_ir.world.clone()
+    };
 
     let place_ir = place_ir_for(&full_ir, &place, place_world);
 

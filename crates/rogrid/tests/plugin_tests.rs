@@ -4,7 +4,9 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::types::{Tags, Variant};
+use rbx_dom_weak::{InstanceBuilder, WeakDom};
+use rogrid::check_place_with_packages;
 use rogrid::check_project;
 use rogrid::companion::{
     CompanionServer, CompanionSharedState, MAX_BODY_BYTES, default_log_emitter,
@@ -12,6 +14,8 @@ use rogrid::companion::{
 };
 use rogrid::dev::{BuildCycleOutcome, run_build_cycle_with_live_world};
 use rogrid::diagnostics::codes;
+use rogrid::emitter::EmitMode;
+use rogrid::emitter::bootstrap::DevBootMeta;
 use rogrid::plugin::{
     PLUGIN_FILENAME, PLUGIN_SOURCE, PluginStatus, UninstallOutcome,
     detect_linux_studio_plugins_dir_in, export_plugin, install_plugin, plugin_status,
@@ -469,4 +473,295 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
         detect_linux_studio_plugins_dir_in(native_home.path(), Some("alice")),
         Some(native_plugins)
     );
+}
+
+fn assert_world_tag(root: &std::path::Path, expected_rhs: &str) {
+    let stub = fs::read_to_string(root.join(".rogrid/stubs/rogrid/init.luau")).unwrap();
+    let expected_line = format!("export type WorldTag = {expected_rhs}");
+    assert!(
+        stub.lines().any(|line| line.trim() == expected_line),
+        "expected exact WorldTag line `{expected_line}`, got:\n{stub}"
+    );
+}
+
+fn post_world(port: u16, payload: Value) {
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    let (status, body) = send_http(port, "POST", "/v1/world", Some(&bytes));
+    assert_eq!(status, 200, "unexpected /v1/world body: {body}");
+}
+
+#[test]
+fn live_world_cache_excludes_extra_tags_and_drops_removed_live_tags() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+
+    write_file(
+        &root,
+        "rogrid.toml",
+        r#"[project]
+name = "tag-cache-game"
+
+[world]
+extra_tags = ["RuntimeFX", "OldExtra"]
+"#,
+    );
+    write_file(&root, "src/server/main.luau", "--!strict\nreturn nil\n");
+    write_file(&root, "src/client/main.luau", "--!strict\nreturn nil\n");
+
+    let initial = check_project(&root).expect("initial check_project should pass");
+    let shared = Arc::new(Mutex::new(CompanionSharedState::new(
+        root.clone(),
+        initial.config.clone(),
+        Some(initial.ir.clone()),
+    )));
+    let emit_lock = Arc::new(Mutex::new(()));
+
+    let mut server = CompanionServer::start(
+        0,
+        Arc::clone(&shared),
+        Arc::clone(&emit_lock),
+        default_log_emitter(),
+    )
+    .expect("companion server should bind");
+    let port = server.port();
+
+    // 1. Live snapshot with two tags; stub merges live tags + extra_tags, but cache stores raw live tags only
+    post_world(
+        port,
+        json!({
+            "services": [{ "name": "Workspace", "className": "Workspace" }],
+            "tags": ["Door", "OldLive"]
+        }),
+    );
+    assert_world_tag(&root, r#""Door" | "OldExtra" | "OldLive" | "RuntimeFX""#);
+
+    let cached_raw: Value = serde_json::from_str(
+        &fs::read_to_string(root.join(".rogrid/worlds/default.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cached_raw["tags"],
+        json!(["Door", "OldLive"]),
+        "cached world must store raw live tags without baking in extra_tags"
+    );
+
+    // 2. Removing an extra_tags entry and running standalone `rogrid check` drops it cleanly
+    write_file(
+        &root,
+        "rogrid.toml",
+        r#"[project]
+name = "tag-cache-game"
+
+[world]
+extra_tags = ["RuntimeFX"]
+"#,
+    );
+    check_project(&root).expect("standalone check_project should pass");
+    assert_world_tag(&root, r#""Door" | "OldLive" | "RuntimeFX""#);
+
+    // 3. Removing a live tag and running a subsequent `src/` rebuild must not resurrect the removed tag
+    post_world(
+        port,
+        json!({
+            "services": [{ "name": "Workspace", "className": "Workspace" }],
+            "tags": ["Door"]
+        }),
+    );
+
+    let live_world = shared.lock().unwrap().live_world.clone();
+    assert!(live_world.is_some());
+    let outcome = run_build_cycle_with_live_world(&root, live_world.as_ref());
+    assert!(matches!(outcome, BuildCycleOutcome::Ok { .. }));
+    assert_world_tag(&root, r#""Door" | "RuntimeFX""#);
+
+    server.shutdown();
+}
+
+fn write_tagged_rbxl(path: &std::path::Path, tags: &[&str]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let workspace = dom.insert(
+        root,
+        InstanceBuilder::new("Workspace").with_name("Workspace"),
+    );
+    for (idx, tag) in tags.iter().enumerate() {
+        let mut t = Tags::new();
+        t.push(tag);
+        dom.insert(
+            workspace,
+            InstanceBuilder::new("Part")
+                .with_name(format!("TaggedPart{idx}"))
+                .with_property("Tags", Variant::Tags(t)),
+        );
+    }
+    let file = File::create(path).unwrap();
+    rbx_binary::to_writer(file, &dom, dom.root().children()).unwrap();
+}
+
+#[test]
+fn single_place_live_world_replaces_stale_place_file_tags_across_post_and_rebuild() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+
+    write_tagged_rbxl(&root.join("map.rbxl"), &["Door", "StalePlaceTag"]);
+    write_file(
+        &root,
+        "rogrid.toml",
+        r#"[project]
+name = "stale-place-file-game"
+
+[world]
+file = "map.rbxl"
+extra_tags = ["RuntimeFX"]
+"#,
+    );
+    write_file(&root, "src/server/main.luau", "--!strict\nreturn nil\n");
+    write_file(&root, "src/client/main.luau", "--!strict\nreturn nil\n");
+
+    let initial = check_project(&root).expect("initial check_project should pass");
+    assert_world_tag(&root, r#""Door" | "RuntimeFX" | "StalePlaceTag""#);
+
+    let mut state = CompanionSharedState::new(
+        root.clone(),
+        initial.config.clone(),
+        Some(initial.ir.clone()),
+    );
+    state.full_ir = initial.full_ir.clone().map(Arc::new);
+    let shared = Arc::new(Mutex::new(state));
+    let emit_lock = Arc::new(Mutex::new(()));
+
+    let mut server = CompanionServer::start(
+        0,
+        Arc::clone(&shared),
+        Arc::clone(&emit_lock),
+        default_log_emitter(),
+    )
+    .expect("companion server should bind");
+    let port = server.port();
+
+    // 1. Live snapshot drops StalePlaceTag (even though map.rbxl on disk still contains it)
+    post_world(
+        port,
+        json!({
+            "services": [{ "name": "Workspace", "className": "Workspace" }],
+            "tags": ["Door"]
+        }),
+    );
+    assert_world_tag(&root, r#""Door" | "RuntimeFX""#);
+
+    // 2. Subsequent `src/` rebuild with the same live snapshot must not resurrect StalePlaceTag from map.rbxl
+    let live_world = shared.lock().unwrap().live_world.clone();
+    let outcome = run_build_cycle_with_live_world(&root, live_world.as_ref());
+    assert!(matches!(outcome, BuildCycleOutcome::Ok { .. }));
+    assert_world_tag(&root, r#""Door" | "RuntimeFX""#);
+
+    server.shutdown();
+}
+
+#[test]
+fn multi_place_live_world_replaces_active_stale_tags_and_preserves_sibling_tags() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+
+    write_tagged_rbxl(
+        &root.join("maps/lobby.rbxl"),
+        &["LobbyDoor", "StaleLobbyTag"],
+    );
+    write_tagged_rbxl(&root.join("maps/arena.rbxl"), &["ArenaDoor"]);
+    write_file(
+        &root,
+        "rogrid.toml",
+        r#"[project]
+name = "multi-place-tags"
+
+[places.lobby]
+world = "maps/lobby.rbxl"
+extra_tags = ["LobbyExtra"]
+
+[places.arena]
+world = "maps/arena.rbxl"
+extra_tags = ["ArenaExtra"]
+"#,
+    );
+    write_file(&root, "src/server/main.luau", "--!strict\nreturn nil\n");
+    write_file(&root, "src/client/main.luau", "--!strict\nreturn nil\n");
+
+    let initial = check_place_with_packages(
+        &root,
+        Some("lobby"),
+        None,
+        EmitMode::Dev,
+        &DevBootMeta::default(),
+        None,
+        true,
+        None,
+    )
+    .expect("initial multi-place check should pass");
+    assert_world_tag(
+        &root,
+        r#""ArenaDoor" | "ArenaExtra" | "LobbyDoor" | "LobbyExtra" | "StaleLobbyTag""#,
+    );
+
+    let mut state = CompanionSharedState::new_for_place(
+        root.clone(),
+        initial.config.clone(),
+        initial.place.clone(),
+        true,
+        Some(initial.ir.clone()),
+    );
+    state.full_ir = initial.full_ir.clone().map(Arc::new);
+    let shared = Arc::new(Mutex::new(state));
+    let emit_lock = Arc::new(Mutex::new(()));
+
+    let mut server = CompanionServer::start(
+        0,
+        Arc::clone(&shared),
+        Arc::clone(&emit_lock),
+        default_log_emitter(),
+    )
+    .expect("companion server should bind");
+    let port = server.port();
+
+    // 1. Live snapshot for `lobby` removes StaleLobbyTag; sibling `arena` tags must remain intact
+    post_world(
+        port,
+        json!({
+            "place": "lobby",
+            "placeId": 0,
+            "services": [{ "name": "Workspace", "className": "Workspace" }],
+            "tags": ["LobbyDoor"]
+        }),
+    );
+    assert_world_tag(
+        &root,
+        r#""ArenaDoor" | "ArenaExtra" | "LobbyDoor" | "LobbyExtra""#,
+    );
+
+    // 2. Subsequent `src/` rebuild for `lobby` with live snapshot must keep the same clean union
+    let live_world = shared.lock().unwrap().live_world.clone();
+    check_place_with_packages(
+        &root,
+        Some("lobby"),
+        live_world.as_ref(),
+        EmitMode::Dev,
+        &DevBootMeta::default(),
+        None,
+        true,
+        None,
+    )
+    .expect("multi-place rebuild with live world should pass");
+    assert_world_tag(
+        &root,
+        r#""ArenaDoor" | "ArenaExtra" | "LobbyDoor" | "LobbyExtra""#,
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn plugin_source_parses_as_valid_luau() {
+    full_moon::parse(PLUGIN_SOURCE).expect("embedded Studio plugin source must parse cleanly");
 }
