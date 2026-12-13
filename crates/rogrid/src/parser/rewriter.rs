@@ -31,13 +31,13 @@ struct RequireFinder {
     found: Vec<RequireOccurrence>,
 }
 
+fn is_require_call(call: &FunctionCall) -> bool {
+    matches!(call.prefix(), Prefix::Name(tok) if tok.token().to_string().trim() == "require")
+}
+
 impl Visitor for RequireFinder {
     fn visit_function_call(&mut self, call: &FunctionCall) {
-        let is_require = match call.prefix() {
-            Prefix::Name(tok) => tok.token().to_string().trim() == "require",
-            _ => false,
-        };
-        if !is_require {
+        if !is_require_call(call) {
             return;
         }
 
@@ -543,43 +543,35 @@ pub fn rewrite_module_with_requires(
                     };
                     let target_mod = parts[2];
 
-                    let target_scope = if is_places {
-                        if !config.places.contains_key(scope_name) {
-                            diagnostics.push(
-                                Diagnostic::error(
-                                    codes::IMPORT_NOT_FOUND,
-                                    format!(
-                                        "unknown place `{scope_name}` in `require(\"{req}\")`"
-                                    ),
-                                )
-                                .with_file(source_file.to_path_buf())
-                                .with_span(span)
-                                .with_help(format!(
-                                    "declare `[places.{scope_name}]` in `rogrid.toml` or check the place ID"
-                                )),
-                            );
-                            continue;
-                        }
-                        Scope::Place(scope_name.to_string())
+                    let (exists, kind, section, target_scope) = if is_places {
+                        (
+                            config.places.contains_key(scope_name),
+                            "place",
+                            "places",
+                            Scope::Place(scope_name.to_string()),
+                        )
                     } else {
-                        if !config.groups.contains_key(scope_name) {
-                            diagnostics.push(
-                                Diagnostic::error(
-                                    codes::IMPORT_NOT_FOUND,
-                                    format!(
-                                        "unknown group `{scope_name}` in `require(\"{req}\")`"
-                                    ),
-                                )
-                                .with_file(source_file.to_path_buf())
-                                .with_span(span)
-                                .with_help(format!(
-                                    "declare `[groups.{scope_name}]` in `rogrid.toml` or check the group ID"
-                                )),
-                            );
-                            continue;
-                        }
-                        Scope::Group(scope_name.to_string())
+                        (
+                            config.groups.contains_key(scope_name),
+                            "group",
+                            "groups",
+                            Scope::Group(scope_name.to_string()),
+                        )
                     };
+                    if !exists {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                codes::IMPORT_NOT_FOUND,
+                                format!("unknown {kind} `{scope_name}` in `require(\"{req}\")`"),
+                            )
+                            .with_file(source_file.to_path_buf())
+                            .with_span(span)
+                            .with_help(format!(
+                                "declare `[{section}.{scope_name}]` in `rogrid.toml` or check the {kind} ID"
+                            )),
+                        );
+                        continue;
+                    }
 
                     handle_direct_module_import(
                         occ,
@@ -1214,56 +1206,42 @@ fn parse_net_subpath<'a>(
     {
         return Ok((Scope::Global, Realm::Client, target));
     }
-    if let Some(rest) = sub.strip_prefix("places/") {
-        let parts: Vec<&str> = rest.splitn(3, '/').collect();
-        if parts.len() == 3 && !parts[0].is_empty() && !parts[2].is_empty() {
-            let place_id = parts[0];
-            if !config.places.contains_key(place_id) {
-                return Err(Diagnostic::error(
-                    codes::IMPORT_NOT_FOUND,
-                    format!("unknown place `{place_id}` in `require(\"{full_req}\")`"),
-                )
-                .with_file(source_file.to_path_buf())
-                .with_span(span));
+    for (prefix, kind, is_place) in [("places/", "place", true), ("groups/", "group", false)] {
+        if let Some(rest) = sub.strip_prefix(prefix) {
+            let parts: Vec<&str> = rest.splitn(3, '/').collect();
+            if parts.len() == 3 && !parts[0].is_empty() && !parts[2].is_empty() {
+                let scope_id = parts[0];
+                let exists = if is_place {
+                    config.places.contains_key(scope_id)
+                } else {
+                    config.groups.contains_key(scope_id)
+                };
+                if !exists {
+                    return Err(Diagnostic::error(
+                        codes::IMPORT_NOT_FOUND,
+                        format!("unknown {kind} `{scope_id}` in `require(\"{full_req}\")`"),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(span));
+                }
+                let scope = if is_place {
+                    Scope::Place(scope_id.to_string())
+                } else {
+                    Scope::Group(scope_id.to_string())
+                };
+                return match parts[1] {
+                    "server" => Ok((scope, Realm::Server, parts[2])),
+                    "client" => Ok((scope, Realm::Client, parts[2])),
+                    other => Err(Diagnostic::error(
+                        codes::IMPORT_UNKNOWN_ALIAS,
+                        format!(
+                            "invalid `@net` realm `{other}` in `{full_req}`; expected `server` or `client`"
+                        ),
+                    )
+                    .with_file(source_file.to_path_buf())
+                    .with_span(span)),
+                };
             }
-            return match parts[1] {
-                "server" => Ok((Scope::Place(place_id.to_string()), Realm::Server, parts[2])),
-                "client" => Ok((Scope::Place(place_id.to_string()), Realm::Client, parts[2])),
-                other => Err(Diagnostic::error(
-                    codes::IMPORT_UNKNOWN_ALIAS,
-                    format!(
-                        "invalid `@net` realm `{other}` in `{full_req}`; expected `server` or `client`"
-                    ),
-                )
-                .with_file(source_file.to_path_buf())
-                .with_span(span)),
-            };
-        }
-    }
-    if let Some(rest) = sub.strip_prefix("groups/") {
-        let parts: Vec<&str> = rest.splitn(3, '/').collect();
-        if parts.len() == 3 && !parts[0].is_empty() && !parts[2].is_empty() {
-            let group_id = parts[0];
-            if !config.groups.contains_key(group_id) {
-                return Err(Diagnostic::error(
-                    codes::IMPORT_NOT_FOUND,
-                    format!("unknown group `{group_id}` in `require(\"{full_req}\")`"),
-                )
-                .with_file(source_file.to_path_buf())
-                .with_span(span));
-            }
-            return match parts[1] {
-                "server" => Ok((Scope::Group(group_id.to_string()), Realm::Server, parts[2])),
-                "client" => Ok((Scope::Group(group_id.to_string()), Realm::Client, parts[2])),
-                other => Err(Diagnostic::error(
-                    codes::IMPORT_UNKNOWN_ALIAS,
-                    format!(
-                        "invalid `@net` realm `{other}` in `{full_req}`; expected `server` or `client`"
-                    ),
-                )
-                .with_file(source_file.to_path_buf())
-                .with_span(span)),
-            };
         }
     }
 
@@ -1368,11 +1346,7 @@ pub fn extract_top_level_requires(ast: &Ast) -> Vec<(String, String, usize, Sour
             let exprs: Vec<_> = assign.expressions().iter().collect();
             for (name_tok, expr) in names.into_iter().zip(exprs) {
                 if let Expression::FunctionCall(call) = expr {
-                    let is_require = match call.prefix() {
-                        Prefix::Name(tok) => tok.token().to_string().trim() == "require",
-                        _ => false,
-                    };
-                    if !is_require {
+                    if !is_require_call(call) {
                         continue;
                     }
                     let mut suffixes = call.suffixes();
@@ -1420,39 +1394,34 @@ pub fn filter_rogrid_and_datastore_requires(
 
 /// Resolves a module require alias string to its `(Scope, Realm, module_path)` key for `TypeIndex`.
 pub fn resolve_alias_to_key(raw: &str) -> Option<(Scope, Realm, String)> {
-    if let Some(rest) = raw.strip_prefix("@shared/") {
-        Some((Scope::Global, Realm::Shared, rest.to_string()))
-    } else if let Some(rest) = raw.strip_prefix("@server/") {
-        Some((Scope::Global, Realm::Server, rest.to_string()))
-    } else if let Some(rest) = raw.strip_prefix("@first/") {
-        Some((Scope::Global, Realm::First, rest.to_string()))
-    } else if let Some(rest) = raw.strip_prefix("@client/") {
-        Some((Scope::Global, Realm::Client, rest.to_string()))
-    } else if let Some(rest) = raw.strip_prefix("@groups/") {
-        let parts: Vec<&str> = rest.splitn(3, '/').collect();
-        if parts.len() == 3 && !parts[0].is_empty() && !parts[2].is_empty() {
-            let realm = parse_realm_segment(parts[1])?;
-            return Some((
-                Scope::Group(parts[0].to_string()),
-                realm,
-                parts[2].to_string(),
-            ));
+    for (prefix, realm) in [
+        ("@shared/", Realm::Shared),
+        ("@server/", Realm::Server),
+        ("@first/", Realm::First),
+        ("@client/", Realm::Client),
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return Some((Scope::Global, realm, rest.to_string()));
         }
-        None
-    } else if let Some(rest) = raw.strip_prefix("@places/") {
-        let parts: Vec<&str> = rest.splitn(3, '/').collect();
-        if parts.len() == 3 && !parts[0].is_empty() && !parts[2].is_empty() {
-            let realm = parse_realm_segment(parts[1])?;
-            return Some((
-                Scope::Place(parts[0].to_string()),
-                realm,
-                parts[2].to_string(),
-            ));
-        }
-        None
-    } else {
-        None
     }
+    for (prefix, make_scope) in [
+        ("@groups/", Scope::Group as fn(String) -> Scope),
+        ("@places/", Scope::Place as fn(String) -> Scope),
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let parts: Vec<&str> = rest.splitn(3, '/').collect();
+            if parts.len() == 3 && !parts[0].is_empty() && !parts[2].is_empty() {
+                let realm = parse_realm_segment(parts[1])?;
+                return Some((
+                    make_scope(parts[0].to_string()),
+                    realm,
+                    parts[2].to_string(),
+                ));
+            }
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

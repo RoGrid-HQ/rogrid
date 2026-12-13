@@ -74,14 +74,18 @@ export type EncodeReturnFn = (value: any) -> (boolean, any, { any }?, number?)
 export type EncodeReplyOkFn = (requestId: number, value: any) -> (boolean, any, { any }?, number?)
 export type DecodeReturnFn = (rawBuf: any, offset: number, ...any) -> (boolean, any, any?)
 
+-- Callers must pass `effCap = math.min(buffer.len(buf), maxB)` as `cap` so generated
+-- writers can guard both buffer capacity and `maxB` in a single `_end > cap` check.
 export type BatchWriteArgsFn = (
 	buf: buffer,
 	off: number,
+	cap: number,
 	refs: { any }?,
 	rc: number,
 	maxB: number,
 	...any
 ) -> (boolean, any, number, number)
+-- Pure single-message decoder for batched requests.
 export type BatchReadArgsFn = (
 	buf: buffer,
 	off: number,
@@ -91,9 +95,31 @@ export type BatchReadArgsFn = (
 	rc: number,
 	budget: number
 ) -> (boolean, any, number, number, number, ...any)
+-- Fused RLE run-loop decoder + dispatcher for batched events.
+-- Contract:
+--   onErr ~= nil (fast path):
+--     server: `_pcall(fn, ctx, ...args)` -> `onErr(err)`
+--     client: `_pcall(fn, ...args)` -> `onErr(ctx, err)`
+--   onErr == nil (slow / inspector / pre-registration path):
+--     server: `fn(ctx, exactBytes, ...args)`
+--     client: `fn(ctx, ...args)`
+export type BatchReadEventsFn = (
+	buf: buffer,
+	off: number,
+	len: number,
+	refs: { any }?,
+	ri: number,
+	rc: number,
+	budget: number,
+	count: number,
+	fn: any,
+	ctx: any,
+	onErr: any
+) -> (boolean, any, number, number, number)
 export type BatchWriteReturnFn = (
 	buf: buffer,
 	off: number,
+	cap: number,
 	refs: { any }?,
 	rc: number,
 	maxB: number,
@@ -115,6 +141,7 @@ export type ServerEndpointSchema = {
 	batch: boolean?,
 	batchId: number?,
 	replyBatchId: number?,
+	paramCount: number?,
 	maxBytes: number?,
 	staticSize: number?,
 	hasRefs: boolean?,
@@ -129,6 +156,7 @@ export type ServerEndpointSchema = {
 	decodeReturn: DecodeReturnFn?,
 	writeArgs: BatchWriteArgsFn?,
 	readArgs: BatchReadArgsFn?,
+	readEvents: BatchReadEventsFn?,
 	writeReturn: BatchWriteReturnFn?,
 	readReturn: BatchReadReturnFn?,
 }
@@ -138,13 +166,14 @@ export type ClientEndpointSchema = {
 	wire: WireEncoding?,
 	batch: boolean?,
 	batchId: number?,
+	paramCount: number?,
 	staticSize: number?,
 	hasRefs: boolean?,
 	validateArgs: TupleValidator?,
 	encodeArgs: EncodeArgsFn?,
 	decodeArgs: DecodeArgsFn?,
 	writeArgs: BatchWriteArgsFn?,
-	readArgs: BatchReadArgsFn?,
+	readEvents: BatchReadEventsFn?,
 }
 
 export type StateWriteValueFn = (

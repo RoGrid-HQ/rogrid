@@ -352,6 +352,17 @@ function StateWire.initServerState(schema: RuntimeSchema, stateRemote: any)
 		StateWire.buildBinaryStateTable(schema)
 end
 
+local function markPlayerHydrated(player: any, playerLifecycle: { [any]: string })
+	hydratedPlayers[player] = true
+	hydratedAtByPlayer[player] = Env.getClock()
+	if activeInspector ~= nil then
+		activeInspector.markStateDirty()
+	end
+	if playerLifecycle[player] == nil then
+		playerLifecycle[player] = "active"
+	end
+end
+
 function StateWire.sendSnapshotToPlayer(player: any)
 	local stateRemote = serverStateRemote
 	if stateRemote == nil then
@@ -415,14 +426,7 @@ function StateWire.sendSnapshotToPlayer(player: any)
 		if not encOk then
 			error(encErr, 0)
 		end
-		hydratedPlayers[player] = true
-		hydratedAtByPlayer[player] = Env.getClock()
-		if activeInspector ~= nil then
-			activeInspector.markStateDirty()
-		end
-		if playerLifecycle[player] == nil then
-			playerLifecycle[player] = "active"
-		end
+		markPlayerHydrated(player, playerLifecycle)
 		sendBinaryStateFrames(stateRemote, player, singleBuf, chunks, refs, rc)
 		return
 	end
@@ -451,14 +455,7 @@ function StateWire.sendSnapshotToPlayer(player: any)
 			playerSnap[key] = State.deepClone(ps._getSnapshotForPlayer(player))
 		end
 	end
-	hydratedPlayers[player] = true
-	hydratedAtByPlayer[player] = Env.getClock()
-	if activeInspector ~= nil then
-		activeInspector.markStateDirty()
-	end
-	if playerLifecycle[player] == nil then
-		playerLifecycle[player] = "active"
-	end
+	markPlayerHydrated(player, playerLifecycle)
 	stateRemote:FireClient(player, "snapshot", {
 		global = globalSnap,
 		player = playerSnap,
@@ -709,20 +706,18 @@ end
 
 -- Client state helpers
 
-local function runWatcher(entry: WatcherEntry, storeKey: string, nextVal: any, prevVal: any)
+local function runListener(kind: string, entry: any, storeKey: string, arg1: any, arg2: any)
 	if not entry.active then
 		return
 	end
-	local ok, err = xpcall(entry.fn, Env.captureTraceback, nextVal, prevVal)
+	local ok, err = xpcall(entry.fn, Env.captureTraceback, arg1, arg2)
 	if not ok then
-		Env.logWarn(
-			string.format(
-				"[RoGrid] Error in state watcher for '%s': %s",
-				storeKey,
-				tostring(err)
-			)
-		)
+		Env.logWarn(string.format("[RoGrid] Error in state %s for '%s': %s", kind, storeKey, tostring(err)))
 	end
+end
+
+local function runWatcher(entry: WatcherEntry, storeKey: string, nextVal: any, prevVal: any)
+	runListener("watcher", entry, storeKey, nextVal, prevVal)
 end
 
 StateWire.runWatcher = runWatcher
@@ -771,22 +766,6 @@ function StateWire.addWatcher(
 	return registerListener(clientWatchers, watchKey, fn)
 end
 
-local function runSubscriber(entry: SubscriberEntry, storeKey: string, nextVal: any, ready: boolean)
-	if not entry.active then
-		return
-	end
-	local ok, err = xpcall(entry.fn, Env.captureTraceback, nextVal, ready)
-	if not ok then
-		Env.logWarn(
-			string.format(
-				"[RoGrid] Error in state subscriber for '%s': %s",
-				storeKey,
-				tostring(err)
-			)
-		)
-	end
-end
-
 local function notifySubscribers(storeKey: string, nextVal: any, ready: boolean)
 	local list = clientSubscribers[storeKey]
 	if list == nil or #list == 0 then
@@ -796,7 +775,7 @@ local function notifySubscribers(storeKey: string, nextVal: any, ready: boolean)
 	local t = Env.getTask()
 	for _, entry in ipairs(snapshotList) do
 		if entry.active then
-			t.spawn(runSubscriber, entry, storeKey, nextVal, ready)
+			t.spawn(runListener, "subscriber", entry, storeKey, nextVal, ready)
 		end
 	end
 end
@@ -838,12 +817,7 @@ local function notifyWatchers(storeKey: string, nextVal: any, prevVal: any)
 	notifySubscribers(storeKey, nextVal, true)
 end
 
-local function wakeManagedWaiters(key: string)
-	local waiters = clientManagedWaiters[key]
-	if waiters == nil then
-		return
-	end
-	clientManagedWaiters[key] = nil
+local function wakeWaiterList(waiters: { thread })
 	local tWait = Env.getTask()
 	for _, waiter in ipairs(waiters) do
 		if coroutine.status(waiter) == "suspended" then
@@ -852,15 +826,37 @@ local function wakeManagedWaiters(key: string)
 	end
 end
 
+local function wakeManagedWaiters(key: string)
+	local waiters = clientManagedWaiters[key]
+	if waiters == nil then
+		return
+	end
+	clientManagedWaiters[key] = nil
+	wakeWaiterList(waiters)
+end
+
 local function resumeHydrationWaiters()
 	local waiters = table.clone(clientHydrationWaiters)
 	table.clear(clientHydrationWaiters)
-	local tWait = Env.getTask()
-	for _, waiter in ipairs(waiters) do
-		if coroutine.status(waiter) == "suspended" then
-			tWait.spawn(waiter)
-		end
+	wakeWaiterList(waiters)
+end
+
+local function applyManagedDetach(key: string)
+	local wasReady = clientManagedReady[key] == true
+	clientManagedReady[key] = false
+	clientPlayerStore[key] = nil
+	if wasReady then
+		notifySubscribers("player:" .. key, nil, false)
 	end
+end
+
+local function applyManagedAttach(key: string, frozen: any)
+	local wasReady = clientManagedReady[key] == true
+	local prevVal = if wasReady then clientPlayerStore[key] else nil
+	clientPlayerStore[key] = frozen
+	clientManagedReady[key] = true
+	notifyWatchers("player:" .. key, frozen, prevVal)
+	wakeManagedWaiters(key)
 end
 
 local function flushInitialMapHydrations()
@@ -1076,23 +1072,8 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 				for id = 1, totalStates do
 					local st = clientStatesById[id]
 					if st ~= nil and st.key ~= nil and st.readValue ~= nil then
-						if id <= clientGlobalCount then
-							local val: any
-							val, off, ri, budget =
-								(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
-							local frozen = Codec.deepFreeze(val)
-							local prevVal = clientGlobalStore[st.key]
-							clientGlobalStore[st.key] = frozen
-							if not alreadyHydrated then
-								table.insert(pendingInitialSubs, { key = "global:" .. st.key, val = frozen })
-							elseif not State.deepEqual(prevVal, frozen) then
-								table.insert(pendingWatcherEvents, {
-									key = "global:" .. st.key,
-									nextVal = frozen,
-									prevVal = prevVal,
-								})
-							end
-						elseif st.managed then
+						local isGlobal = id <= clientGlobalCount
+						if not isGlobal and st.managed then
 							if off >= len then
 								error("truncated managed state presence flag", 0)
 							end
@@ -1130,13 +1111,15 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 							val, off, ri, budget =
 								(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
 							local frozen = Codec.deepFreeze(val)
-							local prevVal = clientPlayerStore[st.key]
-							clientPlayerStore[st.key] = frozen
+							local store = if isGlobal then clientGlobalStore else clientPlayerStore
+							local watchKey = (if isGlobal then "global:" else "player:") .. st.key
+							local prevVal = store[st.key]
+							store[st.key] = frozen
 							if not alreadyHydrated then
-								table.insert(pendingInitialSubs, { key = "player:" .. st.key, val = frozen })
+								table.insert(pendingInitialSubs, { key = watchKey, val = frozen })
 							elseif not State.deepEqual(prevVal, frozen) then
 								table.insert(pendingWatcherEvents, {
-									key = "player:" .. st.key,
+									key = watchKey,
 									nextVal = frozen,
 									prevVal = prevVal,
 								})
@@ -1195,12 +1178,7 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 						local subOp = buffer.readu8(buf, off)
 						off += 1
 						if subOp == Env.MANAGED_DELTA_DETACH then
-							local wasReady = clientManagedReady[st.key] == true
-							clientManagedReady[st.key] = false
-							clientPlayerStore[st.key] = nil
-							if wasReady then
-								notifySubscribers("player:" .. st.key, nil, false)
-							end
+							applyManagedDetach(st.key)
 						elseif subOp == Env.MANAGED_DELTA_ATTACH then
 							if st.readValue == nil then
 								error("missing readValue for managed state " .. tostring(id), 0)
@@ -1208,13 +1186,7 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 							local val: any
 							val, off, ri, budget =
 								(st.readValue :: any)(buf, off, len, refs, ri, rc, budget)
-							local frozen = Codec.deepFreeze(val)
-							local wasReady = clientManagedReady[st.key] == true
-							local prevVal = if wasReady then clientPlayerStore[st.key] else nil
-							clientPlayerStore[st.key] = frozen
-							clientManagedReady[st.key] = true
-							notifyWatchers("player:" .. st.key, frozen, prevVal)
-							wakeManagedWaiters(st.key)
+							applyManagedAttach(st.key, Codec.deepFreeze(val))
 						elseif subOp == Env.MANAGED_DELTA_PATCH then
 							if st.applyDelta == nil then
 								error("missing applyDelta for managed state " .. tostring(id), 0)
@@ -1356,34 +1328,30 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 				end
 				if not alreadyHydrated then
 					-- Ensure nil-initialized plain global/player states still fire (nil, true) on standard wire
-					if schema.state ~= nil then
-						for modPath, modStates in pairs(schema.state) do
+					local function enqueueNilInitialSubs(
+						bucket: any,
+						expectedKind: string,
+						prefix: string,
+						store: { [string]: any }
+					)
+						if bucket == nil then
+							return
+						end
+						for modPath, modStates in pairs(bucket) do
 							for stateName, stSchema in pairs(modStates) do
-								if stSchema.kind == "state" then
+								if stSchema.kind == expectedKind then
 									local k = Env.makeRemoteName(modPath, stateName)
-									local subKey = "global:" .. k
+									local subKey = prefix .. k
 									if not seenInitialSub[subKey] then
 										seenInitialSub[subKey] = true
-										table.insert(pendingInitialSubs, { key = subKey, val = clientGlobalStore[k] })
+										table.insert(pendingInitialSubs, { key = subKey, val = store[k] })
 									end
 								end
 							end
 						end
 					end
-					if schema.playerState ~= nil then
-						for modPath, modStates in pairs(schema.playerState) do
-							for stateName, stSchema in pairs(modStates) do
-								if stSchema.kind == "playerState" then
-									local k = Env.makeRemoteName(modPath, stateName)
-									local subKey = "player:" .. k
-									if not seenInitialSub[subKey] then
-										seenInitialSub[subKey] = true
-										table.insert(pendingInitialSubs, { key = subKey, val = clientPlayerStore[k] })
-									end
-								end
-							end
-						end
-					end
+					enqueueNilInitialSubs(schema.state, "state", "global:", clientGlobalStore)
+					enqueueNilInitialSubs(schema.playerState, "playerState", "player:", clientPlayerStore)
 				end
 				if managedReadyMap ~= nil then
 					for key, isReady in pairs(managedReadyMap) do
@@ -1411,20 +1379,9 @@ function StateWire.initClientState(schema: RuntimeSchema, root: any)
 				for _, entry in ipairs(payload) do
 					if type(entry) == "table" and type(entry.key) == "string" then
 						if entry.managedOp == "detach" then
-							local wasReady = clientManagedReady[entry.key] == true
-							clientManagedReady[entry.key] = false
-							clientPlayerStore[entry.key] = nil
-							if wasReady then
-								notifySubscribers("player:" .. entry.key, nil, false)
-							end
+							applyManagedDetach(entry.key)
 						elseif entry.managedOp == "attach" then
-							local wasReady = clientManagedReady[entry.key] == true
-							local prevVal = if wasReady then clientPlayerStore[entry.key] else nil
-							local nextVal = State.deepFreeze(State.deepClone(entry.value))
-							clientPlayerStore[entry.key] = nextVal
-							clientManagedReady[entry.key] = true
-							notifyWatchers("player:" .. entry.key, nextVal, prevVal)
-							wakeManagedWaiters(entry.key)
+							applyManagedAttach(entry.key, State.deepFreeze(State.deepClone(entry.value)))
 						elseif entry.managedOp == "delta" and not clientManagedReady[entry.key] then
 							Env.logWarn(
 								"[RoGrid] Ignored managed state delta received before attach for '"

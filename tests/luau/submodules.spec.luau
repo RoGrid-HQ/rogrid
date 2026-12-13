@@ -3398,3 +3398,4 @@ if failed > 0 then
 	end
 	process.exit(1)
 end
+process.exit(0)

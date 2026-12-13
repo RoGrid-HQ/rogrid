@@ -112,11 +112,11 @@ function Client.initClient(schema: RuntimeSchema, onHydrating: (() -> ())?)
 		if schema.client ~= nil then
 			for modulePath, endpoints in pairs(schema.client) do
 				for endpointName, epSchema in pairs(endpoints) do
-					if epSchema.batchId ~= nil and epSchema.readArgs ~= nil then
+					if epSchema.batchId ~= nil and epSchema.readEvents ~= nil then
 						clientBatchById[epSchema.batchId] = {
 							kind = "event",
 							remoteName = Env.makeRemoteName(modulePath, endpointName),
-							readArgs = epSchema.readArgs,
+							readEvents = epSchema.readEvents,
 							handler = nil,
 							queued = {},
 						}
@@ -128,82 +128,33 @@ function Client.initClient(schema: RuntimeSchema, onHydrating: (() -> ())?)
 		Env.disconnect(clientReliableConnection)
 		clientReliableConnection = nil
 
-		local function handleBatchedClientEventDecoded(
-			entry: any,
-			prevOff: number,
-			okDec: boolean,
-			decErr: any,
-			newOff: number,
-			newRi: number,
-			newBudget: number,
-			...: any
-		): (boolean, number, number, number)
-			if not okDec then
+		local function queuePreRegClientEvent(entry: any, ...: any)
+			local q = entry.queued
+			if q == nil then
+				q = {}
+				entry.queued = q
+			end
+			if #q < MAX_PRE_REGISTER_QUEUE then
+				table.insert(q, table.pack(...))
+			else
 				Env.logWarn(
 					string.format(
-						"[RoGrid] Dropped invalid client event '%s': %s",
+						"[RoGrid] Dropped queued client event '%s': pre-registration queue full (%d)",
 						entry.remoteName,
-						tostring(decErr)
-					)
-				)
-				return false, prevOff, newRi, newBudget
-			end
-			if entry.handler == nil then
-				local q = entry.queued
-				if q == nil then
-					q = {}
-					entry.queued = q
-				end
-				if #q < MAX_PRE_REGISTER_QUEUE then
-					table.insert(q, table.pack(...))
-				else
-					Env.logWarn(
-						string.format(
-							"[RoGrid] Dropped queued client event '%s': pre-registration queue full (%d)",
-							entry.remoteName,
-							MAX_PRE_REGISTER_QUEUE
-						)
-					)
-				end
-				return true, newOff, newRi, newBudget
-			end
-			local okCall, errCall = pcall(entry.handler, ...)
-			if not okCall then
-				Env.logWarn(
-					string.format(
-						"[RoGrid] Error in client event handler '%s': %s",
-						entry.remoteName,
-						tostring(errCall)
+						MAX_PRE_REGISTER_QUEUE
 					)
 				)
 			end
-			return true, newOff, newRi, newBudget
 		end
 
-		local function handleBatchedReplyDecoded(
-			entry: any,
-			reqId: number,
-			prevOff: number,
-			okDec: boolean,
-			decErr: any,
-			newOff: number,
-			newRi: number,
-			newBudget: number,
-			val: any
-		): (boolean, number, number, number)
-			if not okDec then
-				Env.logWarn(
-					string.format(
-						"[RoGrid] Invalid reply payload for request '%s': %s",
-						entry.remoteName,
-						tostring(decErr)
-					)
+		local function logClientEventError(entry: any, errCall: any)
+			Env.logWarn(
+				string.format(
+					"[RoGrid] Error in client event handler '%s': %s",
+					entry.remoteName,
+					tostring(errCall)
 				)
-				Batch.resolvePendingRequest(entry.state, reqId, false, "Invalid reply payload from server")
-				return false, prevOff, newRi, newBudget
-			end
-			Batch.resolvePendingRequest(entry.state, reqId, true, val)
-			return true, newOff, newRi, newBudget
+			)
 		end
 
 		clientReliableConnection = reliableRemote.OnClientEvent:Connect(function(rawBuf: any, ...: any)
@@ -263,16 +214,21 @@ function Client.initClient(schema: RuntimeSchema, onHydrating: (() -> ())?)
 						end
 						if isOk then
 							if readRet ~= nil then
-								local okStep: boolean
-								okStep, off, ri, budget = handleBatchedReplyDecoded(
-									entry,
-									reqId,
-									off,
+								local okDec: boolean, decErr: any, newOff: number, newRi: number, newBudget: number, val: any =
 									readRet(rawBuf, afterHdr, len, refs, ri, rc, budget)
-								)
-								if not okStep then
+								if not okDec then
+									Env.logWarn(
+										string.format(
+											"[RoGrid] Invalid reply payload for request '%s': %s",
+											entry.remoteName,
+											tostring(decErr)
+										)
+									)
+									Batch.resolvePendingRequest(entry.state, reqId, false, "Invalid reply payload from server")
 									return
 								end
+								off, ri, budget = newOff, newRi, newBudget
+								Batch.resolvePendingRequest(entry.state, reqId, true, val)
 							else
 								off = afterHdr
 								Batch.resolvePendingRequest(entry.state, reqId, true, nil)
@@ -283,17 +239,30 @@ function Client.initClient(schema: RuntimeSchema, onHydrating: (() -> ())?)
 						end
 					end
 				else
-					local readArgs = entry.readArgs
-					for _ = 1, runCount do
-						local okStep: boolean
-						okStep, off, ri, budget = handleBatchedClientEventDecoded(
-							entry,
-							off,
-							readArgs(rawBuf, off, len, refs, ri, rc, budget)
+					local handler = entry.handler
+					local okRun: boolean, decErr: any
+					okRun, decErr, off, ri, budget = entry.readEvents(
+						rawBuf,
+						off,
+						len,
+						refs,
+						ri,
+						rc,
+						budget,
+						runCount,
+						if handler ~= nil then handler else queuePreRegClientEvent,
+						entry,
+						if handler ~= nil then logClientEventError else nil
+					)
+					if not okRun then
+						Env.logWarn(
+							string.format(
+								"[RoGrid] Dropped invalid client event '%s': %s",
+								entry.remoteName,
+								tostring(decErr)
+							)
 						)
-						if not okStep then
-							return
-						end
+						return
 					end
 				end
 			end
@@ -362,13 +331,13 @@ function Client.registerClientModule(
 		local epKind = epSchema.kind
 		local epBatchId = if batchMode then epSchema.batchId else nil
 
-		if epBatchId ~= nil and epSchema.readArgs ~= nil then
+		if epBatchId ~= nil and epSchema.readEvents ~= nil then
 			local existing = Batch.clientBatchById[epBatchId]
 			local queued = if existing ~= nil then existing.queued else nil
 			Batch.clientBatchById[epBatchId] = {
 				kind = "event",
 				remoteName = remoteName,
-				readArgs = epSchema.readArgs,
+				readEvents = epSchema.readEvents,
 				handler = handler,
 				queued = nil,
 			}
@@ -472,16 +441,8 @@ function Client.createServerEventProxy(
 		and (staticSize == nil or staticSize >= Codec.UNRELIABLE_SEND_WARN_BYTES)
 
 	if batchId ~= nil and batchWriteArgs ~= nil then
-		local epId: number = batchId
-		local writeFn = batchWriteArgs
 		return table.freeze({
-			fire = function(...: any)
-				local ok, err = Batch.queueClientEncoded(epId, batchHasRefs, writeFn, ...)
-				if not ok then
-					error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
-				end
-				Batch.flushClientIfNoHeartbeat()
-			end,
+			fire = Batch.createClientEventFire(batchId, batchHasRefs, batchWriteArgs, remoteName, epSchema.paramCount),
 		})
 	end
 
@@ -570,6 +531,7 @@ function Client.createServerRequestProxy(
 		local epId: number = batchId
 		local rId: number = replyBatchId
 		local writeFn = batchWriteArgs
+		local paramCount: number? = epSchema.paramCount
 		local cachedState: RequestRemoteState? = nil
 		local cachedGen = -1
 
@@ -586,7 +548,7 @@ function Client.createServerRequestProxy(
 
 			local requestId = Batch.allocRequestId(state)
 			local okEnc, encErr =
-				Batch.queueClientRequest(epId, batchHasRefs, maxReqBytes, requestId, writeFn, ...)
+				Batch.queueClientRequest(epId, batchHasRefs, maxReqBytes, requestId, writeFn, paramCount, ...)
 			if not okEnc then
 				error(
 					string.format("RoGrid: failed to encode request '%s': %s", remoteName, tostring(encErr)),

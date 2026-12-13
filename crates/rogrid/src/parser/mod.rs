@@ -28,6 +28,17 @@ use crate::parser::types::{
 };
 use crate::world;
 
+fn parser_err(
+    file: &Path,
+    span: SourceSpan,
+    code: &'static str,
+    msg: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic::error(code, msg)
+        .with_file(file.to_path_buf())
+        .with_span(span)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DataStoreAdapter {
     ProfileStore,
@@ -113,29 +124,16 @@ pub fn parse_project_with_wire_override(
         ));
     }
 
-    for group_id in config.groups.keys() {
+    for scope in config
+        .groups
+        .keys()
+        .map(|id| Scope::Group(id.clone()))
+        .chain(config.places.keys().map(|id| Scope::Place(id.clone())))
+    {
         for realm in [Realm::Shared, Realm::Server, Realm::Client, Realm::First] {
-            let dir = rewriter::scope_realm_root(
-                project_root,
-                config,
-                &Scope::Group(group_id.clone()),
-                realm,
-            );
+            let dir = rewriter::scope_realm_root(project_root, config, &scope, realm);
             if dir.is_dir() {
-                scan_roots.push((Scope::Group(group_id.clone()), realm, dir));
-            }
-        }
-    }
-    for place_id in config.places.keys() {
-        for realm in [Realm::Shared, Realm::Server, Realm::Client, Realm::First] {
-            let dir = rewriter::scope_realm_root(
-                project_root,
-                config,
-                &Scope::Place(place_id.clone()),
-                realm,
-            );
-            if dir.is_dir() {
-                scan_roots.push((Scope::Place(place_id.clone()), realm, dir));
+                scan_roots.push((scope.clone(), realm, dir));
             }
         }
     }
@@ -975,6 +973,46 @@ enum CandidateCall<'a> {
     },
 }
 
+fn match_candidate_call<'a>(
+    call: &'a FunctionCall,
+    rogrid_alias: Option<&str>,
+    ds_aliases: &'a [(String, DataStoreAdapter)],
+) -> Option<CandidateCall<'a>> {
+    if let Some((method_name, func_args)) =
+        rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
+    {
+        Some(CandidateCall::RoGrid {
+            call,
+            method_name,
+            func_args,
+        })
+    } else if let Some((adapter, alias, func_args)) = extract_datastore_store_call(call, ds_aliases)
+    {
+        Some(CandidateCall::DataStore {
+            adapter,
+            alias,
+            call,
+            func_args,
+        })
+    } else {
+        None
+    }
+}
+
+fn finalize_display_type(
+    res: types::TypeResolveResult,
+    raw_type_str: &str,
+    used_imports: &mut BTreeMap<String, String>,
+) -> (TypeIR, String) {
+    let display = if res.used_local_alias || raw_type_str.contains("--") {
+        res.ty.to_luau_type()
+    } else {
+        used_imports.extend(res.used_shared_imports);
+        clean_type_display(raw_type_str)
+    };
+    (res.ty, display)
+}
+
 fn extract_module_declarations(
     pf: &ParsedFile,
     type_index: &TypeIndex,
@@ -1041,50 +1079,26 @@ fn extract_module_declarations(
                     && let (Var::Expression(var_expr), Expression::FunctionCall(call)) =
                         (vars[0], exprs[0])
                     && let Some((table_name, field_name)) = extract_simple_table_field(var_expr)
+                    && let Some(cand) = match_candidate_call(call, rogrid_alias, ds_aliases)
                 {
-                    let matched_candidate = if let Some((method_name, func_args)) =
-                        rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
-                    {
-                        Some(CandidateCall::RoGrid {
-                            call,
-                            method_name,
-                            func_args,
-                        })
-                    } else if let Some((adapter, alias, func_args)) =
-                        extract_datastore_store_call(call, ds_aliases)
-                    {
-                        Some(CandidateCall::DataStore {
-                            adapter,
-                            alias,
-                            call,
-                            func_args,
-                        })
+                    if let Some((start, _)) = call.range() {
+                        recognized_call_bytes.insert(start.bytes());
+                    }
+                    if pf.returned_ident.as_deref() == Some(table_name.as_str()) {
+                        candidates.push((field_name, cand));
                     } else {
-                        None
-                    };
-                    if let Some(cand) = matched_candidate {
-                        if pf.returned_ident.as_deref() == Some(table_name.as_str()) {
-                            if let Some((start, _)) = call.range() {
-                                recognized_call_bytes.insert(start.bytes());
-                            }
-                            candidates.push((field_name, cand));
-                        } else {
-                            if let Some((start, _)) = call.range() {
-                                recognized_call_bytes.insert(start.bytes());
-                            }
-                            let mut d = Diagnostic::error(
-                                codes::API_UNRETURNED_TABLE,
-                                format!(
-                                    "endpoint `{table_name}.{field_name}` is assigned to `{table_name}`, which is not the returned module table"
-                                ),
-                            )
-                            .with_file(pf.source_file.clone())
-                            .with_help(format!("return `{table_name}` at the bottom of the module"));
-                            if let Some(span) = node_span(call) {
-                                d = d.with_span(span);
-                            }
-                            diagnostics.push(d);
+                        let mut d = Diagnostic::error(
+                            codes::API_UNRETURNED_TABLE,
+                            format!(
+                                "endpoint `{table_name}.{field_name}` is assigned to `{table_name}`, which is not the returned module table"
+                            ),
+                        )
+                        .with_file(pf.source_file.clone())
+                        .with_help(format!("return `{table_name}` at the bottom of the module"));
+                        if let Some(span) = node_span(call) {
+                            d = d.with_span(span);
                         }
+                        diagnostics.push(d);
                     }
                 }
             }
@@ -1194,55 +1208,48 @@ fn extract_module_declarations(
         if recognized_call_bytes.contains(&start_byte) {
             continue;
         }
-        let (msg, help) = match method_name.as_str() {
-            "state" => (
-                "dynamic or non-top-level `RoGrid.state(...)` call is not allowed".to_string(),
+        let known_help = match method_name.as_str() {
+            "state" => Some(
                 "declare global state at module top level as `<Module>.state = RoGrid.state({ ... })`, or use `RoGrid.playerState({ ... })` at module top level for per-player state",
             ),
-            "playerState" => (
-                "dynamic or non-top-level `RoGrid.playerState(...)` call is not allowed"
-                    .to_string(),
+            "playerState" => Some(
                 "declare per-player state statically at module top level as `<Module>.data = RoGrid.playerState({ ... })`",
             ),
-            "savedState" => (
-                "dynamic or non-top-level `RoGrid.savedState(...)` call is not allowed".to_string(),
+            "savedState" => Some(
                 "declare saved per-player state statically at module top level as `<Module>.data = RoGrid.savedState(DEFAULTS)`",
             ),
-            "mirrorState" => (
-                "dynamic or non-top-level `RoGrid.mirrorState(...)` call is not allowed"
-                    .to_string(),
+            "mirrorState" => Some(
                 "declare mirrored per-player state statically at module top level as `<Module>.data = RoGrid.mirrorState(DEFAULTS)`",
             ),
-            "publicMap" => (
-                "dynamic or non-top-level `RoGrid.publicMap(...)` call is not allowed".to_string(),
+            "publicMap" => Some(
                 "declare a public state map statically at module top level as `<Module>.stats = RoGrid.publicMap(\"Player\", { kills = 0 })`",
             ),
-            "privateMap" => (
-                "dynamic or non-top-level `RoGrid.privateMap(...)` call is not allowed".to_string(),
+            "privateMap" => Some(
                 "declare a private state map statically at module top level as `<Module>.plans = RoGrid.privateMap(\"string\", { target = \"\" })`",
             ),
-            "checks" => (
-                "dynamic or non-top-level `RoGrid.checks(...)` call is not allowed".to_string(),
+            "checks" => Some(
                 "declare module-wide server checks once at module top level as `RoGrid.checks({ myCheck })`, or pass `{ checks = { myCheck } }` on an individual endpoint",
             ),
-            "onPlayer" => (
-                "dynamic or non-top-level `RoGrid.onPlayer(...)` call is not allowed".to_string(),
+            "onPlayer" => Some(
                 "declare player lifecycle hooks at module top level as `RoGrid.onPlayer(function(player: Player) ... end)`",
             ),
-            "event" | "unreliable" | "request" | "tag" => (
-                format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed"),
+            "event" | "unreliable" | "request" | "tag" => Some(
                 "declare endpoints/state statically at module top level on the returned module table, or tags/hooks/checks at top level as `RoGrid.tag(...)` / `RoGrid.onPlayer(...)` / `RoGrid.checks({ ... })`",
             ),
-            other => (
-                format!("unknown `RoGrid.{other}(...)` call"),
+            _ => None,
+        };
+        let (msg, help) = match known_help {
+            Some(help) => (
+                format!("dynamic or non-top-level `RoGrid.{method_name}(...)` call is not allowed"),
+                help,
+            ),
+            None => (
+                format!("unknown `RoGrid.{method_name}(...)` call"),
                 "use `RoGrid.event`, `RoGrid.unreliable`, `RoGrid.request`, `RoGrid.checks`, `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, `RoGrid.privateMap`, `RoGrid.tag`, `RoGrid.onPlayer`, `RoGrid.onLeave`, `RoGrid.detach`, or `RoGrid.flush`",
             ),
         };
         diagnostics.push(
-            Diagnostic::error(codes::API_MALFORMED_CALL, msg)
-                .with_file(pf.source_file.clone())
-                .with_span(span)
-                .with_help(help),
+            parser_err(&pf.source_file, span, codes::API_MALFORMED_CALL, msg).with_help(help),
         );
     }
 
@@ -1599,21 +1606,22 @@ fn extract_module_declarations(
                 func_args,
             } => {
                 let call_span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
-                if let Some(st) = validate_datastore_store_declaration(
+                let mut state_ctx = StateDeclCtx {
                     pf,
+                    type_index,
+                    current_key: &current_key,
+                    local_const_defs: &local_const_defs,
+                    poisoned_local_consts: &poisoned_local_consts,
+                    seen_names: &mut seen_names,
+                    diagnostics: &mut diagnostics,
+                };
+                if let Some(st) = state_ctx.validate_datastore_store(
                     &ep_name,
                     adapter,
                     ds_alias,
                     func_args,
                     call_span,
-                    type_index,
-                    &current_key,
-                    &local_const_defs,
-                    &poisoned_local_consts,
-                    &server_packages_dir,
-                    &client_packages_dir,
-                    &mut seen_names,
-                    &mut diagnostics,
+                    (&server_packages_dir, &client_packages_dir),
                 ) {
                     states.push(st);
                 }
@@ -1630,32 +1638,25 @@ fn extract_module_declarations(
         };
 
         // Dispatch `RoGrid.state`, `RoGrid.playerState`, `RoGrid.savedState`, `RoGrid.mirrorState`, `RoGrid.publicMap`, and `RoGrid.privateMap` declarations
-        if matches!(
-            method_name.as_str(),
-            "state" | "playerState" | "savedState" | "mirrorState" | "publicMap" | "privateMap"
-        ) {
-            let state_kind = match method_name.as_str() {
-                "state" => StateKind::Global,
-                "playerState" => StateKind::Player,
-                "savedState" => StateKind::SavedPlayer,
-                "mirrorState" => StateKind::MirrorPlayer,
-                "publicMap" => StateKind::PublicMap,
-                "privateMap" => StateKind::PrivateMap,
-                _ => unreachable!(),
-            };
-            if let Some(st) = validate_state_declaration(
+        if let Some(state_kind) = match method_name.as_str() {
+            "state" => Some(StateKind::Global),
+            "playerState" => Some(StateKind::Player),
+            "savedState" => Some(StateKind::SavedPlayer),
+            "mirrorState" => Some(StateKind::MirrorPlayer),
+            "publicMap" => Some(StateKind::PublicMap),
+            "privateMap" => Some(StateKind::PrivateMap),
+            _ => None,
+        } {
+            let mut state_ctx = StateDeclCtx {
                 pf,
-                &ep_name,
-                state_kind,
-                func_args,
-                call_span,
                 type_index,
-                &current_key,
-                &local_const_defs,
-                &poisoned_local_consts,
-                &mut seen_names,
-                &mut diagnostics,
-            ) {
+                current_key: &current_key,
+                local_const_defs: &local_const_defs,
+                poisoned_local_consts: &poisoned_local_consts,
+                seen_names: &mut seen_names,
+                diagnostics: &mut diagnostics,
+            };
+            if let Some(st) = state_ctx.validate_state(&ep_name, state_kind, func_args, call_span) {
                 states.push(st);
             }
             continue;
@@ -1853,17 +1854,12 @@ fn extract_module_declarations(
                     let type_info = type_spec.type_info();
                     match resolve_type_info(type_index, &current_key, type_info, &pf.source_file) {
                         Ok(res) => {
-                            let raw_type_str = type_info.to_string();
-                            let display_type =
-                                if res.used_local_alias || raw_type_str.contains("--") {
-                                    res.ty.to_luau_type()
-                                } else {
-                                    for (k, v) in res.used_shared_imports {
-                                        used_imports.insert(k, v);
-                                    }
-                                    clean_type_display(&raw_type_str)
-                                };
-                            all_params.push((param_name, res.ty, display_type, p_span));
+                            let (ty, display_type) = finalize_display_type(
+                                res,
+                                &type_info.to_string(),
+                                &mut used_imports,
+                            );
+                            all_params.push((param_name, ty, display_type, p_span));
                         }
                         Err(diag) => {
                             diagnostics.push(diag);
@@ -1951,16 +1947,9 @@ fn extract_module_declarations(
             let ret_info = ret_spec.type_info();
             match resolve_type_info(type_index, &current_key, ret_info, &pf.source_file) {
                 Ok(res) => {
-                    let raw_type_str = ret_info.to_string();
-                    let display = if res.used_local_alias || raw_type_str.contains("--") {
-                        res.ty.to_luau_type()
-                    } else {
-                        for (k, v) in res.used_shared_imports {
-                            used_imports.insert(k, v);
-                        }
-                        clean_type_display(&raw_type_str)
-                    };
-                    (Some(res.ty), Some(display))
+                    let (ty, display) =
+                        finalize_display_type(res, &ret_info.to_string(), &mut used_imports);
+                    (Some(ty), Some(display))
                 }
                 Err(diag) => {
                     diagnostics.push(diag);
@@ -2009,674 +1998,579 @@ fn extract_module_declarations(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_state_declaration<'a>(
-    pf: &ParsedFile,
-    state_name: &str,
-    kind: StateKind,
-    func_args: &'a FunctionArgs,
-    call_span: SourceSpan,
-    type_index: &TypeIndex,
-    current_key: &(Scope, Realm, String),
-    local_const_defs: &HashMap<
-        String,
-        (
-            usize,
-            Option<&'a full_moon::ast::luau::TypeSpecifier>,
-            &'a Expression,
-        ),
-    >,
-    poisoned_local_consts: &HashSet<String>,
-    seen_names: &mut HashSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<StateDef> {
-    let ctor_name = kind.as_str();
+type LocalConstDef<'a> = (
+    usize,
+    Option<&'a full_moon::ast::luau::TypeSpecifier>,
+    &'a Expression,
+);
 
-    // Realm check: replicated state is strictly server-authoritative
-    if pf.realm != Realm::Server {
-        let help = match pf.realm {
-            Realm::Client => {
-                "declare replicated state under `src/server/` and read/watch it from the client via `@net/server/...`"
-            }
-            Realm::Shared | Realm::First => "move replicated state declarations into `src/server/`",
-            Realm::Server => unreachable!(),
-        };
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_DISALLOWED_REALM,
-                format!(
-                    "cannot declare `RoGrid.{ctor_name}` inside `src/{}/`",
-                    pf.realm.as_str()
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span)
-            .with_help(help),
-        );
-        return None;
+struct StateDeclCtx<'a> {
+    pf: &'a ParsedFile,
+    type_index: &'a TypeIndex,
+    current_key: &'a (Scope, Realm, String),
+    local_const_defs: &'a HashMap<String, LocalConstDef<'a>>,
+    poisoned_local_consts: &'a HashSet<String>,
+    seen_names: &'a mut HashSet<String>,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> StateDeclCtx<'a> {
+    fn push_err(&mut self, span: SourceSpan, code: &'static str, msg: impl Into<String>) {
+        self.diagnostics
+            .push(parser_err(&self.pf.source_file, span, code, msg));
     }
 
-    if !seen_names.insert(state_name.to_string()) {
-        diagnostics.push(
-            Diagnostic::error(
+    fn push_err_help(
+        &mut self,
+        span: SourceSpan,
+        code: &'static str,
+        msg: impl Into<String>,
+        help: impl Into<String>,
+    ) {
+        self.diagnostics
+            .push(parser_err(&self.pf.source_file, span, code, msg).with_help(help));
+    }
+
+    fn check_unique_and_paren_args(
+        &mut self,
+        state_name: &str,
+        ctor_label: &str,
+        func_args: &'a FunctionArgs,
+        call_span: SourceSpan,
+    ) -> Option<Vec<&'a Expression>> {
+        if !self.seen_names.insert(state_name.to_string()) {
+            self.push_err(
+                call_span,
                 codes::API_DUPLICATE_NAME,
                 format!(
                     "duplicate RoGrid export `{state_name}` in module `{}`",
-                    pf.module_path
+                    self.pf.module_path
                 ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span),
-        );
-        return None;
-    }
-
-    let FunctionArgs::Parentheses { arguments, .. } = func_args else {
-        diagnostics.push(
-            Diagnostic::error(
+            );
+            return None;
+        }
+        let FunctionArgs::Parentheses { arguments, .. } = func_args else {
+            self.push_err(
+                call_span,
                 codes::API_MALFORMED_CALL,
-                format!("`RoGrid.{ctor_name}` must be called with parentheses"),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span),
-        );
-        return None;
-    };
-
-    let arg_list: Vec<&Expression> = arguments.iter().collect();
-
-    if kind.is_map() {
-        return validate_map_state_declaration(
-            pf,
-            state_name,
-            kind,
-            &arg_list,
-            call_span,
-            type_index,
-            current_key,
-            diagnostics,
-        );
+                format!("`{ctor_label}` must be called with parentheses"),
+            );
+            return None;
+        };
+        Some(arguments.iter().collect())
     }
 
-    if arg_list.len() != 1 {
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_MALFORMED_CALL,
-                format!(
-                    "`RoGrid.{ctor_name}` expects exactly 1 initial value argument, found {}",
-                    arg_list.len()
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span)
-            .with_help(format!(
-                "declare `RoGrid.{ctor_name}({{ ... }})` with the starting value directly"
-            )),
-        );
-        return None;
+    fn check_no_top_level_read_fields(
+        &mut self,
+        fields: &[crate::ir::RecordField],
+        ctor_label: &str,
+        state_name: &str,
+        span: SourceSpan,
+        field_noun: &str,
+    ) -> bool {
+        let mut ok = true;
+        for field in fields {
+            if field.access == PropertyAccess::Read {
+                self.push_err_help(
+                    span,
+                    codes::STATE_INVALID_TYPE,
+                    format!(
+                        "top-level field `{}` on `{ctor_label}` `{state_name}` is marked `read`, so `.update()` drafts cannot mutate it",
+                        field.name
+                    ),
+                    format!(
+                        "remove `read` on top-level {field_noun} fields (nested value types may still use `read`)"
+                    ),
+                );
+                ok = false;
+            }
+        }
+        ok
     }
 
-    let init_expr = arg_list[0];
-    validate_state_value_expr(
-        pf,
-        state_name,
-        kind,
-        &format!("RoGrid.{ctor_name}"),
-        kind != StateKind::MirrorPlayer,
-        init_expr,
-        call_span,
-        type_index,
-        current_key,
-        local_const_defs,
-        poisoned_local_consts,
-        diagnostics,
-    )
-}
+    fn validate_state(
+        &mut self,
+        state_name: &str,
+        kind: StateKind,
+        func_args: &'a FunctionArgs,
+        call_span: SourceSpan,
+    ) -> Option<StateDef> {
+        let ctor_name = kind.as_str();
+        let ctor_label = format!("RoGrid.{ctor_name}");
 
-#[allow(clippy::too_many_arguments)]
-fn validate_datastore_store_declaration<'a>(
-    pf: &ParsedFile,
-    state_name: &str,
-    adapter: DataStoreAdapter,
-    ds_alias: &str,
-    func_args: &'a FunctionArgs,
-    call_span: SourceSpan,
-    type_index: &TypeIndex,
-    current_key: &(Scope, Realm, String),
-    local_const_defs: &HashMap<
-        String,
-        (
-            usize,
-            Option<&'a full_moon::ast::luau::TypeSpecifier>,
-            &'a Expression,
-        ),
-    >,
-    poisoned_local_consts: &HashSet<String>,
-    server_packages_dir: &Path,
-    client_packages_dir: &Path,
-    seen_names: &mut HashSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<StateDef> {
-    let ctor_label = format!("{ds_alias}.store");
-
-    if pf.realm != Realm::Server {
-        diagnostics.push(
-            Diagnostic::error(
+        // Realm check: replicated state is strictly server-authoritative
+        if self.pf.realm != Realm::Server {
+            let help = match self.pf.realm {
+                Realm::Client => {
+                    "declare replicated state under `src/server/` and read/watch it from the client via `@net/server/...`"
+                }
+                Realm::Shared | Realm::First => {
+                    "move replicated state declarations into `src/server/`"
+                }
+                Realm::Server => unreachable!(),
+            };
+            self.push_err_help(
+                call_span,
                 codes::API_DISALLOWED_REALM,
                 format!(
                     "cannot declare `{ctor_label}` inside `src/{}/`",
-                    pf.realm.as_str()
+                    self.pf.realm.as_str()
                 ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span)
-            .with_help("declare DataStore-backed player state under `src/server/` and watch it from the client via `@net/server/...`"),
-        );
-        return None;
-    }
+                help,
+            );
+            return None;
+        }
 
-    if !seen_names.insert(state_name.to_string()) {
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_DUPLICATE_NAME,
-                format!(
-                    "duplicate RoGrid export `{state_name}` in module `{}`",
-                    pf.module_path
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span),
-        );
-        return None;
-    }
+        let arg_list =
+            self.check_unique_and_paren_args(state_name, &ctor_label, func_args, call_span)?;
 
-    let FunctionArgs::Parentheses { arguments, .. } = func_args else {
-        diagnostics.push(
-            Diagnostic::error(
+        if kind.is_map() {
+            return self.validate_map_state(state_name, kind, &arg_list, call_span);
+        }
+
+        if arg_list.len() != 1 {
+            self.push_err_help(
+                call_span,
                 codes::API_MALFORMED_CALL,
-                format!("`{ctor_label}` must be called with parentheses"),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span),
-        );
-        return None;
-    };
+                format!(
+                    "`{ctor_label}` expects exactly 1 initial value argument, found {}",
+                    arg_list.len()
+                ),
+                format!("declare `{ctor_label}({{ ... }})` with the starting value directly"),
+            );
+            return None;
+        }
 
-    let arg_list: Vec<&Expression> = arguments.iter().collect();
-    if arg_list.len() != 2 && arg_list.len() != 3 {
-        diagnostics.push(
-            Diagnostic::error(
+        self.validate_value_expr(
+            state_name,
+            kind,
+            &ctor_label,
+            kind != StateKind::MirrorPlayer,
+            arg_list[0],
+            call_span,
+        )
+    }
+
+    fn validate_datastore_store(
+        &mut self,
+        state_name: &str,
+        adapter: DataStoreAdapter,
+        ds_alias: &str,
+        func_args: &'a FunctionArgs,
+        call_span: SourceSpan,
+        (server_packages_dir, client_packages_dir): (&Path, &Path),
+    ) -> Option<StateDef> {
+        let ctor_label = format!("{ds_alias}.store");
+
+        if self.pf.realm != Realm::Server {
+            self.push_err_help(
+                call_span,
+                codes::API_DISALLOWED_REALM,
+                format!(
+                    "cannot declare `{ctor_label}` inside `src/{}/`",
+                    self.pf.realm.as_str()
+                ),
+                "declare DataStore-backed player state under `src/server/` and watch it from the client via `@net/server/...`",
+            );
+            return None;
+        }
+
+        let arg_list =
+            self.check_unique_and_paren_args(state_name, &ctor_label, func_args, call_span)?;
+
+        if arg_list.len() != 2 && arg_list.len() != 3 {
+            self.push_err_help(
+                call_span,
                 codes::API_MALFORMED_CALL,
                 format!(
                     "`{ctor_label}` expects 2 or 3 arguments (store name, defaults table, and optional options table), found {}",
                     arg_list.len()
                 ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span)
-            .with_help(format!(
-                "declare `{ctor_label}(\"PlayerData_v1\", {{ coins = 0 }})`"
-            )),
-        );
-        return None;
-    }
+                format!("declare `{ctor_label}(\"PlayerData_v1\", {{ coins = 0 }})`"),
+            );
+            return None;
+        }
 
-    // Reject obvious non-string literals for the store name (arg 1).
-    let mut name_expr = arg_list[0];
-    while let Expression::Parentheses { expression, .. } = name_expr {
-        name_expr = expression.as_ref();
-    }
-    let bad_name = match name_expr {
-        Expression::Number(_) | Expression::TableConstructor(_) | Expression::Function(_) => true,
-        Expression::Symbol(tok) => matches!(
-            tok.token_type(),
-            TokenType::Symbol {
-                symbol: Symbol::True | Symbol::False | Symbol::Nil
+        // Reject obvious non-string literals for the store name (arg 1).
+        let mut name_expr = arg_list[0];
+        while let Expression::Parentheses { expression, .. } = name_expr {
+            name_expr = expression.as_ref();
+        }
+        let bad_name = match name_expr {
+            Expression::Number(_) | Expression::TableConstructor(_) | Expression::Function(_) => {
+                true
             }
-        ),
-        _ => false,
-    };
-    if bad_name {
-        let name_span = node_span(arg_list[0]).unwrap_or(call_span);
-        diagnostics.push(
-            Diagnostic::error(
+            Expression::Symbol(tok) => matches!(
+                tok.token_type(),
+                TokenType::Symbol {
+                    symbol: Symbol::True | Symbol::False | Symbol::Nil
+                }
+            ),
+            _ => false,
+        };
+        if bad_name {
+            let name_span = node_span(arg_list[0]).unwrap_or(call_span);
+            self.push_err_help(
+                name_span,
                 codes::API_MALFORMED_CALL,
                 format!("`{ctor_label}` expects a store name string as its 1st argument"),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(name_span)
-            .with_help(format!(
-                "pass a non-empty DataStore name string, e.g. `{ctor_label}(\"PlayerData_v1\", {{ ... }})`"
-            )),
-        );
-        return None;
-    }
+                format!(
+                    "pass a non-empty DataStore name string, e.g. `{ctor_label}(\"PlayerData_v1\", {{ ... }})`"
+                ),
+            );
+            return None;
+        }
 
-    // Catch the common mistake of installing a server DataStore library in client `Packages/`
-    // instead of `ServerPackages/` when no explicit `lib` override was provided.
-    let has_explicit_lib = match arg_list.get(2) {
-        Some(Expression::TableConstructor(tbl)) => tbl
-            .fields()
-            .iter()
-            .any(|f| matches!(f, Field::NameKey { key, .. } if extract_ident(key) == "lib")),
-        // If opts is a runtime variable/expression, we cannot statically rule out `opts.lib`.
-        Some(_) => true,
-        None => false,
-    };
-    if !has_explicit_lib {
-        let pkg_name = adapter.package_name();
-        if fs_util::find_package_module_exact_name(server_packages_dir, pkg_name).is_none()
-            && fs_util::find_package_module_exact_name(client_packages_dir, pkg_name).is_some()
-        {
-            diagnostics.push(
-                Diagnostic::error(
+        // Catch the common mistake of installing a server DataStore library in client `Packages/`
+        // instead of `ServerPackages/` when no explicit `lib` override was provided.
+        let has_explicit_lib = match arg_list.get(2) {
+            Some(Expression::TableConstructor(tbl)) => tbl
+                .fields()
+                .iter()
+                .any(|f| matches!(f, Field::NameKey { key, .. } if extract_ident(key) == "lib")),
+            // If opts is a runtime variable/expression, we cannot statically rule out `opts.lib`.
+            Some(_) => true,
+            None => false,
+        };
+        if !has_explicit_lib {
+            let pkg_name = adapter.package_name();
+            if fs_util::find_package_module_exact_name(server_packages_dir, pkg_name).is_none()
+                && fs_util::find_package_module_exact_name(client_packages_dir, pkg_name).is_some()
+            {
+                self.push_err_help(
+                    call_span,
                     codes::IMPORT_CROSS_REALM,
                     format!(
                         "`{pkg_name}` was found in client `Packages/` instead of `ServerPackages/`"
                     ),
-                )
-                .with_file(pf.source_file.clone())
-                .with_span(call_span)
-                .with_help(format!(
-                    "install `{pkg_name}` as a server dependency (`ServerPackages/`) so DataStore code is not replicated to clients, or pass `{{ lib = ... }}`"
-                )),
+                    format!(
+                        "install `{pkg_name}` as a server dependency (`ServerPackages/`) so DataStore code is not replicated to clients, or pass `{{ lib = ... }}`"
+                    ),
+                );
+                return None;
+            }
+        }
+
+        self.validate_value_expr(
+            state_name,
+            adapter.state_kind(),
+            &ctor_label,
+            true,
+            arg_list[1],
+            call_span,
+        )
+    }
+
+    fn validate_value_expr(
+        &mut self,
+        state_name: &str,
+        kind: StateKind,
+        ctor_label: &str,
+        forbid_top_level_read: bool,
+        init_expr: &'a Expression,
+        call_span: SourceSpan,
+    ) -> Option<StateDef> {
+        let init_span = node_span(init_expr).unwrap_or(call_span);
+
+        let mut unwrapped = init_expr;
+        while let Expression::Parentheses { expression, .. } = unwrapped {
+            unwrapped = expression.as_ref();
+        }
+        if matches!(unwrapped, Expression::Function(_)) {
+            let example = if ctor_label.starts_with("RoGrid.") {
+                format!("{ctor_label}({{ ... }})")
+            } else {
+                format!("{ctor_label}(\"PlayerData_v1\", {{ ... }})")
+            };
+            self.push_err_help(
+                init_span,
+                codes::API_MALFORMED_CALL,
+                format!("`{ctor_label}` takes the initial value directly, not a factory function"),
+                format!(
+                    "pass the starting value directly, e.g. `{example}` (use `:: MyType` if you want a strict type)"
+                ),
             );
             return None;
         }
-    }
 
-    validate_state_value_expr(
-        pf,
-        state_name,
-        adapter.state_kind(),
-        &ctor_label,
-        true,
-        arg_list[1],
-        call_span,
-        type_index,
-        current_key,
-        local_const_defs,
-        poisoned_local_consts,
-        diagnostics,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_state_value_expr<'a>(
-    pf: &ParsedFile,
-    state_name: &str,
-    kind: StateKind,
-    ctor_label: &str,
-    forbid_top_level_read: bool,
-    init_expr: &'a Expression,
-    call_span: SourceSpan,
-    type_index: &TypeIndex,
-    current_key: &(Scope, Realm, String),
-    local_const_defs: &HashMap<
-        String,
-        (
-            usize,
-            Option<&'a full_moon::ast::luau::TypeSpecifier>,
-            &'a Expression,
-        ),
-    >,
-    poisoned_local_consts: &HashSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<StateDef> {
-    let init_span = node_span(init_expr).unwrap_or(call_span);
-
-    let mut unwrapped = init_expr;
-    while let Expression::Parentheses { expression, .. } = unwrapped {
-        unwrapped = expression.as_ref();
-    }
-    if matches!(unwrapped, Expression::Function(_)) {
-        let example = if ctor_label.starts_with("RoGrid.") {
-            format!("{ctor_label}({{ ... }})")
-        } else {
-            format!("{ctor_label}(\"PlayerData_v1\", {{ ... }})")
-        };
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_MALFORMED_CALL,
-                format!(
-                    "`{ctor_label}` takes the initial value directly, not a factory function"
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(init_span)
-            .with_help(format!(
-                "pass the starting value directly, e.g. `{example}` (use `:: MyType` if you want a strict type)"
-            )),
-        );
-        return None;
-    }
-
-    let init_start_byte = init_expr.range().map(|(s, _)| s.bytes()).unwrap_or(0);
-    let (res_ty, display_type) = if let Expression::Var(Var::Name(name_tok)) = unwrapped
-        && let name = extract_ident(name_tok)
-        && !poisoned_local_consts.contains(&name)
-        && let Some((def_end_byte, opt_spec, const_expr)) = local_const_defs.get(&name)
-        && *def_end_byte <= init_start_byte
-    {
-        if let Some(type_spec) = opt_spec {
-            match resolve_type_info(
-                type_index,
-                current_key,
-                type_spec.type_info(),
-                &pf.source_file,
-            ) {
-                Ok(r) => {
-                    let disp = if !r.used_local_alias {
-                        clean_type_display(&type_spec.type_info().to_string())
-                    } else {
-                        r.ty.to_luau_type()
-                    };
-                    (r.ty, disp)
-                }
-                Err(diag) => {
-                    diagnostics.push(diag);
-                    return None;
-                }
-            }
-        } else {
-            match infer_literal_type(type_index, current_key, const_expr, &pf.source_file) {
-                Ok(r) => {
-                    let disp = if let Expression::TypeAssertion { type_assertion, .. } = const_expr
-                        && !r.used_local_alias
-                    {
-                        clean_type_display(&type_assertion.cast_to().to_string())
-                    } else {
-                        r.ty.to_luau_type()
-                    };
-                    (r.ty, disp)
-                }
-                Err(diag) => {
-                    diagnostics.push(diag);
-                    return None;
-                }
-            }
-        }
-    } else {
-        let res = match infer_literal_type(type_index, current_key, init_expr, &pf.source_file) {
-            Ok(r) => r,
-            Err(diag) => {
-                diagnostics.push(diag);
-                return None;
-            }
-        };
-        let disp = if let Expression::TypeAssertion { type_assertion, .. } = unwrapped
-            && !res.used_local_alias
+        let init_start_byte = init_expr.range().map(|(s, _)| s.bytes()).unwrap_or(0);
+        let (res_ty, display_type) = if let Expression::Var(Var::Name(name_tok)) = unwrapped
+            && let name = extract_ident(name_tok)
+            && !self.poisoned_local_consts.contains(&name)
+            && let Some((def_end_byte, opt_spec, const_expr)) = self.local_const_defs.get(&name)
+            && *def_end_byte <= init_start_byte
         {
-            clean_type_display(&type_assertion.cast_to().to_string())
-        } else {
-            res.ty.to_luau_type()
-        };
-        (res.ty, disp)
-    };
-
-    // Compile-time state type checks:
-    // 1. Top-level record fields MUST NOT be marked `read` on stores that support `.update()` drafts.
-    //    `RoGrid.mirrorState` is push-only (no `.update()`), so top-level `read` fields are allowed there.
-    let mut state_type_ok = true;
-    if forbid_top_level_read && let TypeIR::Record(fields) = &res_ty {
-        for field in fields {
-            if field.access == PropertyAccess::Read {
-                diagnostics.push(
-                    Diagnostic::error(
-                        codes::STATE_INVALID_TYPE,
-                        format!(
-                            "top-level field `{}` on `{ctor_label}` `{state_name}` is marked `read`, so `.update()` drafts cannot mutate it",
-                            field.name
-                        ),
-                    )
-                    .with_file(pf.source_file.clone())
-                    .with_span(init_span)
-                    .with_help(
-                        "remove `read` on top-level state fields (nested value types may still use `read`)",
-                    ),
-                );
-                state_type_ok = false;
+            if let Some(type_spec) = opt_spec {
+                match resolve_type_info(
+                    self.type_index,
+                    self.current_key,
+                    type_spec.type_info(),
+                    &self.pf.source_file,
+                ) {
+                    Ok(r) => {
+                        let disp = if !r.used_local_alias {
+                            clean_type_display(&type_spec.type_info().to_string())
+                        } else {
+                            r.ty.to_luau_type()
+                        };
+                        (r.ty, disp)
+                    }
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        return None;
+                    }
+                }
+            } else {
+                match infer_literal_type(
+                    self.type_index,
+                    self.current_key,
+                    const_expr,
+                    &self.pf.source_file,
+                ) {
+                    Ok(r) => {
+                        let disp = if let Expression::TypeAssertion { type_assertion, .. } =
+                            const_expr
+                            && !r.used_local_alias
+                        {
+                            clean_type_display(&type_assertion.cast_to().to_string())
+                        } else {
+                            r.ty.to_luau_type()
+                        };
+                        (r.ty, disp)
+                    }
+                    Err(diag) => {
+                        self.diagnostics.push(diag);
+                        return None;
+                    }
+                }
             }
+        } else {
+            let res = match infer_literal_type(
+                self.type_index,
+                self.current_key,
+                init_expr,
+                &self.pf.source_file,
+            ) {
+                Ok(r) => r,
+                Err(diag) => {
+                    self.diagnostics.push(diag);
+                    return None;
+                }
+            };
+            let disp = if let Expression::TypeAssertion { type_assertion, .. } = unwrapped
+                && !res.used_local_alias
+            {
+                clean_type_display(&type_assertion.cast_to().to_string())
+            } else {
+                res.ty.to_luau_type()
+            };
+            (res.ty, disp)
+        };
+
+        // Compile-time state type checks:
+        // 1. Top-level record fields MUST NOT be marked `read` on stores that support `.update()` drafts.
+        //    `RoGrid.mirrorState` is push-only (no `.update()`), so top-level `read` fields are allowed there.
+        let mut state_type_ok = true;
+        if forbid_top_level_read && let TypeIR::Record(fields) = &res_ty {
+            state_type_ok &= self
+                .check_no_top_level_read_fields(fields, ctor_label, state_name, init_span, "state");
         }
-    }
 
-    // 2. Replicable-type check: map keys MUST be `string` (explicitly catches `{ [Player]: T }`).
-    if !validate_replicable_state_type(&res_ty, state_name, &pf.source_file, init_span, diagnostics)
-    {
-        state_type_ok = false;
-    }
+        // 2. Replicable-type check: map keys MUST be `string` (explicitly catches `{ [Player]: T }`).
+        state_type_ok &= validate_replicable_state_type(
+            &res_ty,
+            state_name,
+            &self.pf.source_file,
+            init_span,
+            self.diagnostics,
+        );
 
-    // 3. DataStore-safe type check for `RoGrid.savedState` / `RoGrid.mirrorState` / `<Adapter>.store`.
-    if kind.is_managed() {
-        if !matches!(res_ty, TypeIR::Record(_)) {
-            diagnostics.push(
-                Diagnostic::error(
+        // 3. DataStore-safe type check for `RoGrid.savedState` / `RoGrid.mirrorState` / `<Adapter>.store`.
+        if kind.is_managed() {
+            if !matches!(res_ty, TypeIR::Record(_)) {
+                self.push_err_help(
+                    init_span,
                     codes::STATE_INVALID_TYPE,
                     format!(
                         "`{ctor_label}` `{state_name}` must use a top-level record table (found `{display_type}`)"
                     ),
-                )
-                .with_file(pf.source_file.clone())
-                .with_span(init_span)
-                .with_help("wrap your saved fields in a record table, e.g. `{ coins = 0 }`"),
-            );
-            state_type_ok = false;
-        } else if !validate_datastore_safe_type(
-            &res_ty,
-            ctor_label,
-            state_name,
-            &pf.source_file,
-            init_span,
-            diagnostics,
-        ) {
-            state_type_ok = false;
-        }
-    }
-
-    if !state_type_ok {
-        return None;
-    }
-
-    Some(StateDef {
-        name: state_name.to_string(),
-        kind,
-        key_kind: None,
-        value_type: res_ty,
-        display_type,
-        line: call_span.line,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_map_state_declaration(
-    pf: &ParsedFile,
-    state_name: &str,
-    kind: StateKind,
-    arg_list: &[&Expression],
-    call_span: SourceSpan,
-    type_index: &TypeIndex,
-    current_key: &(Scope, Realm, String),
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<StateDef> {
-    let ctor_name = kind.as_str();
-    if arg_list.len() != 2 {
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_MALFORMED_CALL,
-                format!(
-                    "`RoGrid.{ctor_name}` expects 2 arguments (key kind and default row table), found {}",
-                    arg_list.len()
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(call_span)
-            .with_help(format!(
-                "declare `RoGrid.{ctor_name}(\"Player\", {{ kills = 0 }})` or `RoGrid.{ctor_name}(\"string\", {{ score = 0 }})`"
-            )),
-        );
-        return None;
-    }
-
-    let key_arg = arg_list[0];
-    let key_span = node_span(key_arg).unwrap_or(call_span);
-    let key_kind = match key_arg {
-        Expression::String(tok) => {
-            let raw = unquote_string_token(tok).unwrap_or_default();
-            match MapKeyKind::from_literal(&raw) {
-                Some(k) => k,
-                None => {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            codes::API_MALFORMED_CALL,
-                            format!(
-                                "invalid key kind `{raw}` in `RoGrid.{ctor_name}` `{state_name}`"
-                            ),
-                        )
-                        .with_file(pf.source_file.clone())
-                        .with_span(key_span)
-                        .with_help(
-                            "supported key kinds are \"Player\", \"string\", and \"number\"",
-                        ),
-                    );
-                    return None;
-                }
+                    "wrap your saved fields in a record table, e.g. `{ coins = 0 }`",
+                );
+                state_type_ok = false;
+            } else {
+                state_type_ok &= validate_datastore_safe_type(
+                    &res_ty,
+                    ctor_label,
+                    state_name,
+                    &self.pf.source_file,
+                    init_span,
+                    self.diagnostics,
+                );
             }
         }
-        _ => {
-            diagnostics.push(
-                Diagnostic::error(
+
+        if !state_type_ok {
+            return None;
+        }
+
+        Some(StateDef {
+            name: state_name.to_string(),
+            kind,
+            key_kind: None,
+            value_type: res_ty,
+            display_type,
+            line: call_span.line,
+        })
+    }
+
+    fn validate_map_state(
+        &mut self,
+        state_name: &str,
+        kind: StateKind,
+        arg_list: &[&Expression],
+        call_span: SourceSpan,
+    ) -> Option<StateDef> {
+        let ctor_label = format!("RoGrid.{}", kind.as_str());
+        if arg_list.len() != 2 {
+            self.push_err_help(
+                call_span,
+                codes::API_MALFORMED_CALL,
+                format!(
+                    "`{ctor_label}` expects 2 arguments (key kind and default row table), found {}",
+                    arg_list.len()
+                ),
+                format!(
+                    "declare `{ctor_label}(\"Player\", {{ kills = 0 }})` or `{ctor_label}(\"string\", {{ score = 0 }})`"
+                ),
+            );
+            return None;
+        }
+
+        let key_arg = arg_list[0];
+        let key_span = node_span(key_arg).unwrap_or(call_span);
+        let key_kind = match key_arg {
+            Expression::String(tok) => {
+                let raw = unquote_string_token(tok).unwrap_or_default();
+                match MapKeyKind::from_literal(&raw) {
+                    Some(k) => k,
+                    None => {
+                        self.push_err_help(
+                            key_span,
+                            codes::API_MALFORMED_CALL,
+                            format!("invalid key kind `{raw}` in `{ctor_label}` `{state_name}`"),
+                            "supported key kinds are \"Player\", \"string\", and \"number\"",
+                        );
+                        return None;
+                    }
+                }
+            }
+            _ => {
+                self.push_err_help(
+                    key_span,
                     codes::API_MALFORMED_CALL,
                     format!(
-                        "`RoGrid.{ctor_name}` first argument must be a string literal key kind (\"Player\", \"string\", or \"number\")"
+                        "`{ctor_label}` first argument must be a string literal key kind (\"Player\", \"string\", or \"number\")"
                     ),
-                )
-                .with_file(pf.source_file.clone())
-                .with_span(key_span)
-                .with_help(format!(
-                    "declare `RoGrid.{ctor_name}(\"Player\", {{ kills = 0 }})`"
-                )),
+                    format!("declare `{ctor_label}(\"Player\", {{ kills = 0 }})`"),
+                );
+                return None;
+            }
+        };
+
+        let row_arg = arg_list[1];
+        let row_span = node_span(row_arg).unwrap_or(call_span);
+
+        // Ensure the defaultRow argument is a table literal (optionally parenthesized or `::` type-cast).
+        let mut unwrapped = row_arg;
+        while let Expression::Parentheses { expression, .. }
+        | Expression::TypeAssertion { expression, .. } = unwrapped
+        {
+            unwrapped = expression.as_ref();
+        }
+        let Expression::TableConstructor(tbl) = unwrapped else {
+            self.push_err_help(
+                row_span,
+                codes::API_MALFORMED_CALL,
+                format!("`{ctor_label}` default row for `{state_name}` must be a non-empty table literal"),
+                format!(
+                    "pass a table of starting fields, e.g. `{ctor_label}(\"{}\", {{ kills = 0 }})`",
+                    key_kind.as_str()
+                ),
+            );
+            return None;
+        };
+        if tbl.fields().is_empty() {
+            self.push_err_help(
+                row_span,
+                codes::API_MALFORMED_CALL,
+                format!(
+                    "`{ctor_label}` default row for `{state_name}` cannot be an empty table literal `{{}}`"
+                ),
+                format!(
+                    "include the starting fields in the table literal, e.g. `{ctor_label}(\"{}\", {{ kills = 0 }})`",
+                    key_kind.as_str()
+                ),
             );
             return None;
         }
-    };
 
-    let row_arg = arg_list[1];
-    let row_span = node_span(row_arg).unwrap_or(call_span);
+        let res = match infer_literal_type(
+            self.type_index,
+            self.current_key,
+            row_arg,
+            &self.pf.source_file,
+        ) {
+            Ok(r) => r,
+            Err(diag) => {
+                self.diagnostics.push(diag);
+                return None;
+            }
+        };
 
-    // Ensure the defaultRow argument is a table literal (optionally parenthesized or `::` type-cast).
-    let mut unwrapped = row_arg;
-    loop {
-        match unwrapped {
-            Expression::Parentheses { expression, .. } => unwrapped = expression.as_ref(),
-            Expression::TypeAssertion { expression, .. } => unwrapped = expression.as_ref(),
-            _ => break,
-        }
-    }
-    let Expression::TableConstructor(tbl) = unwrapped else {
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_MALFORMED_CALL,
-                format!(
-                    "`RoGrid.{ctor_name}` default row for `{state_name}` must be a non-empty table literal"
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(row_span)
-            .with_help(format!(
-                "pass a table of starting fields, e.g. `RoGrid.{ctor_name}(\"{}\", {{ kills = 0 }})`",
-                key_kind.as_str()
-            )),
-        );
-        return None;
-    };
-    if tbl.fields().is_empty() {
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_MALFORMED_CALL,
-                format!(
-                    "`RoGrid.{ctor_name}` default row for `{state_name}` cannot be an empty table literal `{{}}`"
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(row_span)
-            .with_help(format!(
-                "include the starting fields in the table literal, e.g. `RoGrid.{ctor_name}(\"{}\", {{ kills = 0 }})`",
-                key_kind.as_str()
-            )),
-        );
-        return None;
-    }
-
-    let res = match infer_literal_type(type_index, current_key, row_arg, &pf.source_file) {
-        Ok(r) => r,
-        Err(diag) => {
-            diagnostics.push(diag);
-            return None;
-        }
-    };
-
-    let fields = match &res.ty {
-        TypeIR::Record(fields) if !fields.is_empty() => fields,
-        _ => {
-            diagnostics.push(
-                Diagnostic::error(
+        let fields = match &res.ty {
+            TypeIR::Record(fields) if !fields.is_empty() => fields,
+            _ => {
+                self.push_err_help(
+                    row_span,
                     codes::STATE_INVALID_TYPE,
                     format!(
-                        "`RoGrid.{ctor_name}` `{state_name}` default row must be a non-empty record table (found `{}`)",
+                        "`{ctor_label}` `{state_name}` default row must be a non-empty record table (found `{}`)",
                         res.ty.to_luau_type()
                     ),
-                )
-                .with_file(pf.source_file.clone())
-                .with_span(row_span)
-                .with_help(format!(
-                    "pass named starting fields, e.g. `RoGrid.{ctor_name}(\"{}\", {{ kills = 0 }})`",
-                    key_kind.as_str()
-                )),
-            );
+                    format!(
+                        "pass named starting fields, e.g. `{ctor_label}(\"{}\", {{ kills = 0 }})`",
+                        key_kind.as_str()
+                    ),
+                );
+                return None;
+            }
+        };
+
+        let mut state_type_ok =
+            self.check_no_top_level_read_fields(fields, &ctor_label, state_name, row_span, "row");
+        state_type_ok &= validate_replicable_state_type(
+            &res.ty,
+            state_name,
+            &self.pf.source_file,
+            row_span,
+            self.diagnostics,
+        );
+
+        if !state_type_ok {
             return None;
         }
-    };
 
-    let mut state_type_ok = true;
-    for field in fields {
-        if field.access == PropertyAccess::Read {
-            diagnostics.push(
-                Diagnostic::error(
-                    codes::STATE_INVALID_TYPE,
-                    format!(
-                        "top-level field `{}` on `RoGrid.{ctor_name}` `{state_name}` is marked `read`, so `.update()` drafts cannot mutate it",
-                        field.name
-                    ),
-                )
-                .with_file(pf.source_file.clone())
-                .with_span(row_span)
-                .with_help(
-                    "remove `read` on top-level row fields (nested value types may still use `read`)",
-                ),
-            );
-            state_type_ok = false;
-        }
+        let display_type = format!("{{ [{}]: {} }}", key_kind.as_str(), res.ty.to_luau_type());
+
+        Some(StateDef {
+            name: state_name.to_string(),
+            kind,
+            key_kind: Some(key_kind),
+            value_type: res.ty,
+            display_type,
+            line: call_span.line,
+        })
     }
-
-    if !validate_replicable_state_type(&res.ty, state_name, &pf.source_file, row_span, diagnostics)
-    {
-        state_type_ok = false;
-    }
-
-    if !state_type_ok {
-        return None;
-    }
-
-    let display_type = format!("{{ [{}]: {} }}", key_kind.as_str(), res.ty.to_luau_type());
-
-    Some(StateDef {
-        name: state_name.to_string(),
-        kind,
-        key_kind: Some(key_kind),
-        value_type: res.ty,
-        display_type,
-        line: call_span.line,
-    })
 }
 
 fn validate_replicable_state_type(
@@ -2888,37 +2782,12 @@ fn collect_table_constructor_endpoints<'a>(
     for field in tbl.fields().iter() {
         if let Field::NameKey { key, value, .. } = field
             && let Expression::FunctionCall(call) = value.as_ref()
+            && let Some(cand) = match_candidate_call(call, rogrid_alias, ds_aliases)
         {
-            if let Some((method_name, func_args)) =
-                rogrid_alias.and_then(|a| extract_rogrid_call_args(call, a))
-            {
-                if let Some((start, _)) = call.range() {
-                    recognized.insert(start.bytes());
-                }
-                candidates.push((
-                    extract_ident(key),
-                    CandidateCall::RoGrid {
-                        call,
-                        method_name,
-                        func_args,
-                    },
-                ));
-            } else if let Some((adapter, alias, func_args)) =
-                extract_datastore_store_call(call, ds_aliases)
-            {
-                if let Some((start, _)) = call.range() {
-                    recognized.insert(start.bytes());
-                }
-                candidates.push((
-                    extract_ident(key),
-                    CandidateCall::DataStore {
-                        adapter,
-                        alias,
-                        call,
-                        func_args,
-                    },
-                ));
+            if let Some((start, _)) = call.range() {
+                recognized.insert(start.bytes());
             }
+            candidates.push((extract_ident(key), cand));
         }
     }
 }
@@ -2933,6 +2802,8 @@ fn parse_options_table(
 ) -> Result<EndpointOptions, Diagnostic> {
     let span = node_span(expr).unwrap_or(fallback_span);
     let kind_name = kind.as_str();
+    let opt_err =
+        |s: SourceSpan, msg: String| parser_err(source_file, s, codes::API_INVALID_OPTIONS, msg);
     let allowed_keys_help = if realm == Realm::Server {
         if kind == EndpointKind::Unreliable {
             "supported options: `checks`, `wire`"
@@ -2946,38 +2817,34 @@ fn parse_options_table(
     };
 
     let Expression::TableConstructor(tbl) = expr else {
-        return Err(Diagnostic::error(
-            codes::API_INVALID_OPTIONS,
-            format!("`RoGrid.{kind_name}` options must be a static table literal (e.g. `{{ wire = \"buffer\" }}`)"),
-        )
-        .with_file(source_file.to_path_buf())
-        .with_span(span));
+        return Err(opt_err(
+            span,
+            format!(
+                "`RoGrid.{kind_name}` options must be a static table literal (e.g. `{{ wire = \"buffer\" }}`)"
+            ),
+        ));
     };
 
     let mut opts = EndpointOptions::default();
     for field in tbl.fields().iter() {
         let Field::NameKey { key, value, .. } = field else {
-            return Err(Diagnostic::error(
-                codes::API_INVALID_OPTIONS,
+            return Err(opt_err(
+                span,
                 format!("options table only supports named keys ({allowed_keys_help})"),
-            )
-            .with_file(source_file.to_path_buf())
-            .with_span(span));
+            ));
         };
         let key_name = extract_ident(key);
         let key_span = token_span(key);
         match key_name.as_str() {
             "checks" => {
                 if realm != Realm::Server {
-                    return Err(Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
+                    return Err(opt_err(
+                        key_span,
                         format!(
                             "`checks` is only supported on server endpoints in `src/server/`, not `RoGrid.{kind_name}` in `src/{}/`",
                             realm.as_str()
                         ),
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(key_span));
+                    ));
                 }
                 let (inline_count, inline_labels) =
                     validate_checks_expr(value, local_tables, source_file, key_span)?;
@@ -2991,45 +2858,36 @@ fn parse_options_table(
                     Expression::String(tok) => match unquote_string_token(tok).as_deref() {
                         Some("standard") => Ok(EndpointWire::Standard),
                         Some("buffer") => Ok(EndpointWire::Buffer),
-                        Some(other) => Err(Diagnostic::error(
-                            codes::API_INVALID_OPTIONS,
-                            format!(
-                                "invalid `wire` option `\"{other}\"` on `RoGrid.{kind_name}`"
-                            ),
+                        Some(other) => Err(opt_err(
+                            val_span,
+                            format!("invalid `wire` option `\"{other}\"` on `RoGrid.{kind_name}`"),
                         )
-                        .with_file(source_file.to_path_buf())
-                        .with_span(val_span)
                         .with_help(
                             "use `wire = \"standard\"` or `wire = \"buffer\"` (configure project-wide `wire = \"auto\"` in `rogrid.toml`)",
                         )),
-                        None => Err(Diagnostic::error(
-                            codes::API_INVALID_OPTIONS,
+                        None => Err(opt_err(
+                            val_span,
                             format!(
                                 "`wire` option on `RoGrid.{kind_name}` must be a string literal (`\"standard\"` or `\"buffer\"`)"
                             ),
-                        )
-                        .with_file(source_file.to_path_buf())
-                        .with_span(val_span)),
+                        )),
                     },
-                    _ => Err(Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
+                    _ => Err(opt_err(
+                        val_span,
                         format!(
                             "`wire` option on `RoGrid.{kind_name}` must be a static string literal (`\"standard\"` or `\"buffer\"`)"
                         ),
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(val_span)),
+                    )),
                 }?;
                 opts.wire = Some(parsed_wire);
             }
             "batch" => {
                 if kind == EndpointKind::Unreliable {
-                    return Err(Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
-                        "`batch` option is not supported on `RoGrid.unreliable` endpoints",
+                    return Err(opt_err(
+                        key_span,
+                        "`batch` option is not supported on `RoGrid.unreliable` endpoints"
+                            .to_string(),
                     )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(key_span)
                     .with_help(
                         "unreliable endpoints always send immediately to avoid ~900 B MTU fate-sharing",
                     ));
@@ -3043,55 +2901,45 @@ fn parse_options_table(
                         TokenType::Symbol {
                             symbol: Symbol::False,
                         } => Ok(false),
-                        _ => Err(Diagnostic::error(
-                            codes::API_INVALID_OPTIONS,
+                        _ => Err(opt_err(
+                            val_span,
                             format!(
                                 "`batch` option on `RoGrid.{kind_name}` must be a boolean literal (`true` or `false`)"
                             ),
-                        )
-                        .with_file(source_file.to_path_buf())
-                        .with_span(val_span)),
+                        )),
                     },
-                    _ => Err(Diagnostic::error(
-                        codes::API_INVALID_OPTIONS,
+                    _ => Err(opt_err(
+                        val_span,
                         format!(
                             "`batch` option on `RoGrid.{kind_name}` must be a static boolean literal (`true` or `false`)"
                         ),
-                    )
-                    .with_file(source_file.to_path_buf())
-                    .with_span(val_span)),
+                    )),
                 }?;
                 opts.batch = Some(parsed_batch);
             }
             "timeout" => {
-                return Err(Diagnostic::error(
-                    codes::API_INVALID_OPTIONS,
+                return Err(opt_err(
+                    key_span,
                     format!("`timeout` is not a server option on `RoGrid.{kind_name}`"),
                 )
-                .with_file(source_file.to_path_buf())
-                .with_span(key_span)
                 .with_help(
                     "pass a per-call timeout on the client with `.invokeWithTimeout(seconds, ...)` instead",
                 ));
             }
             "maxInFlight" => {
-                return Err(Diagnostic::error(
-                    codes::API_INVALID_OPTIONS,
+                return Err(opt_err(
+                    key_span,
                     format!("`maxInFlight` is not an option on `RoGrid.{kind_name}`"),
                 )
-                .with_file(source_file.to_path_buf())
-                .with_span(key_span)
                 .with_help(
                     "enforce rate limits with `checks` or per-key concurrency locks inside your handler",
                 ));
             }
             other => {
-                return Err(Diagnostic::error(
-                    codes::API_INVALID_OPTIONS,
+                return Err(opt_err(
+                    key_span,
                     format!("unknown option `{other}` in `RoGrid.{kind_name}` options table"),
                 )
-                .with_file(source_file.to_path_buf())
-                .with_span(key_span)
                 .with_help(allowed_keys_help));
             }
         }
@@ -3320,396 +3168,261 @@ fn clean_type_display(raw: &str) -> String {
 /// `pcall(Boot.waitUntilReady)`) inside `src/client/*` modules (excluding function bodies), which
 /// would deadlock client startup because `"ready"` waits for the client module require chain to finish.
 fn check_top_level_boot_wait_deadlock(pf: &ParsedFile, diagnostics: &mut Vec<Diagnostic>) {
-    fn emit_deadlock_diag(
-        pf: &ParsedFile,
-        span: SourceSpan,
-        alias: &str,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        diagnostics.push(
-            Diagnostic::error(
-                codes::API_DISALLOWED_REALM,
-                format!(
-                    "calling `{alias}.waitUntilReady()` at module top level inside `src/client/` deadlocks client startup"
-                ),
-            )
-            .with_file(pf.source_file.clone())
-            .with_span(span)
-            .with_help(format!(
-                "use `{alias}.onReady(function() ... end)` inside `src/client/`, or call `{alias}.waitUntilReady()` from `src/first/main.luau`"
-            )),
-        );
+    struct BootDeadlockScanner<'a> {
+        file: &'a Path,
+        boot_aliases: Vec<String>,
+        wait_fn_aliases: Vec<String>,
+        diagnostics: &'a mut Vec<Diagnostic>,
     }
 
-    fn is_boot_wait_expr(expr: &Expression, boot_aliases: &[String]) -> Option<String> {
-        let Expression::Var(Var::Expression(var_expr)) = expr else {
-            return None;
-        };
-        let Prefix::Name(tok) = var_expr.prefix() else {
-            return None;
-        };
-        let name = extract_ident(tok);
-        if !boot_aliases.iter().any(|a| a == &name) {
-            return None;
+    impl BootDeadlockScanner<'_> {
+        fn emit(&mut self, span: SourceSpan, alias: &str) {
+            self.diagnostics.push(
+                parser_err(
+                    self.file,
+                    span,
+                    codes::API_DISALLOWED_REALM,
+                    format!(
+                        "calling `{alias}.waitUntilReady()` at module top level inside `src/client/` deadlocks client startup"
+                    ),
+                )
+                .with_help(format!(
+                    "use `{alias}.onReady(function() ... end)` inside `src/client/`, or call `{alias}.waitUntilReady()` from `src/first/main.luau`"
+                )),
+            );
         }
-        let mut suffixes = var_expr.suffixes();
-        if let Some(Suffix::Index(Index::Dot { name: field, .. })) = suffixes.next()
-            && extract_ident(field) == "waitUntilReady"
-            && suffixes.next().is_none()
-        {
-            return Some(name);
-        }
-        None
-    }
 
-    fn is_boot_alias_expr(expr: &Expression, boot_aliases: &[String]) -> bool {
-        let Expression::Var(Var::Name(tok)) = expr else {
-            return false;
-        };
-        let name = extract_ident(tok);
-        boot_aliases.iter().any(|a| a == &name)
-    }
+        fn match_wait_expr(&self, expr: &Expression) -> Option<String> {
+            let Expression::Var(Var::Expression(var_expr)) = expr else {
+                return None;
+            };
+            let Prefix::Name(tok) = var_expr.prefix() else {
+                return None;
+            };
+            let name = extract_ident(tok);
+            if !self.boot_aliases.iter().any(|a| a == &name) {
+                return None;
+            }
+            let mut suffixes = var_expr.suffixes();
+            if let Some(Suffix::Index(Index::Dot { name: field, .. })) = suffixes.next()
+                && extract_ident(field) == "waitUntilReady"
+                && suffixes.next().is_none()
+            {
+                return Some(name);
+            }
+            None
+        }
 
-    fn is_boot_wait_call(
-        call: &FunctionCall,
-        boot_aliases: &[String],
-        wait_fn_aliases: &[String],
-    ) -> Option<String> {
-        let Prefix::Name(tok) = call.prefix() else {
-            return None;
-        };
-        let prefix_name = extract_ident(tok);
-        if wait_fn_aliases.iter().any(|a| a == &prefix_name)
-            && matches!(call.suffixes().next(), Some(Suffix::Call(_)))
-        {
-            return Some(boot_aliases.first().cloned().unwrap_or(prefix_name));
+        fn is_boot_alias_expr(&self, expr: &Expression) -> bool {
+            let Expression::Var(Var::Name(tok)) = expr else {
+                return false;
+            };
+            let name = extract_ident(tok);
+            self.boot_aliases.iter().any(|a| a == &name)
         }
-        if !boot_aliases.iter().any(|a| a == &prefix_name) {
-            return None;
-        }
-        let mut suffixes = call.suffixes();
-        match suffixes.next()? {
-            Suffix::Index(Index::Dot { name, .. }) if extract_ident(name) == "waitUntilReady" => {
-                if matches!(suffixes.next(), Some(Suffix::Call(_))) {
-                    return Some(prefix_name);
+
+        fn match_wait_call(&self, call: &FunctionCall) -> Option<String> {
+            let Prefix::Name(tok) = call.prefix() else {
+                return None;
+            };
+            let prefix_name = extract_ident(tok);
+            if self.wait_fn_aliases.iter().any(|a| a == &prefix_name)
+                && matches!(call.suffixes().next(), Some(Suffix::Call(_)))
+            {
+                return Some(self.boot_aliases.first().cloned().unwrap_or(prefix_name));
+            }
+            if !self.boot_aliases.iter().any(|a| a == &prefix_name) {
+                return None;
+            }
+            let mut suffixes = call.suffixes();
+            match suffixes.next()? {
+                Suffix::Index(Index::Dot { name, .. })
+                    if extract_ident(name) == "waitUntilReady"
+                        && matches!(suffixes.next(), Some(Suffix::Call(_))) =>
+                {
+                    Some(prefix_name)
                 }
+                Suffix::Call(Call::MethodCall(mc))
+                    if extract_ident(mc.name()) == "waitUntilReady" =>
+                {
+                    Some(prefix_name)
+                }
+                _ => None,
             }
-            Suffix::Call(Call::MethodCall(mc)) if extract_ident(mc.name()) == "waitUntilReady" => {
-                return Some(prefix_name);
-            }
-            _ => {}
         }
-        None
-    }
 
-    fn scan_expr(
-        expr: &Expression,
-        pf: &ParsedFile,
-        boot_aliases: &[String],
-        wait_fn_aliases: &[String],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        if let Some(alias) = is_boot_wait_expr(expr, boot_aliases) {
-            let span = node_span(expr).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
-            emit_deadlock_diag(pf, span, &alias, diagnostics);
-            return;
-        }
-        match expr {
-            Expression::Function(_) => {}
-            Expression::FunctionCall(call) => {
-                scan_call(call, pf, boot_aliases, wait_fn_aliases, diagnostics)
-            }
-            Expression::Parentheses { expression, .. } => {
-                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
-            }
-            Expression::UnaryOperator { expression, .. } => {
-                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
-            }
-            Expression::BinaryOperator { lhs, rhs, .. } => {
-                scan_expr(lhs, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                scan_expr(rhs, pf, boot_aliases, wait_fn_aliases, diagnostics);
-            }
-            Expression::TableConstructor(tbl) => {
-                for field in tbl.fields() {
-                    match field {
-                        Field::ExpressionKey { key, value, .. } => {
-                            scan_expr(key, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                        }
-                        Field::NameKey { value, .. } => {
-                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                        }
-                        Field::NoKey(value) => {
-                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                        }
-                        _ => {}
+        fn scan_table(&mut self, tbl: &TableConstructor) {
+            for field in tbl.fields() {
+                match field {
+                    Field::ExpressionKey { key, value, .. } => {
+                        self.scan_expr(key);
+                        self.scan_expr(value);
                     }
+                    Field::NameKey { value, .. } => self.scan_expr(value),
+                    Field::NoKey(value) => self.scan_expr(value),
+                    _ => {}
                 }
             }
-            Expression::IfExpression(if_expr) => {
-                scan_expr(
-                    if_expr.condition(),
-                    pf,
-                    boot_aliases,
-                    wait_fn_aliases,
-                    diagnostics,
-                );
-                scan_expr(
-                    if_expr.if_expression(),
-                    pf,
-                    boot_aliases,
-                    wait_fn_aliases,
-                    diagnostics,
-                );
-                if let Some(else_ifs) = if_expr.else_if_expressions() {
-                    for ei in else_ifs {
-                        scan_expr(
-                            ei.condition(),
-                            pf,
-                            boot_aliases,
-                            wait_fn_aliases,
-                            diagnostics,
-                        );
-                        scan_expr(
-                            ei.expression(),
-                            pf,
-                            boot_aliases,
-                            wait_fn_aliases,
-                            diagnostics,
-                        );
-                    }
-                }
-                scan_expr(
-                    if_expr.else_expression(),
-                    pf,
-                    boot_aliases,
-                    wait_fn_aliases,
-                    diagnostics,
-                );
-            }
-            Expression::TypeAssertion { expression, .. } => {
-                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics)
-            }
-            Expression::InterpolatedString(interp) => {
-                for seg in interp.segments() {
-                    scan_expr(
-                        &seg.expression,
-                        pf,
-                        boot_aliases,
-                        wait_fn_aliases,
-                        diagnostics,
-                    );
-                }
-            }
-            Expression::Var(Var::Expression(var_expr)) => {
-                if let Prefix::Expression(inner) = var_expr.prefix() {
-                    scan_expr(inner, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                }
-                for suf in var_expr.suffixes() {
-                    scan_suffix(suf, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                }
-            }
-            _ => {}
         }
-    }
 
-    fn scan_suffix(
-        suf: &Suffix,
-        pf: &ParsedFile,
-        boot_aliases: &[String],
-        wait_fn_aliases: &[String],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        match suf {
-            Suffix::Index(Index::Brackets { expression, .. }) => {
-                scan_expr(expression, pf, boot_aliases, wait_fn_aliases, diagnostics);
+        fn scan_expr(&mut self, expr: &Expression) {
+            if let Some(alias) = self.match_wait_expr(expr) {
+                let span = node_span(expr).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+                self.emit(span, &alias);
+                return;
             }
-            Suffix::Call(Call::AnonymousCall(args)) => {
-                scan_args(args, pf, boot_aliases, wait_fn_aliases, diagnostics)
-            }
-            Suffix::Call(Call::MethodCall(mc)) => {
-                scan_args(mc.args(), pf, boot_aliases, wait_fn_aliases, diagnostics)
-            }
-            _ => {}
-        }
-    }
-
-    fn scan_args(
-        args: &FunctionArgs,
-        pf: &ParsedFile,
-        boot_aliases: &[String],
-        wait_fn_aliases: &[String],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        match args {
-            FunctionArgs::Parentheses { arguments, .. } => {
-                for arg in arguments {
-                    scan_expr(arg, pf, boot_aliases, wait_fn_aliases, diagnostics);
+            match expr {
+                Expression::Function(_) => {}
+                Expression::FunctionCall(call) => self.scan_call(call),
+                Expression::Parentheses { expression, .. }
+                | Expression::UnaryOperator { expression, .. }
+                | Expression::TypeAssertion { expression, .. } => self.scan_expr(expression),
+                Expression::BinaryOperator { lhs, rhs, .. } => {
+                    self.scan_expr(lhs);
+                    self.scan_expr(rhs);
                 }
-            }
-            FunctionArgs::TableConstructor(tbl) => {
-                for field in tbl.fields() {
-                    match field {
-                        Field::ExpressionKey { key, value, .. } => {
-                            scan_expr(key, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                        }
-                        Field::NameKey { value, .. } => {
-                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                        }
-                        Field::NoKey(value) => {
-                            scan_expr(value, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn scan_call(
-        call: &FunctionCall,
-        pf: &ParsedFile,
-        boot_aliases: &[String],
-        wait_fn_aliases: &[String],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        if let Some(alias) = is_boot_wait_call(call, boot_aliases, wait_fn_aliases) {
-            let span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
-            emit_deadlock_diag(pf, span, &alias, diagnostics);
-        }
-        if let Prefix::Expression(inner) = call.prefix() {
-            scan_expr(inner, pf, boot_aliases, wait_fn_aliases, diagnostics);
-        }
-        for suf in call.suffixes() {
-            scan_suffix(suf, pf, boot_aliases, wait_fn_aliases, diagnostics);
-        }
-    }
-
-    fn scan_block(
-        block: &full_moon::ast::Block,
-        pf: &ParsedFile,
-        boot_aliases: &mut Vec<String>,
-        wait_fn_aliases: &mut Vec<String>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        for stmt in block.stmts() {
-            match stmt {
-                Stmt::LocalFunction(_) | Stmt::FunctionDeclaration(_) => {}
-                Stmt::FunctionCall(call) => {
-                    scan_call(call, pf, boot_aliases, wait_fn_aliases, diagnostics)
-                }
-                Stmt::LocalAssignment(la) => {
-                    let names: Vec<String> = la.names().iter().map(extract_ident).collect();
-                    let exprs: Vec<&Expression> = la.expressions().iter().collect();
-                    for (idx, expr) in exprs.iter().enumerate() {
-                        if let Some(lhs) = names.get(idx) {
-                            if is_boot_alias_expr(expr, boot_aliases) {
-                                boot_aliases.push(lhs.clone());
-                                continue;
-                            }
-                            if is_boot_wait_expr(expr, boot_aliases).is_some() {
-                                wait_fn_aliases.push(lhs.clone());
-                                continue;
-                            }
-                        }
-                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                    }
-                }
-                Stmt::Assignment(assign) => {
-                    for expr in assign.expressions() {
-                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
-                    }
-                }
-                Stmt::CompoundAssignment(ca) => {
-                    scan_expr(ca.rhs(), pf, boot_aliases, wait_fn_aliases, diagnostics);
-                }
-                Stmt::Do(do_stmt) => {
-                    scan_block(
-                        do_stmt.block(),
-                        pf,
-                        boot_aliases,
-                        wait_fn_aliases,
-                        diagnostics,
-                    );
-                }
-                Stmt::If(if_stmt) => {
-                    scan_expr(
-                        if_stmt.condition(),
-                        pf,
-                        boot_aliases,
-                        wait_fn_aliases,
-                        diagnostics,
-                    );
-                    scan_block(
-                        if_stmt.block(),
-                        pf,
-                        boot_aliases,
-                        wait_fn_aliases,
-                        diagnostics,
-                    );
-                    if let Some(else_ifs) = if_stmt.else_if() {
+                Expression::TableConstructor(tbl) => self.scan_table(tbl),
+                Expression::IfExpression(if_expr) => {
+                    self.scan_expr(if_expr.condition());
+                    self.scan_expr(if_expr.if_expression());
+                    if let Some(else_ifs) = if_expr.else_if_expressions() {
                         for ei in else_ifs {
-                            scan_expr(
-                                ei.condition(),
-                                pf,
-                                boot_aliases,
-                                wait_fn_aliases,
-                                diagnostics,
-                            );
-                            scan_block(ei.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
+                            self.scan_expr(ei.condition());
+                            self.scan_expr(ei.expression());
                         }
                     }
-                    if let Some(else_blk) = if_stmt.else_block() {
-                        scan_block(else_blk, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    self.scan_expr(if_expr.else_expression());
+                }
+                Expression::InterpolatedString(interp) => {
+                    for seg in interp.segments() {
+                        self.scan_expr(&seg.expression);
                     }
                 }
-                Stmt::NumericFor(nf) => {
-                    scan_expr(nf.start(), pf, boot_aliases, wait_fn_aliases, diagnostics);
-                    scan_expr(nf.end(), pf, boot_aliases, wait_fn_aliases, diagnostics);
-                    if let Some(step) = nf.step() {
-                        scan_expr(step, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                Expression::Var(Var::Expression(var_expr)) => {
+                    if let Prefix::Expression(inner) = var_expr.prefix() {
+                        self.scan_expr(inner);
                     }
-                    scan_block(nf.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
-                }
-                Stmt::GenericFor(gf) => {
-                    for expr in gf.expressions() {
-                        scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
+                    for suf in var_expr.suffixes() {
+                        self.scan_suffix(suf);
                     }
-                    scan_block(gf.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
-                }
-                Stmt::While(w) => {
-                    scan_expr(
-                        w.condition(),
-                        pf,
-                        boot_aliases,
-                        wait_fn_aliases,
-                        diagnostics,
-                    );
-                    scan_block(w.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
-                }
-                Stmt::Repeat(r) => {
-                    scan_block(r.block(), pf, boot_aliases, wait_fn_aliases, diagnostics);
-                    scan_expr(r.until(), pf, boot_aliases, wait_fn_aliases, diagnostics);
                 }
                 _ => {}
             }
         }
-        if let Some(LastStmt::Return(ret)) = block.last_stmt() {
-            for expr in ret.returns() {
-                scan_expr(expr, pf, boot_aliases, wait_fn_aliases, diagnostics);
+
+        fn scan_suffix(&mut self, suf: &Suffix) {
+            match suf {
+                Suffix::Index(Index::Brackets { expression, .. }) => self.scan_expr(expression),
+                Suffix::Call(Call::AnonymousCall(args)) => self.scan_args(args),
+                Suffix::Call(Call::MethodCall(mc)) => self.scan_args(mc.args()),
+                _ => {}
+            }
+        }
+
+        fn scan_args(&mut self, args: &FunctionArgs) {
+            match args {
+                FunctionArgs::Parentheses { arguments, .. } => {
+                    for arg in arguments {
+                        self.scan_expr(arg);
+                    }
+                }
+                FunctionArgs::TableConstructor(tbl) => self.scan_table(tbl),
+                _ => {}
+            }
+        }
+
+        fn scan_call(&mut self, call: &FunctionCall) {
+            if let Some(alias) = self.match_wait_call(call) {
+                let span = node_span(call).unwrap_or_else(|| SourceSpan::new(1, 1, 1));
+                self.emit(span, &alias);
+            }
+            if let Prefix::Expression(inner) = call.prefix() {
+                self.scan_expr(inner);
+            }
+            for suf in call.suffixes() {
+                self.scan_suffix(suf);
+            }
+        }
+
+        fn scan_block(&mut self, block: &full_moon::ast::Block) {
+            for stmt in block.stmts() {
+                match stmt {
+                    Stmt::LocalFunction(_) | Stmt::FunctionDeclaration(_) => {}
+                    Stmt::FunctionCall(call) => self.scan_call(call),
+                    Stmt::LocalAssignment(la) => {
+                        let names: Vec<String> = la.names().iter().map(extract_ident).collect();
+                        for (idx, expr) in la.expressions().iter().enumerate() {
+                            if let Some(lhs) = names.get(idx) {
+                                if self.is_boot_alias_expr(expr) {
+                                    self.boot_aliases.push(lhs.clone());
+                                    continue;
+                                }
+                                if self.match_wait_expr(expr).is_some() {
+                                    self.wait_fn_aliases.push(lhs.clone());
+                                    continue;
+                                }
+                            }
+                            self.scan_expr(expr);
+                        }
+                    }
+                    Stmt::Assignment(assign) => {
+                        for expr in assign.expressions() {
+                            self.scan_expr(expr);
+                        }
+                    }
+                    Stmt::CompoundAssignment(ca) => self.scan_expr(ca.rhs()),
+                    Stmt::Do(do_stmt) => self.scan_block(do_stmt.block()),
+                    Stmt::If(if_stmt) => {
+                        self.scan_expr(if_stmt.condition());
+                        self.scan_block(if_stmt.block());
+                        if let Some(else_ifs) = if_stmt.else_if() {
+                            for ei in else_ifs {
+                                self.scan_expr(ei.condition());
+                                self.scan_block(ei.block());
+                            }
+                        }
+                        if let Some(else_blk) = if_stmt.else_block() {
+                            self.scan_block(else_blk);
+                        }
+                    }
+                    Stmt::NumericFor(nf) => {
+                        self.scan_expr(nf.start());
+                        self.scan_expr(nf.end());
+                        if let Some(step) = nf.step() {
+                            self.scan_expr(step);
+                        }
+                        self.scan_block(nf.block());
+                    }
+                    Stmt::GenericFor(gf) => {
+                        for expr in gf.expressions() {
+                            self.scan_expr(expr);
+                        }
+                        self.scan_block(gf.block());
+                    }
+                    Stmt::While(w) => {
+                        self.scan_expr(w.condition());
+                        self.scan_block(w.block());
+                    }
+                    Stmt::Repeat(r) => {
+                        self.scan_block(r.block());
+                        self.scan_expr(r.until());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(LastStmt::Return(ret)) = block.last_stmt() {
+                for expr in ret.returns() {
+                    self.scan_expr(expr);
+                }
             }
         }
     }
 
-    let mut boot_aliases = pf.boot_aliases.clone();
-    let mut wait_fn_aliases: Vec<String> = Vec::new();
-    scan_block(
-        pf.ast.nodes(),
-        pf,
-        &mut boot_aliases,
-        &mut wait_fn_aliases,
+    BootDeadlockScanner {
+        file: &pf.source_file,
+        boot_aliases: pf.boot_aliases.clone(),
+        wait_fn_aliases: Vec::new(),
         diagnostics,
-    );
+    }
+    .scan_block(pf.ast.nodes());
 }

@@ -411,30 +411,11 @@ function Codec.readRequestHeader(rawBuf: any, maxBytes: number): (boolean, numbe
 	if totalLen == 0 or totalLen > maxBytes then
 		return false, 0, 0
 	end
-	local first = bufReadU8(rawBuf, 0)
-	if first < 254 then
-		if first < 1 then
-			return false, 0, 0
-		end
-		return true, first, 1
-	elseif first == 254 then
-		if totalLen < 3 then
-			return false, 0, 0
-		end
-		local reqId = bufReadU16(rawBuf, 1)
-		if reqId < 1 then
-			return false, 0, 0
-		end
-		return true, reqId, 3
-	end
-	if totalLen < 5 then
+	local ok, reqId, off = Codec.readLenAt(rawBuf, 0, totalLen)
+	if not ok or reqId < 1 then
 		return false, 0, 0
 	end
-	local reqId = bufReadU32(rawBuf, 1)
-	if reqId < 1 then
-		return false, 0, 0
-	end
-	return true, reqId, 5
+	return true, reqId, off
 end
 
 function Codec.encodeReplyOk(requestId: number, retBuf: buffer?, maxBytes: number?): buffer
@@ -868,6 +849,57 @@ function Codec.readUDim2(buf: buffer, off: number): (any, number)
 	return ctor.new(xs, xo, ys, yo), off + 16
 end
 
+local function isIdentityRotation(
+	r00: number,
+	r01: number,
+	r02: number,
+	r10: number,
+	r11: number,
+	r12: number,
+	r20: number,
+	r21: number,
+	r22: number
+): boolean
+	return r00 > 0.99999
+		and mathAbs(r11 - 1) < 1e-5
+		and mathAbs(r22 - 1) < 1e-5
+		and mathAbs(r01) < 1e-5
+		and mathAbs(r02) < 1e-5
+		and mathAbs(r10) < 1e-5
+		and mathAbs(r12) < 1e-5
+		and mathAbs(r20) < 1e-5
+		and mathAbs(r21) < 1e-5
+end
+
+local function matchAxisRotation(
+	r00: number,
+	r01: number,
+	r02: number,
+	r10: number,
+	r11: number,
+	r12: number,
+	r20: number,
+	r21: number,
+	r22: number
+): number?
+	local xAxis = snapUnitAxis(r00, r10, r20)
+	if xAxis == nil then
+		return nil
+	end
+	local yAxis = snapUnitAxis(r01, r11, r21)
+	if yAxis == nil then
+		return nil
+	end
+	local rotIdx = AXIS_ROT_LOOKUP[xAxis * 6 + yAxis]
+	if rotIdx ~= nil then
+		local m = AXIS_ROTATIONS[rotIdx + 1]
+		if mathAbs(r02 - m[3]) < 1e-5 and mathAbs(r12 - m[6]) < 1e-5 and mathAbs(r22 - m[9]) < 1e-5 then
+			return rotIdx
+		end
+	end
+	return nil
+end
+
 -- Lossless zero-trig CFrame codec:
 --   0 = identity rotation (13 B)
 --   1 = 24 axis-aligned right-handed rotations (14 B)
@@ -887,17 +919,7 @@ function Codec.writeCFrame(buf: buffer, off: number, v: any, maxBytes: number): 
 	local a00 = mathAbs(r00)
 	if a00 > 0.99999 or a00 < 1e-5 then
 		-- Mode 0: identity rotation
-		if
-			r00 > 0.99999
-			and mathAbs(r11 - 1) < 1e-5
-			and mathAbs(r22 - 1) < 1e-5
-			and mathAbs(r01) < 1e-5
-			and mathAbs(r02) < 1e-5
-			and mathAbs(r10) < 1e-5
-			and mathAbs(r12) < 1e-5
-			and mathAbs(r20) < 1e-5
-			and mathAbs(r21) < 1e-5
-		then
+		if isIdentityRotation(r00, r01, r02, r10, r11, r12, r20, r21, r22) then
 			buf = Codec.ensure(buf, off, 13, maxBytes)
 			bufWriteU8(buf, off, 0)
 			bufWriteF32(buf, off + 1, px)
@@ -907,26 +929,15 @@ function Codec.writeCFrame(buf: buffer, off: number, v: any, maxBytes: number): 
 		end
 
 		-- Mode 1: axis-aligned right-handed rotation
-		local xAxis = snapUnitAxis(r00, r10, r20)
-		local yAxis = if xAxis ~= nil then snapUnitAxis(r01, r11, r21) else nil
-		if xAxis ~= nil and yAxis ~= nil then
-			local rotIdx = AXIS_ROT_LOOKUP[xAxis * 6 + yAxis]
-			if rotIdx ~= nil then
-				local m = AXIS_ROTATIONS[rotIdx + 1]
-				if
-					mathAbs(r02 - m[3]) < 1e-5
-					and mathAbs(r12 - m[6]) < 1e-5
-					and mathAbs(r22 - m[9]) < 1e-5
-				then
-					buf = Codec.ensure(buf, off, 14, maxBytes)
-					bufWriteU8(buf, off, 1)
-					bufWriteF32(buf, off + 1, px)
-					bufWriteF32(buf, off + 5, py)
-					bufWriteF32(buf, off + 9, pz)
-					bufWriteU8(buf, off + 13, rotIdx)
-					return buf, off + 14
-				end
-			end
+		local rotIdx = matchAxisRotation(r00, r01, r02, r10, r11, r12, r20, r21, r22)
+		if rotIdx ~= nil then
+			buf = Codec.ensure(buf, off, 14, maxBytes)
+			bufWriteU8(buf, off, 1)
+			bufWriteF32(buf, off + 1, px)
+			bufWriteF32(buf, off + 5, py)
+			bufWriteF32(buf, off + 9, pz)
+			bufWriteU8(buf, off + 13, rotIdx)
+			return buf, off + 14
 		end
 	end
 
@@ -1089,30 +1100,10 @@ local function tryWriteCFrameMode2Fast(buf: buffer, off: number, arr: { any }, c
 		if a00 > 0.99999 or a00 < 1e-5 then
 			-- Could be identity/axis-aligned: check if it matches Mode 0 or Mode 1 (switch to mixed/uniform 0/1)
 			if
-				r00 > 0.99999
-				and mathAbs(r11 - 1) < 1e-5
-				and mathAbs(r22 - 1) < 1e-5
-				and mathAbs(r01) < 1e-5
-				and mathAbs(r02) < 1e-5
-				and mathAbs(r10) < 1e-5
-				and mathAbs(r12) < 1e-5
-				and mathAbs(r20) < 1e-5
-				and mathAbs(r21) < 1e-5
+				isIdentityRotation(r00, r01, r02, r10, r11, r12, r20, r21, r22)
+				or matchAxisRotation(r00, r01, r02, r10, r11, r12, r20, r21, r22) ~= nil
 			then
 				return false, cur, nil
-			end
-			local xAxis = snapUnitAxis(r00, r10, r20)
-			if xAxis ~= nil then
-				local yAxis = snapUnitAxis(r01, r11, r21)
-				if yAxis ~= nil then
-					local rotIdx = AXIS_ROT_LOOKUP[xAxis * 6 + yAxis]
-					if rotIdx ~= nil then
-						local m = AXIS_ROTATIONS[rotIdx + 1]
-						if mathAbs(r02 - m[3]) < 1e-5 and mathAbs(r12 - m[6]) < 1e-5 and mathAbs(r22 - m[9]) < 1e-5 then
-							return false, cur, nil
-						end
-					end
-				end
 			end
 		end
 		local len0 = r00 * r00 + r10 * r10 + r20 * r20
@@ -1158,19 +1149,7 @@ local function writeCFrameArrayFallback(buf: buffer, hdrOff: number, arr: { any 
 		if (px + py + pz + r00 + r01 + r02 + r10 + r11 + r12 + r20 + r21 + r22) * 0 ~= 0 then
 			error("CFrame contains non-finite component", 0)
 		end
-		if
-			not (
-				r00 > 0.99999
-				and mathAbs(r11 - 1) < 1e-5
-				and mathAbs(r22 - 1) < 1e-5
-				and mathAbs(r01) < 1e-5
-				and mathAbs(r02) < 1e-5
-				and mathAbs(r10) < 1e-5
-				and mathAbs(r12) < 1e-5
-				and mathAbs(r20) < 1e-5
-				and mathAbs(r21) < 1e-5
-			)
-		then
+		if not isIdentityRotation(r00, r01, r02, r10, r11, r12, r20, r21, r22) then
 			allIdentity = false
 			break
 		end

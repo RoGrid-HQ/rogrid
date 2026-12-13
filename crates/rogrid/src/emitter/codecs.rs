@@ -803,7 +803,7 @@ impl FailMode {
             FailMode::ReturnNoThrowWrite => format!("return false, buf, off, cap, {lit}"),
             FailMode::ReturnNoThrowRead => format!("return false, {lit}, off"),
             FailMode::ReturnStreamWriteFalse => {
-                format!("return false, {lit}, _startOff, _startRc")
+                format!("return false, {lit}, off, rc")
             }
             FailMode::ReturnStreamReadFalse => format!("return false, {lit}, off, ri, budget"),
         }
@@ -874,10 +874,9 @@ impl TopLevelParamPlan {
             let bit_val = 1u32 << (slot_idx % 8);
             writeln!(
                 out,
-                "{ind}if _type({a_var}) ~= \"boolean\" then {err_b} end"
+                "{ind}if {a_var} == true then _bm{byte_idx} += {bit_val} elseif {a_var} ~= false then {err_b} end"
             )
             .unwrap();
-            writeln!(out, "{ind}if {a_var} then _bm{byte_idx} += {bit_val} end").unwrap();
         }
         for byte_idx in 0..self.bool_mask_bytes {
             let off_s = fmt_offset(base_off, *delta);
@@ -899,10 +898,9 @@ impl TopLevelParamPlan {
             let bit_val = 1u32 << (slot_idx % 8);
             writeln!(
                 out,
-                "{ind}if _type({a_var}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
+                "{ind}if {a_var} == true then _bm{byte_idx} += {bit_val} elseif {a_var} ~= false then error(\"expected boolean\", 0) end"
             )
             .unwrap();
-            writeln!(out, "{ind}if {a_var} then _bm{byte_idx} += {bit_val} end").unwrap();
         }
         if ensure {
             writeln!(
@@ -1089,6 +1087,92 @@ impl CodecEmitter {
         }
     }
 
+    fn emit_str_union_lookup(
+        &mut self,
+        val_expr: &str,
+        dst_var: &str,
+        lits: &[&str],
+        err_stmt: &str,
+        ind: &str,
+        out: &mut String,
+    ) {
+        if lits.len() <= 4 {
+            write!(out, "{ind}local {dst_var}: number; ").unwrap();
+            for (idx, lit) in lits.iter().enumerate() {
+                let kw = if idx == 0 { "if" } else { "elseif" };
+                write!(
+                    out,
+                    "{kw} {val_expr} == {} then {dst_var} = {} ",
+                    luau_string_literal(lit),
+                    idx + 1
+                )
+                .unwrap();
+            }
+            writeln!(out, "else {err_stmt} end").unwrap();
+        } else {
+            let (s2i, _) = self.hoist_str_union(lits);
+            writeln!(
+                out,
+                "{ind}local {dst_var} = {s2i}[{val_expr}]; if {dst_var} == nil then {err_stmt} end"
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_ref_write(&mut self, kind: &str, name: &str, fallback_err: &str, out: &mut String) {
+        let v_var =
+            self.hoist_validator(&format!("Validators.{kind}({})", luau_string_literal(name)));
+        writeln!(
+            out,
+            "\tlocal ok, err = {v_var}(v); if not ok then error(err or \"{fallback_err}\", 0) end"
+        )
+        .unwrap();
+        writeln!(out, "\trc += 1").unwrap();
+        writeln!(out, "\t(refs :: {{ any }})[rc] = v").unwrap();
+        writeln!(out, "\treturn buf, off, rc").unwrap();
+    }
+
+    fn emit_ref_read(&mut self, kind: &str, name: &str, err_msg: &str, out: &mut String) {
+        let v_var =
+            self.hoist_validator(&format!("Validators.{kind}({})", luau_string_literal(name)));
+        writeln!(out, "\tri += 1").unwrap();
+        writeln!(
+            out,
+            "\tlocal val = if refs ~= nil and ri <= rc then refs[ri] else nil"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "\tlocal ok = {v_var}(val); if not ok then error(\"{err_msg}\", 0) end"
+        )
+        .unwrap();
+        writeln!(out, "\treturn val, off, ri, budget").unwrap();
+    }
+
+    fn emit_collection_budget_check(kind: &str, min_b: usize, min_r: usize, out: &mut String) {
+        writeln!(out, "\tlocal count; count, off = Codec.readLen(buf, off)").unwrap();
+        if min_b > 0 {
+            writeln!(
+                out,
+                "\tif count * {min_b} > (len - off) then error(\"{kind} exceeds remaining bytes\", 0) end"
+            )
+            .unwrap();
+        } else if min_r > 0 {
+            writeln!(
+                out,
+                "\tif count * {min_r} > (rc - ri) then error(\"{kind} exceeds remaining refs\", 0) end"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "\tif count > budget then error(\"collection element budget exceeded\", 0) end"
+            )
+            .unwrap();
+            writeln!(out, "\tbudget -= count").unwrap();
+        }
+    }
+
     fn emit_inline_write_at(
         &mut self,
         ty: &TypeIR,
@@ -1105,10 +1189,9 @@ impl CodecEmitter {
                 let err = fail.emit_fail("expected boolean");
                 writeln!(
                     out,
-                    "{ind}if _type({val_expr}) ~= \"boolean\" then {err} end"
+                    "{ind}if {val_expr} == true then _wU8(buf, {off0}, 1) elseif {val_expr} == false then _wU8(buf, {off0}, 0) else {err} end"
                 )
                 .unwrap();
-                writeln!(out, "{ind}_wU8(buf, {off0}, if {val_expr} then 1 else 0)").unwrap();
             }
             TypeIR::Number => {
                 let err = fail.emit_fail("expected finite number");
@@ -1149,35 +1232,9 @@ impl CodecEmitter {
             TypeIR::Union(variants) if is_pure_string_literal_union(variants) => {
                 let use_u16 = variants.len() > 255;
                 let wop = if use_u16 { "_wU16" } else { "_wU8" };
-                let lits: Vec<&str> = variants
-                    .iter()
-                    .filter_map(|v| match v {
-                        TypeIR::LiteralString(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .collect();
+                let lits = extract_string_literals(variants);
                 let err = fail.emit_fail("invalid union literal");
-                if lits.len() <= 4 {
-                    write!(out, "{ind}local _uidx: number; ").unwrap();
-                    for (idx, lit) in lits.iter().enumerate() {
-                        let kw = if idx == 0 { "if" } else { "elseif" };
-                        write!(
-                            out,
-                            "{kw} {val_expr} == {} then _uidx = {} ",
-                            luau_string_literal(lit),
-                            idx + 1
-                        )
-                        .unwrap();
-                    }
-                    writeln!(out, "else {err} end").unwrap();
-                } else {
-                    let (s2i, _) = self.hoist_str_union(&lits);
-                    writeln!(
-                        out,
-                        "{ind}local _uidx = {s2i}[{val_expr}]; if _uidx == nil then {err} end"
-                    )
-                    .unwrap();
-                }
+                self.emit_str_union_lookup(val_expr, "_uidx", &lits, &err, ind, out);
                 writeln!(out, "{ind}{wop}(buf, {off0}, _uidx)").unwrap();
             }
             _ => unreachable!("emit_inline_write_at called on non-inlineable type"),
@@ -1252,13 +1309,7 @@ impl CodecEmitter {
             TypeIR::Union(variants) if is_pure_string_literal_union(variants) => {
                 let use_u16 = variants.len() > 255;
                 let rop = if use_u16 { "_rU16" } else { "_rU8" };
-                let lits: Vec<&str> = variants
-                    .iter()
-                    .filter_map(|v| match v {
-                        TypeIR::LiteralString(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .collect();
+                let lits = extract_string_literals(variants);
                 let i2s = self.hoist_str_union_i2s(&lits);
                 let err = fail.emit_fail("invalid union tag");
                 writeln!(
@@ -1408,9 +1459,11 @@ impl CodecEmitter {
                     BitSlotKind::Bool => {
                         let err_b = fail.emit_fail("expected boolean");
                         let bit_val = 1u32 << slot.bit_offset;
-                        writeln!(out, "{ind}if _type({bf}) ~= \"boolean\" then {err_b} end")
-                            .unwrap();
-                        writeln!(out, "{ind}if {bf} then {bm} += {bit_val} end").unwrap();
+                        writeln!(
+                            out,
+                            "{ind}if {bf} == true then {bm} += {bit_val} elseif {bf} ~= false then {err_b} end"
+                        )
+                        .unwrap();
                     }
                     BitSlotKind::SmallStrUnion(lits) => {
                         self.emit_small_union_bit_pack(&bf, lits, &bm, slot.bit_offset, style, out);
@@ -1746,27 +1799,14 @@ impl CodecEmitter {
                     writeln!(out, "{ind}\t_wU8(buf, off, 0); off += 1").unwrap();
                     writeln!(out, "{ind}else").unwrap();
                     let err = FailMode::ReturnNoThrowWrite.emit_fail("invalid union literal");
-                    if lits.len() <= 4 {
-                        write!(out, "{ind}\tlocal _ou: number; ").unwrap();
-                        for (idx, lit) in lits.iter().enumerate() {
-                            let kw = if idx == 0 { "if" } else { "elseif" };
-                            write!(
-                                out,
-                                "{kw} {val_expr} == {} then _ou = {} ",
-                                luau_string_literal(lit),
-                                idx + 1
-                            )
-                            .unwrap();
-                        }
-                        writeln!(out, "else {err} end").unwrap();
-                    } else {
-                        let (s2i, _) = self.hoist_str_union(&lits);
-                        writeln!(
-                            out,
-                            "{ind}\tlocal _ou = {s2i}[{val_expr}]; if _ou == nil then {err} end"
-                        )
-                        .unwrap();
-                    }
+                    self.emit_str_union_lookup(
+                        val_expr,
+                        "_ou",
+                        &lits,
+                        &err,
+                        &format!("{ind}\t"),
+                        out,
+                    );
                     writeln!(out, "{ind}\t_wU8(buf, off, _ou); off += 1").unwrap();
                     writeln!(out, "{ind}end").unwrap();
                     return;
@@ -1866,11 +1906,13 @@ impl CodecEmitter {
                     false
                 };
                 let plan = analyze_record_bits(fields);
-                let has_any_optional = fields
+                let required_count = fields
                     .iter()
-                    .any(|f| matches!(f.ty, TypeIR::Optional(_) | TypeIR::Nil));
+                    .filter(|f| !matches!(f.ty, TypeIR::Optional(_) | TypeIR::Nil))
+                    .count();
+                let has_any_optional = required_count < fields.len();
                 if has_any_optional {
-                    writeln!(out, "{ind}local _exp{u} = 0").unwrap();
+                    writeln!(out, "{ind}local _exp{u} = {required_count}").unwrap();
                 }
                 if plan.mask_bytes > 0 {
                     for byte_idx in 0..plan.mask_bytes {
@@ -1886,13 +1928,9 @@ impl CodecEmitter {
                                 let bit_val = 1u32 << slot.bit_offset;
                                 writeln!(
                                     out,
-                                    "{ind}if _type({sf}) ~= \"boolean\" then return false, buf, off, cap, \"expected boolean\" end"
+                                    "{ind}if {sf} == true then {bm} += {bit_val} elseif {sf} ~= false then return false, buf, off, cap, \"expected boolean\" end"
                                 )
                                 .unwrap();
-                                if has_any_optional {
-                                    writeln!(out, "{ind}_exp{u} += 1").unwrap();
-                                }
-                                writeln!(out, "{ind}if {sf} then {bm} += {bit_val} end").unwrap();
                             }
                             BitSlotKind::Optional => {
                                 let bit_val = 1u32 << slot.bit_offset;
@@ -1911,9 +1949,6 @@ impl CodecEmitter {
                                     EmitStyle::new(FailMode::ReturnNoThrowWrite, ind),
                                     out,
                                 );
-                                if has_any_optional {
-                                    writeln!(out, "{ind}_exp{u} += 1").unwrap();
-                                }
                             }
                         }
                     }
@@ -1944,7 +1979,7 @@ impl CodecEmitter {
                     let fkey = luau_string_literal(&f.name);
                     let fv = format!("_fv{u}_{i}");
                     writeln!(out, "{ind}local {fv} = {val_expr}[{fkey}]").unwrap();
-                    if has_any_optional {
+                    if matches!(f.ty, TypeIR::Optional(_)) {
                         writeln!(out, "{ind}if {fv} ~= nil then _exp{u} += 1 end").unwrap();
                     }
                     self.emit_nothrow_write(&f.ty, &fv, fields_pre_ensured, ind, out);
@@ -2060,13 +2095,7 @@ impl CodecEmitter {
                     && is_pure_string_literal_union(variants)
                     && variants.len() <= 255
                 {
-                    let lits: Vec<&str> = variants
-                        .iter()
-                        .filter_map(|v| match v {
-                            TypeIR::LiteralString(s) => Some(s.as_str()),
-                            _ => None,
-                        })
-                        .collect();
+                    let lits = extract_string_literals(variants);
                     let i2s = self.hoist_str_union_i2s(&lits);
                     let u = self.fresh_id();
                     writeln!(
@@ -2109,9 +2138,14 @@ impl CodecEmitter {
                 let cnt = format!("_ac{u}");
                 let min_b = min_wire_bytes(elem);
                 Self::emit_nothrow_read_len(&cnt, u, ind, out);
+                let min_need = if min_b == 1 {
+                    cnt.clone()
+                } else {
+                    format!("{cnt} * {min_b}")
+                };
                 writeln!(
                     out,
-                    "{ind}if {cnt} * {min_b} > (len - off) then return false, \"array exceeds remaining bytes\", off end"
+                    "{ind}if {min_need} > (len - off) then return false, \"array exceeds remaining bytes\", off end"
                 )
                 .unwrap();
                 writeln!(out, "{ind}local {dst_var} = _tblCreate({cnt})").unwrap();
@@ -2441,27 +2475,26 @@ impl CodecEmitter {
                 writeln!(out, "\tbuf = _ensure(buf, off, 2, maxB)").unwrap();
                 writeln!(out, "\t_wU8(buf, off, 1)").unwrap();
                 writeln!(out, "\tlocal cntOff = off + 1; off += 2; local ops = 0").unwrap();
+                let emit_map_set_op = |ind: &str, out: &mut String| {
+                    writeln!(out, "{ind}ops += 1").unwrap();
+                    writeln!(
+                        out,
+                        "{ind}buf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 1); off += 1"
+                    )
+                    .unwrap();
+                    writeln!(out, "{ind}buf, off = Codec.writeString(buf, off, mk, maxB)").unwrap();
+                    writeln!(
+                        out,
+                        "{ind}buf, off, rc = {vw}(buf, off, refs, rc, cv, maxB)"
+                    )
+                    .unwrap();
+                };
                 writeln!(out, "\tfor mk, cv in cur do").unwrap();
                 writeln!(out, "\t\tlocal pv = prev[mk]").unwrap();
                 writeln!(out, "\t\tif pv == cv then continue end").unwrap();
-                writeln!(out, "\t\tif pv == nil then").unwrap();
-                writeln!(out, "\t\t\tops += 1").unwrap();
-                writeln!(
-                    out,
-                    "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 1); off += 1"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "\t\t\tbuf, off, rc = {vw}(buf, off, refs, rc, cv, maxB)"
-                )
-                .unwrap();
                 if let Some(vdw) = val_dw {
+                    writeln!(out, "\t\tif pv == nil then").unwrap();
+                    emit_map_set_op("\t\t\t", out);
                     writeln!(out, "\t\telse").unwrap();
                     writeln!(out, "\t\t\tlocal entryOff = off").unwrap();
                     writeln!(
@@ -2480,44 +2513,14 @@ impl CodecEmitter {
                     )
                     .unwrap();
                     writeln!(out, "\t\t\tif ch then ops += 1 else off = entryOff end").unwrap();
+                    writeln!(out, "\t\tend").unwrap();
                 } else if may_need_deep_eq(value) {
-                    writeln!(out, "\t\telseif not _deepEq(pv, cv) then").unwrap();
-                    writeln!(out, "\t\t\tops += 1").unwrap();
-                    writeln!(
-                        out,
-                        "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 1); off += 1"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "\t\t\tbuf, off, rc = {vw}(buf, off, refs, rc, cv, maxB)"
-                    )
-                    .unwrap();
+                    writeln!(out, "\t\tif pv == nil or not _deepEq(pv, cv) then").unwrap();
+                    emit_map_set_op("\t\t\t", out);
+                    writeln!(out, "\t\tend").unwrap();
                 } else {
-                    writeln!(out, "\t\telse").unwrap();
-                    writeln!(out, "\t\t\tops += 1").unwrap();
-                    writeln!(
-                        out,
-                        "\t\t\tbuf = _ensure(buf, off, 1, maxB); _wU8(buf, off, 1); off += 1"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "\t\t\tbuf, off = Codec.writeString(buf, off, mk, maxB)"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "\t\t\tbuf, off, rc = {vw}(buf, off, refs, rc, cv, maxB)"
-                    )
-                    .unwrap();
+                    emit_map_set_op("\t\t", out);
                 }
-                writeln!(out, "\t\tend").unwrap();
                 writeln!(out, "\tend").unwrap();
                 writeln!(out, "\tfor mk in prev do").unwrap();
                 writeln!(out, "\t\tif cur[mk] == nil then").unwrap();
@@ -2877,18 +2880,7 @@ impl CodecEmitter {
                 writeln!(out, "\treturn buf, off, rc").unwrap();
             }
             TypeIR::RobloxInstance(cls) => {
-                let v_var = self.hoist_validator(&format!(
-                    "Validators.instance({})",
-                    luau_string_literal(cls)
-                ));
-                writeln!(
-                    out,
-                    "\tlocal ok, err = {v_var}(v); if not ok then error(err or \"expected Instance\", 0) end"
-                )
-                .unwrap();
-                writeln!(out, "\trc += 1").unwrap();
-                writeln!(out, "\t(refs :: {{ any }})[rc] = v").unwrap();
-                writeln!(out, "\treturn buf, off, rc").unwrap();
+                self.emit_ref_write("instance", cls, "expected Instance", out);
             }
             TypeIR::RobloxDataType(dt) => {
                 if dt == "Vector3" {
@@ -2898,18 +2890,7 @@ impl CodecEmitter {
                     writeln!(out, "\tbuf, off = Codec.{fn_name}(buf, off, v, maxB)").unwrap();
                     writeln!(out, "\treturn buf, off, rc").unwrap();
                 } else {
-                    let v_var = self.hoist_validator(&format!(
-                        "Validators.datatype({})",
-                        luau_string_literal(dt)
-                    ));
-                    writeln!(
-                        out,
-                        "\tlocal ok, err = {v_var}(v); if not ok then error(err or \"invalid datatype\", 0) end"
-                    )
-                    .unwrap();
-                    writeln!(out, "\trc += 1").unwrap();
-                    writeln!(out, "\t(refs :: {{ any }})[rc] = v").unwrap();
-                    writeln!(out, "\treturn buf, off, rc").unwrap();
+                    self.emit_ref_write("datatype", dt, "invalid datatype", out);
                 }
             }
             TypeIR::Optional(inner) => {
@@ -2986,11 +2967,13 @@ impl CodecEmitter {
                 )
                 .unwrap();
                 let plan = analyze_record_bits(fields);
-                let has_any_optional = fields
+                let required_count = fields
                     .iter()
-                    .any(|f| matches!(f.ty, TypeIR::Optional(_) | TypeIR::Nil));
+                    .filter(|f| !matches!(f.ty, TypeIR::Optional(_) | TypeIR::Nil))
+                    .count();
+                let has_any_optional = required_count < fields.len();
                 if has_any_optional {
-                    writeln!(out, "\tlocal expected = 0").unwrap();
+                    writeln!(out, "\tlocal expected = {required_count}").unwrap();
                 }
                 if plan.mask_bytes > 0 {
                     for byte_idx in 0..plan.mask_bytes {
@@ -3006,13 +2989,9 @@ impl CodecEmitter {
                                 let bit_val = 1u32 << slot.bit_offset;
                                 writeln!(
                                     out,
-                                    "\tif _type({sf}) ~= \"boolean\" then error(\"expected boolean\", 0) end"
+                                    "\tif {sf} == true then {bm} += {bit_val} elseif {sf} ~= false then error(\"expected boolean\", 0) end"
                                 )
                                 .unwrap();
-                                if has_any_optional {
-                                    writeln!(out, "\texpected += 1").unwrap();
-                                }
-                                writeln!(out, "\tif {sf} then {bm} += {bit_val} end").unwrap();
                             }
                             BitSlotKind::Optional => {
                                 let bit_val = 1u32 << slot.bit_offset;
@@ -3031,9 +3010,6 @@ impl CodecEmitter {
                                     EmitStyle::new(FailMode::Error, "\t"),
                                     out,
                                 );
-                                if has_any_optional {
-                                    writeln!(out, "\texpected += 1").unwrap();
-                                }
                             }
                         }
                     }
@@ -3078,7 +3054,7 @@ impl CodecEmitter {
                     let fkey = luau_string_literal(&f.name);
                     writeln!(out, "\tdo").unwrap();
                     writeln!(out, "\t\tlocal fv = v[{fkey}]").unwrap();
-                    if has_any_optional {
+                    if matches!(f.ty, TypeIR::Optional(_)) {
                         writeln!(out, "\t\tif fv ~= nil then expected += 1 end").unwrap();
                     }
                     if is_fast_inlineable(&f.ty) {
@@ -3313,22 +3289,7 @@ impl CodecEmitter {
                 .unwrap();
             }
             TypeIR::RobloxInstance(cls) => {
-                let v_var = self.hoist_validator(&format!(
-                    "Validators.instance({})",
-                    luau_string_literal(cls)
-                ));
-                writeln!(out, "\tri += 1").unwrap();
-                writeln!(
-                    out,
-                    "\tlocal val = if refs ~= nil and ri <= rc then refs[ri] else nil"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "\tlocal ok = {v_var}(val); if not ok then error(\"invalid Instance ref\", 0) end"
-                )
-                .unwrap();
-                writeln!(out, "\treturn val, off, ri, budget").unwrap();
+                self.emit_ref_read("instance", cls, "invalid Instance ref", out);
             }
             TypeIR::RobloxDataType(dt) => {
                 if dt == "Vector3" {
@@ -3338,22 +3299,7 @@ impl CodecEmitter {
                     writeln!(out, "\tlocal val, noff = Codec.{fn_name}(buf, off)").unwrap();
                     writeln!(out, "\treturn val, noff, ri, budget").unwrap();
                 } else {
-                    let v_var = self.hoist_validator(&format!(
-                        "Validators.datatype({})",
-                        luau_string_literal(dt)
-                    ));
-                    writeln!(out, "\tri += 1").unwrap();
-                    writeln!(
-                        out,
-                        "\tlocal val = if refs ~= nil and ri <= rc then refs[ri] else nil"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "\tlocal ok = {v_var}(val); if not ok then error(\"invalid datatype ref\", 0) end"
-                    )
-                    .unwrap();
-                    writeln!(out, "\treturn val, off, ri, budget").unwrap();
+                    self.emit_ref_read("datatype", dt, "invalid datatype ref", out);
                 }
             }
             TypeIR::Optional(inner) => {
@@ -3588,29 +3534,12 @@ impl CodecEmitter {
                     writeln!(out, "\treturn arr, off, ri, budget").unwrap();
                     return;
                 }
-                let min_b = min_wire_bytes(elem);
-                let min_r = min_refs(elem);
-                writeln!(out, "\tlocal count; count, off = Codec.readLen(buf, off)").unwrap();
-                if min_b > 0 {
-                    writeln!(
-                        out,
-                        "\tif count * {min_b} > (len - off) then error(\"array exceeds remaining bytes\", 0) end"
-                    )
-                    .unwrap();
-                } else if min_r > 0 {
-                    writeln!(
-                        out,
-                        "\tif count * {min_r} > (rc - ri) then error(\"array exceeds remaining refs\", 0) end"
-                    )
-                    .unwrap();
-                } else {
-                    writeln!(
-                        out,
-                        "\tif count > budget then error(\"collection element budget exceeded\", 0) end"
-                    )
-                    .unwrap();
-                    writeln!(out, "\tbudget -= count").unwrap();
-                }
+                Self::emit_collection_budget_check(
+                    "array",
+                    min_wire_bytes(elem),
+                    min_refs(elem),
+                    out,
+                );
                 writeln!(out, "\tlocal arr = _tblCreate(count)").unwrap();
                 if let TypeIR::Record(fields) = elem.as_ref()
                     && is_fast_inlineable_record(fields)
@@ -3650,29 +3579,12 @@ impl CodecEmitter {
             TypeIR::Map { key, value } => {
                 let (_, kr) = self.ensure_type_codec(key);
                 let (_, vr) = self.ensure_type_codec(value);
-                let min_b = min_wire_bytes(key) + min_wire_bytes(value);
-                let min_r = min_refs(key) + min_refs(value);
-                writeln!(out, "\tlocal count; count, off = Codec.readLen(buf, off)").unwrap();
-                if min_b > 0 {
-                    writeln!(
-                        out,
-                        "\tif count * {min_b} > (len - off) then error(\"map exceeds remaining bytes\", 0) end"
-                    )
-                    .unwrap();
-                } else if min_r > 0 {
-                    writeln!(
-                        out,
-                        "\tif count * {min_r} > (rc - ri) then error(\"map exceeds remaining refs\", 0) end"
-                    )
-                    .unwrap();
-                } else {
-                    writeln!(
-                        out,
-                        "\tif count > budget then error(\"collection element budget exceeded\", 0) end"
-                    )
-                    .unwrap();
-                    writeln!(out, "\tbudget -= count").unwrap();
-                }
+                Self::emit_collection_budget_check(
+                    "map",
+                    min_wire_bytes(key) + min_wire_bytes(value),
+                    min_refs(key) + min_refs(value),
+                    out,
+                );
                 writeln!(out, "\tlocal map: {{ [any]: any }} = {{}}").unwrap();
                 writeln!(out, "\tfor _ = 1, count do").unwrap();
                 writeln!(
@@ -3694,13 +3606,7 @@ impl CodecEmitter {
                 let w = if use_u16 { 2 } else { 1 };
                 let read_op = if use_u16 { "readu16" } else { "readu8" };
                 if is_pure_string_literal_union(variants) {
-                    let lits: Vec<&str> = variants
-                        .iter()
-                        .filter_map(|v| match v {
-                            TypeIR::LiteralString(s) => Some(s.as_str()),
-                            _ => None,
-                        })
-                        .collect();
+                    let lits = extract_string_literals(variants);
                     let (_, i2s) = self.hoist_str_union(&lits);
                     writeln!(out, "\tlocal tag = buffer.{read_op}(buf, off)").unwrap();
                     writeln!(
@@ -3771,11 +3677,7 @@ impl CodecEmitter {
         let n = norm_params.len();
         if n == 0 {
             writeln!(ep_buf, "\t\t\t\tencodeArgs = function(...: any)").unwrap();
-            writeln!(
-                ep_buf,
-                "\t\t\t\t\tlocal _an = _select(\"#\", ...); if _an > 0 then for i = 1, _an do if _select(i, ...) ~= nil then return false, \"expected 0 arguments\", nil, 0 end end end"
-            )
-            .unwrap();
+            Self::emit_reject_extra_args("expected 0 arguments", ", nil, 0", "\t\t\t\t\t", ep_buf);
             writeln!(ep_buf, "\t\t\t\t\treturn true, nil, nil, 0").unwrap();
             writeln!(ep_buf, "\t\t\t\tend,").unwrap();
 
@@ -3785,11 +3687,12 @@ impl CodecEmitter {
                     "\t\t\t\tencodeRequest = function(reqId: number, ...: any)"
                 )
                 .unwrap();
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "expected 0 arguments",
+                    ", nil, 0",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tlocal _an = _select(\"#\", ...); if _an > 0 then for i = 1, _an do if _select(i, ...) ~= nil then return false, \"expected 0 arguments\", nil, 0 end end end"
-                )
-                .unwrap();
+                );
                 writeln!(ep_buf, "\t\t\t\t\tlocal buf: buffer").unwrap();
                 writeln!(ep_buf, "\t\t\t\t\tif reqId < 254 then").unwrap();
                 writeln!(
@@ -3923,11 +3826,12 @@ impl CodecEmitter {
                     "\t\t\t\tencodeArgs = function({typed_arg_list}, ...: any)"
                 )
                 .unwrap();
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "too many arguments",
+                    ", nil, 0",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
-                )
-                .unwrap();
+                );
                 writeln!(ep_buf, "\t\t\t\t\tlocal buf = _bufCreate({fixed_n})").unwrap();
                 emit_fixed_body(self, "0", "\t\t\t\t\t", ep_buf);
                 writeln!(ep_buf, "\t\t\t\t\treturn true, buf, nil, 0").unwrap();
@@ -3939,11 +3843,12 @@ impl CodecEmitter {
                         "\t\t\t\tencodeRequest = function(reqId: number, {typed_arg_list}, ...: any)"
                     )
                     .unwrap();
-                    writeln!(
+                    Self::emit_reject_extra_args(
+                        "too many arguments",
+                        ", nil, 0",
+                        "\t\t\t\t\t",
                         ep_buf,
-                        "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
-                    )
-                    .unwrap();
+                    );
                     writeln!(
                         ep_buf,
                         "\t\t\t\t\tlocal idLen = if reqId < 254 then 1 elseif reqId < 65536 then 3 else 5"
@@ -4012,12 +3917,12 @@ impl CodecEmitter {
                     )
                     .unwrap();
                 }
-                writeln!(ep_buf, "\t\t\t\t\tlocal rc = _select(\"#\", ...)").unwrap();
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "unexpected trailing argument",
+                    "",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tif rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
-                )
-                .unwrap();
+                );
                 let mut r_delta = 0usize;
                 param_plan.emit_read(
                     "rawBuf",
@@ -4053,11 +3958,12 @@ impl CodecEmitter {
                 // Dedicated Array<CFrame> packet codec (uniform mode)
                 self.used_cframe_array = true;
                 writeln!(ep_buf, "\t\t\t\tencodeArgs = function(a1: any, ...: any)").unwrap();
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "too many arguments",
+                    ", nil, 0",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
-                )
-                .unwrap();
+                );
                 writeln!(ep_buf, "\t\t\t\t\treturn _encCFArrPkt(a1, {max_bytes})").unwrap();
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
 
@@ -4074,11 +3980,12 @@ impl CodecEmitter {
                     )
                     .unwrap();
                 }
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "unexpected trailing argument",
+                    "",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
-                )
-                .unwrap();
+                );
                 let start_expr = if is_request { "startOff" } else { "0" };
                 writeln!(
                     ep_buf,
@@ -4089,11 +3996,12 @@ impl CodecEmitter {
             } else if let Some((elem_ty, elem_sz, is_rec)) = single_fast_array {
                 // Ultra-fast dedicated Array<FastElem | FastRecord> codec (exact pre-alloc, zero pcall, constant offsets!)
                 writeln!(ep_buf, "\t\t\t\tencodeArgs = function(a1: any, ...: any)").unwrap();
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "too many arguments",
+                    ", nil, 0",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
-                )
-                .unwrap();
+                );
                 writeln!(
                     ep_buf,
                     "\t\t\t\t\tif _type(a1) ~= \"table\" then return false, \"expected array table\", nil, 0 end"
@@ -4194,11 +4102,12 @@ impl CodecEmitter {
                     "\t\t\t\t\tif len > {max_bytes} or startOff >= len then return false, \"invalid payload length\" end"
                 )
                 .unwrap();
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "unexpected trailing argument",
+                    "",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing argument\" end end end"
-                )
-                .unwrap();
+                );
                 writeln!(ep_buf, "\t\t\t\t\tlocal _b0 = _rU8(rawBuf, startOff)").unwrap();
                 writeln!(ep_buf, "\t\t\t\t\tlocal count: number").unwrap();
                 writeln!(ep_buf, "\t\t\t\t\tlocal off: number").unwrap();
@@ -4407,11 +4316,12 @@ impl CodecEmitter {
                     "\t\t\t\tencodeArgs = function({typed_arg_list}, ...: any)"
                 )
                 .unwrap();
-                writeln!(
+                Self::emit_reject_extra_args(
+                    "too many arguments",
+                    ", nil, 0",
+                    "\t\t\t\t\t",
                     ep_buf,
-                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", nil, 0 end end end"
-                )
-                .unwrap();
+                );
                 if let Some(fixed_n) = static_params_size {
                     writeln!(
                         ep_buf,
@@ -4485,7 +4395,7 @@ impl CodecEmitter {
                 let out_list = out_vars.join(", ");
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tlocal ok, {out_list} = pcall({dr_name}, rawBuf, startOff, len, refs, rc)"
+                    "\t\t\t\t\tlocal ok, {out_list} = _pcall({dr_name}, rawBuf, startOff, len, refs, rc)"
                 )
                 .unwrap();
                 writeln!(
@@ -4575,11 +4485,12 @@ impl CodecEmitter {
                         "\t\t\t\t\tif (_bufLen(rawBuf) - startOff) ~= {fixed_n} then return false, \"invalid reply length\" end"
                     )
                     .unwrap();
-                    writeln!(
+                    Self::emit_reject_extra_args(
+                        "unexpected trailing reply ref",
+                        "",
+                        "\t\t\t\t\t",
                         ep_buf,
-                        "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing reply ref\" end end end"
-                    )
-                    .unwrap();
+                    );
                     self.emit_inline_read_at(
                         &norm_ret,
                         "rawBuf",
@@ -4655,11 +4566,12 @@ impl CodecEmitter {
                         "\t\t\t\t\tif len > {max_reliable} or startOff > len then return false, \"reply exceeds size limit\" end"
                     )
                     .unwrap();
-                    writeln!(
+                    Self::emit_reject_extra_args(
+                        "unexpected trailing reply ref",
+                        "",
+                        "\t\t\t\t\t",
                         ep_buf,
-                        "\t\t\t\t\tlocal rc = _select(\"#\", ...); if rc > 0 then for i = 1, rc do if _select(i, ...) ~= nil then return false, \"unexpected trailing reply ref\" end end end"
-                    )
-                    .unwrap();
+                    );
                     writeln!(
                         ep_buf,
                         "\t\t\t\t\tlocal ok, val, endOff = {rnt}(rawBuf, startOff, len)"
@@ -4685,7 +4597,7 @@ impl CodecEmitter {
                         if fixed_n == 0 && !ret_has_refs {
                             writeln!(
                                 ep_buf,
-                                "\t\t\t\t\tlocal ok, err = pcall({rw}, _bufCreate(0), 0, nil, 0, val, 0)"
+                                "\t\t\t\t\tlocal ok, err = _pcall({rw}, _bufCreate(0), 0, nil, 0, val, 0)"
                             )
                             .unwrap();
                             writeln!(
@@ -4794,7 +4706,7 @@ impl CodecEmitter {
                     }
                     writeln!(
                         ep_buf,
-                        "\t\t\t\t\tlocal ok, val = pcall({rdr_name}, rawBuf, startOff, len, refs, rc)"
+                        "\t\t\t\t\tlocal ok, val = _pcall({rdr_name}, rawBuf, startOff, len, refs, rc)"
                     )
                     .unwrap();
                     writeln!(
@@ -4815,6 +4727,47 @@ impl CodecEmitter {
         }
     }
 
+    fn emit_reject_extra_args(msg: &str, ret_tail: &str, ind: &str, out: &mut String) {
+        writeln!(
+            out,
+            "{ind}local _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"{msg}\"{ret_tail} end end end"
+        )
+        .unwrap();
+    }
+
+    /// Emits direct event handler invocation inside a batched `readEvents` RLE run loop.
+    /// Contract (matches `BatchReadEventsFn` in `Types.luau`):
+    /// - `onErr ~= nil` (fast path): server calls `_pcall(fn, player, ...args)` + `onErr(err)`;
+    ///   client calls `_pcall(fn, ...args)` + `onErr(entry, err)`.
+    /// - `onErr == nil` (slow/inspector/pre-reg path): server calls `fn(player, exactBytes, ...args)`;
+    ///   client calls `fn(entry, ...args)`.
+    fn emit_batch_event_dispatch(
+        is_server: bool,
+        bytes_expr: &str,
+        res_list: &str,
+        ind: &str,
+        out: &mut String,
+    ) {
+        let comma_args = if res_list.is_empty() {
+            String::new()
+        } else {
+            format!(", {res_list}")
+        };
+        writeln!(out, "{ind}if onErr ~= nil then").unwrap();
+        if is_server {
+            writeln!(out, "{ind}\tlocal _ok, _err = _pcall(fn, ctx{comma_args})").unwrap();
+            writeln!(out, "{ind}\tif not _ok then onErr(_err) end").unwrap();
+            writeln!(out, "{ind}else").unwrap();
+            writeln!(out, "{ind}\tfn(ctx, {bytes_expr}{comma_args})").unwrap();
+        } else {
+            writeln!(out, "{ind}\tlocal _ok, _err = _pcall(fn{comma_args})").unwrap();
+            writeln!(out, "{ind}\tif not _ok then onErr(ctx, _err) end").unwrap();
+            writeln!(out, "{ind}else").unwrap();
+            writeln!(out, "{ind}\tfn(ctx{comma_args})").unwrap();
+        }
+        writeln!(out, "{ind}end").unwrap();
+    }
+
     /// Emits in-place stream codecs (`batchId`, optional `replyBatchId`, `writeArgs`, `readArgs`,
     /// and for requests `writeReturn`, `readReturn`) used by the Adaptive Reliable Frame Batcher.
     pub fn render_batch_codecs(
@@ -4824,6 +4777,7 @@ impl CodecEmitter {
         batch_id: usize,
         reply_batch_id: Option<usize>,
         already_emitted_buffer_meta: bool,
+        is_server: bool,
     ) {
         self.used_any_codec = true;
         let max_reliable = self.max_reliable_bytes;
@@ -4843,16 +4797,22 @@ impl CodecEmitter {
             }
         }
 
+        let (read_field, read_tail, r_ind) = if is_request {
+            ("readArgs", "", "\t\t\t\t\t")
+        } else {
+            (
+                "readEvents",
+                ", count: number, fn: any, ctx: any, onErr: any",
+                "\t\t\t\t\t\t",
+            )
+        };
+
         let n = norm_params.len();
+        writeln!(ep_buf, "\t\t\t\tparamCount = {n},").unwrap();
         if n == 0 {
             writeln!(
                 ep_buf,
-                "\t\t\t\twriteArgs = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, _maxB: number, ...: any)"
-            )
-            .unwrap();
-            writeln!(
-                ep_buf,
-                "\t\t\t\t\tlocal _an = _select(\"#\", ...); if _an > 0 then for i = 1, _an do if _select(i, ...) ~= nil then return false, \"expected 0 arguments\", off, rc end end end"
+                "\t\t\t\twriteArgs = function(buf: buffer, off: number, _cap: number, _refs: {{ any }}?, rc: number, _maxB: number)"
             )
             .unwrap();
             writeln!(ep_buf, "\t\t\t\t\treturn true, buf, off, rc").unwrap();
@@ -4860,9 +4820,14 @@ impl CodecEmitter {
 
             writeln!(
                 ep_buf,
-                "\t\t\t\treadArgs = function(_buf: buffer, off: number, _len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+                "\t\t\t\t{read_field} = function(_buf: buffer, off: number, _len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number{read_tail})"
             )
             .unwrap();
+            if !is_request {
+                writeln!(ep_buf, "\t\t\t\t\tfor _ = 1, count do").unwrap();
+                Self::emit_batch_event_dispatch(is_server, "0", "", "\t\t\t\t\t\t", ep_buf);
+                writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+            }
             writeln!(ep_buf, "\t\t\t\t\treturn true, nil, off, ri, budget").unwrap();
             writeln!(ep_buf, "\t\t\t\tend,").unwrap();
         } else {
@@ -4893,23 +4858,13 @@ impl CodecEmitter {
                 let fixed_n = static_params_size.unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list}, ...: any)"
+                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, cap: number, _refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list})"
                 )
                 .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal _startOff, _startRc = off, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal _end = off + {fixed_n}").unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", _startOff, _startRc end end end"
-                )
-                .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif off + {fixed_n} > maxB then return false, \"payload exceeds max packet size\", _startOff, _startRc end"
-                )
-                .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off, {fixed_n}, maxB) end"
+                    "\t\t\t\t\tif _end > cap then if _end > maxB then return false, \"payload exceeds max packet size\", off, rc end; buf = _grow(buf, off, {fixed_n}, maxB) end"
                 )
                 .unwrap();
                 let mut delta = 0usize;
@@ -4934,26 +4889,35 @@ impl CodecEmitter {
                     );
                     delta += static_wire_size(t).unwrap();
                 }
-                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, off + {fixed_n}, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, _end, rc").unwrap();
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
 
                 writeln!(
                     ep_buf,
-                    "\t\t\t\treadArgs = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+                    "\t\t\t\t{read_field} = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number{read_tail})"
                 )
                 .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif off + {fixed_n} > len then return false, \"truncated\", off, ri, budget end"
-                )
-                .unwrap();
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif off + {fixed_n} > len then return false, \"truncated\", off, ri, budget end"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif off + count * {fixed_n} > len then return false, \"truncated\", off, ri, budget end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\tfor _ = 1, count do").unwrap();
+                }
                 let mut r_delta = 0usize;
                 param_plan.emit_read(
                     "buf",
                     Some(("off", &mut r_delta)),
                     false,
                     FailMode::ReturnStreamReadFalse,
-                    "\t\t\t\t\t",
+                    r_ind,
                     ep_buf,
                 );
                 for (i, t) in norm_params.iter().enumerate() {
@@ -4965,16 +4929,29 @@ impl CodecEmitter {
                         "buf",
                         &res_names[i],
                         OffsetPos::new("off", r_delta),
-                        EmitStyle::new(FailMode::ReturnStreamReadFalse, "\t\t\t\t\t"),
+                        EmitStyle::new(FailMode::ReturnStreamReadFalse, r_ind),
                         ep_buf,
                     );
                     r_delta += static_wire_size(t).unwrap();
                 }
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\treturn true, nil, off + {fixed_n}, ri, budget, {res_list}"
-                )
-                .unwrap();
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\treturn true, nil, off + {fixed_n}, ri, budget, {res_list}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(ep_buf, "\t\t\t\t\t\toff += {fixed_n}").unwrap();
+                    Self::emit_batch_event_dispatch(
+                        is_server,
+                        &fixed_n.to_string(),
+                        &res_list,
+                        "\t\t\t\t\t\t",
+                        ep_buf,
+                    );
+                    writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, nil, off, ri, budget").unwrap();
+                }
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
             } else if all_nothrow {
                 let pairs: Vec<(String, String)> = norm_params
@@ -4983,16 +4960,10 @@ impl CodecEmitter {
                     .collect();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list}, ...: any)"
+                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, cap: number, _refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list})"
                 )
                 .unwrap();
                 writeln!(ep_buf, "\t\t\t\t\tlocal _startOff = off").unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", _startOff, rc end end end"
-                )
-                .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal cap = _bufLen(buf)").unwrap();
                 for (i, (wnt, _)) in pairs.iter().enumerate() {
                     writeln!(
                         ep_buf,
@@ -5011,29 +4982,44 @@ impl CodecEmitter {
 
                 writeln!(
                     ep_buf,
-                    "\t\t\t\treadArgs = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number)"
+                    "\t\t\t\t{read_field} = function(buf: buffer, off: number, len: number, _refs: {{ any }}?, ri: number, _rc: number, budget: number{read_tail})"
                 )
                 .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal _startOff = off").unwrap();
+                if !is_request {
+                    writeln!(ep_buf, "\t\t\t\t\tfor _ = 1, count do").unwrap();
+                }
+                writeln!(ep_buf, "{r_ind}local _startOff = off").unwrap();
                 for (i, (_, rnt)) in pairs.iter().enumerate() {
                     writeln!(
                         ep_buf,
-                        "\t\t\t\t\tlocal _ok{i}, {}; _ok{i}, {}, off = {rnt}(buf, off, len)",
+                        "{r_ind}local _ok{i}, {}; _ok{i}, {}, off = {rnt}(buf, off, len)",
                         res_names[i], res_names[i]
                     )
                     .unwrap();
                     writeln!(
                         ep_buf,
-                        "\t\t\t\t\tif not _ok{i} then return false, {}, _startOff, ri, budget end",
+                        "{r_ind}if not _ok{i} then return false, {}, _startOff, ri, budget end",
                         res_names[i]
                     )
                     .unwrap();
                 }
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\treturn true, nil, off, ri, budget, {res_list}"
-                )
-                .unwrap();
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\treturn true, nil, off, ri, budget, {res_list}"
+                    )
+                    .unwrap();
+                } else {
+                    Self::emit_batch_event_dispatch(
+                        is_server,
+                        "off - _startOff",
+                        &res_list,
+                        "\t\t\t\t\t\t",
+                        ep_buf,
+                    );
+                    writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, nil, off, ri, budget").unwrap();
+                }
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
             } else {
                 let param_codecs: Vec<(String, String)> = norm_params
@@ -5090,17 +5076,12 @@ impl CodecEmitter {
 
                 writeln!(
                     ep_buf,
-                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list}, ...: any)"
+                    "\t\t\t\twriteArgs = function(buf: buffer, off: number, _cap: number, refs: {{ any }}?, rc: number, maxB: number, {typed_arg_list})"
                 )
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tlocal _ex = _select(\"#\", ...); if _ex > 0 then for i = 1, _ex do if _select(i, ...) ~= nil then return false, \"too many arguments\", off, rc end end end"
-                )
-                .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tlocal ok, bOrErr, noff, nrc = pcall({bwa_name}, buf, off, refs, rc, maxB, {arg_list})"
+                    "\t\t\t\t\tlocal ok, bOrErr, noff, nrc = _pcall({bwa_name}, buf, off, refs, rc, maxB, {arg_list})"
                 )
                 .unwrap();
                 writeln!(
@@ -5113,24 +5094,46 @@ impl CodecEmitter {
 
                 writeln!(
                     ep_buf,
-                    "\t\t\t\treadArgs = function(buf: buffer, off: number, len: number, refs: {{ any }}?, ri: number, rc: number, budget: number)"
+                    "\t\t\t\t{read_field} = function(buf: buffer, off: number, len: number, refs: {{ any }}?, ri: number, rc: number, budget: number{read_tail})"
                 )
                 .unwrap();
+                if !is_request {
+                    writeln!(ep_buf, "\t\t\t\t\tfor _ = 1, count do").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t\tlocal _startOff = off").unwrap();
+                }
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tlocal ok, noffOrErr, nri, nbud, {res_list} = pcall({bra_name}, buf, off, len, refs, ri, rc, budget)"
+                    "{r_ind}local ok, noffOrErr, nri, nbud, {res_list} = _pcall({bra_name}, buf, off, len, refs, ri, rc, budget)"
                 )
                 .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif not ok then return false, tostring(noffOrErr), off, ri, budget end"
-                )
-                .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\treturn true, nil, noffOrErr, nri, nbud, {res_list}"
-                )
-                .unwrap();
+                if is_request {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\tif not ok then return false, tostring(noffOrErr), off, ri, budget end"
+                    )
+                    .unwrap();
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\treturn true, nil, noffOrErr, nri, nbud, {res_list}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        ep_buf,
+                        "\t\t\t\t\t\tif not ok then return false, tostring(noffOrErr), _startOff, ri, budget end"
+                    )
+                    .unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\t\toff, ri, budget = noffOrErr, nri, nbud").unwrap();
+                    Self::emit_batch_event_dispatch(
+                        is_server,
+                        "off - _startOff",
+                        &res_list,
+                        "\t\t\t\t\t\t",
+                        ep_buf,
+                    );
+                    writeln!(ep_buf, "\t\t\t\t\tend").unwrap();
+                    writeln!(ep_buf, "\t\t\t\t\treturn true, nil, off, ri, budget").unwrap();
+                }
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
             }
         }
@@ -5147,18 +5150,13 @@ impl CodecEmitter {
             {
                 writeln!(
                     ep_buf,
-                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, val: any)"
+                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, cap: number, _refs: {{ any }}?, rc: number, maxB: number, val: any)"
                 )
                 .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal _startOff, _startRc = off, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\tlocal _end = off + {fixed_n}").unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tif off + {fixed_n} > maxB then return false, \"reply exceeds max packet size\", _startOff, _startRc end"
-                )
-                .unwrap();
-                writeln!(
-                    ep_buf,
-                    "\t\t\t\t\tif off + {fixed_n} > _bufLen(buf) then buf = _grow(buf, off, {fixed_n}, maxB) end"
+                    "\t\t\t\t\tif _end > cap then if _end > maxB then return false, \"reply exceeds max packet size\", off, rc end; buf = _grow(buf, off, {fixed_n}, maxB) end"
                 )
                 .unwrap();
                 self.emit_inline_write_at(
@@ -5168,7 +5166,7 @@ impl CodecEmitter {
                     EmitStyle::new(FailMode::ReturnStreamWriteFalse, "\t\t\t\t\t"),
                     ep_buf,
                 );
-                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, off + {fixed_n}, rc").unwrap();
+                writeln!(ep_buf, "\t\t\t\t\treturn true, buf, _end, rc").unwrap();
                 writeln!(ep_buf, "\t\t\t\tend,").unwrap();
 
                 writeln!(
@@ -5199,10 +5197,9 @@ impl CodecEmitter {
                 let (wnt, rnt) = self.ensure_nothrow_codec(&norm_ret);
                 writeln!(
                     ep_buf,
-                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, _refs: {{ any }}?, rc: number, maxB: number, val: any)"
+                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, cap: number, _refs: {{ any }}?, rc: number, maxB: number, val: any)"
                 )
                 .unwrap();
-                writeln!(ep_buf, "\t\t\t\t\tlocal cap = _bufLen(buf)").unwrap();
                 writeln!(
                     ep_buf,
                     "\t\t\t\t\tlocal ok, nb, noff, _ncap, err = {wnt}(buf, off, cap, val, maxB)"
@@ -5237,12 +5234,12 @@ impl CodecEmitter {
                 let (rw, rr) = self.ensure_type_codec(&norm_ret);
                 writeln!(
                     ep_buf,
-                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, refs: {{ any }}?, rc: number, maxB: number, val: any)"
+                    "\t\t\t\twriteReturn = function(buf: buffer, off: number, _cap: number, refs: {{ any }}?, rc: number, maxB: number, val: any)"
                 )
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tlocal ok, bOrErr, noff, nrc = pcall({rw}, buf, off, refs, rc, val, maxB)"
+                    "\t\t\t\t\tlocal ok, bOrErr, noff, nrc = _pcall({rw}, buf, off, refs, rc, val, maxB)"
                 )
                 .unwrap();
                 writeln!(
@@ -5260,7 +5257,7 @@ impl CodecEmitter {
                 .unwrap();
                 writeln!(
                     ep_buf,
-                    "\t\t\t\t\tlocal ok, valOrErr, noff, nri, nbud = pcall({rr}, buf, off, len, refs, ri, rc, budget)"
+                    "\t\t\t\t\tlocal ok, valOrErr, noff, nri, nbud = _pcall({rr}, buf, off, len, refs, ri, rc, budget)"
                 )
                 .unwrap();
                 writeln!(
@@ -5311,6 +5308,7 @@ local _bor = bit32.bor\n\
 local _rshift = bit32.rshift\n\
 local _type = type\n\
 local _select = select\n\
+local _pcall = pcall\n\
 local _tblCreate = table.create\n\
 local _typeof: any = Codec.typeof\n\
 local _vec3New: any = Codec.newVector3\n\

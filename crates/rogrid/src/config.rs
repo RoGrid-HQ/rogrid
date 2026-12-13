@@ -384,56 +384,39 @@ impl ResolvedPlaceConfig {
         }
     }
 
+    fn place_meta_dir(&self, project_root: &Path) -> PathBuf {
+        let base = project_root.join(".rogrid");
+        if self.is_multi_place {
+            base.join("places").join(&self.id)
+        } else {
+            base
+        }
+    }
+
     /// Dev `.project.json` path.
     pub fn dev_project_json_path(&self, project_root: &Path) -> PathBuf {
-        if self.is_multi_place {
-            project_root
-                .join(".rogrid")
-                .join("places")
-                .join(&self.id)
-                .join("dev.project.json")
+        let file = if self.is_multi_place {
+            "dev.project.json"
         } else {
-            project_root.join(".rogrid").join("default.project.json")
-        }
+            "default.project.json"
+        };
+        self.place_meta_dir(project_root).join(file)
     }
 
     /// Release `.project.json` path.
     pub fn release_project_json_path(&self, project_root: &Path) -> PathBuf {
-        if self.is_multi_place {
-            project_root
-                .join(".rogrid")
-                .join("places")
-                .join(&self.id)
-                .join("release.project.json")
-        } else {
-            project_root.join(".rogrid").join("release.project.json")
-        }
+        self.place_meta_dir(project_root)
+            .join("release.project.json")
     }
 
     /// Per-place exact sourcemap path (CI / `luau-lsp analyze`).
     pub fn place_sourcemap_path(&self, project_root: &Path) -> PathBuf {
-        if self.is_multi_place {
-            project_root
-                .join(".rogrid")
-                .join("places")
-                .join(&self.id)
-                .join("sourcemap.json")
-        } else {
-            project_root.join(".rogrid").join("sourcemap.json")
-        }
+        self.place_meta_dir(project_root).join("sourcemap.json")
     }
 
     /// Companion lockfile path for `rogrid dev` and `rogrid inspect`.
     pub fn companion_lock_path(&self, project_root: &Path) -> PathBuf {
-        if self.is_multi_place {
-            project_root
-                .join(".rogrid")
-                .join("places")
-                .join(&self.id)
-                .join("companion.json")
-        } else {
-            project_root.join(".rogrid").join("companion.json")
-        }
+        self.place_meta_dir(project_root).join("companion.json")
     }
 
     /// Persisted per-place world snapshot cache (survives across `check` / `dev` invocations).
@@ -668,25 +651,17 @@ impl RoGridConfig {
         if self.is_first_realm_active(project_root) {
             return true;
         }
-        for group_id in self.groups.keys() {
-            let dir = project_root
-                .join(&self.paths.groups)
-                .join(group_id)
-                .join("first");
-            if dir.is_dir() && !fs_util::collect_luau_files(&dir).is_empty() {
-                return true;
-            }
-        }
-        for place_id in self.places.keys() {
-            let dir = project_root
-                .join(&self.paths.places)
-                .join(place_id)
-                .join("first");
-            if dir.is_dir() && !fs_util::collect_luau_files(&dir).is_empty() {
-                return true;
-            }
-        }
-        false
+        let has_first = |base: &str, id: &str| {
+            let dir = project_root.join(base).join(id).join("first");
+            dir.is_dir() && !fs_util::collect_luau_files(&dir).is_empty()
+        };
+        self.groups
+            .keys()
+            .any(|id| has_first(&self.paths.groups, id))
+            || self
+                .places
+                .keys()
+                .any(|id| has_first(&self.paths.places, id))
     }
 
     /// Relative path to shared packages directory (used for `@packages/*`).
@@ -814,28 +789,13 @@ impl RoGridConfig {
         }
 
         let mut tags = BTreeSet::new();
-        for t in &self.world.extra_tags {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                tags.insert(trimmed.to_string());
-            }
-        }
+        insert_trimmed_tags(&mut tags, &self.world.extra_tags);
         for group_name in &pcfg.groups {
             if let Some(gcfg) = self.groups.get(group_name) {
-                for t in &gcfg.extra_tags {
-                    let trimmed = t.trim();
-                    if !trimmed.is_empty() {
-                        tags.insert(trimmed.to_string());
-                    }
-                }
+                insert_trimmed_tags(&mut tags, &gcfg.extra_tags);
             }
         }
-        for t in &pcfg.extra_tags {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                tags.insert(trimmed.to_string());
-            }
-        }
+        insert_trimmed_tags(&mut tags, &pcfg.extra_tags);
 
         let merged_tree = match (&self.tree, &pcfg.tree) {
             (None, None) => None,
@@ -958,27 +918,12 @@ impl RoGridConfig {
     /// Returns the union of all static `extra_tags` across `[world]`, `[groups.*]`, and `[places.*]`.
     pub fn all_extra_tags(&self) -> Vec<String> {
         let mut set = BTreeSet::new();
-        for t in &self.world.extra_tags {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                set.insert(trimmed.to_string());
-            }
-        }
+        insert_trimmed_tags(&mut set, &self.world.extra_tags);
         for g in self.groups.values() {
-            for t in &g.extra_tags {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    set.insert(trimmed.to_string());
-                }
-            }
+            insert_trimmed_tags(&mut set, &g.extra_tags);
         }
         for p in self.places.values() {
-            for t in &p.extra_tags {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    set.insert(trimmed.to_string());
-                }
-            }
+            insert_trimmed_tags(&mut set, &p.extra_tags);
         }
         set.into_iter().collect()
     }
@@ -991,45 +936,43 @@ impl RoGridConfig {
         self.default_editor_place().world_path(project_root)
     }
 
-    /// Returns normalized project-relative paths for all non-optional `[tree]` `$path` entries across all places.
-    pub fn non_optional_tree_paths(&self) -> Vec<String> {
+    fn collect_all_tree_entries(&self, include_optional: bool) -> Vec<(String, String)> {
         let mut out = Vec::new();
         if let Some(tree) = &self.tree {
-            collect_tree_paths(tree, "tree", false, &mut out);
+            collect_tree_paths(tree, "tree", include_optional, &mut out);
         }
         for (id, p) in &self.places {
             if let Some(tree) = &p.tree {
-                collect_tree_paths(tree, &format!("places.{id}.tree"), false, &mut out);
+                collect_tree_paths(
+                    tree,
+                    &format!("places.{id}.tree"),
+                    include_optional,
+                    &mut out,
+                );
             }
         }
-        out.into_iter().map(|(_, p)| p).collect()
+        out
+    }
+
+    /// Returns normalized project-relative paths for all non-optional `[tree]` `$path` entries across all places.
+    pub fn non_optional_tree_paths(&self) -> Vec<String> {
+        self.collect_all_tree_entries(false)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect()
     }
 
     /// Returns normalized project-relative paths for all `[tree]` `$path` entries (including optional paths).
     pub fn all_tree_paths(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Some(tree) = &self.tree {
-            collect_tree_paths(tree, "tree", true, &mut out);
-        }
-        for (id, p) in &self.places {
-            if let Some(tree) = &p.tree {
-                collect_tree_paths(tree, &format!("places.{id}.tree"), true, &mut out);
-            }
-        }
-        out.into_iter().map(|(_, p)| p).collect()
+        self.collect_all_tree_entries(true)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect()
     }
 
     /// Verifies that every non-optional `[tree]` / `[places.<id>.tree]` `$path` target exists on disk.
     pub fn validate_tree_targets_exist(&self, project_root: &Path) -> Vec<Diagnostic> {
-        let mut entries = Vec::new();
-        if let Some(tree) = &self.tree {
-            collect_tree_paths(tree, "tree", false, &mut entries);
-        }
-        for (id, p) in &self.places {
-            if let Some(tree) = &p.tree {
-                collect_tree_paths(tree, &format!("places.{id}.tree"), false, &mut entries);
-            }
-        }
+        let entries = self.collect_all_tree_entries(false);
         let config_path = project_root.join("rogrid.toml");
         let mut diags = Vec::new();
         for (key_path, normalized) in entries {
@@ -1165,9 +1108,21 @@ fn validate_serve_place_ids(
     Ok(())
 }
 
-fn validate_world_file_extension(
+fn insert_trimmed_tags(set: &mut BTreeSet<String>, tags: &[String]) {
+    for t in tags {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+}
+
+fn validate_file_extension(
     raw: &str,
     field: &str,
+    allowed: &[&str],
+    kind_desc: &str,
+    expected_desc: &str,
     config_path: &Path,
 ) -> Result<(), Diagnostic> {
     let ext = Path::new(raw)
@@ -1175,16 +1130,29 @@ fn validate_world_file_extension(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "rbxl" | "rbxlx" | "rbx" | "rbxm" | "rbxmx") {
+    if !allowed.contains(&ext.as_str()) {
         return Err(Diagnostic::error(
             codes::CONFIG_INVALID,
-            format!(
-                "`{field}` (`{raw}`) has unsupported extension `.{ext}` (expected `.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, or `.rbxmx`)"
-            ),
+            format!("`{field}` (`{raw}`) has unsupported {kind_desc} `.{ext}` (expected {expected_desc})"),
         )
         .with_file(config_path.to_path_buf()));
     }
     Ok(())
+}
+
+fn validate_world_file_extension(
+    raw: &str,
+    field: &str,
+    config_path: &Path,
+) -> Result<(), Diagnostic> {
+    validate_file_extension(
+        raw,
+        field,
+        &["rbxl", "rbxlx", "rbx", "rbxm", "rbxmx"],
+        "extension",
+        "`.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, or `.rbxmx`",
+        config_path,
+    )
 }
 
 fn validate_build_output_extension(
@@ -1192,21 +1160,14 @@ fn validate_build_output_extension(
     field: &str,
     config_path: &Path,
 ) -> Result<(), Diagnostic> {
-    let ext = Path::new(raw)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "rbxl" | "rbxlx" | "rbx") {
-        return Err(Diagnostic::error(
-            codes::CONFIG_INVALID,
-            format!(
-                "`{field}` (`{raw}`) has unsupported build output extension `.{ext}` (expected `.rbxl`, `.rbxlx`, or `.rbx`)"
-            ),
-        )
-        .with_file(config_path.to_path_buf()));
-    }
-    Ok(())
+    validate_file_extension(
+        raw,
+        field,
+        &["rbxl", "rbxlx", "rbx"],
+        "build output extension",
+        "`.rbxl`, `.rbxlx`, or `.rbx`",
+        config_path,
+    )
 }
 
 fn validate_places_and_groups(
@@ -1488,64 +1449,38 @@ fn validate_no_orphan_scope_dirs(
     cfg: &RoGridConfig,
     config_path: &Path,
 ) -> Result<(), Diagnostic> {
-    let places_dir = project_root.join(&cfg.paths.places);
-    if places_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&places_dir)
-    {
-        for entry in entries.flatten() {
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            if !cfg.places.contains_key(&name) {
+    let check = |section: &str,
+                 rel_dir: &str,
+                 contains: &dyn Fn(&str) -> bool|
+     -> Result<(), Diagnostic> {
+        let dir = project_root.join(rel_dir);
+        if dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || contains(&name) {
+                    continue;
+                }
                 return Err(Diagnostic::error(
                     codes::CONFIG_INVALID,
                     format!(
-                        "directory `{}/{name}` has no matching `[places.{name}]` entry in `rogrid.toml`",
-                        cfg.paths.places
+                        "directory `{rel_dir}/{name}` has no matching `[{section}.{name}]` entry in `rogrid.toml`"
                     ),
                 )
                 .with_file(config_path.to_path_buf())
                 .with_help(format!(
-                    "add `[places.{name}]` to `rogrid.toml`, or rename/remove `{}/{name}`",
-                    cfg.paths.places
+                    "add `[{section}.{name}]` to `rogrid.toml`, or rename/remove `{rel_dir}/{name}`"
                 )));
             }
         }
-    }
-
-    let groups_dir = project_root.join(&cfg.paths.groups);
-    if groups_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&groups_dir)
-    {
-        for entry in entries.flatten() {
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            if !cfg.groups.contains_key(&name) {
-                return Err(Diagnostic::error(
-                    codes::CONFIG_INVALID,
-                    format!(
-                        "directory `{}/{name}` has no matching `[groups.{name}]` entry in `rogrid.toml`",
-                        cfg.paths.groups
-                    ),
-                )
-                .with_file(config_path.to_path_buf())
-                .with_help(format!(
-                    "add `[groups.{name}]` to `rogrid.toml`, or rename/remove `{}/{name}`",
-                    cfg.paths.groups
-                )));
-            }
-        }
-    }
-
+        Ok(())
+    };
+    check("places", &cfg.paths.places, &|k| cfg.places.contains_key(k))?;
+    check("groups", &cfg.paths.groups, &|k| cfg.groups.contains_key(k))?;
     Ok(())
 }
 
@@ -1954,6 +1889,38 @@ fn validate_tree_security(
         }
         check_not_disabling_ignore_unknowns(tree_map, prefix, config_path)?;
 
+        let check_managed_root = |svc_map: &toml::map::Map<String, toml::Value>,
+                                  svc_path: &str,
+                                  example_child: &str,
+                                  rogrid_help: Option<&str>|
+         -> Result<(), Diagnostic> {
+            if svc_map.contains_key("$path") {
+                return Err(Diagnostic::error(
+                    codes::CONFIG_INVALID,
+                    format!(
+                        "`[{svc_path}]` cannot set `$path` directly on a RoGrid-managed service root"
+                    ),
+                )
+                .with_file(config_path.to_path_buf())
+                .with_help(format!(
+                    "mount a named child container instead, e.g. `[{svc_path}.{example_child}] \"$path\" = \"...\"`"
+                )));
+            }
+            check_not_disabling_ignore_unknowns(svc_map, svc_path, config_path)?;
+            if svc_map.contains_key("RoGrid") {
+                let mut diag = Diagnostic::error(
+                    codes::CONFIG_INVALID,
+                    format!("`[{svc_path}.RoGrid]` conflicts with RoGrid's managed container"),
+                )
+                .with_file(config_path.to_path_buf());
+                if let Some(help) = rogrid_help {
+                    diag = diag.with_help(help);
+                }
+                return Err(diag);
+            }
+            Ok(())
+        };
+
         // 1. Protect RoGrid-managed service roots from `$path`, `$ignoreUnknownInstances = false`, and `RoGrid` child collisions
         for managed_svc in [
             "ReplicatedStorage",
@@ -1961,33 +1928,12 @@ fn validate_tree_security(
             "ReplicatedFirst",
         ] {
             if let Some(toml::Value::Table(svc_map)) = tree_map.get(managed_svc) {
-                if svc_map.contains_key("$path") {
-                    return Err(Diagnostic::error(
-                        codes::CONFIG_INVALID,
-                        format!(
-                            "`[{prefix}.{managed_svc}]` cannot set `$path` directly on a RoGrid-managed service root"
-                        ),
-                    )
-                    .with_file(config_path.to_path_buf())
-                    .with_help(format!(
-                        "mount a named child container instead, e.g. `[{prefix}.{managed_svc}.Assets] \"$path\" = \"...\"`"
-                    )));
-                }
-                check_not_disabling_ignore_unknowns(
+                check_managed_root(
                     svc_map,
                     &format!("{prefix}.{managed_svc}"),
-                    config_path,
+                    "Assets",
+                    Some("rename your custom child so it does not collide with `RoGrid`"),
                 )?;
-                if svc_map.contains_key("RoGrid") {
-                    return Err(Diagnostic::error(
-                        codes::CONFIG_INVALID,
-                        format!(
-                            "`[{prefix}.{managed_svc}.RoGrid]` conflicts with RoGrid's managed container"
-                        ),
-                    )
-                    .with_file(config_path.to_path_buf())
-                    .with_help("rename your custom child so it does not collide with `RoGrid`"));
-                }
             }
         }
 
@@ -2018,32 +1964,12 @@ fn validate_tree_security(
                 config_path,
             )?;
             if let Some(toml::Value::Table(sps_map)) = sp_map.get("StarterPlayerScripts") {
-                if sps_map.contains_key("$path") {
-                    return Err(Diagnostic::error(
-                        codes::CONFIG_INVALID,
-                        format!(
-                            "`[{prefix}.StarterPlayer.StarterPlayerScripts]` cannot set `$path` directly on a RoGrid-managed service root"
-                        ),
-                    )
-                    .with_file(config_path.to_path_buf())
-                    .with_help(format!(
-                        "mount a named child container instead, e.g. `[{prefix}.StarterPlayer.StarterPlayerScripts.Extra] \"$path\" = \"...\"`"
-                    )));
-                }
-                check_not_disabling_ignore_unknowns(
+                check_managed_root(
                     sps_map,
                     &format!("{prefix}.StarterPlayer.StarterPlayerScripts"),
-                    config_path,
+                    "Extra",
+                    None,
                 )?;
-                if sps_map.contains_key("RoGrid") {
-                    return Err(Diagnostic::error(
-                        codes::CONFIG_INVALID,
-                        format!(
-                            "`[{prefix}.StarterPlayer.StarterPlayerScripts.RoGrid]` conflicts with RoGrid's managed container"
-                        ),
-                    )
-                    .with_file(config_path.to_path_buf()));
-                }
             }
         }
 

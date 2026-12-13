@@ -381,6 +381,15 @@ impl Drop for CompanionServer {
     }
 }
 
+fn insert_trimmed_tags<'a>(set: &mut BTreeSet<String>, tags: impl IntoIterator<Item = &'a str>) {
+    for raw_tag in tags {
+        let trimmed = raw_tag.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+}
+
 /// Validates and converts an incoming Studio live world payload into `WorldData`
 /// using the project's configured `world.max_nodes` limit.
 pub fn parse_live_world_with_limit(
@@ -394,12 +403,7 @@ pub fn parse_live_world_with_limit(
     }
 
     let mut tag_set: BTreeSet<String> = BTreeSet::new();
-    for raw_tag in payload.tags {
-        let trimmed = raw_tag.trim();
-        if !trimmed.is_empty() {
-            tag_set.insert(trimmed.to_string());
-        }
-    }
+    insert_trimmed_tags(&mut tag_set, payload.tags.iter().map(String::as_str));
 
     Ok(WorldData {
         services,
@@ -450,18 +454,8 @@ pub fn merge_live_world(base: &mut WorldData, live: &WorldData, extra_tags: &[St
     base.warnings.clear();
 
     let mut tag_set: BTreeSet<String> = BTreeSet::new();
-    for tag in &live.tags {
-        let trimmed = tag.trim();
-        if !trimmed.is_empty() {
-            tag_set.insert(trimmed.to_string());
-        }
-    }
-    for extra in extra_tags {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
-            tag_set.insert(trimmed.to_string());
-        }
-    }
+    insert_trimmed_tags(&mut tag_set, live.tags.iter().map(String::as_str));
+    insert_trimmed_tags(&mut tag_set, extra_tags.iter().map(String::as_str));
     base.tags = tag_set.into_iter().collect();
 }
 
@@ -563,25 +557,21 @@ fn match_scoped_suffix<'a>(rest: &'a str, realm_folder: &str) -> Option<(Scope, 
 
 fn match_roblox_prefix(s: &str, idx: usize) -> Option<(Scope, Realm, usize, bool)> {
     let rest = &s[idx..];
-    if let Some(after_rogrid) = rest.strip_prefix("ServerScriptService.RoGrid.")
-        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "Server")
-    {
-        return Some((scope, Realm::Server, s.len() - after.len(), true));
-    }
-    if let Some(after_rogrid) = rest.strip_prefix("StarterPlayer.StarterPlayerScripts.RoGrid.")
-        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "Client")
-    {
-        return Some((scope, Realm::Client, s.len() - after.len(), true));
-    }
-    if let Some(after_rogrid) = rest.strip_prefix("ReplicatedStorage.RoGrid.")
-        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "Shared")
-    {
-        return Some((scope, Realm::Shared, s.len() - after.len(), true));
-    }
-    if let Some(after_rogrid) = rest.strip_prefix("ReplicatedFirst.RoGrid.")
-        && let Some((scope, after)) = match_scoped_suffix(after_rogrid, "First")
-    {
-        return Some((scope, Realm::First, s.len() - after.len(), true));
+    for (prefix, folder, realm) in [
+        ("ServerScriptService.RoGrid.", "Server", Realm::Server),
+        (
+            "StarterPlayer.StarterPlayerScripts.RoGrid.",
+            "Client",
+            Realm::Client,
+        ),
+        ("ReplicatedStorage.RoGrid.", "Shared", Realm::Shared),
+        ("ReplicatedFirst.RoGrid.", "First", Realm::First),
+    ] {
+        if let Some(after_rogrid) = rest.strip_prefix(prefix)
+            && let Some((scope, after)) = match_scoped_suffix(after_rogrid, folder)
+        {
+            return Some((scope, realm, s.len() - after.len(), true));
+        }
     }
     if let Some(after_players) = rest.strip_prefix("Players.") {
         // Match `<playerName>.PlayerScripts.RoGrid.{Client,Groups.<g>.Client,Places.<p>.Client}.`
@@ -1213,8 +1203,7 @@ fn handle_connection(
 
     match req.path.as_str() {
         "/v1/ping" => {
-            if req.method != "GET" {
-                write_method_not_allowed(&mut stream);
+            if !require_method(&mut stream, &req, "GET") {
                 return;
             }
             let (
@@ -1284,26 +1273,20 @@ fn handle_connection(
         }
 
         "/v1/world" => {
-            if req.method != "POST" {
-                write_method_not_allowed(&mut stream);
+            if !require_method(&mut stream, &req, "POST") {
                 return;
             }
-            let payload: LiveWorldPayload = match serde_json::from_slice(&req.body) {
-                Ok(p) => p,
-                Err(e) => {
-                    write_error(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        format!("invalid world JSON: {e}"),
-                    );
-                    return;
-                }
+            let Some(payload) =
+                parse_json_body::<LiveWorldPayload>(&mut stream, &req.body, "world")
+            else {
+                return;
             };
-            if let Err(msg) =
-                verify_plugin_place_guard(shared, payload.place.as_deref(), payload.place_id)
-            {
-                write_error(&mut stream, 409, "Conflict", msg);
+            if !check_place_guard(
+                &mut stream,
+                shared,
+                payload.place.as_deref(),
+                payload.place_id,
+            ) {
                 return;
             }
 
@@ -1389,21 +1372,9 @@ fn handle_connection(
                     && let Ok((union_tags, _)) =
                         crate::world::load_union_world_tags(&ir.project_root, &config)
                 {
-                    for t in &union_tags {
-                        if !ir.world.tags.iter().any(|existing| existing == t) {
-                            ir.world.tags.push(t.clone());
-                        }
-                    }
-                    ir.world.tags.sort();
-                    ir.world.tags.dedup();
+                    append_unique_sorted(&mut ir.world.tags, &union_tags);
                     if let Some(full) = full_ir_opt.as_mut() {
-                        for t in union_tags {
-                            if !full.world.tags.iter().any(|existing| existing == &t) {
-                                full.world.tags.push(t);
-                            }
-                        }
-                        full.world.tags.sort();
-                        full.world.tags.dedup();
+                        append_unique_sorted(&mut full.world.tags, &union_tags);
                     }
                 }
                 let root_ir = full_ir_opt.as_ref().unwrap_or(&ir);
@@ -1452,21 +1423,13 @@ fn handle_connection(
         }
 
         "/v1/logs" => {
-            if req.method != "POST" {
-                write_method_not_allowed(&mut stream);
+            if !require_method(&mut stream, &req, "POST") {
                 return;
             }
-            let payload: StudioLogsPayload = match serde_json::from_slice(&req.body) {
-                Ok(p) => p,
-                Err(e) => {
-                    write_error(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        format!("invalid logs JSON: {e}"),
-                    );
-                    return;
-                }
+            let Some(payload) =
+                parse_json_body::<StudioLogsPayload>(&mut stream, &req.body, "logs")
+            else {
+                return;
             };
 
             if payload.entries.len() > MAX_LOG_ENTRIES_PER_REQUEST {
@@ -1480,10 +1443,12 @@ fn handle_connection(
                 );
                 return;
             }
-            if let Err(msg) =
-                verify_plugin_place_guard(shared, payload.place.as_deref(), payload.place_id)
-            {
-                write_error(&mut stream, 409, "Conflict", msg);
+            if !check_place_guard(
+                &mut stream,
+                shared,
+                payload.place.as_deref(),
+                payload.place_id,
+            ) {
                 return;
             }
 
@@ -1530,28 +1495,19 @@ fn handle_connection(
         }
 
         "/v1/telemetry" => {
-            if req.method != "POST" {
-                write_method_not_allowed(&mut stream);
+            if !require_method(&mut stream, &req, "POST") {
                 return;
             }
-            let payload: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_error(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        format!("invalid telemetry JSON: {e}"),
-                    );
-                    return;
-                }
+            let Some(payload) = parse_json_body::<Value>(&mut stream, &req.body, "telemetry")
+            else {
+                return;
             };
-            if let Err(msg) = verify_plugin_place_guard(
+            if !check_place_guard(
+                &mut stream,
                 shared,
                 payload.get("place").and_then(Value::as_str),
                 payload.get("placeId").and_then(Value::as_u64),
             ) {
-                write_error(&mut stream, 409, "Conflict", msg);
                 return;
             }
 
@@ -1595,30 +1551,13 @@ fn handle_connection(
         }
 
         "/v1/commands" => {
-            if req.method != "POST" {
-                write_method_not_allowed(&mut stream);
+            if !require_method(&mut stream, &req, "POST") || reject_plugin_origin(&mut stream, &req)
+            {
                 return;
             }
-            if req.origin.is_some() {
-                write_error(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "Origin header not allowed on plugin routes",
-                );
+            let Some(payload) = parse_json_body::<Value>(&mut stream, &req.body, "commands poll")
+            else {
                 return;
-            }
-            let payload: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_error(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        format!("invalid commands poll JSON: {e}"),
-                    );
-                    return;
-                }
             };
             let poll_key = payload.get("pollKey").and_then(Value::as_str);
             let session_id = payload
@@ -1647,12 +1586,12 @@ fn handle_connection(
                 );
                 return;
             }
-            if let Err(msg) = verify_plugin_place_guard(
+            if !check_place_guard(
+                &mut stream,
                 shared,
                 payload.get("place").and_then(Value::as_str),
                 payload.get("placeId").and_then(Value::as_u64),
             ) {
-                write_error(&mut stream, 409, "Conflict", msg);
                 return;
             }
 
@@ -1711,37 +1650,20 @@ fn handle_connection(
         }
 
         "/v1/commands/result" => {
-            if req.method != "POST" {
-                write_method_not_allowed(&mut stream);
+            if !require_method(&mut stream, &req, "POST") || reject_plugin_origin(&mut stream, &req)
+            {
                 return;
             }
-            if req.origin.is_some() {
-                write_error(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "Origin header not allowed on plugin routes",
-                );
+            let Some(payload) = parse_json_body::<Value>(&mut stream, &req.body, "command result")
+            else {
                 return;
-            }
-            let payload: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_error(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        format!("invalid command result JSON: {e}"),
-                    );
-                    return;
-                }
             };
-            if let Err(msg) = verify_plugin_place_guard(
+            if !check_place_guard(
+                &mut stream,
                 shared,
                 payload.get("place").and_then(Value::as_str),
                 payload.get("placeId").and_then(Value::as_u64),
             ) {
-                write_error(&mut stream, 409, "Conflict", msg);
                 return;
             }
             let poll_key = payload.get("pollKey").and_then(Value::as_str);
@@ -1782,30 +1704,15 @@ fn handle_connection(
         }
 
         "/v1/inspect/command" => {
-            if req.method != "POST" {
-                write_method_not_allowed(&mut stream);
+            if !require_method(&mut stream, &req, "POST")
+                || !require_bearer(&mut stream, &req, session_token)
+            {
                 return;
             }
-            if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
-                write_error(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    "missing or invalid bearer token",
-                );
+            let Some(submit_req) =
+                parse_json_body::<SubmitCommandRequest>(&mut stream, &req.body, "command")
+            else {
                 return;
-            }
-            let submit_req: SubmitCommandRequest = match serde_json::from_slice(&req.body) {
-                Ok(r) => r,
-                Err(e) => {
-                    write_error(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        format!("invalid command JSON: {e}"),
-                    );
-                    return;
-                }
             };
             let index = {
                 let store = inspector.lock().unwrap_or_else(|e| e.into_inner());
@@ -1839,17 +1746,9 @@ fn handle_connection(
         }
 
         path if path.starts_with("/v1/inspect/command/") => {
-            if req.method != "GET" {
-                write_method_not_allowed(&mut stream);
-                return;
-            }
-            if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
-                write_error(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    "missing or invalid bearer token",
-                );
+            if !require_method(&mut stream, &req, "GET")
+                || !require_bearer(&mut stream, &req, session_token)
+            {
                 return;
             }
             let cmd_id = &path["/v1/inspect/command/".len()..];
@@ -1864,56 +1763,35 @@ fn handle_connection(
             }
         }
 
-        "/inspector" | "/inspector/" => {
-            if req.method != "GET" {
-                write_method_not_allowed(&mut stream);
+        "/inspector"
+        | "/inspector/"
+        | "/inspector/app.css"
+        | "/inspector/app.js"
+        | "/inspector/fonts/inter.woff2"
+        | "/inspector/fonts/jetbrains-mono.woff2" => {
+            if !require_method(&mut stream, &req, "GET") {
                 return;
             }
-            write_asset_response(
-                &mut stream,
-                "text/html; charset=utf-8",
-                "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'\r\n",
-                assets::INSPECTOR_HTML.as_bytes(),
-            );
-        }
-
-        "/inspector/app.css" => {
-            if req.method != "GET" {
-                write_method_not_allowed(&mut stream);
-                return;
-            }
-            write_asset_response(
-                &mut stream,
-                "text/css; charset=utf-8",
-                "",
-                assets::INSPECTOR_CSS.as_bytes(),
-            );
-        }
-
-        "/inspector/app.js" => {
-            if req.method != "GET" {
-                write_method_not_allowed(&mut stream);
-                return;
-            }
-            write_asset_response(
-                &mut stream,
-                "application/javascript; charset=utf-8",
-                "",
-                assets::INSPECTOR_JS.as_bytes(),
-            );
-        }
-
-        "/inspector/fonts/inter.woff2" | "/inspector/fonts/jetbrains-mono.woff2" => {
-            if req.method != "GET" {
-                write_method_not_allowed(&mut stream);
-                return;
-            }
-            let font = if req.path.ends_with("/inter.woff2") {
-                assets::INTER
-            } else {
-                assets::JETBRAINS_MONO
+            let (content_type, extra_headers, bytes) = match req.path.as_str() {
+                "/inspector" | "/inspector/" => (
+                    "text/html; charset=utf-8",
+                    "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'\r\n",
+                    assets::INSPECTOR_HTML.as_bytes(),
+                ),
+                "/inspector/app.css" => (
+                    "text/css; charset=utf-8",
+                    "",
+                    assets::INSPECTOR_CSS.as_bytes(),
+                ),
+                "/inspector/app.js" => (
+                    "application/javascript; charset=utf-8",
+                    "",
+                    assets::INSPECTOR_JS.as_bytes(),
+                ),
+                "/inspector/fonts/inter.woff2" => ("font/woff2", "", assets::INTER),
+                _ => ("font/woff2", "", assets::JETBRAINS_MONO),
             };
-            write_asset_response(&mut stream, "font/woff2", "", font);
+            write_asset_response(&mut stream, content_type, extra_headers, bytes);
         }
 
         "/v1/inspect/ping"
@@ -1922,21 +1800,18 @@ fn handle_connection(
         | "/v1/inspect/endpoints"
         | "/v1/inspect/summary"
         | "/v1/inspect/logs" => {
-            if req.method != "GET" {
-                write_method_not_allowed(&mut stream);
-                return;
-            }
-            if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
-                write_error(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    "missing or invalid bearer token",
-                );
+            if !require_method(&mut stream, &req, "GET")
+                || !require_bearer(&mut stream, &req, session_token)
+            {
                 return;
             }
             let params = parse_query_params(&req.query);
             let session_id = params.get("session").cloned();
+            let is_truthy = |key: &str| {
+                params
+                    .get(key)
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            };
 
             let body_bytes = {
                 let store = inspector.lock().unwrap_or_else(|e| e.into_inner());
@@ -1980,9 +1855,7 @@ fn handle_connection(
                                 player: params.get("player").cloned(),
                                 outcome: params.get("outcome").cloned(),
                                 kind: params.get("kind").cloned(),
-                                failures_only: params
-                                    .get("failures")
-                                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                                failures_only: is_truthy("failures"),
                             };
                             store.query_events_json(&q)
                         }
@@ -1996,10 +1869,7 @@ fn handle_connection(
                         store.query_state_json(&q)
                     }
                     "/v1/inspect/endpoints" => {
-                        let unused_only = params
-                            .get("unused")
-                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                        store.query_endpoints_json(session_id.as_deref(), unused_only)
+                        store.query_endpoints_json(session_id.as_deref(), is_truthy("unused"))
                     }
                     "/v1/inspect/summary" => store.query_summary_json(session_id.as_deref()),
                     "/v1/inspect/logs" => {
@@ -2020,4 +1890,80 @@ fn handle_connection(
             write_error(&mut stream, 404, "Not Found", "not found");
         }
     }
+}
+
+fn require_method(stream: &mut TcpStream, req: &ParsedRequest, expected: &str) -> bool {
+    if req.method != expected {
+        write_method_not_allowed(stream);
+        return false;
+    }
+    true
+}
+
+fn require_bearer(stream: &mut TcpStream, req: &ParsedRequest, session_token: &str) -> bool {
+    if !has_valid_bearer_token(req.authorization.as_deref(), session_token) {
+        write_error(
+            stream,
+            401,
+            "Unauthorized",
+            "missing or invalid bearer token",
+        );
+        return false;
+    }
+    true
+}
+
+fn reject_plugin_origin(stream: &mut TcpStream, req: &ParsedRequest) -> bool {
+    if req.origin.is_some() {
+        write_error(
+            stream,
+            403,
+            "Forbidden",
+            "Origin header not allowed on plugin routes",
+        );
+        return true;
+    }
+    false
+}
+
+fn parse_json_body<T: serde::de::DeserializeOwned>(
+    stream: &mut TcpStream,
+    body: &[u8],
+    label: &str,
+) -> Option<T> {
+    match serde_json::from_slice(body) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            write_error(
+                stream,
+                400,
+                "Bad Request",
+                format!("invalid {label} JSON: {e}"),
+            );
+            None
+        }
+    }
+}
+
+fn check_place_guard(
+    stream: &mut TcpStream,
+    shared: &Arc<Mutex<CompanionSharedState>>,
+    place: Option<&str>,
+    place_id: Option<u64>,
+) -> bool {
+    if let Err(msg) = verify_plugin_place_guard(shared, place, place_id) {
+        write_error(stream, 409, "Conflict", msg);
+        return false;
+    }
+    true
+}
+
+fn append_unique_sorted(tags: &mut Vec<String>, extra: &[String]) {
+    for t in extra {
+        if !tags.iter().any(|existing| existing == t) {
+            tags.push(t.clone());
+        }
+    }
+    tags.sort();
+    tags.dedup();
 }

@@ -9,6 +9,10 @@ use serde_json::{Value, json};
 use crate::diagnostics::{Diagnostic, codes, sanitize_terminal_text};
 use crate::inspector::CompanionLockfile;
 
+fn inspect_err(msg: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(codes::INSPECT_ERROR, msg)
+}
+
 pub struct InspectClient {
     base_url: String,
     token: String,
@@ -36,27 +40,21 @@ impl InspectClient {
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
             {
-                return Err(Diagnostic::error(
-                    codes::INSPECT_ERROR,
-                    format!("invalid `--place` value `{place_id}`"),
-                )
-                .with_help("use a valid lowercase place ID declared under `[places.<id>]` in `rogrid.toml`"));
+                return Err(inspect_err(format!("invalid `--place` value `{place_id}`"))
+                    .with_help("use a valid lowercase place ID declared under `[places.<id>]` in `rogrid.toml`"));
             }
             let lock_path = CompanionLockfile::path_for_place(project_root, Some(place_id));
             crate::fs_util::ensure_no_symlink_or_escape(project_root, &lock_path)?;
             match CompanionLockfile::read_from(&lock_path) {
                 Some(lock) => vec![(Some(place_id.to_string()), lock_path, lock)],
                 None => {
-                    return Err(Diagnostic::error(
-                            codes::INSPECT_ERROR,
-                            format!(
-                                "no active `rogrid dev --place {place_id}` companion server found (missing `{}`)",
-                                lock_path.display()
-                            ),
-                        )
-                        .with_help(format!(
-                            "start `rogrid dev --place {place_id}` first (or omit `--place` if only one dev session is running)"
-                        )));
+                    return Err(inspect_err(format!(
+                        "no active `rogrid dev --place {place_id}` companion server found (missing `{}`)",
+                        lock_path.display()
+                    ))
+                    .with_help(format!(
+                        "start `rogrid dev --place {place_id}` first (or omit `--place` if only one dev session is running)"
+                    )));
                 }
             }
         } else {
@@ -74,25 +72,19 @@ impl InspectClient {
                     .or_else(|| cfg.places.keys().next().map(String::as_str))
                     .unwrap_or("<id>");
                 let expected = CompanionLockfile::path_for_place(project_root, Some(target_id));
-                return Err(Diagnostic::error(
-                    codes::INSPECT_ERROR,
-                    format!(
-                        "no active `rogrid dev` companion server found (missing `{}`)",
-                        expected.display()
-                    ),
-                )
+                return Err(inspect_err(format!(
+                    "no active `rogrid dev` companion server found (missing `{}`)",
+                    expected.display()
+                ))
                 .with_help(format!(
                     "start `rogrid dev --place {target_id}` first (or pass `--path <dir>`)"
                 )));
             }
             let expected = project_root.join(".rogrid").join("companion.json");
-            return Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!(
-                    "no active `rogrid dev` companion server found (missing `{}`)",
-                    expected.display()
-                ),
-            )
+            return Err(inspect_err(format!(
+                "no active `rogrid dev` companion server found (missing `{}`)",
+                expected.display()
+            ))
             .with_help("start `rogrid dev` in this project first (or pass `--path <dir>`)"));
         }
 
@@ -111,12 +103,9 @@ impl InspectClient {
         }
 
         match live.len() {
-            0 => Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!(
-                    "`rogrid dev` companion server on 127.0.0.1:{last_port} is not responding (stale companion lockfile)"
-                ),
-            )
+            0 => Err(inspect_err(format!(
+                "`rogrid dev` companion server on 127.0.0.1:{last_port} is not responding (stale companion lockfile)"
+            ))
             .with_help("start `rogrid dev` in this project first")),
             1 => Ok(live.remove(0).1),
             _ => {
@@ -141,13 +130,10 @@ impl InspectClient {
                         )
                     })
                     .collect();
-                Err(Diagnostic::error(
-                    codes::INSPECT_ERROR,
-                    format!(
-                        "multiple `rogrid dev` sessions are running: {}",
-                        names.join(", ")
-                    ),
-                )
+                Err(inspect_err(format!(
+                    "multiple `rogrid dev` sessions are running: {}",
+                    names.join(", ")
+                ))
                 .with_help("pass `--place <id>` to select which session to inspect"))
             }
         }
@@ -171,13 +157,10 @@ impl InspectClient {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         let mut stream =
             TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
-                Diagnostic::error(
-                    codes::INSPECT_ERROR,
-                    format!(
-                        "failed to connect to inspector server on 127.0.0.1:{}: {e}",
-                        self.port
-                    ),
-                )
+                inspect_err(format!(
+                    "failed to connect to inspector server on 127.0.0.1:{}: {e}",
+                    self.port
+                ))
             })?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(read_timeout_secs)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -201,32 +184,24 @@ impl InspectClient {
             None => stream.write_all(head.as_bytes()),
         };
         write_res.map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("failed to send inspector request to `{path_and_query}`: {e}"),
-            )
+            inspect_err(format!(
+                "failed to send inspector request to `{path_and_query}`: {e}"
+            ))
         })?;
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("failed to read inspector response from `{path_and_query}`: {e}"),
-            )
+            inspect_err(format!(
+                "failed to read inspector response from `{path_and_query}`: {e}"
+            ))
         })?;
 
         let raw_str = String::from_utf8(raw).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("invalid UTF-8 response from inspector server: {e}"),
-            )
+            inspect_err(format!("invalid UTF-8 response from inspector server: {e}"))
         })?;
-        let (resp_head, body_str) = raw_str.split_once("\r\n\r\n").ok_or_else(|| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                "malformed HTTP response from inspector server",
-            )
-        })?;
+        let (resp_head, body_str) = raw_str
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| inspect_err("malformed HTTP response from inspector server"))?;
         let status_code = resp_head
             .lines()
             .next()
@@ -239,29 +214,18 @@ impl InspectClient {
     pub fn get_json(&self, path_and_query: &str) -> Result<Value, Diagnostic> {
         let (status_code, body_str) = self.send_http("GET", path_and_query, None, 5)?;
         if status_code != 200 {
-            return Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!(
-                    "inspector request to `{path_and_query}` returned HTTP {status_code}: {body_str}"
-                ),
-            ));
+            return Err(inspect_err(format!(
+                "inspector request to `{path_and_query}` returned HTTP {status_code}: {body_str}"
+            )));
         }
 
-        serde_json::from_str(&body_str).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("invalid JSON from inspector server: {e}"),
-            )
-        })
+        serde_json::from_str(&body_str)
+            .map_err(|e| inspect_err(format!("invalid JSON from inspector server: {e}")))
     }
 
     pub fn post_json(&self, path: &str, payload: &Value) -> Result<(u16, Value), Diagnostic> {
-        let body_bytes = serde_json::to_vec(payload).map_err(|e| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("failed to serialize command payload: {e}"),
-            )
-        })?;
+        let body_bytes = serde_json::to_vec(payload)
+            .map_err(|e| inspect_err(format!("failed to serialize command payload: {e}")))?;
         let (status_code, body_str) = self.send_http("POST", path, Some(&body_bytes), 6)?;
         let parsed: Value = serde_json::from_str(&body_str)
             .unwrap_or_else(|_| json!({ "ok": false, "error": body_str.trim() }));
@@ -273,40 +237,26 @@ impl InspectClient {
     pub fn run_command(&self, payload: &Value, timeout_ms: u64) -> Result<Value, Diagnostic> {
         let (status, submitted) = self.post_json("/v1/inspect/command", payload)?;
         if status != 202 && status != 200 {
-            let err_msg = submitted
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("command rejected by companion server");
-            return Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!("inspector command failed (HTTP {status}): {err_msg}"),
-            ));
+            let err_msg = jstr(&submitted, "error", "command rejected by companion server");
+            return Err(inspect_err(format!(
+                "inspector command failed (HTTP {status}): {err_msg}"
+            )));
         }
         let Some(cmd_id) = submitted.get("id").and_then(Value::as_str) else {
-            return Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
-                "companion server did not return a command id",
-            ));
+            return Err(inspect_err("companion server did not return a command id"));
         };
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let poll_path = format!("/v1/inspect/command/{cmd_id}");
         loop {
             let resp = self.get_json(&poll_path)?;
-            let st = resp
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending");
-            if st != "pending" {
+            if jstr(&resp, "status", "pending") != "pending" {
                 return Ok(resp);
             }
             if Instant::now() >= deadline {
-                return Err(Diagnostic::error(
-                    codes::INSPECT_ERROR,
-                    format!(
-                        "timed out waiting for Roblox Studio to execute command `{cmd_id}` (command may still complete in Studio)"
-                    ),
-                ));
+                return Err(inspect_err(format!(
+                    "timed out waiting for Roblox Studio to execute command `{cmd_id}` (command may still complete in Studio)"
+                )));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -454,12 +404,7 @@ pub fn format_inspector_value(val: &Value) -> String {
                     "nil" => return "nil".to_string(),
                     "cycle" => return "[cycle]".to_string(),
                     "truncated" => return "[truncated]".to_string(),
-                    "number" => {
-                        if let Some(v) = map.get("v").and_then(Value::as_str) {
-                            return v.to_string();
-                        }
-                    }
-                    "EnumItem" => {
+                    "number" | "EnumItem" => {
                         if let Some(v) = map.get("v").and_then(Value::as_str) {
                             return v.to_string();
                         }
@@ -476,13 +421,9 @@ pub fn format_inspector_value(val: &Value) -> String {
                             format!("Instance<{cls}>({path})")
                         };
                     }
-                    "buffer" => {
+                    "buffer" | "bytes" => {
                         let len = map.get("len").and_then(Value::as_u64).unwrap_or(0);
-                        return format!("<buffer {len}B>");
-                    }
-                    "bytes" => {
-                        let len = map.get("len").and_then(Value::as_u64).unwrap_or(0);
-                        return format!("<bytes {len}B>");
+                        return format!("<{tag} {len}B>");
                     }
                     "array" => {
                         if let Some(items) = map.get("items").and_then(Value::as_array) {
@@ -750,8 +691,7 @@ pub fn build_patch_ops(
     let mut ops = Vec::new();
     if let Some(val) = patch_obj {
         let Some(map) = val.as_object() else {
-            return Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
+            return Err(inspect_err(
                 "patch JSON must be an object (e.g. '{\"timeLeft\": 3}'); pass `--replace` to set a non-object value",
             ));
         };
@@ -771,16 +711,12 @@ pub fn build_patch_ops(
             .map(String::from)
             .collect();
         if segs.is_empty() {
-            return Err(Diagnostic::error(
-                codes::INSPECT_ERROR,
-                "`--unset` path cannot be empty",
-            ));
+            return Err(inspect_err("`--unset` path cannot be empty"));
         }
         ops.push(json!({ "op": "unset", "path": segs }));
     }
     if ops.is_empty() {
-        return Err(Diagnostic::error(
-            codes::INSPECT_ERROR,
+        return Err(inspect_err(
             "provide a JSON patch object, `--unset <field>`, `--replace`, `--add`, `--remove`, or `--viewers`",
         ));
     }
@@ -791,32 +727,20 @@ pub fn build_patch_ops(
 pub fn extract_replayable_event(
     event: &Value,
 ) -> Result<(String, Option<Value>, Vec<Value>), Diagnostic> {
-    let dir = event
-        .get("direction")
-        .and_then(Value::as_str)
-        .unwrap_or("c2s");
-    if dir != "c2s" {
-        return Err(Diagnostic::error(
-            codes::INSPECT_ERROR,
+    if jstr(event, "direction", "c2s") != "c2s" {
+        return Err(inspect_err(
             "cannot replay a server-to-client (s2c) event; only client-to-server (c2s) events can be replayed",
         ));
     }
-    if event
-        .get("aggregated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Err(Diagnostic::error(
-            codes::INSPECT_ERROR,
+    if jbool(event, "aggregated") {
+        return Err(inspect_err(
             "cannot replay a burst-aggregated event (only a sample is retained); pass explicit `--args` with `rogrid inspect call` instead",
         ));
     }
     let endpoint = event
         .get("endpoint")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Diagnostic::error(codes::INSPECT_ERROR, "captured event is missing `endpoint`")
-        })?
+        .ok_or_else(|| inspect_err("captured event is missing `endpoint`"))?
         .to_string();
     let player_sel = event.get("player").and_then(|p| {
         p.get("userId")
@@ -833,13 +757,10 @@ pub fn extract_replayable_event(
     let mut clean_args = Vec::with_capacity(raw_args.len());
     for (idx, item) in raw_args.iter().enumerate() {
         let cleaned = unbox_preview_arg(item).map_err(|reason| {
-            Diagnostic::error(
-                codes::INSPECT_ERROR,
-                format!(
-                    "cannot replay event: arg #{} is lossy/non-replayable ({reason}); pass explicit `--args` to override",
-                    idx + 1
-                ),
-            )
+            inspect_err(format!(
+                "cannot replay event: arg #{} is lossy/non-replayable ({reason}); pass explicit `--args` to override",
+                idx + 1
+            ))
         })?;
         clean_args.push(cleaned);
     }

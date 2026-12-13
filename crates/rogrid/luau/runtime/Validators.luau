@@ -83,189 +83,150 @@ local function checkFiniteCFrame(cf: any): boolean
 		and isFinite(c12)
 end
 
-local function checkFiniteDatatype(typeName: string, v: any): (boolean, string?)
-	if typeName == "Vector2" then
-		if not (isFinite(v.X) and isFinite(v.Y)) then
-			return false, "Vector2 contains non-finite component"
-		end
-	elseif typeName == "Vector3" then
-		if not (isFinite(v.X) and isFinite(v.Y) and isFinite(v.Z)) then
-			return false, "Vector3 contains non-finite component"
-		end
-	elseif typeName == "CFrame" then
-		if not checkFiniteCFrame(v) then
-			return false, "CFrame contains non-finite component"
-		end
-	elseif typeName == "UDim" then
-		if not (isFinite(v.Scale) and isFinite(v.Offset)) then
-			return false, "UDim contains non-finite component"
-		end
-	elseif typeName == "UDim2" then
-		local x = v.X
-		local y = v.Y
-		if
-			x == nil
-			or y == nil
-			or not (isFinite(x.Scale) and isFinite(x.Offset) and isFinite(y.Scale) and isFinite(y.Offset))
-		then
-			return false, "UDim2 contains non-finite component"
-		end
-	elseif typeName == "Color3" then
-		if not (isFinite(v.R) and isFinite(v.G) and isFinite(v.B)) then
-			return false, "Color3 contains non-finite component"
-		end
-	elseif typeName == "NumberRange" then
-		if not (isFinite(v.Min) and isFinite(v.Max)) then
-			return false, "NumberRange contains non-finite component"
-		end
-	elseif typeName == "Ray" then
-		local o = v.Origin
-		local d = v.Direction
-		if
-			o == nil
-			or d == nil
-			or not (
-				isFinite(o.X)
-				and isFinite(o.Y)
-				and isFinite(o.Z)
-				and isFinite(d.X)
-				and isFinite(d.Y)
-				and isFinite(d.Z)
-			)
-		then
-			return false, "Ray contains non-finite component"
-		end
-	elseif typeName == "Rect" then
-		local mn = v.Min
-		local mx = v.Max
-		if
-			mn == nil
-			or mx == nil
-			or not (isFinite(mn.X) and isFinite(mn.Y) and isFinite(mx.X) and isFinite(mx.Y))
-		then
-			return false, "Rect contains non-finite component"
-		end
-	elseif typeName == "Region3" then
-		local cf = v.CFrame
-		local sz = v.Size
-		if
-			cf == nil
-			or sz == nil
-			or not checkFiniteCFrame(cf)
-			or not (isFinite(sz.X) and isFinite(sz.Y) and isFinite(sz.Z))
-		then
-			return false, "Region3 contains non-finite component"
-		end
-	elseif typeName == "NumberSequence" then
+local function checkFiniteUDim(u: any): boolean
+	return u ~= nil and isFinite(u.Scale) and isFinite(u.Offset)
+end
+
+local function checkFiniteVec2(v: any): boolean
+	return v ~= nil and isFinite(v.X) and isFinite(v.Y)
+end
+
+local function checkFiniteVec3(v: any): boolean
+	return v ~= nil and isFinite(v.X) and isFinite(v.Y) and isFinite(v.Z)
+end
+
+local function checkFiniteColor3(c: any): boolean
+	return c ~= nil and isFinite(c.R) and isFinite(c.G) and isFinite(c.B)
+end
+
+local FINITE_DATATYPE_CHECKS: { [string]: (v: any) -> string? } = {
+	Vector2 = function(v: any)
+		return if isFinite(v.X) and isFinite(v.Y) then nil else "Vector2 contains non-finite component"
+	end,
+	Vector3 = function(v: any)
+		return if checkFiniteVec3(v) then nil else "Vector3 contains non-finite component"
+	end,
+	CFrame = function(v: any)
+		return if checkFiniteCFrame(v) then nil else "CFrame contains non-finite component"
+	end,
+	UDim = function(v: any)
+		return if isFinite(v.Scale) and isFinite(v.Offset) then nil else "UDim contains non-finite component"
+	end,
+	UDim2 = function(v: any)
+		return if checkFiniteUDim(v.X) and checkFiniteUDim(v.Y) then nil else "UDim2 contains non-finite component"
+	end,
+	Color3 = function(v: any)
+		return if checkFiniteColor3(v) then nil else "Color3 contains non-finite component"
+	end,
+	NumberRange = function(v: any)
+		return if isFinite(v.Min) and isFinite(v.Max) then nil else "NumberRange contains non-finite component"
+	end,
+	Ray = function(v: any)
+		return if checkFiniteVec3(v.Origin) and checkFiniteVec3(v.Direction)
+			then nil
+			else "Ray contains non-finite component"
+	end,
+	Rect = function(v: any)
+		return if checkFiniteVec2(v.Min) and checkFiniteVec2(v.Max) then nil else "Rect contains non-finite component"
+	end,
+	Region3 = function(v: any)
+		return if v.CFrame ~= nil and checkFiniteCFrame(v.CFrame) and checkFiniteVec3(v.Size)
+			then nil
+			else "Region3 contains non-finite component"
+	end,
+	NumberSequence = function(v: any)
 		local kps = v.Keypoints
 		if type(kps) == "table" then
 			for _, kp in ipairs(kps) do
 				if not (isFinite(kp.Time) and isFinite(kp.Value) and isFinite(kp.Envelope)) then
-					return false, "NumberSequence contains non-finite keypoint"
+					return "NumberSequence contains non-finite keypoint"
 				end
 			end
 		end
-	elseif typeName == "ColorSequence" then
+		return nil
+	end,
+	ColorSequence = function(v: any)
 		local kps = v.Keypoints
 		if type(kps) == "table" then
 			for _, kp in ipairs(kps) do
-				local col = kp.Value
-				if
-					col == nil
-					or not (isFinite(kp.Time) and isFinite(col.R) and isFinite(col.G) and isFinite(col.B))
-				then
-					return false, "ColorSequence contains non-finite keypoint"
+				if not (isFinite(kp.Time) and checkFiniteColor3(kp.Value)) then
+					return "ColorSequence contains non-finite keypoint"
 				end
 			end
 		end
-	elseif typeName == "NumberSequenceKeypoint" then
-		if not (isFinite(v.Time) and isFinite(v.Value) and isFinite(v.Envelope)) then
-			return false, "NumberSequenceKeypoint contains non-finite component"
-		end
-	elseif typeName == "ColorSequenceKeypoint" then
-		local col = v.Value
-		if col == nil or not (isFinite(v.Time) and isFinite(col.R) and isFinite(col.G) and isFinite(col.B)) then
-			return false, "ColorSequenceKeypoint contains non-finite component"
-		end
-	elseif typeName == "PhysicalProperties" then
-		if
-			not (
-				isFinite(v.Density)
+		return nil
+	end,
+	NumberSequenceKeypoint = function(v: any)
+		return if isFinite(v.Time) and isFinite(v.Value) and isFinite(v.Envelope)
+			then nil
+			else "NumberSequenceKeypoint contains non-finite component"
+	end,
+	ColorSequenceKeypoint = function(v: any)
+		return if isFinite(v.Time) and checkFiniteColor3(v.Value)
+			then nil
+			else "ColorSequenceKeypoint contains non-finite component"
+	end,
+	PhysicalProperties = function(v: any)
+		return if isFinite(v.Density)
 				and isFinite(v.Friction)
 				and isFinite(v.Elasticity)
 				and isFinite(v.FrictionWeight)
 				and isFinite(v.ElasticityWeight)
-			)
-		then
-			return false, "PhysicalProperties contains non-finite component"
-		end
-	elseif typeName == "Path2DControlPoint" then
-		local pos = v.Position
-		local lt = v.LeftTangent
-		local rt = v.RightTangent
-		if
-			pos == nil
-			or lt == nil
-			or rt == nil
-			or not (
-				isFinite(pos.X.Scale)
-				and isFinite(pos.X.Offset)
-				and isFinite(pos.Y.Scale)
-				and isFinite(pos.Y.Offset)
-				and isFinite(lt.X.Scale)
-				and isFinite(lt.X.Offset)
-				and isFinite(lt.Y.Scale)
-				and isFinite(lt.Y.Offset)
-				and isFinite(rt.X.Scale)
-				and isFinite(rt.X.Offset)
-				and isFinite(rt.Y.Scale)
-				and isFinite(rt.Y.Offset)
-			)
-		then
-			return false, "Path2DControlPoint contains non-finite component"
-		end
-	elseif typeName == "FloatCurveKey" then
-		if
-			not (
-				isFinite(v.Time)
-				and isFinite(v.Value)
+			then nil
+			else "PhysicalProperties contains non-finite component"
+	end,
+	Path2DControlPoint = function(v: any)
+		local pos, lt, rt = v.Position, v.LeftTangent, v.RightTangent
+		return if pos ~= nil
+				and lt ~= nil
+				and rt ~= nil
+				and checkFiniteUDim(pos.X)
+				and checkFiniteUDim(pos.Y)
+				and checkFiniteUDim(lt.X)
+				and checkFiniteUDim(lt.Y)
+				and checkFiniteUDim(rt.X)
+				and checkFiniteUDim(rt.Y)
+			then nil
+			else "Path2DControlPoint contains non-finite component"
+	end,
+	FloatCurveKey = function(v: any)
+		return if isFinite(v.Time) and isFinite(v.Value) and isFinite(v.LeftTangent) and isFinite(v.RightTangent)
+			then nil
+			else "FloatCurveKey contains non-finite component"
+	end,
+	RotationCurveKey = function(v: any)
+		return if v.Value ~= nil
+				and isFinite(v.Time)
+				and checkFiniteCFrame(v.Value)
 				and isFinite(v.LeftTangent)
 				and isFinite(v.RightTangent)
-			)
-		then
-			return false, "FloatCurveKey contains non-finite component"
-		end
-	elseif typeName == "RotationCurveKey" then
-		if
-			v.Value == nil
-			or not (isFinite(v.Time) and checkFiniteCFrame(v.Value) and isFinite(v.LeftTangent) and isFinite(v.RightTangent))
-		then
-			return false, "RotationCurveKey contains non-finite component"
-		end
-	elseif typeName == "ValueCurveKey" then
+			then nil
+			else "RotationCurveKey contains non-finite component"
+	end,
+	ValueCurveKey = function(v: any)
 		if not isFinite(v.Time) then
-			return false, "ValueCurveKey contains non-finite time"
+			return "ValueCurveKey contains non-finite time"
 		end
 		if type(v.Value) == "number" and not isFinite(v.Value) then
-			return false, "ValueCurveKey contains non-finite value"
+			return "ValueCurveKey contains non-finite value"
 		end
-	end
-	return true, nil
-end
+		return nil
+	end,
+}
 
 local Validators = {}
 
 --- Internal test hook invoked only via `RoGrid._internal.setEnv` / `resetEnv`.
 function Validators._setTypeof(fn: ((value: any) -> string)?)
-	customTypeof = fn
+	customTypeof = if fn ~= typeof then fn else nil
 	activeTypeof = fn or typeof
 end
 
 function Validators.boolean(v: any): (boolean, string?)
-	if type(v) ~= "boolean" then
-		return false, "expected boolean, got " .. type(v)
+	if v == true or v == false then
+		return true, nil
 	end
-	return true, nil
+	return false, "expected boolean, got " .. type(v)
 end
 
 function Validators.number(v: any): (boolean, string?)
@@ -376,19 +337,38 @@ function Validators.datatype(typeName: string): Validator
 	if cached ~= nil then
 		return cached
 	end
-	local fn = function(v: any): (boolean, string?)
-		local actual = activeTypeof(v)
-		if actual ~= typeName then
-			return false, "expected " .. typeName .. ", got " .. actual
+	local finiteCheck = FINITE_DATATYPE_CHECKS[typeName]
+	local fn: Validator
+	if finiteCheck == nil then
+		fn = function(v: any): (boolean, string?)
+			local actual = activeTypeof(v)
+			if actual ~= typeName then
+				return false, "expected " .. typeName .. ", got " .. actual
+			end
+			return true, nil
 		end
-		local okFinite, finiteOk, finiteErr = pcall(checkFiniteDatatype, typeName, v)
-		if not okFinite then
-			return false, typeName .. " validation failed"
+	else
+		fn = function(v: any): (boolean, string?)
+			local actual = activeTypeof(v)
+			if actual ~= typeName then
+				return false, "expected " .. typeName .. ", got " .. actual
+			end
+			if customTypeof == nil then
+				local finiteErr = finiteCheck(v)
+				if finiteErr ~= nil then
+					return false, finiteErr
+				end
+				return true, nil
+			end
+			local okFinite, finiteErr = pcall(finiteCheck, v)
+			if not okFinite then
+				return false, typeName .. " validation failed"
+			end
+			if finiteErr ~= nil then
+				return false, finiteErr
+			end
+			return true, nil
 		end
-		if not finiteOk then
-			return false, finiteErr
-		end
-		return true, nil
 	end
 	cachedDatatypeValidators[typeName] = fn
 	return fn

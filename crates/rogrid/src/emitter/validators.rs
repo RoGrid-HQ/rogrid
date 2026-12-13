@@ -155,13 +155,9 @@ fn render_endpoint_schema(
     codecs: Option<&mut CodecEmitter>,
     batch_id: Option<usize>,
     reply_batch_id: Option<usize>,
+    is_server: bool,
 ) {
-    let param_validators: Vec<String> = ep
-        .params
-        .iter()
-        .map(|p| render_validator_expr(&p.ty))
-        .collect();
-
+    let is_buffer = ep.wire == EndpointWire::Buffer;
     writeln!(buf, "\t\t\t[{}] = {{", luau_string_literal(&ep.name)).unwrap();
     writeln!(
         buf,
@@ -169,52 +165,43 @@ fn render_endpoint_schema(
         luau_string_literal(ep.kind.as_str())
     )
     .unwrap();
+    if is_buffer {
+        writeln!(buf, "\t\t\t\twire = \"buffer\",").unwrap();
+    }
     if ep.options.batch == Some(false) {
         writeln!(buf, "\t\t\t\tbatch = false,").unwrap();
     }
-    writeln!(
-        buf,
-        "\t\t\t\tvalidateArgs = Validators.tuple({{ {} }}),",
-        param_validators.join(", ")
-    )
-    .unwrap();
-    if ep.kind == EndpointKind::Request
-        && let Some(ret_ty) = &ep.return_type
-    {
+    if is_buffer {
+        let ce = codecs.expect("CodecEmitter required for buffer endpoint");
+        ce.render_endpoint_codecs(buf, ep);
+        if let Some(bid) = batch_id {
+            ce.render_batch_codecs(buf, ep, bid, reply_batch_id, true, is_server);
+        }
+    } else {
+        let param_validators: Vec<String> = ep
+            .params
+            .iter()
+            .map(|p| render_validator_expr(&p.ty))
+            .collect();
         writeln!(
             buf,
-            "\t\t\t\tvalidateReturn = {},",
-            render_validator_expr(ret_ty)
+            "\t\t\t\tvalidateArgs = Validators.tuple({{ {} }}),",
+            param_validators.join(", ")
         )
         .unwrap();
-    }
-    if let (Some(ce), Some(bid)) = (codecs, batch_id) {
-        ce.render_batch_codecs(buf, ep, bid, reply_batch_id, false);
-    }
-    writeln!(buf, "\t\t\t}},").unwrap();
-}
-
-fn render_endpoint_schema_buffer(
-    buf: &mut String,
-    ep: &EndpointDef,
-    codecs: &mut CodecEmitter,
-    batch_id: Option<usize>,
-    reply_batch_id: Option<usize>,
-) {
-    writeln!(buf, "\t\t\t[{}] = {{", luau_string_literal(&ep.name)).unwrap();
-    writeln!(
-        buf,
-        "\t\t\t\tkind = {},",
-        luau_string_literal(ep.kind.as_str())
-    )
-    .unwrap();
-    writeln!(buf, "\t\t\t\twire = \"buffer\",").unwrap();
-    if ep.options.batch == Some(false) {
-        writeln!(buf, "\t\t\t\tbatch = false,").unwrap();
-    }
-    codecs.render_endpoint_codecs(buf, ep);
-    if let Some(bid) = batch_id {
-        codecs.render_batch_codecs(buf, ep, bid, reply_batch_id, true);
+        if ep.kind == EndpointKind::Request
+            && let Some(ret_ty) = &ep.return_type
+        {
+            writeln!(
+                buf,
+                "\t\t\t\tvalidateReturn = {},",
+                render_validator_expr(ret_ty)
+            )
+            .unwrap();
+        }
+        if let (Some(ce), Some(bid)) = (codecs, batch_id) {
+            ce.render_batch_codecs(buf, ep, bid, reply_batch_id, false, is_server);
+        }
     }
     writeln!(buf, "\t\t\t}},").unwrap();
 }
@@ -337,19 +324,14 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         writeln!(body, "\t\t[{}] = {{", luau_string_literal(&mod_key)).unwrap();
         for ep in &m.endpoints {
             let key = (mod_key.clone(), ep.name.clone());
-            let bid = c2s_batch_ids.get(&key).copied();
-            let rid = s2c_reply_batch_ids.get(&key).copied();
-            if ep.wire == EndpointWire::Buffer {
-                render_endpoint_schema_buffer(
-                    &mut body,
-                    ep,
-                    codec_emitter.as_mut().unwrap(),
-                    bid,
-                    rid,
-                );
-            } else {
-                render_endpoint_schema(&mut body, ep, codec_emitter.as_mut(), bid, rid);
-            }
+            render_endpoint_schema(
+                &mut body,
+                ep,
+                codec_emitter.as_mut(),
+                c2s_batch_ids.get(&key).copied(),
+                s2c_reply_batch_ids.get(&key).copied(),
+                true,
+            );
         }
         writeln!(body, "\t\t}},").unwrap();
     }
@@ -361,18 +343,14 @@ pub fn emit_schema(ir: &ProjectIR, out_dir: &Path) -> Result<()> {
         writeln!(body, "\t\t[{}] = {{", luau_string_literal(&mod_key)).unwrap();
         for ep in &m.endpoints {
             let key = (mod_key.clone(), ep.name.clone());
-            let bid = s2c_client_batch_ids.get(&key).copied();
-            if ep.wire == EndpointWire::Buffer {
-                render_endpoint_schema_buffer(
-                    &mut body,
-                    ep,
-                    codec_emitter.as_mut().unwrap(),
-                    bid,
-                    None,
-                );
-            } else {
-                render_endpoint_schema(&mut body, ep, codec_emitter.as_mut(), bid, None);
-            }
+            render_endpoint_schema(
+                &mut body,
+                ep,
+                codec_emitter.as_mut(),
+                s2c_client_batch_ids.get(&key).copied(),
+                None,
+                false,
+            );
         }
         writeln!(body, "\t\t}},").unwrap();
     }
