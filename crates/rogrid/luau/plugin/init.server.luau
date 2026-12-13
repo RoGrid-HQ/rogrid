@@ -46,6 +46,28 @@ local SYNCED_SERVICES = {
 	"ReplicatedStorage",
 }
 
+local TAG_SERVICES = {
+	"Workspace",
+	"ReplicatedStorage",
+	"ReplicatedFirst",
+	"ServerStorage",
+	"ServerScriptService",
+	"StarterGui",
+	"StarterPack",
+	"StarterPlayer",
+	"Lighting",
+	"SoundService",
+	"Teams",
+	"TextChatService",
+	"MaterialService",
+	"Chat",
+}
+
+local TAG_SERVICE_SET: { [string]: boolean } = {}
+for _, serviceName in TAG_SERVICES do
+	TAG_SERVICE_SET[serviceName] = true
+end
+
 local SKIPPED_SERVICE_CHILDREN: { [string]: { [string]: boolean } } = {
 	ReplicatedStorage = { RoGrid = true, __RoGridNet = true },
 	ReplicatedFirst = { RoGrid = true },
@@ -138,6 +160,51 @@ local function isSkippedServiceDescendant(service: Instance, skipSet: { [string]
 		current = current.Parent
 	end
 	return false
+end
+
+local function checkGameTagInstance(inst: Instance, cache: { [Instance]: boolean }): boolean
+	local chain: { Instance } = {}
+	local current: Instance? = inst
+	local result = false
+	while current ~= nil do
+		local hit: boolean? = cache[current]
+		if hit ~= nil then
+			result = hit
+			break
+		end
+		if current == game then
+			break
+		end
+		table.insert(chain, current)
+		local parent = current.Parent
+		if parent == nil then
+			break
+		end
+		if parent == game then
+			result = TAG_SERVICE_SET[current.ClassName] == true
+			break
+		end
+		local grandParent = parent.Parent
+		if grandParent == game then
+			local skipSet = SKIPPED_SERVICE_CHILDREN[parent.ClassName]
+			if skipSet ~= nil and skipSet[current.Name] then
+				break
+			end
+		elseif
+			grandParent ~= nil
+			and current.Name == "RoGrid"
+			and parent.Name == "StarterPlayerScripts"
+			and grandParent.ClassName == "StarterPlayer"
+			and grandParent.Parent == game
+		then
+			break
+		end
+		current = parent
+	end
+	for _, node in chain do
+		cache[node] = result
+	end
+	return result
 end
 
 local JSON_HEADERS: { [string]: string | Secret } = { ["Content-Type"] = "application/json" }
@@ -270,6 +337,8 @@ local function pingServer(host: string, port: number): (boolean, PingInfo?)
 	end
 	if type(data.worldMaxNodes) == "number" and data.worldMaxNodes >= 100 then
 		activeMaxWorldNodes = math.floor(data.worldMaxNodes)
+	else
+		activeMaxWorldNodes = MAX_WORLD_NODES
 	end
 	if type(data.syncedServices) == "table" and #data.syncedServices > 0 then
 		local list: { string } = {}
@@ -278,9 +347,9 @@ local function pingServer(host: string, port: number): (boolean, PingInfo?)
 				table.insert(list, svc)
 			end
 		end
-		if #list > 0 then
-			activeSyncedServices = list
-		end
+		activeSyncedServices = if #list > 0 then list else SYNCED_SERVICES
+	else
+		activeSyncedServices = SYNCED_SERVICES
 	end
 	local allowed = filterNumberArray(data.allowedPlaceIds)
 	local blocked = filterNumberArray(data.blockedPlaceIds)
@@ -1323,21 +1392,42 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 
 	local allTagsOk, allTags = pcall(CollectionService.GetAllTags, CollectionService)
 	if allTagsOk and type(allTags) == "table" then
+		local instanceAllowed: { [Instance]: boolean } = {}
 		for _, tag in allTags do
 			if type(tag) == "string" and tag ~= "" then
-				tagSet[tag] = true
+				local taggedOk, tagged = pcall(CollectionService.GetTagged, CollectionService, tag)
+				if taggedOk and type(tagged) == "table" then
+					for _, inst in tagged do
+						local allowed: boolean? = instanceAllowed[inst]
+						if allowed == nil then
+							local checkOk, isGame = pcall(checkGameTagInstance, inst, instanceAllowed)
+							local resolved = checkOk and isGame == true
+							instanceAllowed[inst] = resolved
+							allowed = resolved
+						end
+						if allowed then
+							tagSet[tag] = true
+							break
+						end
+					end
+				end
 			end
 		end
 	end
 
 	local maxNodes = activeMaxWorldNodes
-	local function visitInstance(inst: Instance, depth: number, skipSet: { [string]: boolean }?): WorldNodePayload?
+	local function visitInstance(
+		inst: Instance,
+		depth: number,
+		skipSet: { [string]: boolean }?,
+		collectTags: boolean
+	): WorldNodePayload?
 		if depth > MAX_WORLD_DEPTH or nodeCount >= maxNodes then
 			return nil
 		end
 		nodeCount += 1
 
-		if not allTagsOk then
+		if collectTags and not allTagsOk then
 			local ok, instTags = pcall(CollectionService.GetTags, CollectionService, inst)
 			if ok and type(instTags) == "table" then
 				for _, tag in instTags do
@@ -1360,7 +1450,7 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 				if nodeCount >= maxNodes then
 					break
 				end
-				local childNode = visitInstance(child, depth + 1, nil)
+				local childNode = visitInstance(child, depth + 1, nil, collectTags)
 				if childNode then
 					if childrenOut == nil then
 						childrenOut = {}
@@ -1375,9 +1465,14 @@ local function buildWorldSnapshot(): ({ services: { WorldNodePayload }, tags: { 
 
 	local servicesOut: { WorldNodePayload } = {}
 	for _, serviceName in activeSyncedServices do
-		local service = game:FindService(serviceName)
-		if service then
-			local node = visitInstance(service, 1, SKIPPED_SERVICE_CHILDREN[serviceName])
+		local okService, service = pcall(game.FindService, game, serviceName)
+		if okService and service then
+			local node = visitInstance(
+				service,
+				1,
+				SKIPPED_SERVICE_CHILDREN[serviceName],
+				TAG_SERVICE_SET[serviceName] == true
+			)
 			if node then
 				table.insert(servicesOut, node)
 			end
@@ -1449,6 +1544,8 @@ local function disconnect(markFailed: boolean?, keepSharedActive: boolean?)
 	tickerGeneration += 1
 	clearWorldConnections()
 	logStreamer.stop()
+	activeMaxWorldNodes = MAX_WORLD_NODES
+	activeSyncedServices = SYNCED_SERVICES
 	if not keepSharedActive then
 		plugin:SetSetting(SETTING_ACTIVE, false)
 	end
@@ -1595,8 +1692,8 @@ local function attachWorldWatchers()
 	clearWorldConnections()
 
 	for _, serviceName in activeSyncedServices do
-		local service = game:FindService(serviceName)
-		if service then
+		local okService, service = pcall(game.FindService, game, serviceName)
+		if okService and service then
 			local skipSet = SKIPPED_SERVICE_CHILDREN[serviceName]
 			local isStarterPlayer = serviceName == "StarterPlayer"
 			local function isSkipped(descendant: Instance): boolean
