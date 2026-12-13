@@ -86,10 +86,15 @@ fn init_scaffolds_project_vscode_settings_stubs_and_builds_rbxl() {
 }
 
 #[test]
-fn init_writes_package_manager_luau_lsp_ignore_globs_without_clobbering_existing() {
-    // 1. Pesde project merges package ignoreGlobs with existing user entries
+fn init_merges_package_manager_git_and_luau_lsp_ignores() {
+    // 1. Pesde project preserves user entries and avoids duplicates
     let pesde_tmp = TempDir::new().unwrap();
     let pesde_target = pesde_tmp.path().join("pesde-app");
+    write_file(
+        &pesde_target,
+        ".gitignore",
+        "custom_vendor/\nroblox_packages/\n",
+    );
     write_file(
         &pesde_target,
         ".vscode/settings.json",
@@ -109,6 +114,20 @@ fn init_writes_package_manager_luau_lsp_ignore_globs_without_clobbering_existing
     })
     .expect("pesde init should succeed");
 
+    let gitignore = fs::read_to_string(pesde_target.join(".gitignore")).unwrap();
+    for entry in [
+        "custom_vendor/",
+        "roblox_packages/",
+        "/.pesde/",
+        "/lune_packages/",
+    ] {
+        assert_eq!(
+            gitignore.lines().filter(|&line| line == entry).count(),
+            1,
+            "{entry}"
+        );
+    }
+
     let pesde_vscode: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(pesde_target.join(".vscode/settings.json")).unwrap(),
     )
@@ -126,7 +145,9 @@ fn init_writes_package_manager_luau_lsp_ignore_globs_without_clobbering_existing
             ".rogrid/.staging-*/**",
             "ejected/**",
             "roblox_server_packages/**",
-            "luau_packages/**"
+            "luau_packages/**",
+            "lune_packages/**",
+            ".pesde/**"
         ])
     );
 

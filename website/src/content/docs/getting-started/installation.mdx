@@ -154,7 +154,7 @@ sourcemapFile = ".rogrid/sourcemap.json"
 </TabItem>
 </Tabs>
 
-Turning `autogenerate` off prevents `luau-lsp` from overwriting RoGrid's sourcemap. Ignoring `.rogrid/out/**` hides duplicate compiled files, and ignoring package directories (`Packages/**`, `ServerPackages/**` for Wally/none, or `roblox_packages/**`, `roblox_server_packages/**`, `luau_packages/**` for Pesde) keeps diagnostics focused on your game code while preserving package type resolution. When running `luau-lsp analyze` from the CLI, pass matching `--ignore` flags (for example, `--ignore="roblox_packages/**"`).
+Turning `autogenerate` off prevents `luau-lsp` from overwriting RoGrid's sourcemap. Ignoring `.rogrid/out/**` hides duplicate compiled files, and ignoring package directories (`Packages/**`, `ServerPackages/**` for Wally/none, or `roblox_packages/**`, `roblox_server_packages/**`, `luau_packages/**`, `lune_packages/**`, `.pesde/**` for Pesde) keeps diagnostics focused on your game code while preserving package type resolution. When running `luau-lsp analyze` from the CLI, pass matching `--ignore` flags (for example, `--ignore="roblox_packages/**"`).
 
 ## 4. Optional: Install the Studio Companion Plugin
 

@@ -79,6 +79,8 @@ pesde add <scope>/<package> -t roblox
 pesde install
 ```
 
+Commit `pesde.toml` and `pesde.lock` so teammates can run `pesde install` to recreate the dependencies. New projects created with `rogrid init --pm pesde` already ignore the generated folders. For existing projects, add `/lune_packages/` and `/.pesde/` to `.gitignore` if missing.
+
 RoGrid maps `roblox_packages` (or `luau_packages`) to `@packages/*` and `roblox_server_packages` to `@serverpackages/*`.
 
 </TabItem>
