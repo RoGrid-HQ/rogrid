@@ -288,7 +288,7 @@ function Server.initServer(
 			for endpointName, epSchema in pairs(endpoints) do
 				local isBatched = reliableBatchEnabled
 					and epSchema.batchId ~= nil
-					and epSchema.readArgs ~= nil
+					and (if epSchema.kind == "request" then epSchema.readArgs ~= nil else epSchema.readEvents ~= nil)
 					and (epSchema.kind ~= "request" or epSchema.replyBatchId ~= nil)
 				if not isBatched then
 					local className = if epSchema.kind == "unreliable"
@@ -332,44 +332,6 @@ function Server.initServer(
 		local maxPacketBytes = Batch.getServerMaxPacketBytes()
 		local maxMsgs = Batch.getServerMaxBatchMessages()
 
-		local function handleBatchedEventDecoded(
-			entry: any,
-			player: any,
-			prevOff: number,
-			okDec: boolean,
-			decErr: any,
-			newOff: number,
-			newRi: number,
-			newBudget: number,
-			...: any
-		): (boolean, number, number, number)
-			if not okDec then
-				Env.warnPlayer(
-					player,
-					"[RoGrid] Dropped invalid event '%s' from %s: %s",
-					entry.remoteName,
-					tostring(player),
-					tostring(decErr)
-				)
-				return false, prevOff, newRi, newBudget
-			end
-			if activeInspector == nil and entry.fastHandler ~= nil then
-				local okCall, errCall = pcall(entry.fastHandler, player, ...)
-				if not okCall then
-					Env.logWarn(
-						string.format(
-							"[RoGrid] Error in event handler '%s': %s",
-							entry.remoteName,
-							Env.sanitizeControlText(Env.safeToString(errCall))
-						)
-					)
-				end
-				return true, newOff, newRi, newBudget
-			end
-			entry.dispatch(player, newOff - prevOff, ...)
-			return true, newOff, newRi, newBudget
-		end
-
 		local function handleBatchedRequestDecoded(
 			entry: any,
 			player: any,
@@ -386,7 +348,11 @@ function Server.initServer(
 				entry.rejectInvalid(player, reqId, decErr)
 				return false, prevOff, newRi, newBudget
 			end
-			entry.dispatch(player, reqId, newOff - prevOff, ...)
+			if activeInspector == nil and entry.fastRun ~= nil then
+				entry.spawn(entry.fastRun, player, reqId, nil, nil, ...)
+			else
+				entry.dispatch(player, reqId, newOff - prevOff, ...)
+			end
 			return true, newOff, newRi, newBudget
 		end
 
@@ -448,8 +414,8 @@ function Server.initServer(
 					return
 				end
 
-				local readArgs = entry.readArgs
 				if entry.kind == "request" then
+					local readArgs = entry.readArgs
 					for _ = 1, runCount do
 						local msgStart = off
 						local okReq, reqId, afterReqOff = Codec.readU32CompactAt(rawBuf, off, len)
@@ -470,17 +436,30 @@ function Server.initServer(
 						end
 					end
 				else
-					for _ = 1, runCount do
-						local okStep: boolean
-						okStep, off, ri, budget = handleBatchedEventDecoded(
-							entry,
+					local fast = if activeInspector == nil then entry.fastHandler else nil
+					local okRun: boolean, decErr: any
+					okRun, decErr, off, ri, budget = entry.readEvents(
+						rawBuf,
+						off,
+						len,
+						refs,
+						ri,
+						rc,
+						budget,
+						runCount,
+						if fast ~= nil then fast else entry.dispatch,
+						player,
+						if fast ~= nil then entry.onErr else nil
+					)
+					if not okRun then
+						Env.warnPlayer(
 							player,
-							off,
-							readArgs(rawBuf, off, len, refs, ri, rc, budget)
+							"[RoGrid] Dropped invalid event '%s' from %s: %s",
+							entry.remoteName,
+							tostring(player),
+							tostring(decErr)
 						)
-						if not okStep then
-							return
-						end
+						return
 					end
 				end
 			end
@@ -913,7 +892,7 @@ function Server.registerServerModule(
 		local epBatchId = if batchMode then epSchema.batchId else nil
 		local epReplyBatchId = if batchMode then epSchema.replyBatchId else nil
 		local isBatched = epBatchId ~= nil
-			and epSchema.readArgs ~= nil
+			and (if epKind == "request" then epSchema.readArgs ~= nil else epSchema.readEvents ~= nil)
 			and (epKind ~= "request" or epReplyBatchId ~= nil)
 		local remote = if not isBatched then serverFolder:FindFirstChild(remoteName) else nil
 		if not isBatched then
@@ -1089,8 +1068,19 @@ function Server.registerServerModule(
 				Batch.serverBatchById[epBatchId :: number] = {
 					kind = "event",
 					remoteName = remoteName,
-					readArgs = epSchema.readArgs,
+					readEvents = epSchema.readEvents,
 					fastHandler = if combinedChecks == nil then handler else nil,
+					onErr = if combinedChecks == nil
+						then function(errCall: any)
+							Env.logWarn(
+								string.format(
+									"[RoGrid] Error in event handler '%s': %s",
+									remoteName,
+									Env.sanitizeControlText(Env.safeToString(errCall))
+								)
+							)
+						end
+						else nil,
 					dispatch = function(player: any, exactBytes: number, ...: any)
 						local inspector = activeInspector
 						local trace = if inspector ~= nil
@@ -1461,6 +1451,8 @@ function Server.registerServerModule(
 					kind = "request",
 					remoteName = remoteName,
 					readArgs = epSchema.readArgs,
+					fastRun = if combinedChecks == nil then runRequest else nil,
+					spawn = t.spawn,
 					rejectInvalid = function(player: any, reqId: number, decErr: any)
 						local inspector = activeInspector
 						local trace = if inspector ~= nil
@@ -1683,31 +1675,18 @@ function Server.createClientEventProxy(
 	if batchId ~= nil and batchWriteArgs ~= nil then
 		local epId: number = batchId
 		local writeFn = batchWriteArgs
+		local paramCount: number? = epSchema.paramCount
 		return table.freeze({
-			fire = function(player: any, ...: any)
-				local ok, err, writtenBytes =
-					Batch.queuePlayerEncoded(player, epId, batchHasRefs, writeFn, ...)
-				if not ok then
-					error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
-				end
+			fire = Batch.createServerPlayerFire(epId, batchHasRefs, writeFn, remoteName, function(player: any, writtenBytes: number, ...: any)
 				recordS2C("fire", player, writtenBytes, ...)
-				Batch.flushServerIfNoHeartbeat()
-			end,
-			fireAll = function(...: any)
-				local ok, err, writtenBytes =
-					Batch.queueGlobalEncoded(epId, batchHasRefs, writeFn, ...)
-				if not ok then
-					error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
-				end
-				if activeInspector ~= nil then
-					recordS2C(getAllLabel(), nil, writtenBytes, ...)
-				end
-				Batch.flushServerIfNoHeartbeat()
-			end,
+			end, paramCount),
+			fireAll = Batch.createServerGlobalFire(epId, batchHasRefs, writeFn, remoteName, function(writtenBytes: number, ...: any)
+				recordS2C(getAllLabel(), nil, writtenBytes, ...)
+			end, paramCount),
 			fireExcept = function(excludedPlayer: any, ...: any)
 				local players = Env.getPlayers():GetPlayers()
 				local ok, err, sliceLen, sentCount =
-					Batch.queuePlayersPreEncoded(players, excludedPlayer, epId, batchHasRefs, writeFn, ...)
+					Batch.queuePlayersPreEncoded(players, excludedPlayer, epId, batchHasRefs, writeFn, paramCount, ...)
 				if not ok then
 					error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
 				end
@@ -1718,7 +1697,7 @@ function Server.createClientEventProxy(
 			end,
 			fireList = function(players: { any }, ...: any)
 				local ok, err, sliceLen =
-					Batch.queuePlayersPreEncoded(players, nil, epId, batchHasRefs, writeFn, ...)
+					Batch.queuePlayersPreEncoded(players, nil, epId, batchHasRefs, writeFn, paramCount, ...)
 				if not ok then
 					error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
 				end

@@ -36,17 +36,17 @@
 <text x="394" y="169" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">2 B</text>
 <text x="472" y="106" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="96" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="96" width="176.7" height="12" rx="3" fill="#3b82f6"/>
+<rect x="480" y="96" width="145.2" height="12" rx="3" fill="#3b82f6"/>
 <circle cx="735.6" cy="102" r="3" fill="#3fb950"/>
-<text x="794" y="106" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">0.71 us</text>
+<text x="794" y="106" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">0.59 us</text>
 <text x="472" y="127" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="117" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="117" width="224.0" height="12" rx="3" fill="#6e7681"/>
+<rect x="480" y="117" width="221.5" height="12" rx="3" fill="#6e7681"/>
 <text x="794" y="127" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">0.90 us</text>
 <text x="472" y="148" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="138" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="138" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="148" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">0.90 us</text>
+<text x="794" y="148" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">0.91 us</text>
 <rect x="12" y="194" width="796" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="26" y="217" class="mono" font-size="11" font-weight="700" fill="#8b949e">S2</text>
 <text x="48" y="217" class="sans" font-size="13" font-weight="700" fill="#f0f6fc">aim(Vector3)</text>
@@ -76,17 +76,17 @@
 <text x="394" y="327" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">13 B</text>
 <text x="472" y="264" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="254" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="254" width="88.6" height="12" rx="3" fill="#3b82f6"/>
+<rect x="480" y="254" width="77.7" height="12" rx="3" fill="#3b82f6"/>
 <circle cx="735.6" cy="260" r="3" fill="#3fb950"/>
-<text x="794" y="264" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">0.68 us</text>
+<text x="794" y="264" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">0.60 us</text>
 <text x="472" y="285" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="275" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="275" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="285" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">1.72 us</text>
+<text x="794" y="285" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">1.73 us</text>
 <text x="472" y="306" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="296" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="296" width="211.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="306" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">1.62 us</text>
+<rect x="480" y="296" width="205.9" height="12" rx="3" fill="#6e7681"/>
+<text x="794" y="306" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">1.59 us</text>
 <rect x="12" y="352" width="796" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="26" y="375" class="mono" font-size="11" font-weight="700" fill="#8b949e">S3</text>
 <text x="48" y="375" class="sans" font-size="13" font-weight="700" fill="#f0f6fc">moveTick(5 args)</text>
@@ -115,17 +115,17 @@
 <text x="394" y="485" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">39 B</text>
 <text x="472" y="422" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="412" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="412" width="161.2" height="12" rx="3" fill="#3b82f6"/>
+<rect x="480" y="412" width="159.9" height="12" rx="3" fill="#3b82f6"/>
 <circle cx="735.6" cy="418" r="3" fill="#3fb950"/>
-<text x="794" y="422" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">2.13 us</text>
+<text x="794" y="422" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">2.12 us</text>
 <text x="472" y="443" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="433" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="433" width="220.2" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="443" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">2.91 us</text>
+<rect x="480" y="433" width="218.7" height="12" rx="3" fill="#6e7681"/>
+<text x="794" y="443" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">2.90 us</text>
 <text x="472" y="464" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="454" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="454" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="464" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">2.96 us</text>
+<text x="794" y="464" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">2.97 us</text>
 <rect x="12" y="510" width="796" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="26" y="533" class="mono" font-size="11" font-weight="700" fill="#8b949e">S4</text>
 <text x="48" y="533" class="sans" font-size="13" font-weight="700" fill="#f0f6fc">syncCFrames(20 CFrames)</text>
@@ -154,17 +154,17 @@
 <text x="394" y="643" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">1182 B</text>
 <text x="472" y="580" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="570" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="570" width="37.9" height="12" rx="3" fill="#3b82f6"/>
+<rect x="480" y="570" width="39.2" height="12" rx="3" fill="#3b82f6"/>
 <circle cx="728.4" cy="576" r="3" fill="#3fb950"/>
-<text x="794" y="580" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">12.43 us</text>
+<text x="794" y="580" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">12.90 us</text>
 <text x="472" y="601" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="591" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="591" width="148.1" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="601" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">48.63 us</text>
+<rect x="480" y="591" width="149.2" height="12" rx="3" fill="#6e7681"/>
+<text x="794" y="601" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">49.04 us</text>
 <text x="472" y="622" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="612" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="612" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="622" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">73.53 us</text>
+<text x="794" y="622" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">73.65 us</text>
 <rect x="12" y="668" width="796" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="26" y="691" class="mono" font-size="11" font-weight="700" fill="#8b949e">S5</text>
 <text x="48" y="691" class="sans" font-size="13" font-weight="700" fill="#f0f6fc">snapshot(20 entities)</text>
@@ -193,17 +193,17 @@
 <text x="394" y="801" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">1342 B</text>
 <text x="472" y="738" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="728" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="728" width="147.6" height="12" rx="3" fill="#3b82f6"/>
+<rect x="480" y="728" width="145.0" height="12" rx="3" fill="#3b82f6"/>
 <circle cx="728.4" cy="734" r="3" fill="#3fb950"/>
-<text x="794" y="738" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">24.10 us</text>
+<text x="794" y="738" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">23.88 us</text>
 <text x="472" y="759" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="749" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="749" width="185.5" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="759" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">30.30 us</text>
+<rect x="480" y="749" width="184.7" height="12" rx="3" fill="#6e7681"/>
+<text x="794" y="759" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">30.43 us</text>
 <text x="472" y="780" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="770" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="770" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="780" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">36.58 us</text>
+<text x="794" y="780" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">36.90 us</text>
 <rect x="12" y="826" width="796" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="26" y="849" class="mono" font-size="11" font-weight="700" fill="#8b949e">S6</text>
 <text x="48" y="849" class="sans" font-size="13" font-weight="700" fill="#f0f6fc">getLoadout(req + reply)</text>
@@ -232,16 +232,16 @@
 <text x="394" y="959" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">161 B</text>
 <text x="472" y="896" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="886" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="886" width="215.7" height="12" rx="3" fill="#3b82f6"/>
+<rect x="480" y="886" width="205.2" height="12" rx="3" fill="#3b82f6"/>
 <circle cx="735.6" cy="892" r="3" fill="#3fb950"/>
-<text x="794" y="896" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">7.83 us</text>
+<text x="794" y="896" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">7.42 us</text>
 <text x="472" y="917" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="907" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="907" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="917" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">8.13 us</text>
+<text x="794" y="917" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">8.10 us</text>
 <text x="472" y="938" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="928" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="928" width="222.1" height="12" rx="3" fill="#6e7681"/>
+<rect x="480" y="928" width="222.9" height="12" rx="3" fill="#6e7681"/>
 <text x="794" y="938" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">8.06 us</text>
 <rect x="12" y="984" width="796" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="26" y="1007" class="mono" font-size="11" font-weight="700" fill="#8b949e">S7</text>
@@ -271,17 +271,17 @@
 <text x="394" y="1117" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">400 B</text>
 <text x="472" y="1054" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="1044" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="1044" width="221.4" height="12" rx="3" fill="#3b82f6"/>
-<text x="794" y="1054" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#f0f6fc">12.99 us</text>
+<rect x="480" y="1044" width="164.1" height="12" rx="3" fill="#3b82f6"/>
+<circle cx="735.6" cy="1050" r="3" fill="#3fb950"/>
+<text x="794" y="1054" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">9.69 us</text>
 <text x="472" y="1075" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="1065" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="1065" width="188.2" height="12" rx="3" fill="#6e7681"/>
-<circle cx="728.4" cy="1071" r="3" fill="#3fb950"/>
-<text x="794" y="1075" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">11.04 us</text>
+<rect x="480" y="1065" width="187.4" height="12" rx="3" fill="#6e7681"/>
+<text x="794" y="1075" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">11.07 us</text>
 <text x="472" y="1096" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="1086" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="1086" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="1096" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">13.14 us</text>
+<text x="794" y="1096" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">13.23 us</text>
 <rect x="12" y="1142" width="796" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="26" y="1165" class="mono" font-size="11" font-weight="700" fill="#8b949e">S8</text>
 <text x="48" y="1165" class="sans" font-size="13" font-weight="700" fill="#f0f6fc">damageBroadcast(20x all, 20p)</text>
@@ -310,16 +310,16 @@
 <text x="394" y="1275" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">400 B</text>
 <text x="472" y="1212" text-anchor="end" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">RoGrid</text>
 <rect x="480" y="1202" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="1202" width="17.7" height="12" rx="3" fill="#3b82f6"/>
-<circle cx="728.4" cy="1208" r="3" fill="#3fb950"/>
-<text x="794" y="1212" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">13.21 us</text>
+<rect x="480" y="1202" width="13.3" height="12" rx="3" fill="#3b82f6"/>
+<circle cx="735.6" cy="1208" r="3" fill="#3fb950"/>
+<text x="794" y="1212" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#3fb950">9.98 us</text>
 <text x="472" y="1233" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Blink</text>
 <rect x="480" y="1223" width="224" height="12" rx="3" fill="#21262d"/>
-<rect x="480" y="1223" width="197.6" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="1233" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">147.88 us</text>
+<rect x="480" y="1223" width="197.5" height="12" rx="3" fill="#6e7681"/>
+<text x="794" y="1233" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">148.39 us</text>
 <text x="472" y="1254" text-anchor="end" class="sans" font-size="11.5" font-weight="500" fill="#8b949e">Zap</text>
 <rect x="480" y="1244" width="224" height="12" rx="3" fill="#21262d"/>
 <rect x="480" y="1244" width="224.0" height="12" rx="3" fill="#6e7681"/>
-<text x="794" y="1254" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">167.60 us</text>
-<text x="14" y="1314" class="sans" font-size="11" fill="#8b949e">Measured 2026-12-12 on 12th Gen Intel(R) Core(TM) i9-12900HK (linux/x86_64) | Lune 0.10.5 (--!optimize 2) | RoGrid v0.11.0 | Blink 0.18.9 | Zap 0.6.29</text>
+<text x="794" y="1254" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#8b949e">168.26 us</text>
+<text x="14" y="1314" class="sans" font-size="11" fill="#8b949e">Measured 2026-12-13 on 12th Gen Intel(R) Core(TM) i9-12900HK (linux/x86_64) | Lune 0.10.5 (--!optimize 2) | RoGrid v0.11.0 | Blink 0.18.9 | Zap 0.6.29</text>
 </svg>

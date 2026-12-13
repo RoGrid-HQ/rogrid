@@ -2807,6 +2807,100 @@ test("Record intersections and generic aliases validate and round-trip over buff
 	RoGrid._internal.resetEnv()
 end)
 
+test("Validators.datatype genuine typeof fast-path & readEvents 4-mode batched dispatch", function()
+	-- 1. Exercise Validators.datatype with customTypeof == nil (real typeof, non-pcall shipping branch)
+	Validators._setTypeof(nil)
+	local v3Val = Validators.datatype("Vector3")
+	local cfVal = Validators.datatype("CFrame")
+	expectEq((v3Val(roblox.Vector3.new(1, 2, 3))), true, "real Vector3 passes genuine typeof branch")
+	expectEq((v3Val(roblox.Vector3.new(0 / 0, 1, 2))), false, "real NaN Vector3 rejected on genuine typeof branch")
+	expectEq((v3Val(roblox.Vector3.new(math.huge, 1, 2))), false, "real Inf Vector3 rejected on genuine typeof branch")
+	expectEq((cfVal(roblox.CFrame.new(1, 2, 3))), true, "real CFrame passes genuine typeof branch")
+	expectEq((cfVal(roblox.CFrame.new(math.huge, 0, 0))), false, "real Inf CFrame rejected on genuine typeof branch")
+
+	-- 2. Verify readEvents (events) vs readArgs (requests) separation on generated Schema
+	expect(GeneratedSchema.server.Lab.ping.readEvents ~= nil, "server batched event emits readEvents")
+	expect(GeneratedSchema.server.Lab.ping.readArgs == nil, "server batched event does not emit readArgs")
+	expect(GeneratedSchema.server.Lab.getLoadout.readArgs ~= nil, "server batched request emits readArgs")
+	expect(GeneratedSchema.server.Lab.getLoadout.readEvents == nil, "server batched request does not emit readEvents")
+	expect(GeneratedSchema.client.Notice.show.readEvents ~= nil, "client batched event emits readEvents")
+
+	local mock = createMockEnv()
+	local alice = mock.addPlayer("Alice", 903)
+	mock.setLocalPlayer(alice)
+	RoGrid._internal.setEnv(mock)
+	RoGrid._internal.initServer(GeneratedSchema)
+
+	local serverHits: { number } = {}
+	local labMod: { [string]: any } = {}
+	for epName, epSchema in pairs(GeneratedSchema.server.Lab) do
+		if epSchema.kind == "unreliable" then
+			labMod[epName] = RoGrid.unreliable(function() end)
+		elseif epSchema.kind == "request" then
+			labMod[epName] = RoGrid.request(function()
+				return true
+			end)
+		else
+			labMod[epName] = RoGrid.event(function() end)
+		end
+	end
+	labMod.ping = RoGrid.event(function(_p: any)
+		local idx = #serverHits + 1
+		table.insert(serverHits, idx)
+		if idx == 2 then
+			error("boom-server-2")
+		end
+	end)
+	RoGrid._internal.registerServerModule("Lab", labMod, GeneratedSchema)
+	RoGrid._internal.markServerReady()
+	RoGrid._internal.initClient(GeneratedSchema)
+
+	-- Mode A: Server fast path (onErr ~= nil) continues RLE run after throwing handler
+	local pingProxy = RoGrid._internal.createServerEventProxy("Lab", "ping", "event", GeneratedSchema.server.Lab.ping)
+	pingProxy.fire()
+	pingProxy.fire()
+	pingProxy.fire()
+	mock.Heartbeat:_fire()
+	expectEq(#serverHits, 3, "server fast readEvents continues RLE run after throwing handler")
+
+	-- Mode B: Client registered handler (onErr ~= nil) continues RLE run after throwing handler
+	local clientShows: { string } = {}
+	RoGrid._internal.registerClientModule("Notice", {
+		show = RoGrid.event(function(text: string)
+			table.insert(clientShows, text)
+			if text == "second" then
+				error("boom-client-2")
+			end
+		end),
+		pulse = RoGrid.unreliable(function() end),
+	}, GeneratedSchema)
+
+	local loadout = {
+		id = 1,
+		name = "Basic",
+		rarity = "common",
+		icon = nil,
+		tags = { "t" },
+		stats = { power = 1 },
+	}
+	local showProxy = RoGrid._internal.createClientEventProxy("Notice", "show", "event", GeneratedSchema.client.Notice.show)
+	showProxy.fire(alice, "first", loadout, nil)
+	showProxy.fire(alice, "second", loadout, nil)
+	showProxy.fire(alice, "third", loadout, nil)
+	mock.Heartbeat:_fire()
+	expectEq(#clientShows, 3, "client readEvents continues RLE run after throwing handler")
+	expectEq(clientShows[3], "third", "client readEvents delivered item after throw")
+
+	-- Mode C: Server slow/inspector path (onErr == nil) delivers with exactBytes
+	local insp = RoGrid._internal.attachInspector(Inspector, { projectName = "Modes", buildId = 1 })
+	pingProxy.fire()
+	mock.Heartbeat:_fire()
+	expectEq(#serverHits, 4, "server slow/inspector readEvents delivered event")
+	insp.detach()
+
+	RoGrid._internal.resetEnv()
+end)
+
 -- Cleanup temp fixture dir
 removeDirRecursive(TMP_DIR)
 

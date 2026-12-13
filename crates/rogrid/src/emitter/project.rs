@@ -142,6 +142,13 @@ pub fn emit_root_luaurc(
     Ok(())
 }
 
+fn make_service_obj(class_name: &str, unknown_key: &str) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("$className".to_string(), json!(class_name));
+    map.insert(unknown_key.to_string(), json!(true));
+    map
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_rojo_project_json_value(
     project_name: &str,
@@ -161,16 +168,22 @@ pub fn build_rojo_project_json_value(
     } else {
         "$ignoreUnknownInstances"
     };
+    let rogrid_service = |class_name: &str, path: String| {
+        let mut map = make_service_obj(class_name, unknown_key);
+        map.insert("RoGrid".to_string(), json!({ "$path": path }));
+        map
+    };
 
-    let mut rep_storage = Map::new();
-    rep_storage.insert("$className".to_string(), json!("ReplicatedStorage"));
-    rep_storage.insert(unknown_key.to_string(), json!(true));
-    rep_storage.insert(
-        "RoGrid".to_string(),
-        json!({ "$path": format!("{out_prefix}/ReplicatedStorage/RoGrid") }),
+    let pkg_dir = pm.packages_dir(project_root, config);
+    let spkg_dir = pm.server_packages_dir(project_root, config);
+    let has_packages = pkg_dir.is_some();
+    let has_server_packages = spkg_dir.is_some();
+
+    let mut rep_storage = rogrid_service(
+        "ReplicatedStorage",
+        format!("{out_prefix}/ReplicatedStorage/RoGrid"),
     );
-
-    if let Some(pkg_dir) = pm.packages_dir(project_root, config) {
+    if let Some(pkg_dir) = pkg_dir {
         let rel = pkg_dir
             .strip_prefix(project_root)
             .map(fs_util::to_posix)
@@ -181,28 +194,22 @@ pub fn build_rojo_project_json_value(
         );
     }
 
-    let mut tree = Map::new();
-    tree.insert("$className".to_string(), json!("DataModel"));
-    tree.insert(unknown_key.to_string(), json!(true));
+    let mut tree = make_service_obj("DataModel", unknown_key);
     tree.insert("ReplicatedStorage".to_string(), Value::Object(rep_storage));
-
-    let mut sss = Map::new();
-    sss.insert("$className".to_string(), json!("ServerScriptService"));
-    sss.insert(unknown_key.to_string(), json!(true));
-    sss.insert(
-        "RoGrid".to_string(),
-        json!({ "$path": format!("{out_prefix}/ServerScriptService/RoGrid") }),
+    tree.insert(
+        "ServerScriptService".to_string(),
+        Value::Object(rogrid_service(
+            "ServerScriptService",
+            format!("{out_prefix}/ServerScriptService/RoGrid"),
+        )),
     );
-    tree.insert("ServerScriptService".to_string(), Value::Object(sss));
 
-    if let Some(spkg_dir) = pm.server_packages_dir(project_root, config) {
+    if let Some(spkg_dir) = spkg_dir {
         let rel = spkg_dir
             .strip_prefix(project_root)
             .map(fs_util::to_posix)
             .unwrap_or_else(|_| config.resolved_server_packages_rel());
-        let mut ss = Map::new();
-        ss.insert("$className".to_string(), json!("ServerStorage"));
-        ss.insert(unknown_key.to_string(), json!(true));
+        let mut ss = make_service_obj("ServerStorage", unknown_key);
         ss.insert(
             "ServerPackages".to_string(),
             json!({ "$path": format!("{pkg_parent_prefix}{rel}") }),
@@ -210,27 +217,22 @@ pub fn build_rojo_project_json_value(
         tree.insert("ServerStorage".to_string(), Value::Object(ss));
     }
 
-    if first_layout.is_active() {
-        let mut rf = Map::new();
-        rf.insert("$className".to_string(), json!("ReplicatedFirst"));
-        rf.insert(unknown_key.to_string(), json!(true));
-        rf.insert(
-            "RoGrid".to_string(),
-            json!({ "$path": format!("{out_prefix}/ReplicatedFirst/RoGrid") }),
+    let has_first = first_layout.is_active();
+    if has_first {
+        tree.insert(
+            "ReplicatedFirst".to_string(),
+            Value::Object(rogrid_service(
+                "ReplicatedFirst",
+                format!("{out_prefix}/ReplicatedFirst/RoGrid"),
+            )),
         );
-        tree.insert("ReplicatedFirst".to_string(), Value::Object(rf));
     }
 
-    let mut sps = Map::new();
-    sps.insert("$className".to_string(), json!("StarterPlayerScripts"));
-    sps.insert(unknown_key.to_string(), json!(true));
-    sps.insert(
-        "RoGrid".to_string(),
-        json!({ "$path": format!("{out_prefix}/StarterPlayer/StarterPlayerScripts/RoGrid") }),
+    let sps = rogrid_service(
+        "StarterPlayerScripts",
+        format!("{out_prefix}/StarterPlayer/StarterPlayerScripts/RoGrid"),
     );
-    let mut sp = Map::new();
-    sp.insert("$className".to_string(), json!("StarterPlayer"));
-    sp.insert(unknown_key.to_string(), json!(true));
+    let mut sp = make_service_obj("StarterPlayer", unknown_key);
     sp.insert("StarterPlayerScripts".to_string(), Value::Object(sps));
     tree.insert("StarterPlayer".to_string(), Value::Object(sp));
 
@@ -238,9 +240,6 @@ pub fn build_rojo_project_json_value(
     // Rebase `$path` entries against the emitted project JSON location (`../` for single-place,
     // `../../../` for `.rogrid/places/<id>/*.project.json`, `""` for ejected root project),
     // and never let `[tree]` overwrite RoGrid-managed script or package containers.
-    let has_packages = pm.packages_dir(project_root, config).is_some();
-    let has_server_packages = pm.server_packages_dir(project_root, config).is_some();
-    let has_first = first_layout.is_active();
     if let Some(toml_tree) = &place.tree
         && let Ok(mut json_tree) = serde_json::to_value(toml_tree)
     {
@@ -534,46 +533,30 @@ fn build_scoped_realm_children(
             "children": build_realm_tree(&global_mods, project_root)
         }));
     }
-    if !group_mods.is_empty() {
-        let mut group_children = Vec::new();
-        for (g, mods) in group_mods {
-            group_children.push(json!({
-                "name": g,
-                "className": "Folder",
-                "children": [
-                    {
-                        "name": realm_folder,
-                        "className": "Folder",
-                        "children": build_realm_tree(&mods, project_root)
-                    }
-                ]
-            }));
+    for (container, scoped_mods) in [("Groups", group_mods), ("Places", place_mods)] {
+        if scoped_mods.is_empty() {
+            continue;
         }
+        let children: Vec<Value> = scoped_mods
+            .into_iter()
+            .map(|(scope_id, mods)| {
+                json!({
+                    "name": scope_id,
+                    "className": "Folder",
+                    "children": [
+                        {
+                            "name": realm_folder,
+                            "className": "Folder",
+                            "children": build_realm_tree(&mods, project_root)
+                        }
+                    ]
+                })
+            })
+            .collect();
         out.push(json!({
-            "name": "Groups",
+            "name": container,
             "className": "Folder",
-            "children": group_children
-        }));
-    }
-    if !place_mods.is_empty() {
-        let mut place_children = Vec::new();
-        for (p, mods) in place_mods {
-            place_children.push(json!({
-                "name": p,
-                "className": "Folder",
-                "children": [
-                    {
-                        "name": realm_folder,
-                        "className": "Folder",
-                        "children": build_realm_tree(&mods, project_root)
-                    }
-                ]
-            }));
-        }
-        out.push(json!({
-            "name": "Places",
-            "className": "Folder",
-            "children": place_children
+            "children": children
         }));
     }
     out
@@ -615,73 +598,37 @@ fn build_scoped_net_children(server_mods: &[&ModuleIR], client_mods: &[&ModuleIR
         }),
     ];
 
-    let all_groups: std::collections::BTreeSet<&str> = group_server
-        .keys()
-        .chain(group_client.keys())
-        .copied()
-        .collect();
-    if !all_groups.is_empty() {
+    for (container, stub_prefix, srv_map, cli_map) in [
+        ("Groups", "groups", &group_server, &group_client),
+        ("Places", "places", &place_server, &place_client),
+    ] {
+        let scope_ids: std::collections::BTreeSet<&str> =
+            srv_map.keys().chain(cli_map.keys()).copied().collect();
+        if scope_ids.is_empty() {
+            continue;
+        }
         let mut children = Vec::new();
-        for g in all_groups {
-            let mut g_children = Vec::new();
-            if let Some(mods) = group_server.get(g) {
-                g_children.push(json!({
-                    "name": "Server",
-                    "className": "Folder",
-                    "children": build_net_stub_tree(mods, &format!(".rogrid/stubs/net/groups/{g}/server"))
-                }));
-            }
-            if let Some(mods) = group_client.get(g) {
-                g_children.push(json!({
-                    "name": "Client",
-                    "className": "Folder",
-                    "children": build_net_stub_tree(mods, &format!(".rogrid/stubs/net/groups/{g}/client"))
-                }));
+        for id in scope_ids {
+            let mut scope_children = Vec::new();
+            for (folder, realm, map) in
+                [("Server", "server", srv_map), ("Client", "client", cli_map)]
+            {
+                if let Some(mods) = map.get(id) {
+                    scope_children.push(json!({
+                        "name": folder,
+                        "className": "Folder",
+                        "children": build_net_stub_tree(mods, &format!(".rogrid/stubs/net/{stub_prefix}/{id}/{realm}"))
+                    }));
+                }
             }
             children.push(json!({
-                "name": g,
+                "name": id,
                 "className": "Folder",
-                "children": g_children
+                "children": scope_children
             }));
         }
         out.push(json!({
-            "name": "Groups",
-            "className": "Folder",
-            "children": children
-        }));
-    }
-
-    let all_places: std::collections::BTreeSet<&str> = place_server
-        .keys()
-        .chain(place_client.keys())
-        .copied()
-        .collect();
-    if !all_places.is_empty() {
-        let mut children = Vec::new();
-        for p in all_places {
-            let mut p_children = Vec::new();
-            if let Some(mods) = place_server.get(p) {
-                p_children.push(json!({
-                    "name": "Server",
-                    "className": "Folder",
-                    "children": build_net_stub_tree(mods, &format!(".rogrid/stubs/net/places/{p}/server"))
-                }));
-            }
-            if let Some(mods) = place_client.get(p) {
-                p_children.push(json!({
-                    "name": "Client",
-                    "className": "Folder",
-                    "children": build_net_stub_tree(mods, &format!(".rogrid/stubs/net/places/{p}/client"))
-                }));
-            }
-            children.push(json!({
-                "name": p,
-                "className": "Folder",
-                "children": p_children
-            }));
-        }
-        out.push(json!({
-            "name": "Places",
+            "name": container,
             "className": "Folder",
             "children": children
         }));
@@ -935,6 +882,29 @@ fn model_json_stem(file_name: &str) -> Option<&str> {
     None
 }
 
+fn attach_model_json_children(
+    obj: &mut Map<String, Value>,
+    map: &Map<String, Value>,
+    ctx: &mut WalkCtx<'_>,
+    depth: usize,
+) {
+    let Some(raw_children) = map
+        .get("Children")
+        .or_else(|| map.get("children"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let mut children: Vec<Value> = raw_children
+        .iter()
+        .filter_map(|child_val| build_model_json_child(child_val, ctx, depth + 1))
+        .collect();
+    if !children.is_empty() {
+        sort_sourcemap_children(&mut children);
+        obj.insert("children".to_string(), Value::Array(children));
+    }
+}
+
 fn build_model_json_child(val: &Value, ctx: &mut WalkCtx<'_>, depth: usize) -> Option<Value> {
     if depth > MAX_SOURCEMAP_FS_DEPTH || !ctx.take_node() {
         return None;
@@ -955,22 +925,7 @@ fn build_model_json_child(val: &Value, ctx: &mut WalkCtx<'_>, depth: usize) -> O
     let mut obj = Map::new();
     obj.insert("name".to_string(), json!(name));
     obj.insert("className".to_string(), json!(class_name));
-    if let Some(raw_children) = map
-        .get("Children")
-        .or_else(|| map.get("children"))
-        .and_then(Value::as_array)
-    {
-        let mut children: Vec<Value> = Vec::new();
-        for child_val in raw_children {
-            if let Some(child_node) = build_model_json_child(child_val, ctx, depth + 1) {
-                children.push(child_node);
-            }
-        }
-        if !children.is_empty() {
-            sort_sourcemap_children(&mut children);
-            obj.insert("children".to_string(), Value::Array(children));
-        }
-    }
+    attach_model_json_children(&mut obj, map, ctx, depth);
     Some(Value::Object(obj))
 }
 
@@ -997,22 +952,7 @@ fn build_rojo_model_json_node(
     obj.insert("name".to_string(), json!(node_name));
     obj.insert("className".to_string(), json!(class_name));
     obj.insert("filePaths".to_string(), json!([rel_posix_path(path, ctx)]));
-    if let Some(raw_children) = map
-        .get("Children")
-        .or_else(|| map.get("children"))
-        .and_then(Value::as_array)
-    {
-        let mut children: Vec<Value> = Vec::new();
-        for child_val in raw_children {
-            if let Some(child_node) = build_model_json_child(child_val, ctx, depth + 1) {
-                children.push(child_node);
-            }
-        }
-        if !children.is_empty() {
-            sort_sourcemap_children(&mut children);
-            obj.insert("children".to_string(), Value::Array(children));
-        }
-    }
+    attach_model_json_children(&mut obj, &map, ctx, depth);
     Some(Value::Object(obj))
 }
 
@@ -1506,12 +1446,10 @@ pub fn scan_tree_sourcemap_nodes(project_root: &Path, config: &RoGridConfig) -> 
     scan_tree_sourcemap_nodes_from_value(project_root, config.tree.as_ref())
 }
 
-/// Scans `Packages`, `ServerPackages`, and `[tree.*]` directories (including per-place tree overlay)
-/// into Rojo-compatible sourcemap JSON subtrees.
-pub fn scan_package_sourcemap_nodes_for_place(
+fn scan_package_sourcemap_nodes_with_tree(
     project_root: &Path,
     config: &RoGridConfig,
-    place: &ResolvedPlaceConfig,
+    tree: Option<&toml::Value>,
 ) -> CachedPackageNodes {
     let pm = crate::adapters::create_package_manager(config.package_manager());
     let canon_root = fs::canonicalize(project_root).ok();
@@ -1534,22 +1472,25 @@ pub fn scan_package_sourcemap_nodes_for_place(
         build_rojo_fs_node(&dir, node_name, false, false, &mut ctx, 0).map(Arc::new)
     };
 
-    let packages = pm
-        .packages_dir(project_root, config)
-        .and_then(|d| scan_one(d, "Packages"));
-    let server_packages = pm
-        .server_packages_dir(project_root, config)
-        .and_then(|d| scan_one(d, "ServerPackages"));
-    let tree_nodes = Arc::new(scan_tree_sourcemap_nodes_from_value(
-        project_root,
-        place.tree.as_ref(),
-    ));
-
     CachedPackageNodes {
-        packages,
-        server_packages,
-        tree_nodes,
+        packages: pm
+            .packages_dir(project_root, config)
+            .and_then(|d| scan_one(d, "Packages")),
+        server_packages: pm
+            .server_packages_dir(project_root, config)
+            .and_then(|d| scan_one(d, "ServerPackages")),
+        tree_nodes: Arc::new(scan_tree_sourcemap_nodes_from_value(project_root, tree)),
     }
+}
+
+/// Scans `Packages`, `ServerPackages`, and `[tree.*]` directories (including per-place tree overlay)
+/// into Rojo-compatible sourcemap JSON subtrees.
+pub fn scan_package_sourcemap_nodes_for_place(
+    project_root: &Path,
+    config: &RoGridConfig,
+    place: &ResolvedPlaceConfig,
+) -> CachedPackageNodes {
+    scan_package_sourcemap_nodes_with_tree(project_root, config, place.tree.as_ref())
 }
 
 /// Scans `Packages`, `ServerPackages`, and global `[tree.*]` directories into Rojo-compatible sourcemap JSON subtrees.
@@ -1560,37 +1501,7 @@ pub fn scan_package_sourcemap_nodes(
     if let Ok(place) = config.default_or_single_place() {
         scan_package_sourcemap_nodes_for_place(project_root, config, &place)
     } else {
-        let pm = crate::adapters::create_package_manager(config.package_manager());
-        let canon_root = fs::canonicalize(project_root).ok();
-        let scan_one = |dir: PathBuf, node_name: &str| -> Option<Arc<Value>> {
-            let canon_pkg = fs::canonicalize(&dir).ok();
-            let mut ctx = WalkCtx {
-                project_root,
-                canon_root: canon_root.as_deref(),
-                canon_pkg_root: canon_pkg.as_deref(),
-                active_dirs: HashSet::new(),
-                visited_symlinks: HashSet::new(),
-                remaining_nodes: MAX_SOURCEMAP_PACKAGE_NODES,
-                remaining_json_bytes: MAX_SOURCEMAP_TOTAL_JSON_BYTES,
-            };
-            if let Some(cp) = &canon_pkg {
-                ctx.active_dirs.insert(cp.clone());
-                ctx.visited_symlinks.insert(cp.clone());
-            }
-            build_rojo_fs_node(&dir, node_name, false, false, &mut ctx, 0).map(Arc::new)
-        };
-        let packages = pm
-            .packages_dir(project_root, config)
-            .and_then(|d| scan_one(d, "Packages"));
-        let server_packages = pm
-            .server_packages_dir(project_root, config)
-            .and_then(|d| scan_one(d, "ServerPackages"));
-        let tree_nodes = Arc::new(scan_tree_sourcemap_nodes(project_root, config));
-        CachedPackageNodes {
-            packages,
-            server_packages,
-            tree_nodes,
-        }
+        scan_package_sourcemap_nodes_with_tree(project_root, config, config.tree.as_ref())
     }
 }
 

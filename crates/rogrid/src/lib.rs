@@ -239,18 +239,63 @@ pub fn check_project(project_root: &Path) -> Result<CheckResult, Vec<Diagnostic>
     check_project_for_place(project_root, None)
 }
 
+fn load_and_validate_config(project_root: &Path) -> Result<RoGridConfig, Vec<Diagnostic>> {
+    let config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
+    let tree_diags = config.validate_tree_targets_exist(project_root);
+    if !tree_diags.is_empty() {
+        return Err(tree_diags);
+    }
+    Ok(config)
+}
+
+fn resolve_target_places(
+    config: &RoGridConfig,
+    project_root: &Path,
+    place_filter: Option<&str>,
+) -> Result<Vec<ResolvedPlaceConfig>, Vec<Diagnostic>> {
+    if let Some(id) = place_filter {
+        Ok(vec![
+            config
+                .resolve_place(Some(id), project_root)
+                .map_err(|d| vec![d])?,
+        ])
+    } else {
+        Ok(config.all_resolved_places())
+    }
+}
+
+fn live_dev_emit_output(project_root: &Path, place: &ResolvedPlaceConfig) -> EmitOutput {
+    let rogrid_dir = project_root.join(".rogrid");
+    EmitOutput {
+        out_dir: place.dev_out_dir(project_root),
+        stubs_dir: rogrid_dir.join("stubs"),
+        project_json: place.dev_project_json_path(project_root),
+        sourcemap_json: rogrid_dir.join("sourcemap.json"),
+        rogrid_dir,
+    }
+}
+
+fn place_ir_for(
+    full_ir: &ProjectIR,
+    place: &ResolvedPlaceConfig,
+    place_world: world::WorldData,
+) -> ProjectIR {
+    if place.is_multi_place {
+        full_ir.filter_for_place(place, place_world)
+    } else {
+        let mut ir = full_ir.clone();
+        ir.world = place_world;
+        ir
+    }
+}
+
 /// Runs `rogrid check`, optionally focusing on one place ID in multi-place projects.
 /// Always validates ALL scopes/places in `rogrid.toml` so cross-place errors are never missed.
 pub fn check_project_for_place(
     project_root: &Path,
     place_filter: Option<&str>,
 ) -> Result<CheckResult, Vec<Diagnostic>> {
-    let config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
-    let tree_diags = config.validate_tree_targets_exist(project_root);
-    if !tree_diags.is_empty() {
-        return Err(tree_diags);
-    }
-
+    let config = load_and_validate_config(project_root)?;
     let full_ir = parser::parse_project_with_wire_override(project_root, &config, None)?;
 
     if !config.is_multi_place() {
@@ -265,19 +310,12 @@ pub fn check_project_for_place(
         let place = config.default_or_single_place().map_err(|d| vec![d])?;
         let emitted = if is_dev_lock_live(&place.companion_lock_path(project_root)) {
             emitter::emit_editor_files(&full_ir, &config, &place, None).map_err(|d| vec![d])?;
-            EmitOutput {
-                rogrid_dir: project_root.join(".rogrid"),
-                out_dir: place.dev_out_dir(project_root),
-                stubs_dir: project_root.join(".rogrid").join("stubs"),
-                project_json: place.dev_project_json_path(project_root),
-                sourcemap_json: project_root.join(".rogrid").join("sourcemap.json"),
-            }
+            live_dev_emit_output(project_root, &place)
         } else {
             let dev_meta = DevBootMeta {
                 build_id: 1,
                 place_name: Some(&place.id),
-                companion_port: None,
-                keys: None,
+                ..Default::default()
             };
             emitter::emit_place_with_options(
                 &full_ir,
@@ -304,15 +342,7 @@ pub fn check_project_for_place(
     }
 
     // Multi-place mode: validate & emit for requested place or all places.
-    let target_places: Vec<ResolvedPlaceConfig> = if let Some(id) = place_filter {
-        vec![
-            config
-                .resolve_place(Some(id), project_root)
-                .map_err(|d| vec![d])?,
-        ]
-    } else {
-        config.all_resolved_places()
-    };
+    let target_places = resolve_target_places(&config, project_root, place_filter)?;
 
     // Always use `default_editor_place` for the union root sourcemap so its `[tree]` overlay
     // stays consistent with `full_ir.world.services`.
@@ -335,19 +365,12 @@ pub fn check_project_for_place(
                 None,
             )
             .map_err(|d| vec![d])?;
-            EmitOutput {
-                rogrid_dir: project_root.join(".rogrid"),
-                out_dir: place.dev_out_dir(project_root),
-                stubs_dir: project_root.join(".rogrid").join("stubs"),
-                project_json: place.dev_project_json_path(project_root),
-                sourcemap_json: project_root.join(".rogrid").join("sourcemap.json"),
-            }
+            live_dev_emit_output(project_root, place)
         } else {
             let dev_meta = DevBootMeta {
                 build_id: 1,
                 place_name: Some(&place.id),
-                companion_port: None,
-                keys: None,
+                ..Default::default()
             };
             emitter::emit_place_with_options(
                 &place_ir,
@@ -480,11 +503,7 @@ pub fn check_place_with_packages(
     allow_local: bool,
     cached_packages: Option<&crate::emitter::project::CachedPackageNodes>,
 ) -> Result<CheckResult, Vec<Diagnostic>> {
-    let mut config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
-    let tree_diags = config.validate_tree_targets_exist(project_root);
-    if !tree_diags.is_empty() {
-        return Err(tree_diags);
-    }
+    let mut config = load_and_validate_config(project_root)?;
     if let Some(wire) = wire_override {
         config.network.wire = wire;
     }
@@ -512,13 +531,7 @@ pub fn check_place_with_packages(
         full_ir.world.services = place_world.services.clone();
     }
 
-    let place_ir = if place.is_multi_place {
-        full_ir.filter_for_place(&place, place_world)
-    } else {
-        let mut ir = full_ir.clone();
-        ir.world = place_world;
-        ir
-    };
+    let place_ir = place_ir_for(&full_ir, &place, place_world);
 
     let effective_meta = DevBootMeta {
         build_id: dev_meta.build_id,
@@ -569,21 +582,8 @@ pub fn build_places(
     output_override: Option<PathBuf>,
     force: bool,
 ) -> Result<MultiBuildResult, Vec<Diagnostic>> {
-    let config = RoGridConfig::load_from_dir(project_root).map_err(|d| vec![d])?;
-    let tree_diags = config.validate_tree_targets_exist(project_root);
-    if !tree_diags.is_empty() {
-        return Err(tree_diags);
-    }
-
-    let target_places: Vec<ResolvedPlaceConfig> = if let Some(id) = place_filter {
-        vec![
-            config
-                .resolve_place(Some(id), project_root)
-                .map_err(|d| vec![d])?,
-        ]
-    } else {
-        config.all_resolved_places()
-    };
+    let config = load_and_validate_config(project_root)?;
+    let target_places = resolve_target_places(&config, project_root, place_filter)?;
 
     if output_override.is_some() && target_places.len() > 1 {
         return Err(vec![
@@ -630,13 +630,7 @@ pub fn build_places(
     for (place, output_path) in planned_outputs {
         let place_world =
             world::load_world_data_for_place(project_root, &config, &place).map_err(|d| vec![d])?;
-        let place_ir = if place.is_multi_place {
-            full_ir.filter_for_place(&place, place_world)
-        } else {
-            let mut ir = full_ir.clone();
-            ir.world = place_world;
-            ir
-        };
+        let place_ir = place_ir_for(&full_ir, &place, place_world);
 
         let emitted = emitter::emit_place_with_options(
             &place_ir,

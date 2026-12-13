@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use full_moon::ast::luau::{
     GenericParameterInfo, IndexedTypeInfo, TypeDeclaration, TypeFieldKey, TypeInfo,
@@ -68,9 +68,10 @@ pub struct TypeResolveResult {
     pub used_local_alias: bool,
 }
 
-pub fn token_span(tok: &TokenReference) -> SourceSpan {
-    let start = tok.token().start_position();
-    let end = tok.token().end_position();
+fn span_from_positions(
+    start: full_moon::tokenizer::Position,
+    end: full_moon::tokenizer::Position,
+) -> SourceSpan {
     let len = if end.line() == start.line() {
         end.character().saturating_sub(start.character()).max(1)
     } else {
@@ -79,14 +80,13 @@ pub fn token_span(tok: &TokenReference) -> SourceSpan {
     SourceSpan::new(start.line(), start.character(), len)
 }
 
+pub fn token_span(tok: &TokenReference) -> SourceSpan {
+    span_from_positions(tok.token().start_position(), tok.token().end_position())
+}
+
 pub fn node_span(node: &impl Node) -> Option<SourceSpan> {
     let (start, end) = node.range()?;
-    let len = if end.line() == start.line() {
-        end.character().saturating_sub(start.character()).max(1)
-    } else {
-        1
-    };
-    Some(SourceSpan::new(start.line(), start.character(), len))
+    Some(span_from_positions(start, end))
 }
 
 pub fn extract_ident(tok: &TokenReference) -> String {
@@ -131,42 +131,75 @@ pub fn register_type_decl(table: &mut ModuleTypeTable, decl: &TypeDeclaration, i
     );
 }
 
+fn make_type_err(
+    file: &Path,
+    span: Option<SourceSpan>,
+    code: &'static str,
+    msg: impl Into<String>,
+    help: Option<&str>,
+) -> Diagnostic {
+    let mut d = Diagnostic::error(code, msg).with_file(file.to_path_buf());
+    if let Some(s) = span {
+        d = d.with_span(s);
+    }
+    if let Some(h) = help {
+        d = d.with_help(h);
+    }
+    d
+}
+
+struct ResolveCtx<'a> {
+    index: &'a TypeIndex,
+    visiting: HashSet<String>,
+    used_shared_imports: BTreeMap<String, String>,
+    used_local_alias: bool,
+    budget: usize,
+}
+
+struct ResolveScope<'a> {
+    key: &'a (Scope, Realm, String),
+    file: &'a Path,
+    env: &'a BTreeMap<String, TypeIR>,
+    record_imports: bool,
+}
+
 pub fn resolve_type_info(
     index: &TypeIndex,
     current_key: &(Scope, Realm, String),
     type_info: &TypeInfo,
-    source_file: &PathBuf,
+    source_file: &Path,
 ) -> Result<TypeResolveResult, Diagnostic> {
-    let mut visiting = HashSet::new();
-    let mut used_shared_imports = BTreeMap::new();
-    let mut used_local_alias = false;
-    let mut budget = MAX_RESOLVED_TYPE_NODES;
-    let empty_env = BTreeMap::new();
-    let ty = resolve_inner(
+    let mut ctx = ResolveCtx {
         index,
-        current_key,
-        type_info,
-        source_file,
-        &empty_env,
-        &mut visiting,
-        &mut used_shared_imports,
-        &mut used_local_alias,
-        true,
-        &mut budget,
-    )?;
+        visiting: HashSet::new(),
+        used_shared_imports: BTreeMap::new(),
+        used_local_alias: false,
+        budget: MAX_RESOLVED_TYPE_NODES,
+    };
+    let empty_env = BTreeMap::new();
+    let scope = ResolveScope {
+        key: current_key,
+        file: source_file,
+        env: &empty_env,
+        record_imports: true,
+    };
+    let ty = ctx.resolve(&scope, type_info)?;
     Ok(TypeResolveResult {
         ty,
-        used_shared_imports,
-        used_local_alias,
+        used_shared_imports: ctx.used_shared_imports,
+        used_local_alias: ctx.used_local_alias,
     })
 }
 
 fn try_resolve_roblox_datatype(
     name: &str,
-    make_err: &impl Fn(&'static str, String, Option<&str>) -> Diagnostic,
+    file: &Path,
+    span: Option<SourceSpan>,
 ) -> Option<Result<TypeIR, Diagnostic>> {
     if is_unreplicable_datatype(name) {
-        return Some(Err(make_err(
+        return Some(Err(make_type_err(
+            file,
+            span,
             codes::TYPE_UNSUPPORTED,
             format!("Roblox datatype `{name}` cannot be replicated across Roblox remotes"),
             Some("replace it with a serializable Luau or Roblox datatype"),
@@ -306,799 +339,610 @@ fn merge_record_fields(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_decl_instantiation(
-    index: &TypeIndex,
-    caller_key: &(Scope, Realm, String),
-    caller_file: &PathBuf,
-    caller_env: &BTreeMap<String, TypeIR>,
-    target_key: &(Scope, Realm, String),
-    target_file: &PathBuf,
-    decl: &StoredTypeDecl,
-    type_name: &str,
-    display_name: &str,
-    type_args: Option<&Punctuated<TypeInfo>>,
-    span: Option<SourceSpan>,
-    visiting: &mut HashSet<String>,
-    used_shared_imports: &mut BTreeMap<String, String>,
-    used_local_alias: &mut bool,
-    record_imports: bool,
-    budget: &mut usize,
-) -> Result<TypeIR, Diagnostic> {
-    let make_err = |code: &'static str, msg: String, help: Option<&str>| {
-        let mut d = Diagnostic::error(code, msg).with_file(caller_file.clone());
-        if let Some(s) = span {
-            d = d.with_span(s);
-        }
-        if let Some(h) = help {
-            d = d.with_help(h);
-        }
-        d
-    };
-    let attach_instantiation_note = |diag: Diagnostic| -> Diagnostic {
-        let caller_path = caller_file.display().to_string().replace('\\', "/");
-        let loc = match span {
-            Some(s) => format!("{caller_path}:{}", s.line),
-            None => caller_path,
-        };
-        let inst_note = format!("while instantiating `{display_name}` at {loc}");
-        match diag.note.as_deref() {
-            Some(existing) => {
-                let combined = format!("{existing}; {inst_note}");
-                diag.with_note(combined)
-            }
-            None => diag.with_note(inst_note),
-        }
-    };
-
-    if decl.has_generic_pack {
-        return Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            format!(
-                "generic pack parameters (`T...`) on type `{display_name}` are not supported in RoGrid network endpoints"
-            ),
-            Some("use fixed generic type parameters like `Result<T>` instead"),
-        ));
-    }
-
-    let provided: Vec<&TypeInfo> = type_args.map(|g| g.iter().collect()).unwrap_or_default();
-
-    if decl.generic_params.is_empty() {
-        if type_args.is_some() {
-            return Err(make_err(
-                codes::TYPE_UNSUPPORTED,
-                format!("type `{display_name}` does not take generic type arguments"),
-                Some("remove the `<...>` type arguments"),
-            ));
-        }
-    } else {
-        let mut seen_params = HashSet::with_capacity(decl.generic_params.len());
-        for p in &decl.generic_params {
-            if !seen_params.insert(p.name.as_str()) {
-                let diag = Diagnostic::error(
-                    codes::TYPE_UNSUPPORTED,
-                    format!(
-                        "generic type `{display_name}` declares duplicate type parameter `{}`",
-                        p.name
-                    ),
-                )
-                .with_file(target_file.clone())
-                .with_span(p.span);
-                return Err(attach_instantiation_note(diag));
-            }
-        }
-        if provided.len() > decl.generic_params.len() {
-            return Err(make_err(
+impl<'a> ResolveCtx<'a> {
+    fn consume_budget(
+        &mut self,
+        cost: usize,
+        file: &Path,
+        span: Option<SourceSpan>,
+    ) -> Result<(), Diagnostic> {
+        if self.budget < cost {
+            return Err(make_type_err(
+                file,
+                span,
                 codes::TYPE_UNSUPPORTED,
                 format!(
-                    "generic type `{display_name}` expects at most {} type argument(s), found {}",
-                    decl.generic_params.len(),
-                    provided.len()
+                    "type expansion exceeded maximum complexity limit ({MAX_RESOLVED_TYPE_NODES} nodes)"
+                ),
+                Some("simplify deeply nested generic or intersection type aliases"),
+            ));
+        }
+        self.budget -= cost;
+        Ok(())
+    }
+
+    fn instantiate(
+        &mut self,
+        caller: &ResolveScope<'_>,
+        target_key: &(Scope, Realm, String),
+        type_name: &str,
+        display_name: &str,
+        type_args: Option<&Punctuated<TypeInfo>>,
+        span: Option<SourceSpan>,
+    ) -> Result<TypeIR, Diagnostic> {
+        let target_mod = &self.index.modules[target_key];
+        let target_file = &target_mod.file;
+        let decl = &target_mod.types[type_name];
+        let err = |code, msg: String, help| make_type_err(caller.file, span, code, msg, help);
+        let attach_instantiation_note = |diag: Diagnostic| -> Diagnostic {
+            let caller_path = caller.file.display().to_string().replace('\\', "/");
+            let loc = match span {
+                Some(s) => format!("{caller_path}:{}", s.line),
+                None => caller_path,
+            };
+            let inst_note = format!("while instantiating `{display_name}` at {loc}");
+            let note = match diag.note.as_deref() {
+                Some(existing) => format!("{existing}; {inst_note}"),
+                None => inst_note,
+            };
+            diag.with_note(note)
+        };
+
+        if decl.has_generic_pack {
+            return Err(err(
+                codes::TYPE_UNSUPPORTED,
+                format!(
+                    "generic pack parameters (`T...`) on type `{display_name}` are not supported in RoGrid network endpoints"
+                ),
+                Some("use fixed generic type parameters like `Result<T>` instead"),
+            ));
+        }
+
+        let provided: Vec<&TypeInfo> = type_args.map(|g| g.iter().collect()).unwrap_or_default();
+
+        if decl.generic_params.is_empty() {
+            if type_args.is_some() {
+                return Err(err(
+                    codes::TYPE_UNSUPPORTED,
+                    format!("type `{display_name}` does not take generic type arguments"),
+                    Some("remove the `<...>` type arguments"),
+                ));
+            }
+        } else {
+            let mut seen_params = HashSet::with_capacity(decl.generic_params.len());
+            for p in &decl.generic_params {
+                if !seen_params.insert(p.name.as_str()) {
+                    let diag = make_type_err(
+                        target_file,
+                        Some(p.span),
+                        codes::TYPE_UNSUPPORTED,
+                        format!(
+                            "generic type `{display_name}` declares duplicate type parameter `{}`",
+                            p.name
+                        ),
+                        None,
+                    );
+                    return Err(attach_instantiation_note(diag));
+                }
+            }
+            if provided.len() > decl.generic_params.len() {
+                return Err(err(
+                    codes::TYPE_UNSUPPORTED,
+                    format!(
+                        "generic type `{display_name}` expects at most {} type argument(s), found {}",
+                        decl.generic_params.len(),
+                        provided.len()
+                    ),
+                    None,
+                ));
+            }
+        }
+
+        // Resolve caller-supplied type arguments in the caller's scope BEFORE inserting
+        // `visit_key` into `visiting`, so nested non-recursive instantiations like
+        // `Box<Box<number>>` resolve cleanly while true recursion is still rejected.
+        let mut resolved_args = Vec::with_capacity(provided.len());
+        for arg in provided {
+            resolved_args.push(self.resolve(caller, arg)?);
+        }
+
+        let visit_key = format!(
+            "{}:{}:{}::{}",
+            target_key.0.canonical_module_key(&target_key.2),
+            target_key.1.as_str(),
+            target_key.2,
+            type_name
+        );
+        if !self.visiting.insert(visit_key.clone()) {
+            return Err(err(
+                codes::TYPE_UNSUPPORTED,
+                format!(
+                    "recursive type alias `{display_name}` is not supported in RoGrid endpoints"
                 ),
                 None,
             ));
         }
-    }
 
-    // Resolve caller-supplied type arguments in the caller's scope BEFORE inserting
-    // `visit_key` into `visiting`, so nested non-recursive instantiations like
-    // `Box<Box<number>>` resolve cleanly while true recursion is still rejected.
-    let mut resolved_args = Vec::with_capacity(provided.len());
-    for arg in provided {
-        resolved_args.push(resolve_inner(
-            index,
-            caller_key,
-            arg,
-            caller_file,
-            caller_env,
-            visiting,
-            used_shared_imports,
-            used_local_alias,
-            record_imports,
-            budget,
-        )?);
-    }
-
-    let visit_key = format!(
-        "{}:{}:{}::{}",
-        target_key.0.canonical_module_key(&target_key.2),
-        target_key.1.as_str(),
-        target_key.2,
-        type_name
-    );
-    if !visiting.insert(visit_key.clone()) {
-        return Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            format!("recursive type alias `{display_name}` is not supported in RoGrid endpoints"),
-            None,
-        ));
-    }
-
-    let mut callee_env = BTreeMap::new();
-    for (idx, param) in decl.generic_params.iter().enumerate() {
-        if let Some(arg_ty) = resolved_args.get(idx) {
-            callee_env.insert(param.name.clone(), arg_ty.clone());
-        } else if let Some(default_ty) = &param.default {
-            match resolve_inner(
-                index,
-                target_key,
-                default_ty,
-                target_file,
-                &callee_env,
-                visiting,
-                used_shared_imports,
-                used_local_alias,
-                false,
-                budget,
-            ) {
-                Ok(ty) => {
-                    callee_env.insert(param.name.clone(), ty);
+        let mut callee_env = BTreeMap::new();
+        for (idx, param) in decl.generic_params.iter().enumerate() {
+            if let Some(arg_ty) = resolved_args.get(idx) {
+                callee_env.insert(param.name.clone(), arg_ty.clone());
+            } else if let Some(default_ty) = &param.default {
+                let default_scope = ResolveScope {
+                    key: target_key,
+                    file: target_file.as_path(),
+                    env: &callee_env,
+                    record_imports: false,
+                };
+                match self.resolve(&default_scope, default_ty) {
+                    Ok(ty) => {
+                        callee_env.insert(param.name.clone(), ty);
+                    }
+                    Err(e) => {
+                        self.visiting.remove(&visit_key);
+                        return Err(attach_instantiation_note(e));
+                    }
                 }
-                Err(err) => {
-                    visiting.remove(&visit_key);
-                    return Err(attach_instantiation_note(err));
-                }
+            } else {
+                self.visiting.remove(&visit_key);
+                let required = decl
+                    .generic_params
+                    .iter()
+                    .filter(|p| p.default.is_none())
+                    .count();
+                return Err(err(
+                    codes::TYPE_UNSUPPORTED,
+                    format!(
+                        "generic type `{display_name}` requires at least {required} type argument(s), found {}",
+                        resolved_args.len()
+                    ),
+                    Some("supply the required type arguments, e.g. `Result<MyType>`"),
+                ));
             }
+        }
+
+        let callee_scope = ResolveScope {
+            key: target_key,
+            file: target_file.as_path(),
+            env: &callee_env,
+            record_imports: false,
+        };
+        let res = self.resolve(&callee_scope, &decl.type_info);
+        self.visiting.remove(&visit_key);
+        if !decl.generic_params.is_empty() {
+            res.map_err(attach_instantiation_note)
         } else {
-            visiting.remove(&visit_key);
-            let required = decl
-                .generic_params
-                .iter()
-                .filter(|p| p.default.is_none())
-                .count();
-            return Err(make_err(
-                codes::TYPE_UNSUPPORTED,
-                format!(
-                    "generic type `{display_name}` requires at least {required} type argument(s), found {}",
-                    resolved_args.len()
-                ),
-                Some("supply the required type arguments, e.g. `Result<MyType>`"),
-            ));
+            res
         }
     }
 
-    let res = resolve_inner(
-        index,
-        target_key,
-        &decl.type_info,
-        target_file,
-        &callee_env,
-        visiting,
-        used_shared_imports,
-        used_local_alias,
-        false,
-        budget,
-    );
-    visiting.remove(&visit_key);
-    if !decl.generic_params.is_empty() {
-        res.map_err(attach_instantiation_note)
-    } else {
-        res
-    }
-}
+    fn resolve(
+        &mut self,
+        scope: &ResolveScope<'_>,
+        type_info: &TypeInfo,
+    ) -> Result<TypeIR, Diagnostic> {
+        let index = self.index;
+        let span = node_span(type_info);
+        let err = |code, msg: String, help| make_type_err(scope.file, span, code, msg, help);
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_inner(
-    index: &TypeIndex,
-    current_key: &(Scope, Realm, String),
-    type_info: &TypeInfo,
-    source_file: &PathBuf,
-    type_env: &BTreeMap<String, TypeIR>,
-    visiting: &mut HashSet<String>,
-    used_shared_imports: &mut BTreeMap<String, String>,
-    used_local_alias: &mut bool,
-    record_imports: bool,
-    budget: &mut usize,
-) -> Result<TypeIR, Diagnostic> {
-    let span = node_span(type_info);
-    let make_err = |code: &'static str, msg: String, help: Option<&str>| {
-        let mut d = Diagnostic::error(code, msg).with_file(source_file.clone());
-        if let Some(s) = span {
-            d = d.with_span(s);
-        }
-        if let Some(h) = help {
-            d = d.with_help(h);
-        }
-        d
-    };
+        self.consume_budget(1, scope.file, span)?;
 
-    if *budget == 0 {
-        return Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            format!(
-                "type expansion exceeded maximum complexity limit ({MAX_RESOLVED_TYPE_NODES} nodes)"
-            ),
-            Some("simplify deeply nested generic or intersection type aliases"),
-        ));
-    }
-    *budget -= 1;
-
-    match type_info {
-        TypeInfo::Basic(tok) => {
-            let name = extract_ident(tok);
-            // 0. Bound generic type parameter in current type alias scope (shadows builtins)
-            if let Some(bound) = type_env.get(&name) {
-                let extra_cost = type_ir_node_count(bound).saturating_sub(1);
-                if *budget < extra_cost {
-                    return Err(make_err(
+        match type_info {
+            TypeInfo::Basic(tok) => {
+                let name = extract_ident(tok);
+                // 0. Bound generic type parameter in current type alias scope (shadows builtins)
+                if let Some(bound) = scope.env.get(&name) {
+                    let extra_cost = type_ir_node_count(bound).saturating_sub(1);
+                    self.consume_budget(extra_cost, scope.file, span)?;
+                    return Ok(bound.clone());
+                }
+                match name.as_str() {
+                    "boolean" => Ok(TypeIR::Boolean),
+                    "number" => Ok(TypeIR::Number),
+                    "string" => Ok(TypeIR::String),
+                    "buffer" => Ok(TypeIR::Buffer),
+                    "nil" => Ok(TypeIR::Nil),
+                    "any" | "unknown" | "never" | "thread" | "userdata" => Err(err(
                         codes::TYPE_UNSUPPORTED,
                         format!(
-                            "type expansion exceeded maximum complexity limit ({MAX_RESOLVED_TYPE_NODES} nodes)"
+                            "type `{name}` is not allowed in RoGrid network endpoint signatures"
                         ),
-                        Some("simplify deeply nested generic or intersection type aliases"),
-                    ));
-                }
-                *budget -= extra_cost;
-                return Ok(bound.clone());
-            }
-            match name.as_str() {
-                "boolean" => Ok(TypeIR::Boolean),
-                "number" => Ok(TypeIR::Number),
-                "string" => Ok(TypeIR::String),
-                "buffer" => Ok(TypeIR::Buffer),
-                "nil" => Ok(TypeIR::Nil),
-                "any" | "unknown" | "never" | "thread" | "userdata" => Err(make_err(
-                    codes::TYPE_UNSUPPORTED,
-                    format!("type `{name}` is not allowed in RoGrid network endpoint signatures"),
-                    Some("replace it with a concrete, runtime-validatable Luau or Roblox type"),
-                )),
-                _ => {
-                    // 1. Local type alias in current module
-                    if let Some(mod_table) = index.modules.get(current_key)
-                        && let Some(decl) = mod_table.types.get(&name)
-                    {
-                        if record_imports {
-                            *used_local_alias = true;
+                        Some("replace it with a concrete, runtime-validatable Luau or Roblox type"),
+                    )),
+                    _ => {
+                        // 1. Local type alias in current module
+                        if let Some(mod_table) = index.modules.get(scope.key)
+                            && mod_table.types.contains_key(&name)
+                        {
+                            if scope.record_imports {
+                                self.used_local_alias = true;
+                            }
+                            return self.instantiate(scope, scope.key, &name, &name, None, span);
                         }
-                        return resolve_decl_instantiation(
-                            index,
-                            current_key,
-                            source_file,
-                            type_env,
-                            current_key,
-                            &mod_table.file,
-                            decl,
-                            &name,
-                            &name,
-                            None,
-                            span,
-                            visiting,
-                            used_shared_imports,
-                            used_local_alias,
-                            record_imports,
-                            budget,
-                        );
-                    }
 
-                    // 2. Roblox DataType (Vector3, CFrame, Color3, Content, UDim2, etc.)
-                    if let Some(res) = try_resolve_roblox_datatype(&name, &make_err) {
-                        return res;
-                    }
+                        // 2. Roblox DataType (Vector3, CFrame, Color3, Content, UDim2, etc.)
+                        if let Some(res) = try_resolve_roblox_datatype(&name, scope.file, span) {
+                            return res;
+                        }
 
-                    // 3. Roblox Instance class (Player, BasePart, Model, Instance, etc.)
-                    if roblox_api::is_class(&name) {
-                        return Ok(TypeIR::RobloxInstance(name));
-                    }
+                        // 3. Roblox Instance class (Player, BasePart, Model, Instance, etc.)
+                        if roblox_api::is_class(&name) {
+                            return Ok(TypeIR::RobloxInstance(name));
+                        }
 
-                    Err(make_err(
-                        codes::TYPE_UNRESOLVED,
-                        format!("unknown or unresolved type `{name}`"),
-                        Some(
-                            "define a local `type`, import an exported type from `@shared/*`, or use a valid Roblox class/datatype",
-                        ),
-                    ))
+                        Err(err(
+                            codes::TYPE_UNRESOLVED,
+                            format!("unknown or unresolved type `{name}`"),
+                            Some(
+                                "define a local `type`, import an exported type from `@shared/*`, or use a valid Roblox class/datatype",
+                            ),
+                        ))
+                    }
                 }
             }
-        }
 
-        TypeInfo::String(tok) => {
-            let s = unquote_string_token(tok).unwrap_or_else(|| extract_ident(tok));
-            Ok(TypeIR::LiteralString(s))
-        }
-
-        TypeInfo::Boolean(tok) => {
-            let b = extract_ident(tok) == "true";
-            Ok(TypeIR::LiteralBool(b))
-        }
-
-        TypeInfo::Optional { base, .. } => {
-            let inner = resolve_inner(
-                index,
-                current_key,
-                base,
-                source_file,
-                type_env,
-                visiting,
-                used_shared_imports,
-                used_local_alias,
-                record_imports,
-                budget,
-            )?;
-            Ok(match inner {
-                TypeIR::Optional(_) => inner,
-                other => TypeIR::Optional(Box::new(other)),
-            })
-        }
-
-        TypeInfo::Array { type_info, .. } => {
-            let elem = resolve_inner(
-                index,
-                current_key,
-                type_info,
-                source_file,
-                type_env,
-                visiting,
-                used_shared_imports,
-                used_local_alias,
-                record_imports,
-                budget,
-            )?;
-            Ok(TypeIR::Array(Box::new(elem)))
-        }
-
-        TypeInfo::Table { fields, .. } => {
-            if fields.is_empty() {
-                return Ok(TypeIR::Record(Vec::new()));
+            TypeInfo::String(tok) => {
+                let s = unquote_string_token(tok).unwrap_or_else(|| extract_ident(tok));
+                Ok(TypeIR::LiteralString(s))
             }
 
-            let mut record_fields: Vec<RecordField> = Vec::new();
-            let mut map_sig: Option<(TypeIR, TypeIR)> = None;
+            TypeInfo::Boolean(tok) => Ok(TypeIR::LiteralBool(extract_ident(tok) == "true")),
 
-            for field in fields.iter() {
-                let access = match field.access().map(extract_ident).as_deref() {
-                    Some("read") => PropertyAccess::Read,
-                    Some("write") => PropertyAccess::Write,
-                    _ => PropertyAccess::ReadWrite,
-                };
+            TypeInfo::Optional { base, .. } => {
+                let inner = self.resolve(scope, base)?;
+                Ok(match inner {
+                    TypeIR::Optional(_) => inner,
+                    other => TypeIR::Optional(Box::new(other)),
+                })
+            }
 
-                match field.key() {
-                    TypeFieldKey::Name(name_tok) => {
-                        if map_sig.is_some() {
-                            return Err(make_err(
-                                codes::TYPE_UNSUPPORTED,
-                                "cannot mix named fields and `[key]: value` indexers in a single validated table type".to_string(),
-                                Some("split into either a record table or a map table"),
-                            ));
+            TypeInfo::Array { type_info, .. } => {
+                Ok(TypeIR::Array(Box::new(self.resolve(scope, type_info)?)))
+            }
+
+            TypeInfo::Table { fields, .. } => {
+                if fields.is_empty() {
+                    return Ok(TypeIR::Record(Vec::new()));
+                }
+
+                let mut record_fields: Vec<RecordField> = Vec::new();
+                let mut map_sig: Option<(TypeIR, TypeIR)> = None;
+
+                for field in fields.iter() {
+                    let access = match field.access().map(extract_ident).as_deref() {
+                        Some("read") => PropertyAccess::Read,
+                        Some("write") => PropertyAccess::Write,
+                        _ => PropertyAccess::ReadWrite,
+                    };
+
+                    match field.key() {
+                        TypeFieldKey::Name(name_tok) => {
+                            if map_sig.is_some() {
+                                return Err(err(
+                                    codes::TYPE_UNSUPPORTED,
+                                    "cannot mix named fields and `[key]: value` indexers in a single validated table type".to_string(),
+                                    Some("split into either a record table or a map table"),
+                                ));
+                            }
+                            let field_ty = self.resolve(scope, field.value())?;
+                            record_fields.push(RecordField {
+                                name: extract_ident(name_tok),
+                                ty: field_ty,
+                                access,
+                            });
                         }
-                        let field_name = extract_ident(name_tok);
-                        let field_ty = resolve_inner(
-                            index,
-                            current_key,
-                            field.value(),
-                            source_file,
-                            type_env,
-                            visiting,
-                            used_shared_imports,
-                            used_local_alias,
-                            record_imports,
-                            budget,
-                        )?;
-                        record_fields.push(RecordField {
-                            name: field_name,
-                            ty: field_ty,
-                            access,
-                        });
-                    }
-                    TypeFieldKey::IndexSignature { inner, .. } => {
-                        if !record_fields.is_empty() || map_sig.is_some() {
-                            return Err(make_err(
+                        TypeFieldKey::IndexSignature { inner, .. } => {
+                            if !record_fields.is_empty() || map_sig.is_some() {
+                                return Err(err(
+                                    codes::TYPE_UNSUPPORTED,
+                                    "only a single `[key]: value` index signature is supported per map type".to_string(),
+                                    None,
+                                ));
+                            }
+                            let key_ty = self.resolve(scope, inner)?;
+                            let val_ty = self.resolve(scope, field.value())?;
+                            map_sig = Some((key_ty, val_ty));
+                        }
+                        _ => {
+                            return Err(err(
                                 codes::TYPE_UNSUPPORTED,
-                                "only a single `[key]: value` index signature is supported per map type".to_string(),
+                                "unsupported table type field syntax".to_string(),
                                 None,
                             ));
                         }
-                        let key_ty = resolve_inner(
-                            index,
-                            current_key,
-                            inner,
-                            source_file,
-                            type_env,
-                            visiting,
-                            used_shared_imports,
-                            used_local_alias,
-                            record_imports,
-                            budget,
-                        )?;
-                        let val_ty = resolve_inner(
-                            index,
-                            current_key,
-                            field.value(),
-                            source_file,
-                            type_env,
-                            visiting,
-                            used_shared_imports,
-                            used_local_alias,
-                            record_imports,
-                            budget,
-                        )?;
-                        map_sig = Some((key_ty, val_ty));
+                    }
+                }
+
+                if let Some((key, value)) = map_sig {
+                    Ok(TypeIR::Map {
+                        key: Box::new(key),
+                        value: Box::new(value),
+                    })
+                } else {
+                    Ok(TypeIR::Record(record_fields))
+                }
+            }
+
+            TypeInfo::Union(union_node) => {
+                let mut has_nil = false;
+                let mut variants = Vec::new();
+                for item in union_node.types().iter() {
+                    match self.resolve(scope, item)? {
+                        TypeIR::Nil => has_nil = true,
+                        TypeIR::Optional(inner) => {
+                            has_nil = true;
+                            variants.push(*inner);
+                        }
+                        other => variants.push(other),
+                    }
+                }
+
+                if variants.is_empty() {
+                    return Ok(TypeIR::Nil);
+                }
+
+                let base = if variants.len() == 1 {
+                    variants.pop().unwrap()
+                } else {
+                    TypeIR::Union(variants)
+                };
+
+                if has_nil {
+                    Ok(TypeIR::Optional(Box::new(base)))
+                } else {
+                    Ok(base)
+                }
+            }
+
+            TypeInfo::Tuple { types, .. } => {
+                if types.is_empty() {
+                    Ok(TypeIR::Nil)
+                } else if types.len() == 1 {
+                    self.resolve(scope, types.iter().next().unwrap())
+                } else {
+                    Err(err(
+                        codes::TYPE_UNSUPPORTED,
+                        "multi-value tuple types are not supported in RoGrid endpoints".to_string(),
+                        Some("return a typed record table `{ a: ..., b: ... }` instead"),
+                    ))
+                }
+            }
+
+            TypeInfo::Module {
+                module, type_info, ..
+            } => {
+                let mod_name = extract_ident(module);
+                let (item_name, type_args) = match type_info.as_ref() {
+                    IndexedTypeInfo::Basic(tok) => (extract_ident(tok), None),
+                    IndexedTypeInfo::Generic { base, generics, .. } => {
+                        (extract_ident(base), Some(generics))
                     }
                     _ => {
-                        return Err(make_err(
+                        return Err(err(
                             codes::TYPE_UNSUPPORTED,
-                            "unsupported table type field syntax".to_string(),
+                            format!("unsupported module-qualified type on `{mod_name}`"),
                             None,
                         ));
                     }
-                }
-            }
+                };
 
-            if let Some((key, value)) = map_sig {
-                Ok(TypeIR::Map {
-                    key: Box::new(key),
-                    value: Box::new(value),
-                })
-            } else {
-                Ok(TypeIR::Record(record_fields))
-            }
-        }
-
-        TypeInfo::Union(union_node) => {
-            let mut has_nil = false;
-            let mut variants = Vec::new();
-            for item in union_node.types().iter() {
-                let resolved = resolve_inner(
-                    index,
-                    current_key,
-                    item,
-                    source_file,
-                    type_env,
-                    visiting,
-                    used_shared_imports,
-                    used_local_alias,
-                    record_imports,
-                    budget,
-                )?;
-                match resolved {
-                    TypeIR::Nil => has_nil = true,
-                    TypeIR::Optional(inner) => {
-                        has_nil = true;
-                        variants.push(*inner);
+                // Special case: Roblox `Enum.<EnumName>`
+                if mod_name == "Enum" {
+                    if type_args.is_some() {
+                        return Err(err(
+                            codes::TYPE_UNSUPPORTED,
+                            format!(
+                                "Roblox enum `Enum.{item_name}` does not take generic type arguments"
+                            ),
+                            None,
+                        ));
                     }
-                    other => variants.push(other),
-                }
-            }
-
-            if variants.is_empty() {
-                return Ok(TypeIR::Nil);
-            }
-
-            let base = if variants.len() == 1 {
-                variants.pop().unwrap()
-            } else {
-                TypeIR::Union(variants)
-            };
-
-            if has_nil {
-                Ok(TypeIR::Optional(Box::new(base)))
-            } else {
-                Ok(base)
-            }
-        }
-
-        TypeInfo::Tuple { types, .. } => {
-            if types.is_empty() {
-                Ok(TypeIR::Nil)
-            } else if types.len() == 1 {
-                let only = types.iter().next().unwrap();
-                resolve_inner(
-                    index,
-                    current_key,
-                    only,
-                    source_file,
-                    type_env,
-                    visiting,
-                    used_shared_imports,
-                    used_local_alias,
-                    record_imports,
-                    budget,
-                )
-            } else {
-                Err(make_err(
-                    codes::TYPE_UNSUPPORTED,
-                    "multi-value tuple types are not supported in RoGrid endpoints".to_string(),
-                    Some("return a typed record table `{ a: ..., b: ... }` instead"),
-                ))
-            }
-        }
-
-        TypeInfo::Module {
-            module, type_info, ..
-        } => {
-            let mod_name = extract_ident(module);
-            let (item_name, type_args) = match type_info.as_ref() {
-                IndexedTypeInfo::Basic(tok) => (extract_ident(tok), None),
-                IndexedTypeInfo::Generic { base, generics, .. } => {
-                    (extract_ident(base), Some(generics))
-                }
-                _ => {
-                    return Err(make_err(
-                        codes::TYPE_UNSUPPORTED,
-                        format!("unsupported module-qualified type on `{mod_name}`"),
-                        None,
-                    ));
-                }
-            };
-
-            // Special case: Roblox `Enum.<EnumName>`
-            if mod_name == "Enum" {
-                if type_args.is_some() {
-                    return Err(make_err(
-                        codes::TYPE_UNSUPPORTED,
-                        format!(
-                            "Roblox enum `Enum.{item_name}` does not take generic type arguments"
-                        ),
-                        None,
-                    ));
-                }
-                if roblox_api::is_enum(&item_name) {
-                    return Ok(TypeIR::RobloxEnum(item_name));
-                }
-                return Err(make_err(
-                    codes::TYPE_UNRESOLVED,
-                    format!("unknown Roblox Enum `Enum.{item_name}`"),
-                    Some("verify the enum name against the official Roblox API"),
-                ));
-            }
-
-            // Look up imported module alias in current file
-            let mod_table = index.modules.get(current_key).ok_or_else(|| {
-                make_err(
-                    codes::TYPE_UNRESOLVED,
-                    format!("cannot resolve module `{mod_name}` for type `{mod_name}.{item_name}`"),
-                    None,
-                )
-            })?;
-
-            // Built-in RoGrid compact numeric type aliases (`RoGrid.u8`..`f32`)
-            if mod_table.rogrid_alias.as_deref() == Some(mod_name.as_str()) {
-                if type_args.is_some() {
-                    return Err(make_err(
-                        codes::TYPE_UNSUPPORTED,
-                        format!(
-                            "RoGrid wire type `{mod_name}.{item_name}` does not take generic type arguments"
-                        ),
-                        None,
-                    ));
-                }
-                if let Some(kind) = CompactNumberKind::from_name(&item_name) {
-                    if record_imports {
-                        used_shared_imports.insert(mod_name, "@rogrid".to_string());
+                    if roblox_api::is_enum(&item_name) {
+                        return Ok(TypeIR::RobloxEnum(item_name));
                     }
-                    return Ok(TypeIR::CompactNumber(kind));
+                    return Err(err(
+                        codes::TYPE_UNRESOLVED,
+                        format!("unknown Roblox Enum `Enum.{item_name}`"),
+                        Some("verify the enum name against the official Roblox API"),
+                    ));
                 }
-                return Err(make_err(
-                    codes::TYPE_UNRESOLVED,
-                    format!("unknown RoGrid wire type `{mod_name}.{item_name}`"),
-                    Some("supported compact numeric types are u8, u16, u32, i8, i16, i32, and f32"),
-                ));
-            }
 
-            let (target_scope, target_realm, target_path, raw_alias) =
-                mod_table.imports.get(&mod_name).ok_or_else(|| {
-                    make_err(
+                // Look up imported module alias in current file
+                let mod_table = index.modules.get(scope.key).ok_or_else(|| {
+                    err(
                         codes::TYPE_UNRESOLVED,
                         format!(
-                            "module `{mod_name}` is not imported via `local {mod_name} = require(...)`"
+                            "cannot resolve module `{mod_name}` for type `{mod_name}.{item_name}`"
                         ),
-                        Some("import the type module from `@shared/*`"),
+                        None,
                     )
                 })?;
 
-            let target_key = (target_scope.clone(), *target_realm, target_path.clone());
-            let target_table = index.modules.get(&target_key).ok_or_else(|| {
-                make_err(
-                    codes::TYPE_UNRESOLVED,
-                    format!("imported type module `{raw_alias}` could not be resolved"),
-                    None,
-                )
-            })?;
-
-            let decl = target_table.types.get(&item_name).ok_or_else(|| {
-                make_err(
-                    codes::TYPE_UNRESOLVED,
-                    format!("type `{item_name}` is not defined in `{raw_alias}`"),
-                    Some("make sure the type is declared with `export type`"),
-                )
-            })?;
-
-            if !decl.is_exported {
-                return Err(make_err(
-                    codes::TYPE_UNRESOLVED,
-                    format!("type `{item_name}` in `{raw_alias}` is not exported"),
-                    Some("change `type` to `export type`"),
-                ));
-            }
-
-            if record_imports {
-                if *target_realm == Realm::Shared {
-                    used_shared_imports.insert(mod_name.clone(), raw_alias.clone());
-                } else {
-                    *used_local_alias = true;
+                // Built-in RoGrid compact numeric type aliases (`RoGrid.u8`..`f32`)
+                if mod_table.rogrid_alias.as_deref() == Some(mod_name.as_str()) {
+                    if type_args.is_some() {
+                        return Err(err(
+                            codes::TYPE_UNSUPPORTED,
+                            format!(
+                                "RoGrid wire type `{mod_name}.{item_name}` does not take generic type arguments"
+                            ),
+                            None,
+                        ));
+                    }
+                    if let Some(kind) = CompactNumberKind::from_name(&item_name) {
+                        if scope.record_imports {
+                            self.used_shared_imports
+                                .insert(mod_name, "@rogrid".to_string());
+                        }
+                        return Ok(TypeIR::CompactNumber(kind));
+                    }
+                    return Err(err(
+                        codes::TYPE_UNRESOLVED,
+                        format!("unknown RoGrid wire type `{mod_name}.{item_name}`"),
+                        Some(
+                            "supported compact numeric types are u8, u16, u32, i8, i16, i32, and f32",
+                        ),
+                    ));
                 }
-            }
 
-            let display_name = format!("{mod_name}.{item_name}");
-            resolve_decl_instantiation(
-                index,
-                current_key,
-                source_file,
-                type_env,
-                &target_key,
-                &target_table.file,
-                decl,
-                &item_name,
-                &display_name,
-                type_args,
-                span,
-                visiting,
-                used_shared_imports,
-                used_local_alias,
-                record_imports,
-                budget,
-            )
-        }
+                let (target_scope, target_realm, target_path, raw_alias) =
+                    mod_table.imports.get(&mod_name).ok_or_else(|| {
+                        err(
+                            codes::TYPE_UNRESOLVED,
+                            format!(
+                                "module `{mod_name}` is not imported via `local {mod_name} = require(...)`"
+                            ),
+                            Some("import the type module from `@shared/*`"),
+                        )
+                    })?;
 
-        TypeInfo::Generic { base, generics, .. } => {
-            let name = extract_ident(base);
-            if type_env.contains_key(&name) {
-                return Err(make_err(
-                    codes::TYPE_UNSUPPORTED,
-                    format!("type parameter `{name}` does not take generic type arguments"),
-                    None,
-                ));
-            }
-            if let Some(mod_table) = index.modules.get(current_key)
-                && let Some(decl) = mod_table.types.get(&name)
-            {
-                if record_imports {
-                    *used_local_alias = true;
+                let target_key = (target_scope.clone(), *target_realm, target_path.clone());
+                let target_table = index.modules.get(&target_key).ok_or_else(|| {
+                    err(
+                        codes::TYPE_UNRESOLVED,
+                        format!("imported type module `{raw_alias}` could not be resolved"),
+                        None,
+                    )
+                })?;
+
+                let decl = target_table.types.get(&item_name).ok_or_else(|| {
+                    err(
+                        codes::TYPE_UNRESOLVED,
+                        format!("type `{item_name}` is not defined in `{raw_alias}`"),
+                        Some("make sure the type is declared with `export type`"),
+                    )
+                })?;
+
+                if !decl.is_exported {
+                    return Err(err(
+                        codes::TYPE_UNRESOLVED,
+                        format!("type `{item_name}` in `{raw_alias}` is not exported"),
+                        Some("change `type` to `export type`"),
+                    ));
                 }
-                return resolve_decl_instantiation(
-                    index,
-                    current_key,
-                    source_file,
-                    type_env,
-                    current_key,
-                    &mod_table.file,
-                    decl,
-                    &name,
-                    &name,
-                    Some(generics),
+
+                if scope.record_imports {
+                    if *target_realm == Realm::Shared {
+                        self.used_shared_imports
+                            .insert(mod_name.clone(), raw_alias.clone());
+                    } else {
+                        self.used_local_alias = true;
+                    }
+                }
+
+                let display_name = format!("{mod_name}.{item_name}");
+                self.instantiate(
+                    scope,
+                    &target_key,
+                    &item_name,
+                    &display_name,
+                    type_args,
                     span,
-                    visiting,
-                    used_shared_imports,
-                    used_local_alias,
-                    record_imports,
-                    budget,
-                );
+                )
             }
-            if matches!(
-                name.as_str(),
-                "boolean" | "number" | "string" | "buffer" | "nil"
-            ) || roblox_api::is_datatype(&name)
-                || roblox_api::is_class(&name)
-            {
-                return Err(make_err(
-                    codes::TYPE_UNSUPPORTED,
-                    format!("type `{name}` does not take generic type arguments"),
-                    Some("remove the `<...>` type arguments"),
-                ));
-            }
-            Err(make_err(
-                codes::TYPE_UNRESOLVED,
-                format!("unknown or unresolved generic type `{name}`"),
-                Some("define a local generic `type`, or import an `export type` from `@shared/*`"),
-            ))
-        }
 
-        TypeInfo::Callback { .. } => Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            "function/callback types cannot be serialized across Roblox remotes".to_string(),
-            None,
-        )),
-
-        TypeInfo::Intersection(inter) => {
-            if inter.types().len() == 1 {
-                let only = inter.types().iter().next().unwrap();
-                return resolve_inner(
-                    index,
-                    current_key,
-                    only,
-                    source_file,
-                    type_env,
-                    visiting,
-                    used_shared_imports,
-                    used_local_alias,
-                    record_imports,
-                    budget,
-                );
+            TypeInfo::Generic { base, generics, .. } => {
+                let name = extract_ident(base);
+                if scope.env.contains_key(&name) {
+                    return Err(err(
+                        codes::TYPE_UNSUPPORTED,
+                        format!("type parameter `{name}` does not take generic type arguments"),
+                        None,
+                    ));
+                }
+                if let Some(mod_table) = index.modules.get(scope.key)
+                    && mod_table.types.contains_key(&name)
+                {
+                    if scope.record_imports {
+                        self.used_local_alias = true;
+                    }
+                    return self.instantiate(scope, scope.key, &name, &name, Some(generics), span);
+                }
+                if matches!(
+                    name.as_str(),
+                    "boolean" | "number" | "string" | "buffer" | "nil"
+                ) || roblox_api::is_datatype(&name)
+                    || roblox_api::is_class(&name)
+                {
+                    return Err(err(
+                        codes::TYPE_UNSUPPORTED,
+                        format!("type `{name}` does not take generic type arguments"),
+                        Some("remove the `<...>` type arguments"),
+                    ));
+                }
+                Err(err(
+                    codes::TYPE_UNRESOLVED,
+                    format!("unknown or unresolved generic type `{name}`"),
+                    Some(
+                        "define a local generic `type`, or import an `export type` from `@shared/*`",
+                    ),
+                ))
             }
-            let mut merged_fields: Vec<RecordField> = Vec::new();
-            for item in inter.types().iter() {
-                let resolved = resolve_inner(
-                    index,
-                    current_key,
-                    item,
-                    source_file,
-                    type_env,
-                    visiting,
-                    used_shared_imports,
-                    used_local_alias,
-                    record_imports,
-                    budget,
-                )?;
-                match resolved {
-                    TypeIR::Record(fields) => {
-                        if let Err(conflict_msg) =
-                            merge_record_fields(&mut merged_fields, fields, "")
-                        {
-                            return Err(make_err(
+
+            TypeInfo::Callback { .. } => Err(err(
+                codes::TYPE_UNSUPPORTED,
+                "function/callback types cannot be serialized across Roblox remotes".to_string(),
+                None,
+            )),
+
+            TypeInfo::Intersection(inter) => {
+                if inter.types().len() == 1 {
+                    return self.resolve(scope, inter.types().iter().next().unwrap());
+                }
+                let mut merged_fields: Vec<RecordField> = Vec::new();
+                for item in inter.types().iter() {
+                    match self.resolve(scope, item)? {
+                        TypeIR::Record(fields) => {
+                            if let Err(conflict_msg) =
+                                merge_record_fields(&mut merged_fields, fields, "")
+                            {
+                                return Err(err(
+                                    codes::TYPE_UNSUPPORTED,
+                                    conflict_msg,
+                                    Some(
+                                        "make sure intersected record types agree on shared field types",
+                                    ),
+                                ));
+                            }
+                        }
+                        other => {
+                            return Err(err(
                                 codes::TYPE_UNSUPPORTED,
-                                conflict_msg,
+                                format!(
+                                    "intersection type (`&`) only supports record tables (found `{}`)",
+                                    other.to_luau_type()
+                                ),
                                 Some(
-                                    "make sure intersected record types agree on shared field types",
+                                    "intersect record table types, e.g. `BaseItem & { damage: number }`",
                                 ),
                             ));
                         }
                     }
-                    other => {
-                        return Err(make_err(
-                            codes::TYPE_UNSUPPORTED,
-                            format!(
-                                "intersection type (`&`) only supports record tables (found `{}`)",
-                                other.to_luau_type()
-                            ),
-                            Some(
-                                "intersect record table types, e.g. `BaseItem & { damage: number }`",
-                            ),
-                        ));
-                    }
                 }
+                Ok(TypeIR::Record(merged_fields))
             }
-            Ok(TypeIR::Record(merged_fields))
+
+            TypeInfo::Typeof { .. } => Err(err(
+                codes::TYPE_UNSUPPORTED,
+                "`typeof(...)` types are not supported in RoGrid network endpoints".to_string(),
+                Some("use an explicit type annotation instead"),
+            )),
+
+            TypeInfo::Variadic { .. }
+            | TypeInfo::VariadicPack { .. }
+            | TypeInfo::GenericPack { .. } => Err(err(
+                codes::TYPE_UNSUPPORTED,
+                "variadic and generic pack types are not supported in RoGrid network endpoints"
+                    .to_string(),
+                None,
+            )),
+
+            _ => Err(err(
+                codes::TYPE_UNSUPPORTED,
+                format!("unsupported Luau type `{}` in RoGrid endpoint", type_info),
+                None,
+            )),
         }
-
-        TypeInfo::Typeof { .. } => Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            "`typeof(...)` types are not supported in RoGrid network endpoints".to_string(),
-            Some("use an explicit type annotation instead"),
-        )),
-
-        TypeInfo::Variadic { .. }
-        | TypeInfo::VariadicPack { .. }
-        | TypeInfo::GenericPack { .. } => Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            "variadic and generic pack types are not supported in RoGrid network endpoints"
-                .to_string(),
-            None,
-        )),
-
-        _ => Err(make_err(
-            codes::TYPE_UNSUPPORTED,
-            format!("unsupported Luau type `{}` in RoGrid endpoint", type_info),
-            None,
-        )),
     }
 }
 
@@ -1138,14 +982,7 @@ fn infer_literal_inner(
 ) -> Result<TypeIR, Diagnostic> {
     let span = node_span(expr);
     let make_err = |code: &'static str, msg: String, help: Option<&str>| {
-        let mut d = Diagnostic::error(code, msg).with_file(source_file.clone());
-        if let Some(s) = span {
-            d = d.with_span(s);
-        }
-        if let Some(h) = help {
-            d = d.with_help(h);
-        }
-        d
+        make_type_err(source_file, span, code, msg, help)
     };
 
     match expr {
@@ -1313,7 +1150,7 @@ fn infer_literal_inner(
                 if cls == "buffer" && matches!(method.as_str(), "create" | "fromstring") {
                     return Ok(TypeIR::Buffer);
                 }
-                if let Some(res) = try_resolve_roblox_datatype(&cls, &make_err) {
+                if let Some(res) = try_resolve_roblox_datatype(&cls, source_file, span) {
                     return res;
                 }
             }
@@ -1353,7 +1190,7 @@ fn infer_literal_inner(
                     }
                     if dots.len() == 1
                         && is_known_datatype_constant(&base, &dots[0])
-                        && let Some(res) = try_resolve_roblox_datatype(&base, &make_err)
+                        && let Some(res) = try_resolve_roblox_datatype(&base, source_file, span)
                     {
                         return res;
                     }

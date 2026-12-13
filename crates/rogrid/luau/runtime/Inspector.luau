@@ -342,6 +342,14 @@ local function makeEncoder(typeofFn: (value: any) -> string)
 	end, estimateValueBytes
 end
 
+local function diffChildPath(prefix: string, k: any): string
+	if type(k) == "string" then
+		return if prefix == "" then k else (prefix .. "." .. k)
+	end
+	local seg = string.format("[%s]", tostring(k))
+	return if prefix == "" then seg else (prefix .. seg)
+end
+
 local function computeDiffs(
 	encode: (any) -> (any, number),
 	oldVal: any,
@@ -367,14 +375,7 @@ local function computeDiffs(
 	for k, nv in pairs(newVal) do
 		local ov = oldVal[k]
 		if ov ~= nv then
-			local nextPath: string
-			if type(k) == "string" then
-				nextPath = if prefix == "" then k else (prefix .. "." .. k)
-			else
-				local seg = string.format("[%s]", tostring(k))
-				nextPath = if prefix == "" then seg else (prefix .. seg)
-			end
-			computeDiffs(encode, ov, nv, nextPath, out, depth + 1)
+			computeDiffs(encode, ov, nv, diffChildPath(prefix, k), out, depth + 1)
 			if #out >= MAX_DIFFS_PER_MUTATION then
 				return
 			end
@@ -382,14 +383,7 @@ local function computeDiffs(
 	end
 	for k, ov in pairs(oldVal) do
 		if newVal[k] == nil then
-			local nextPath: string
-			if type(k) == "string" then
-				nextPath = if prefix == "" then k else (prefix .. "." .. k)
-			else
-				local seg = string.format("[%s]", tostring(k))
-				nextPath = if prefix == "" then seg else (prefix .. seg)
-			end
-			computeDiffs(encode, ov, nil, nextPath, out, depth + 1)
+			computeDiffs(encode, ov, nil, diffChildPath(prefix, k), out, depth + 1)
 			if #out >= MAX_DIFFS_PER_MUTATION then
 				return
 			end
@@ -447,6 +441,30 @@ local function formatDebugFallback(fn: any, idx: number): string
 		return string.format("%s:%d", shortSrc, line)
 	end
 	return string.format("#%d", idx)
+end
+
+local function safeDestroy(inst: any)
+	if inst ~= nil then
+		pcall(function()
+			inst:Destroy()
+		end)
+	end
+end
+
+local function safeDisconnect(conn: any)
+	if conn ~= nil then
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+end
+
+local function sanitizeDetailText(detail: string?): string?
+	if type(detail) ~= "string" then
+		return nil
+	end
+	local formatted = formatSafeString(detail)
+	return if type(formatted) == "string" then formatted else "[binary]"
 end
 
 local Inspector = {}
@@ -1098,59 +1116,53 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			local prevCtx = handlerContextByThread[thread]
 			handlerContextByThread[thread] = "Inspector"
 			local okExec, execErr = pcall(function()
-				if stateKind == "state" then
-					if action == "replace" then
-						local okV, val, vErr = decodeTaggedValue(cmd.value)
-						if not okV then
-							error(vErr or "invalid value")
+				if action == "add" then
+					if stateKind ~= "publicMap" and stateKind ~= "privateMap" then
+						error("action 'add' is only supported on publicMap/privateMap")
+					end
+					local existedBefore = false
+					local okPre, preVal = pcall(handle.get, targetArg)
+					if okPre and preVal ~= nil then
+						existedBefore = true
+					end
+					handle.add(targetArg)
+					if hasDecodedAddValue then
+						local okSet, setErr = pcall(handle.set, targetArg, decodedAddValue)
+						if not okSet then
+							if not existedBefore then
+								pcall(handle.remove, targetArg)
+							end
+							error(setErr)
 						end
+					end
+				elseif action == "remove" then
+					if stateKind ~= "publicMap" and stateKind ~= "privateMap" then
+						error("action 'remove' is only supported on publicMap/privateMap")
+					end
+					handle.remove(targetArg)
+				elseif action == "replace" then
+					local okV, val, vErr = decodeTaggedValue(cmd.value)
+					if not okV then
+						error(
+							vErr
+								or if stateKind == "state" or stateKind == "playerState"
+									then "invalid value"
+									else "invalid row value"
+						)
+					end
+					if stateKind == "state" then
 						handle.set(val)
 					else
-						handle.update(function(draft: any)
-							applyPatchOps(draft, cmd.ops)
-						end)
-					end
-				elseif stateKind == "playerState" then
-					if action == "replace" then
-						local okV, val, vErr = decodeTaggedValue(cmd.value)
-						if not okV then
-							error(vErr or "invalid value")
-						end
 						handle.set(targetArg, val)
-					else
-						handle.update(targetArg, function(draft: any)
-							applyPatchOps(draft, cmd.ops)
-						end)
 					end
 				else
-					if action == "add" then
-						local existedBefore = false
-						local okPre, preVal = pcall(handle.get, targetArg)
-						if okPre and preVal ~= nil then
-							existedBefore = true
-						end
-						handle.add(targetArg)
-						if hasDecodedAddValue then
-							local okSet, setErr = pcall(handle.set, targetArg, decodedAddValue)
-							if not okSet then
-								if not existedBefore then
-									pcall(handle.remove, targetArg)
-								end
-								error(setErr)
-							end
-						end
-					elseif action == "remove" then
-						handle.remove(targetArg)
-					elseif action == "replace" then
-						local okV, val, vErr = decodeTaggedValue(cmd.value)
-						if not okV then
-							error(vErr or "invalid row value")
-						end
-						handle.set(targetArg, val)
+					local mutator = function(draft: any)
+						applyPatchOps(draft, cmd.ops)
+					end
+					if stateKind == "state" then
+						handle.update(mutator)
 					else
-						handle.update(targetArg, function(draft: any)
-							applyPatchOps(draft, cmd.ops)
-						end)
+						handle.update(targetArg, mutator)
 					end
 				end
 			end)
@@ -1276,6 +1288,17 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 				nil
 			)
 
+			local function failEndpoint(
+				outcome: "rejected" | "invalid" | "error" | "left",
+				detail: string?
+			): { [string]: any }
+				instance.finishTrace(trace, outcome, detail, nil, false)
+				return {
+					ok = true,
+					result = { endpoint = epKey, outcome = outcome, detail = detail },
+				}
+			end
+
 			-- Validate args: standard `validateArgs`, or buffer wire `encodeArgs` -> `decodeArgs` round-trip
 			local validateArgs = epSchema.validateArgs
 			if validateArgs ~= nil then
@@ -1285,23 +1308,13 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 					argsErr = "validator error"
 				end
 				if not argsOk then
-					local errText = tostring(argsErr)
-					instance.finishTrace(trace, "invalid", errText, nil, false)
-					return {
-						ok = true,
-						result = { endpoint = epKey, outcome = "invalid", detail = errText },
-					}
+					return failEndpoint("invalid", tostring(argsErr))
 				end
 			elseif epSchema.wire == "buffer" and epSchema.encodeArgs ~= nil then
 				local callOk, encOk, bufOrErr, refs, rc =
 					pcall(epSchema.encodeArgs, table.unpack(decodedArgs, 1, argCount))
 				if not callOk or not encOk then
-					local errText = tostring(if callOk then bufOrErr else encOk)
-					instance.finishTrace(trace, "invalid", errText, nil, false)
-					return {
-						ok = true,
-						result = { endpoint = epKey, outcome = "invalid", detail = errText },
-					}
+					return failEndpoint("invalid", tostring(if callOk then bufOrErr else encOk))
 				end
 				if epSchema.decodeArgs ~= nil and bufOrErr ~= nil then
 					local decPack: { any }
@@ -1319,12 +1332,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 						end
 					end
 					if not decPack[1] then
-						local errText = tostring(decPack[2])
-						instance.finishTrace(trace, "invalid", errText, nil, false)
-						return {
-							ok = true,
-							result = { endpoint = epKey, outcome = "invalid", detail = errText },
-						}
+						return failEndpoint("invalid", tostring(decPack[2]))
 					end
 					local newCount = math.max(0, (decPack :: any).n - 2)
 					decodedArgs = table.create(newCount)
@@ -1351,11 +1359,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 						then "rejected"
 						elseif status == "left" then "left"
 						else "error"
-					instance.finishTrace(trace, mappedOutcome, detail, nil, false)
-					return {
-						ok = true,
-						result = { endpoint = epKey, outcome = mappedOutcome, detail = detail },
-					}
+					return failEndpoint(mappedOutcome, detail)
 				end
 			end
 
@@ -1363,34 +1367,22 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			local okRun, res = pcall(spec.handler, playerVal, table.unpack(decodedArgs, 1, argCount))
 			instance.leaveHandler()
 			if not okRun then
-				local errStr = tostring(res)
-				instance.finishTrace(trace, "error", errStr, nil, false)
-				return {
-					ok = true,
-					result = { endpoint = epKey, outcome = "error", detail = errStr },
-				}
+				return failEndpoint("error", tostring(res))
 			end
 
 			if epSchema.kind == "request" then
 				if epSchema.validateReturn ~= nil then
 					local rOk, rErr = epSchema.validateReturn(res)
 					if not rOk then
-						local errStr = "invalid return value: " .. tostring(rErr)
-						instance.finishTrace(trace, "error", errStr, nil, false)
-						return {
-							ok = true,
-							result = { endpoint = epKey, outcome = "error", detail = errStr },
-						}
+						return failEndpoint("error", "invalid return value: " .. tostring(rErr))
 					end
 				elseif epSchema.wire == "buffer" and epSchema.encodeReturn ~= nil then
 					local callOk, encOk, encErr = pcall(epSchema.encodeReturn, res)
 					if not callOk or not encOk then
-						local errStr = "invalid return value: " .. tostring(if callOk then encErr else encOk)
-						instance.finishTrace(trace, "error", errStr, nil, false)
-						return {
-							ok = true,
-							result = { endpoint = epKey, outcome = "error", detail = errStr },
-						}
+						return failEndpoint(
+							"error",
+							"invalid return value: " .. tostring(if callOk then encErr else encOk)
+						)
 					end
 				end
 			end
@@ -1530,12 +1522,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	-- Create ServerStorage.__RoGridInspector BindableFunction (server-only, never replicated)
 	local bindable: any = nil
 	if env.ServerStorage ~= nil then
-		local existing = env.ServerStorage:FindFirstChild(INSPECTOR_BINDABLE_NAME)
-		if existing ~= nil then
-			pcall(function()
-				existing:Destroy()
-			end)
-		end
+		safeDestroy(env.ServerStorage:FindFirstChild(INSPECTOR_BINDABLE_NAME))
 		local bf = env.InstanceNew("BindableFunction")
 		bf.Name = INSPECTOR_BINDABLE_NAME
 		bf.OnInvoke = function(cmd: any, arg: any): any
@@ -1572,24 +1559,11 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		if clientLogRemote ~= nil and clientLogRemote.Parent == netRoot then
 			return
 		end
-		if clientLogConn ~= nil then
-			pcall(function()
-				clientLogConn:Disconnect()
-			end)
-			clientLogConn = nil
-		end
-		if clientLogRemote ~= nil then
-			pcall(function()
-				clientLogRemote:Destroy()
-			end)
-			clientLogRemote = nil
-		end
-		local existingRemote = netRoot:FindFirstChild(CLIENT_LOGS_REMOTE_NAME)
-		if existingRemote ~= nil then
-			pcall(function()
-				existingRemote:Destroy()
-			end)
-		end
+		safeDisconnect(clientLogConn)
+		clientLogConn = nil
+		safeDestroy(clientLogRemote)
+		clientLogRemote = nil
+		safeDestroy(netRoot:FindFirstChild(CLIENT_LOGS_REMOTE_NAME))
 		local okNew, rem = pcall(env.InstanceNew, "RemoteEvent")
 		if not okNew or rem == nil then
 			return
@@ -1695,18 +1669,42 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			list = {}
 			trace.checks = list
 		end
-		local safeDetail: string? = nil
-		if type(detail) == "string" then
-			local formatted = formatSafeString(detail)
-			safeDetail = if type(formatted) == "string" then formatted else "[binary]"
-		end
 		table.insert(list, {
 			index = index,
 			label = label,
 			outcome = outcome,
 			durationMs = durationMs,
-			detail = safeDetail,
+			detail = sanitizeDetailText(detail),
 		})
+	end
+
+	local function tryAggregateFast(
+		bucket: AggBucket,
+		kind: string,
+		durationMs: number,
+		exactBytes: number?,
+		packedArgs: any
+	): boolean
+		if bucket.discreteSent < RATE_DISCRETE_LIMIT or bucket.sample == nil then
+			return false
+		end
+		bucket.aggCount += 1
+		if durationMs > 0 then
+			bucket.sumMs += durationMs
+			if durationMs > bucket.maxMs then
+				bucket.maxMs = durationMs
+			end
+		end
+		if kind == "unreliable" then
+			local approxBytes = if exactBytes ~= nil then exactBytes else estimateArgsBytes(packedArgs)
+			if approxBytes > bucket.maxBytes then
+				bucket.maxBytes = approxBytes
+			end
+			if approxBytes >= UNRELIABLE_SIZE_WARN_BYTES then
+				bucket.sizeWarn = true
+			end
+		end
+		return true
 	end
 
 	function instance.finishTrace(
@@ -1726,35 +1724,13 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 		flushExpiredBuckets(now, false)
 
 		local bucket = getOrCreateBucket(trace.endpoint .. "|" .. outcome, now)
-		if bucket.discreteSent >= RATE_DISCRETE_LIMIT and bucket.sample ~= nil then
-			-- Fast burst aggregation path: skip arg/player/reply encoding & record allocation!
-			bucket.aggCount += 1
-			bucket.sumMs += durationMs
-			if durationMs > bucket.maxMs then
-				bucket.maxMs = durationMs
-			end
-			if trace.kind == "unreliable" then
-				local approxBytes = if trace.exactBytes ~= nil
-					then trace.exactBytes
-					else estimateArgsBytes(trace.packedArgs)
-				if approxBytes > bucket.maxBytes then
-					bucket.maxBytes = approxBytes
-				end
-				if approxBytes >= UNRELIABLE_SIZE_WARN_BYTES then
-					bucket.sizeWarn = true
-				end
-			end
+		if tryAggregateFast(bucket, trace.kind, durationMs, trace.exactBytes, trace.packedArgs) then
 			return
 		end
 
 		local argsPreview, estimatedBytes = encodeArgsList(trace.packedArgs)
 		local approxBytes = if trace.exactBytes ~= nil then trace.exactBytes else estimatedBytes
 		local sizeWarn = trace.kind == "unreliable" and approxBytes >= UNRELIABLE_SIZE_WARN_BYTES
-		local safeDetail: string? = nil
-		if type(detail) == "string" then
-			local formatted = formatSafeString(detail)
-			safeDetail = if type(formatted) == "string" then formatted else "[binary]"
-		end
 		local replyPreview: any = nil
 		if hasReply == true then
 			replyPreview = encode(replyValue)
@@ -1769,7 +1745,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 			kind = trace.kind,
 			player = extractPlayerInfo(trace.rawPlayer),
 			outcome = outcome,
-			detail = safeDetail,
+			detail = sanitizeDetailText(detail),
 			durationMs = durationMs,
 			approxBytes = approxBytes,
 			sizeWarn = sizeWarn,
@@ -1796,19 +1772,7 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 
 		local endpoint = remoteName or (modulePath .. "::" .. endpointName)
 		local bucket = getOrCreateBucket(endpoint .. "|ok", now)
-		if bucket.discreteSent >= RATE_DISCRETE_LIMIT and bucket.sample ~= nil then
-			bucket.aggCount += 1
-			if kind == "unreliable" then
-				local approxBytes = if exactBytes ~= nil
-					then exactBytes
-					else estimateArgsBytes(packedArgs)
-				if approxBytes > bucket.maxBytes then
-					bucket.maxBytes = approxBytes
-				end
-				if approxBytes >= UNRELIABLE_SIZE_WARN_BYTES then
-					bucket.sizeWarn = true
-				end
-			end
+		if tryAggregateFast(bucket, kind, 0, exactBytes, packedArgs) then
 			return
 		end
 
@@ -1874,24 +1838,12 @@ function Inspector.create(meta: { [string]: any }?, env: InspectorEnv)
 	end
 
 	function instance.detach()
-		if clientLogConn ~= nil then
-			pcall(function()
-				clientLogConn:Disconnect()
-			end)
-			clientLogConn = nil
-		end
-		if clientLogRemote ~= nil then
-			pcall(function()
-				clientLogRemote:Destroy()
-			end)
-			clientLogRemote = nil
-		end
-		if bindable ~= nil then
-			pcall(function()
-				bindable:Destroy()
-			end)
-			bindable = nil
-		end
+		safeDisconnect(clientLogConn)
+		clientLogConn = nil
+		safeDestroy(clientLogRemote)
+		clientLogRemote = nil
+		safeDestroy(bindable)
+		bindable = nil
 		ringClear(generalRing)
 		ringClear(failureRing)
 		ringClear(mutationRing)

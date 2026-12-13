@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::emitter::EmitMode;
 use crate::emitter::validators::{collect_unique_tag_classes, luau_string_literal};
-use crate::ir::{ProjectIR, Realm, Scope};
+use crate::ir::{ModuleIR, ProjectIR, Realm, Scope};
 
 /// Optional dev-only metadata stamped into `SERVER_INSPECTOR_META` and `ServerScriptService/RoGrid/init.meta.json`.
 #[derive(Debug, Clone, Default)]
@@ -240,36 +240,10 @@ pub fn emit_bootstrap_scripts(
         .into_iter()
         .filter(|m| m.module_path != "main" && required_server.insert(m.canonical_key()))
         .collect();
-    if !server_auto_mods.is_empty() {
-        writeln!(sbuf).unwrap();
-        for m in server_auto_mods {
-            writeln!(
-                sbuf,
-                "require({})",
-                luau_string_literal(&format!(
-                    "@game/ServerScriptService/RoGrid/{}",
-                    m.emitted_rel_path()
-                ))
-            )
-            .unwrap();
-        }
-    }
-
+    let server_prefix = "@game/ServerScriptService/RoGrid/";
+    write_requires(&mut sbuf, "", server_prefix, &server_auto_mods, true);
     let server_mains = ir.ordered_main_modules(Realm::Server, groups_order);
-    if !server_mains.is_empty() {
-        writeln!(sbuf).unwrap();
-        for m in server_mains {
-            writeln!(
-                sbuf,
-                "require({})",
-                luau_string_literal(&format!(
-                    "@game/ServerScriptService/RoGrid/{}",
-                    m.emitted_rel_path()
-                ))
-            )
-            .unwrap();
-        }
-    }
+    write_requires(&mut sbuf, "", server_prefix, &server_mains, true);
 
     let server_boot_path = server_rogrid_dir.join("RoGridBoot.server.luau");
     fs::write(&server_boot_path, sbuf)?;
@@ -348,6 +322,7 @@ pub fn emit_bootstrap_scripts(
     )
     .unwrap();
 
+    let ind = if uses_boot { "\t" } else { "" };
     if uses_boot {
         writeln!(cbuf, "__Boot.setPhase(\"connecting\")").unwrap();
         writeln!(
@@ -362,31 +337,21 @@ pub fn emit_bootstrap_scripts(
         .unwrap();
         writeln!(cbuf, "__Boot.beginStarting()").unwrap();
         writeln!(cbuf, "local __startOk, __startErr = xpcall(function()").unwrap();
-        for m in &client_endpoint_mods {
-            writeln!(
-                cbuf,
-                "\tRoGrid._internal.registerClientModule({}, require({}), Schema)",
-                luau_string_literal(&m.canonical_key()),
-                luau_string_literal(&format!("./{}", m.emitted_rel_path()))
-            )
-            .unwrap();
-        }
-        for m in &client_auto_mods {
-            writeln!(
-                cbuf,
-                "\trequire({})",
-                luau_string_literal(&format!("./{}", m.emitted_rel_path()))
-            )
-            .unwrap();
-        }
-        for m in &client_mains {
-            writeln!(
-                cbuf,
-                "\trequire({})",
-                luau_string_literal(&format!("./{}", m.emitted_rel_path()))
-            )
-            .unwrap();
-        }
+    } else {
+        writeln!(cbuf, "RoGrid._internal.initClient(Schema)").unwrap();
+    }
+    for m in &client_endpoint_mods {
+        writeln!(
+            cbuf,
+            "{ind}RoGrid._internal.registerClientModule({}, require({}), Schema)",
+            luau_string_literal(&m.canonical_key()),
+            luau_string_literal(&format!("./{}", m.emitted_rel_path()))
+        )
+        .unwrap();
+    }
+    write_requires(&mut cbuf, ind, "./", &client_auto_mods, !uses_boot);
+    write_requires(&mut cbuf, ind, "./", &client_mains, !uses_boot);
+    if uses_boot {
         writeln!(
             cbuf,
             "end, function(err)\n\treturn debug.traceback(tostring(err), 2)\nend)"
@@ -398,41 +363,6 @@ pub fn emit_bootstrap_scripts(
         )
         .unwrap();
         writeln!(cbuf, "__Boot.finishStarting()").unwrap();
-    } else {
-        writeln!(cbuf, "RoGrid._internal.initClient(Schema)").unwrap();
-        for m in &client_endpoint_mods {
-            writeln!(
-                cbuf,
-                "RoGrid._internal.registerClientModule({}, require({}), Schema)",
-                luau_string_literal(&m.canonical_key()),
-                luau_string_literal(&format!("./{}", m.emitted_rel_path()))
-            )
-            .unwrap();
-        }
-
-        if !client_auto_mods.is_empty() {
-            writeln!(cbuf).unwrap();
-            for m in client_auto_mods {
-                writeln!(
-                    cbuf,
-                    "require({})",
-                    luau_string_literal(&format!("./{}", m.emitted_rel_path()))
-                )
-                .unwrap();
-            }
-        }
-
-        if !client_mains.is_empty() {
-            writeln!(cbuf).unwrap();
-            for m in client_mains {
-                writeln!(
-                    cbuf,
-                    "require({})",
-                    luau_string_literal(&format!("./{}", m.emitted_rel_path()))
-                )
-                .unwrap();
-            }
-        }
     }
     fs::write(client_rogrid_dir.join("RoGridBoot.client.luau"), cbuf)?;
 
@@ -457,67 +387,49 @@ pub fn emit_bootstrap_scripts(
             .unwrap();
         }
         if expected_descendants > 0 {
-            writeln!(fbuf, "\tlocal __deadline = os.clock() + 5").unwrap();
-            writeln!(
+            write!(
                 fbuf,
-                "\twhile #__parent:GetDescendants() < {expected_descendants} do"
+                "\tlocal __deadline = os.clock() + 5\n\
+\twhile #__parent:GetDescendants() < {expected_descendants} do\n\
+\t\tlocal __remaining = __deadline - os.clock()\n\
+\t\tif __remaining <= 0 then\n\
+\t\t\twarn(\"[RoGrid] Timed out waiting for ReplicatedFirst/RoGrid descendants; continuing startup\")\n\
+\t\t\tbreak\n\
+\t\tend\n\
+\t\tlocal __waitThread = coroutine.running()\n\
+\t\tlocal __done = false\n\
+\t\tlocal __conn: RBXScriptConnection? = nil\n\
+\t\tlocal __timer = task.delay(__remaining, function()\n\
+\t\t\tif not __done then\n\
+\t\t\t\t__done = true\n\
+\t\t\t\tif __conn then __conn:Disconnect() end\n\
+\t\t\t\tif coroutine.status(__waitThread) == \"suspended\" then pcall(task.spawn, __waitThread) end\n\
+\t\t\tend\n\
+\t\tend)\n\
+\t\t__conn = __parent.DescendantAdded:Connect(function()\n\
+\t\t\tif not __done then\n\
+\t\t\t\t__done = true\n\
+\t\t\t\tif __conn then __conn:Disconnect() end\n\
+\t\t\t\tpcall(task.cancel, __timer)\n\
+\t\t\t\tif coroutine.status(__waitThread) == \"suspended\" then pcall(task.spawn, __waitThread) end\n\
+\t\t\tend\n\
+\t\tend)\n\
+\t\tcoroutine.yield()\n\
+\tend\n"
             )
             .unwrap();
-            writeln!(fbuf, "\t\tlocal __remaining = __deadline - os.clock()").unwrap();
-            writeln!(fbuf, "\t\tif __remaining <= 0 then").unwrap();
-            writeln!(
-                fbuf,
-                "\t\t\twarn(\"[RoGrid] Timed out waiting for ReplicatedFirst/RoGrid descendants; continuing startup\")"
-            )
-            .unwrap();
-            writeln!(fbuf, "\t\t\tbreak").unwrap();
-            writeln!(fbuf, "\t\tend").unwrap();
-            writeln!(fbuf, "\t\tlocal __waitThread = coroutine.running()").unwrap();
-            writeln!(fbuf, "\t\tlocal __done = false").unwrap();
-            writeln!(fbuf, "\t\tlocal __conn: RBXScriptConnection? = nil").unwrap();
-            writeln!(
-                fbuf,
-                "\t\tlocal __timer = task.delay(__remaining, function()"
-            )
-            .unwrap();
-            writeln!(fbuf, "\t\t\tif not __done then").unwrap();
-            writeln!(fbuf, "\t\t\t\t__done = true").unwrap();
-            writeln!(fbuf, "\t\t\t\tif __conn then __conn:Disconnect() end").unwrap();
-            writeln!(
-                fbuf,
-                "\t\t\t\tif coroutine.status(__waitThread) == \"suspended\" then pcall(task.spawn, __waitThread) end"
-            )
-            .unwrap();
-            writeln!(fbuf, "\t\t\tend").unwrap();
-            writeln!(fbuf, "\t\tend)").unwrap();
-            writeln!(
-                fbuf,
-                "\t\t__conn = __parent.DescendantAdded:Connect(function()"
-            )
-            .unwrap();
-            writeln!(fbuf, "\t\t\tif not __done then").unwrap();
-            writeln!(fbuf, "\t\t\t\t__done = true").unwrap();
-            writeln!(fbuf, "\t\t\t\tif __conn then __conn:Disconnect() end").unwrap();
-            writeln!(fbuf, "\t\t\t\tpcall(task.cancel, __timer)").unwrap();
-            writeln!(
-                fbuf,
-                "\t\t\t\tif coroutine.status(__waitThread) == \"suspended\" then pcall(task.spawn, __waitThread) end"
-            )
-            .unwrap();
-            writeln!(fbuf, "\t\t\tend").unwrap();
-            writeln!(fbuf, "\t\tend)").unwrap();
-            writeln!(fbuf, "\t\tcoroutine.yield()").unwrap();
-            writeln!(fbuf, "\tend").unwrap();
         }
-        if ir.boot_in_replicated_first() {
-            writeln!(fbuf, "\tif not __parent:FindFirstChild(\"boot\") then").unwrap();
-            writeln!(fbuf, "\t\t__parent:WaitForChild(\"boot\")").unwrap();
-            writeln!(fbuf, "\tend").unwrap();
-        }
-        if ir.place_in_replicated_first() {
-            writeln!(fbuf, "\tif not __parent:FindFirstChild(\"place\") then").unwrap();
-            writeln!(fbuf, "\t\t__parent:WaitForChild(\"place\")").unwrap();
-            writeln!(fbuf, "\tend").unwrap();
+        for (present, name) in [
+            (ir.boot_in_replicated_first(), "boot"),
+            (ir.place_in_replicated_first(), "place"),
+        ] {
+            if present {
+                write!(
+                    fbuf,
+                    "\tif not __parent:FindFirstChild(\"{name}\") then\n\t\t__parent:WaitForChild(\"{name}\")\n\tend\n"
+                )
+                .unwrap();
+            }
         }
         writeln!(fbuf, "end\n").unwrap();
 
@@ -595,6 +507,29 @@ fn count_expected_first_descendants(ir: &ProjectIR) -> usize {
         }
     }
     paths.len()
+}
+
+fn write_requires(
+    buf: &mut String,
+    indent: &str,
+    prefix: &str,
+    mods: &[&ModuleIR],
+    leading_blank: bool,
+) {
+    if mods.is_empty() {
+        return;
+    }
+    if leading_blank {
+        writeln!(buf).unwrap();
+    }
+    for m in mods {
+        writeln!(
+            buf,
+            "{indent}require({})",
+            luau_string_literal(&format!("{prefix}{}", m.emitted_rel_path()))
+        )
+        .unwrap();
+    }
 }
 
 fn write_frozen_str_array(buf: &mut String, prefix: &str, items: &[String]) {

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use rbx_dom_weak::types::Variant;
@@ -214,6 +214,10 @@ pub fn load_cached_world(project_root: &Path, place: &ResolvedPlaceConfig) -> Op
     serde_json::from_str(&raw).ok()
 }
 
+fn place_err(path: &Path, msg: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(codes::WORLD_INVALID_PLACE, msg).with_file(path.to_path_buf())
+}
+
 /// Pre-scans XML bytes to reject deeply nested `<Item>` tags before `rbx_xml`'s recursive
 /// deserializer can exhaust the call stack.
 fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
@@ -277,14 +281,13 @@ fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
             } else if !self_closing {
                 depth += 1;
                 if depth > max_item_depth {
-                    return Err(Diagnostic::error(
-                        codes::WORLD_INVALID_PLACE,
+                    return Err(place_err(
+                        path,
                         format!(
                             "XML Roblox place `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
                             path.display()
                         ),
-                    )
-                    .with_file(path.to_path_buf()));
+                    ));
                 }
             }
         }
@@ -294,38 +297,35 @@ fn check_xml_item_depth(bytes: &[u8], path: &Path) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn parse_binary_bytes(bytes: &[u8], path: &Path) -> Result<WeakDom, Diagnostic> {
+fn parse_binary_reader<R: Read>(reader: R, path: &Path) -> Result<WeakDom, Diagnostic> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rbx_binary::from_reader(bytes)
+        rbx_binary::from_reader(reader)
     })) {
         Ok(Ok(dom)) => Ok(dom),
-        Ok(Err(e)) => Err(Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        Ok(Err(e)) => Err(place_err(
+            path,
             format!(
                 "failed to parse binary Roblox place `{}`: {e}",
                 path.display()
             ),
-        )
-        .with_file(path.to_path_buf())),
-        Err(_) => Err(Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        )),
+        Err(_) => Err(place_err(
+            path,
             format!(
                 "corrupt binary Roblox place `{}` triggered binary parser error",
                 path.display()
             ),
-        )
-        .with_file(path.to_path_buf())),
+        )),
     }
 }
 
 fn parse_xml_bytes(bytes: &[u8], path: &Path) -> Result<WeakDom, Diagnostic> {
     check_xml_item_depth(bytes, path)?;
     rbx_xml::from_reader_default(bytes).map_err(|e| {
-        Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        place_err(
+            path,
             format!("failed to parse XML Roblox place `{}`: {e}", path.display()),
         )
-        .with_file(path.to_path_buf())
     })
 }
 
@@ -337,62 +337,35 @@ pub fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
         .unwrap_or_default();
 
     let mut file = File::open(path).map_err(|e| {
-        Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        place_err(
+            path,
             format!("failed to open place file `{}`: {e}", path.display()),
         )
-        .with_file(path.to_path_buf())
     })?;
 
     let meta = file.metadata().map_err(|e| {
-        Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        place_err(
+            path,
             format!("failed to stat place file `{}`: {e}", path.display()),
         )
-        .with_file(path.to_path_buf())
     })?;
 
     match ext.as_str() {
-        "rbxl" | "rbxm" => {
-            let reader = BufReader::new(file);
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                rbx_binary::from_reader(reader)
-            })) {
-                Ok(Ok(dom)) => Ok(dom),
-                Ok(Err(e)) => Err(Diagnostic::error(
-                    codes::WORLD_INVALID_PLACE,
-                    format!(
-                        "failed to parse binary Roblox place `{}`: {e}",
-                        path.display()
-                    ),
-                )
-                .with_file(path.to_path_buf())),
-                Err(_) => Err(Diagnostic::error(
-                    codes::WORLD_INVALID_PLACE,
-                    format!(
-                        "corrupt binary Roblox place `{}` triggered binary parser error",
-                        path.display()
-                    ),
-                )
-                .with_file(path.to_path_buf())),
-            }
-        }
+        "rbxl" | "rbxm" => parse_binary_reader(BufReader::new(file), path),
         "rbxlx" | "rbxmx" => {
-            use std::io::Read as _;
             let mut bytes = Vec::with_capacity(meta.len() as usize);
             file.read_to_end(&mut bytes).map_err(|e| {
-                Diagnostic::error(
-                    codes::WORLD_INVALID_PLACE,
+                place_err(
+                    path,
                     format!("failed to read XML Roblox place `{}`: {e}", path.display()),
                 )
-                .with_file(path.to_path_buf())
             })?;
             parse_xml_bytes(&bytes, path)
         }
         "rbx" => {
             let extracted = rbx_archive::extract_place_from_rbx(file, path)?;
             if extracted.bytes.starts_with(b"<roblox!") {
-                parse_binary_bytes(&extracted.bytes, path)
+                parse_binary_reader(extracted.bytes.as_slice(), path)
             } else {
                 let inner_ext = Path::new(&extracted.logical_path)
                     .extension()
@@ -411,18 +384,17 @@ pub fn parse_place_file(path: &Path) -> Result<WeakDom, Diagnostic> {
                 {
                     parse_xml_bytes(&extracted.bytes, path)
                 } else {
-                    parse_binary_bytes(&extracted.bytes, path)
+                    parse_binary_reader(extracted.bytes.as_slice(), path)
                 }
             }
         }
-        other => Err(Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        other => Err(place_err(
+            path,
             format!(
                 "unsupported world file extension `.{other}` for `{}` (expected `.rbxl`, `.rbxlx`, `.rbx`, `.rbxm`, or `.rbxmx`)",
                 path.display()
             ),
-        )
-        .with_file(path.to_path_buf())),
+        )),
     }
 }
 
@@ -434,14 +406,13 @@ fn collect_tags_recursive(
     place_path: &Path,
 ) -> Result<(), Diagnostic> {
     if depth > MAX_WORLD_DEPTH {
-        return Err(Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        return Err(place_err(
+            place_path,
             format!(
                 "place file `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
                 place_path.display()
             ),
-        )
-        .with_file(place_path.to_path_buf()));
+        ));
     }
 
     for (prop_name, value) in inst.properties.iter() {
@@ -525,14 +496,13 @@ fn build_world_node(
     place_path: &Path,
 ) -> Result<WorldNode, Diagnostic> {
     if depth > MAX_WORLD_DEPTH {
-        return Err(Diagnostic::error(
-            codes::WORLD_INVALID_PLACE,
+        return Err(place_err(
+            place_path,
             format!(
                 "place file `{}` exceeds maximum instance nesting depth ({MAX_WORLD_DEPTH})",
                 place_path.display()
             ),
-        )
-        .with_file(place_path.to_path_buf()));
+        ));
     }
 
     let mut children = Vec::with_capacity(inst.children().len());

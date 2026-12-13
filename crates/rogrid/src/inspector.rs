@@ -538,6 +538,25 @@ struct InspectorSession {
     endpoint_stats: BTreeMap<String, EndpointRuntimeStats>,
 }
 
+fn push_bounded_event_ring(
+    ring: &mut VecDeque<Arc<InspectorEvent>>,
+    ring_bytes: &mut usize,
+    dropped: &mut u64,
+    max_len: usize,
+    max_bytes: usize,
+    ev_arc: Arc<InspectorEvent>,
+    bytes: usize,
+) {
+    while ring.len() >= max_len || (*ring_bytes + bytes > max_bytes && !ring.is_empty()) {
+        if let Some(old) = ring.pop_front() {
+            *ring_bytes = ring_bytes.saturating_sub(old.est_bytes);
+            *dropped += 1;
+        }
+    }
+    *ring_bytes += bytes;
+    ring.push_back(ev_arc);
+}
+
 impl InspectorSession {
     fn new(session_id: String, dm: String, build_id: u64, revision: String, now: u64) -> Self {
         Self {
@@ -624,29 +643,26 @@ impl InspectorSession {
         let ev_arc = Arc::new(ev);
 
         if is_failure {
-            while self.failure_events.len() >= MAX_FAILURE_EVENTS
-                || (self.failure_bytes + bytes > MAX_FAILURE_BYTES
-                    && !self.failure_events.is_empty())
-            {
-                if let Some(old) = self.failure_events.pop_front() {
-                    self.failure_bytes = self.failure_bytes.saturating_sub(old.est_bytes);
-                    self.dropped_failures += 1;
-                }
-            }
-            self.failure_bytes += bytes;
-            self.failure_events.push_back(Arc::clone(&ev_arc));
+            push_bounded_event_ring(
+                &mut self.failure_events,
+                &mut self.failure_bytes,
+                &mut self.dropped_failures,
+                MAX_FAILURE_EVENTS,
+                MAX_FAILURE_BYTES,
+                Arc::clone(&ev_arc),
+                bytes,
+            );
         }
 
-        while self.events.len() >= MAX_GENERAL_EVENTS
-            || (self.events_bytes + bytes > MAX_GENERAL_BYTES && !self.events.is_empty())
-        {
-            if let Some(old) = self.events.pop_front() {
-                self.events_bytes = self.events_bytes.saturating_sub(old.est_bytes);
-                self.dropped_in_store += 1;
-            }
-        }
-        self.events_bytes += bytes;
-        self.events.push_back(ev_arc);
+        push_bounded_event_ring(
+            &mut self.events,
+            &mut self.events_bytes,
+            &mut self.dropped_in_store,
+            MAX_GENERAL_EVENTS,
+            MAX_GENERAL_BYTES,
+            ev_arc,
+            bytes,
+        );
         if let Some(first) = self.events.front() {
             self.oldest_seq = first.seq;
         }
@@ -720,9 +736,8 @@ struct DirectEnrichedEvent<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct EventsResponse<'a> {
+struct ResponseHeader<'a> {
     ok: bool,
-    read_only: bool,
     epoch: u64,
     project_name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -730,8 +745,17 @@ struct EventsResponse<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     multi_place: bool,
     latest_build_id: u64,
-    latest_revision: &'a str,
     session_id: Option<&'a str>,
+    stale_build: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventsResponse<'a> {
+    #[serde(flatten)]
+    header: ResponseHeader<'a>,
+    read_only: bool,
+    latest_revision: &'a str,
     active_session_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_build_id: Option<u64>,
@@ -739,7 +763,6 @@ struct EventsResponse<'a> {
     session_revision: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     live: Option<bool>,
-    stale_build: bool,
     oldest_seq: u64,
     latest_seq: u64,
     total_in_ring: usize,
@@ -754,7 +777,7 @@ struct EventsResponse<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GlobalStateEntryOut<'a> {
+struct StateMetaOut<'a> {
     key: &'a str,
     src: Option<&'a str>,
     #[serde(rename = "type")]
@@ -765,6 +788,13 @@ struct GlobalStateEntryOut<'a> {
     key_kind: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schema: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalStateEntryOut<'a> {
+    #[serde(flatten)]
+    meta: StateMetaOut<'a>,
     value: &'a Value,
     updated_at: u64,
 }
@@ -772,37 +802,21 @@ struct GlobalStateEntryOut<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlayerStateStoreOut<'a> {
-    key: &'a str,
-    src: Option<&'a str>,
-    #[serde(rename = "type")]
-    ty: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    state_kind: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key_kind: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    schema: Option<&'a Value>,
+    #[serde(flatten)]
+    meta: StateMetaOut<'a>,
     players: BTreeMap<&'a str, &'a PlayerStateSnapshotEntry>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StateResponse<'a> {
-    ok: bool,
+    #[serde(flatten)]
+    header: ResponseHeader<'a>,
     read_only: bool,
-    epoch: u64,
-    project_name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    place: Option<&'a str>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    multi_place: bool,
-    latest_build_id: u64,
-    session_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_build_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     live: Option<bool>,
-    stale_build: bool,
     sessions: Vec<SessionSummaryMeta<'a>>,
     declared_states: Vec<&'a DeclaredStateInfo>,
     global: BTreeMap<&'a str, GlobalStateEntryOut<'a>>,
@@ -852,19 +866,11 @@ struct EndpointsTotals {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EndpointsResponse<'a> {
-    ok: bool,
+    #[serde(flatten)]
+    header: ResponseHeader<'a>,
     read_only: bool,
-    epoch: u64,
-    project_name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    place: Option<&'a str>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    multi_place: bool,
-    latest_build_id: u64,
-    session_id: Option<&'a str>,
     session_build_id: Option<u64>,
     live: bool,
-    stale_build: bool,
     sessions: Vec<SessionSummaryMeta<'a>>,
     totals: EndpointsTotals,
     endpoints: Vec<EndpointRowOut<'a>>,
@@ -891,19 +897,11 @@ struct SummaryTotals {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SummaryResponse<'a> {
-    ok: bool,
-    epoch: u64,
-    project_name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    place: Option<&'a str>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    multi_place: bool,
-    latest_build_id: u64,
+    #[serde(flatten)]
+    header: ResponseHeader<'a>,
     latest_revision: &'a str,
-    session_id: Option<&'a str>,
     session_build_id: Option<u64>,
     live: bool,
-    stale_build: bool,
     sessions_count: usize,
     declared_endpoints: usize,
     declared_states: usize,
@@ -1431,9 +1429,12 @@ impl InspectorStore {
             }
         }
 
-        let mut mapped_logs = Vec::new();
-        if let Some(Value::Array(logs_arr)) = obj.remove("logs") {
-            for item in logs_arr.into_iter().take(500) {
+        let parse_logs = |val: Option<Value>, with_player: bool| {
+            let mut out = Vec::new();
+            let Some(Value::Array(arr)) = val else {
+                return out;
+            };
+            for item in arr.into_iter().take(500) {
                 let Value::Object(log_obj) = item else {
                     continue;
                 };
@@ -1445,39 +1446,25 @@ impl InspectorStore {
                     .and_then(Value::as_str)
                     .unwrap_or("output")
                     .to_ascii_lowercase();
+                let player = if with_player {
+                    log_obj
+                        .get("player")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_utf8(s, 64).to_string())
+                } else {
+                    None
+                };
                 let capped = truncate_utf8(msg, 16 * 1024);
                 let mapped =
                     map_studio_log_message_with_init_set(capped, config, init_set, project_root);
-                mapped_logs.push((level, mapped));
+                out.push((level, mapped, player));
             }
-        }
-
-        let mut mapped_client_logs: Vec<(String, String, Option<String>)> = Vec::new();
-        if let Some(Value::Array(client_logs_arr)) = obj.remove("clientLogs") {
-            for item in client_logs_arr.into_iter().take(500) {
-                let Value::Object(log_obj) = item else {
-                    continue;
-                };
-                let Some(msg) = log_obj.get("message").and_then(Value::as_str) else {
-                    continue;
-                };
-                let level = log_obj
-                    .get("level")
-                    .and_then(Value::as_str)
-                    .unwrap_or("output")
-                    .to_ascii_lowercase();
-                let player = log_obj
-                    .get("player")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| truncate_utf8(s, 64).to_string());
-                let capped = truncate_utf8(msg, 16 * 1024);
-                let mapped =
-                    map_studio_log_message_with_init_set(capped, config, init_set, project_root);
-                mapped_client_logs.push((level, mapped, player));
-            }
-        }
+            out
+        };
+        let mapped_logs = parse_logs(obj.remove("logs"), false);
+        let mapped_client_logs = parse_logs(obj.remove("clientLogs"), true);
 
         if session_end {
             sess.ended_at = Some(now);
@@ -1487,7 +1474,7 @@ impl InspectorStore {
             Vec::with_capacity(mapped_logs.len() + mapped_client_logs.len());
         let dm_norm = normalize_log_dm(Some(&dm));
         let dm_dedup = dm_norm.as_deref().unwrap_or("server");
-        for (level, mapped) in mapped_logs {
+        for (level, mapped, _) in mapped_logs {
             if self.accept_log_dedup(dm_dedup, &level, &mapped, now) {
                 deduped_logs.push((level, mapped, dm_norm.clone(), None));
             }
@@ -1612,6 +1599,42 @@ impl InspectorStore {
             .filter(|r| !r.is_empty())
     }
 
+    fn response_header<'a>(&'a self, sess: Option<&'a InspectorSession>) -> ResponseHeader<'a> {
+        ResponseHeader {
+            ok: true,
+            epoch: self.epoch,
+            project_name: &self.index.project_name,
+            place: self.index.place_id.as_deref(),
+            multi_place: self.index.multi_place,
+            latest_build_id: self.index.latest_build_id,
+            session_id: sess.map(|s| s.session_id.as_str()),
+            stale_build: sess.is_some_and(|s| s.is_stale(&self.index)),
+        }
+    }
+
+    fn enrich_event<'a>(&'a self, ev: &'a InspectorEvent) -> DirectEnrichedEvent<'a> {
+        let decl = self.index.endpoints.get(&ev.endpoint);
+        DirectEnrichedEvent {
+            ev,
+            src: decl.map(|d| d.src.as_str()),
+            wire: decl.map(|d| d.wire.as_str()),
+            params: decl.map(|d| d.params.as_slice()),
+            return_type: decl.and_then(|d| d.return_type.as_deref()),
+        }
+    }
+
+    fn state_meta<'a>(&'a self, key: &'a str) -> StateMetaOut<'a> {
+        let decl = self.index.states.get(key);
+        StateMetaOut {
+            key,
+            src: decl.map(|d| d.src.as_str()),
+            ty: decl.map(|d| d.ty.as_str()),
+            state_kind: decl.map(|d| d.state_kind.as_str()),
+            key_kind: decl.and_then(|d| d.key_kind.as_deref()),
+            schema: decl.map(|d| &d.schema),
+        }
+    }
+
     fn session_metas(&self, now_ms: u64) -> Vec<SessionSummaryMeta<'_>> {
         self.sessions
             .iter()
@@ -1637,20 +1660,13 @@ impl InspectorStore {
 
         let Some(sess) = self.resolve_session(q.session_id.as_deref()) else {
             return EventsResponse {
-                ok: true,
+                header: self.response_header(None),
                 read_only: self.read_only,
-                epoch: self.epoch,
-                project_name: &self.index.project_name,
-                place: self.index.place_id.as_deref(),
-                multi_place: self.index.multi_place,
-                latest_build_id: self.index.latest_build_id,
                 latest_revision: &self.index.latest_revision,
-                session_id: None,
                 active_session_id,
                 session_build_id: None,
                 session_revision: None,
                 live: None,
-                stale_build: false,
                 oldest_seq: 0,
                 latest_seq: 0,
                 total_in_ring: 0,
@@ -1686,14 +1702,7 @@ impl InspectorStore {
                 if !pq.matches(ev) {
                     continue;
                 }
-                let decl = self.index.endpoints.get(&ev.endpoint);
-                matched.push(DirectEnrichedEvent {
-                    ev,
-                    src: decl.map(|d| d.src.as_str()),
-                    wire: decl.map(|d| d.wire.as_str()),
-                    params: decl.map(|d| d.params.as_slice()),
-                    return_type: decl.and_then(|d| d.return_type.as_deref()),
-                });
+                matched.push(self.enrich_event(ev));
                 if matched.len() >= limit {
                     break;
                 }
@@ -1703,20 +1712,13 @@ impl InspectorStore {
         }
 
         EventsResponse {
-            ok: true,
+            header: self.response_header(Some(sess)),
             read_only: self.read_only,
-            epoch: self.epoch,
-            project_name: &self.index.project_name,
-            place: self.index.place_id.as_deref(),
-            multi_place: self.index.multi_place,
-            latest_build_id: self.index.latest_build_id,
             latest_revision: &self.index.latest_revision,
-            session_id: Some(&sess.session_id),
             active_session_id,
             session_build_id: Some(sess.build_id),
             session_revision: Some(&sess.revision),
             live: Some(sess.is_live(now)),
-            stale_build: sess.is_stale(&self.index),
             oldest_seq: sess.oldest_seq,
             latest_seq: sess.next_seq,
             total_in_ring: sess.events.len(),
@@ -1735,17 +1737,10 @@ impl InspectorStore {
 
         let Some(sess) = self.resolve_session(q.session_id.as_deref()) else {
             return StateResponse {
-                ok: true,
+                header: self.response_header(None),
                 read_only: self.read_only,
-                epoch: self.epoch,
-                project_name: &self.index.project_name,
-                place: self.index.place_id.as_deref(),
-                multi_place: self.index.multi_place,
-                latest_build_id: self.index.latest_build_id,
-                session_id: None,
                 session_build_id: None,
                 live: None,
-                stale_build: false,
                 sessions,
                 declared_states,
                 global: BTreeMap::new(),
@@ -1767,16 +1762,10 @@ impl InspectorStore {
             {
                 continue;
             }
-            let decl = self.index.states.get(k);
             global.insert(
                 k.as_str(),
                 GlobalStateEntryOut {
-                    key: k.as_str(),
-                    src: decl.map(|d| d.src.as_str()),
-                    ty: decl.map(|d| d.ty.as_str()),
-                    state_kind: decl.map(|d| d.state_kind.as_str()),
-                    key_kind: decl.and_then(|d| d.key_kind.as_deref()),
-                    schema: decl.map(|d| &d.schema),
+                    meta: self.state_meta(k),
                     value: &v.value,
                     updated_at: v.updated_at,
                 },
@@ -1799,16 +1788,10 @@ impl InspectorStore {
                 }
                 per_player.insert(p_name.as_str(), entry);
             }
-            let decl = self.index.states.get(store_key);
             player.insert(
                 store_key.as_str(),
                 PlayerStateStoreOut {
-                    key: store_key.as_str(),
-                    src: decl.map(|d| d.src.as_str()),
-                    ty: decl.map(|d| d.ty.as_str()),
-                    state_kind: decl.map(|d| d.state_kind.as_str()),
-                    key_kind: decl.and_then(|d| d.key_kind.as_deref()),
-                    schema: decl.map(|d| &d.schema),
+                    meta: self.state_meta(store_key),
                     players: per_player,
                 },
             );
@@ -1846,17 +1829,10 @@ impl InspectorStore {
             .collect();
 
         StateResponse {
-            ok: true,
+            header: self.response_header(Some(sess)),
             read_only: self.read_only,
-            epoch: self.epoch,
-            project_name: &self.index.project_name,
-            place: self.index.place_id.as_deref(),
-            multi_place: self.index.multi_place,
-            latest_build_id: self.index.latest_build_id,
-            session_id: Some(&sess.session_id),
             session_build_id: Some(sess.build_id),
             live: Some(sess.is_live(now)),
-            stale_build: sess.is_stale(&self.index),
             sessions,
             declared_states,
             global,
@@ -1929,17 +1905,10 @@ impl InspectorStore {
         }
 
         EndpointsResponse {
-            ok: true,
+            header: self.response_header(sess),
             read_only: self.read_only,
-            epoch: self.epoch,
-            project_name: &self.index.project_name,
-            place: self.index.place_id.as_deref(),
-            multi_place: self.index.multi_place,
-            latest_build_id: self.index.latest_build_id,
-            session_id: sess.map(|s| s.session_id.as_str()),
             session_build_id: sess.map(|s| s.build_id),
             live: sess.is_some_and(|s| s.is_live(now)),
-            stale_build: sess.is_some_and(|s| s.is_stale(&self.index)),
             sessions: self.session_metas(now),
             totals: EndpointsTotals {
                 declared: self.index.endpoints.len(),
@@ -1998,17 +1967,10 @@ impl InspectorStore {
             .collect();
 
         SummaryResponse {
-            ok: true,
-            epoch: self.epoch,
-            project_name: &self.index.project_name,
-            place: self.index.place_id.as_deref(),
-            multi_place: self.index.multi_place,
-            latest_build_id: self.index.latest_build_id,
+            header: self.response_header(sess),
             latest_revision: &self.index.latest_revision,
-            session_id: sess.map(|s| s.session_id.as_str()),
             session_build_id: sess.map(|s| s.build_id),
             live: sess.is_some_and(|s| s.is_live(now)),
-            stale_build: sess.is_some_and(|s| s.is_stale(&self.index)),
             sessions_count: self.sessions.len(),
             declared_endpoints: self.index.endpoints.len(),
             declared_states: self.index.states.len(),
@@ -2036,44 +1998,26 @@ impl InspectorStore {
             limit.min(MAX_QUERY_LIMIT)
         };
         let level_filter = level.filter(|lv| !lv.is_empty());
-        let Some(sess) = self.resolve_session(session_id) else {
-            if session_id.is_some_and(|s| !s.is_empty()) {
-                return LogsResponse {
-                    ok: true,
-                    epoch: self.epoch,
-                    session_id: None,
-                    logs: Vec::new(),
-                };
-            }
-            let mut logs: Vec<&InspectorLogEntry> = self
-                .standalone_logs
-                .iter()
-                .rev()
-                .filter(|l| level_filter.is_none_or(|lv| l.level.eq_ignore_ascii_case(lv)))
-                .take(cap)
-                .collect();
-            logs.reverse();
-            return LogsResponse {
-                ok: true,
-                epoch: self.epoch,
-                session_id: None,
-                logs,
-            };
+        let (resolved_id, source_ring) = match self.resolve_session(session_id) {
+            Some(sess) => (Some(sess.session_id.as_str()), Some(&sess.logs)),
+            None if session_id.is_some_and(|s| !s.is_empty()) => (None, None),
+            None => (None, Some(&self.standalone_logs)),
         };
-
-        let mut logs: Vec<&InspectorLogEntry> = sess
-            .logs
-            .iter()
-            .rev()
-            .filter(|l| level_filter.is_none_or(|lv| l.level.eq_ignore_ascii_case(lv)))
-            .take(cap)
-            .collect();
+        let mut logs: Vec<&InspectorLogEntry> = source_ring
+            .map(|ring| {
+                ring.iter()
+                    .rev()
+                    .filter(|l| level_filter.is_none_or(|lv| l.level.eq_ignore_ascii_case(lv)))
+                    .take(cap)
+                    .collect()
+            })
+            .unwrap_or_default();
         logs.reverse();
 
         LogsResponse {
             ok: true,
             epoch: self.epoch,
-            session_id: Some(&sess.session_id),
+            session_id: resolved_id,
             logs,
         }
     }
@@ -2103,15 +2047,7 @@ impl InspectorStore {
         let sess = self.resolve_session(session_id)?;
         let ev_arc =
             find_by_seq(&sess.events, seq).or_else(|| find_by_seq(&sess.failure_events, seq))?;
-        let ev = ev_arc.as_ref();
-        let decl = self.index.endpoints.get(&ev.endpoint);
-        let enriched = DirectEnrichedEvent {
-            ev,
-            src: decl.map(|d| d.src.as_str()),
-            wire: decl.map(|d| d.wire.as_str()),
-            params: decl.map(|d| d.params.as_slice()),
-            return_type: decl.and_then(|d| d.return_type.as_deref()),
-        };
+        let enriched = self.enrich_event(ev_arc.as_ref());
         let payload = serde_json::json!({
             "ok": true,
             "sessionId": sess.session_id,
@@ -2178,6 +2114,18 @@ fn take_string(obj: &mut serde_json::Map<String, Value>, key: &str) -> Option<St
     }
 }
 
+fn take_truncated_string(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    take_string(obj, key).map(|mut s| {
+        let len = truncate_utf8(&s, max_bytes).len();
+        s.truncate(len);
+        s
+    })
+}
+
 fn parse_event_item(item: Value, now: u64) -> Option<InspectorEvent> {
     let Value::Object(mut obj) = item else {
         return None;
@@ -2209,11 +2157,7 @@ fn parse_event_item(item: Value, now: u64) -> Option<InspectorEvent> {
     let player = obj
         .remove("player")
         .and_then(|v| serde_json::from_value::<PlayerRef>(v).ok());
-    let detail = take_string(&mut obj, "detail").map(|mut s| {
-        let len = truncate_utf8(&s, 2048).len();
-        s.truncate(len);
-        s
-    });
+    let detail = take_truncated_string(&mut obj, "detail", 2048);
     let checks = obj
         .remove("checks")
         .and_then(|v| serde_json::from_value::<Vec<CheckStepRecord>>(v).ok());
@@ -2279,16 +2223,8 @@ fn parse_mutation_item(item: Value, now: u64) -> Option<StateMutationRecord> {
     let player = obj
         .remove("player")
         .and_then(|v| serde_json::from_value::<PlayerRef>(v).ok());
-    let source = take_string(&mut obj, "source").map(|mut s| {
-        let len = truncate_utf8(&s, 512).len();
-        s.truncate(len);
-        s
-    });
-    let via = take_string(&mut obj, "via").map(|mut s| {
-        let len = truncate_utf8(&s, 256).len();
-        s.truncate(len);
-        s
-    });
+    let source = take_truncated_string(&mut obj, "source", 512);
+    let via = take_truncated_string(&mut obj, "via", 256);
 
     Some(StateMutationRecord {
         seq: 0,

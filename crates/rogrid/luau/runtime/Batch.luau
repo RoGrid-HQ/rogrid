@@ -71,6 +71,13 @@ local serverDirtyPlayerSet: { [any]: boolean } = {}
 local serverHeartbeatConnection: any = nil
 local clientHeartbeatConnection: any = nil
 
+local activeInspector: any = nil
+local isAnyStateDirty = StateWire.isAnyDirty
+
+Env.onInspector(function(inst: any)
+	activeInspector = inst
+end)
+
 Batch.serverBatchById = serverBatchById
 Batch.clientBatchById = clientBatchById
 
@@ -279,18 +286,35 @@ local function reserve(s: BatchStream, extra: number, maxBytes: number): boolean
 	return true
 end
 
-local function reserveBuf(buf: buffer, off: number, extra: number, maxBytes: number): buffer?
-	if off + extra > maxBytes then
-		return nil
+local function reserveBuf(buf: buffer, off: number, cap: number, extra: number, maxBytes: number): (buffer?, number)
+	local need = off + extra
+	if need <= cap then
+		return buf, cap
 	end
-	if off + extra > buffer.len(buf) then
-		local nb, ncap = Codec.grow(buf, off, extra, maxBytes)
-		if ncap == 0 then
-			return nil
+	if need > maxBytes then
+		return nil, 0
+	end
+	local nb, ncap = Codec.grow(buf, off, extra, maxBytes)
+	if ncap == 0 then
+		return nil, 0
+	end
+	return nb, ncap
+end
+
+local function extraArgsError(expected: number, ...: any): string?
+	for i = expected + 1, select("#", ...) do
+		if select(i, ...) ~= nil then
+			return if expected == 0 then "expected 0 arguments" else "too many arguments"
 		end
-		return nb
 	end
-	return buf
+	return nil
+end
+
+local function rejectExtraArgs(remoteName: string, expected: number, ...: any)
+	local extraErr = extraArgsError(expected, ...)
+	if extraErr ~= nil then
+		error(string.format("RoGrid: failed to encode '%s': %s", remoteName, extraErr), 3)
+	end
 end
 
 local function writeBatchTagSingle(s: BatchStream, epId: number, maxBytes: number): (boolean, number, number)
@@ -384,35 +408,30 @@ local function appendEncodedToBatch(
 		local upgradedRle = false
 		local rleShiftedLen = 0
 		local savedTagByte = 0
-		local bumpedRle = false
-
-		local canExtend = savedOff > 0
-			and savedLastEpId == epId
-			and savedLastRunCount >= 1
-			and savedLastRunCount < 255
-			and (savedLastRunCount > 1 or (savedOff - savedLastPayloadOff) <= BATCH_RLE_MAX_PAYLOAD)
+		local extendingRle = false
 
 		local headerOk = true
-		if canExtend then
-			if savedLastRunCount == 1 then
-				if not reserve(s, 1, maxBytes) then
-					headerOk = false
-				else
-					rleShiftedLen = savedOff - savedLastPayloadOff
-					savedTagByte = buffer.readu8(s.buf, savedLastHeaderOff)
-					if rleShiftedLen > 0 then
-						buffer.copy(s.buf, savedLastPayloadOff + 1, s.buf, savedLastPayloadOff, rleShiftedLen)
-					end
-					buffer.writeu8(s.buf, savedLastHeaderOff, if epId <= 126 then epId + 128 else BATCH_TAG_EXT_RLE)
-					buffer.writeu8(s.buf, savedLastPayloadOff, 2)
-					s.off = savedOff + 1
-					s.lastRunCount = 2
-					upgradedRle = true
-				end
+		if savedOff > 0 and savedLastEpId == epId and savedLastRunCount >= 2 and savedLastRunCount < 255 then
+			extendingRle = true
+		elseif
+			savedOff > 0
+			and savedLastEpId == epId
+			and savedLastRunCount == 1
+			and (savedOff - savedLastPayloadOff) <= BATCH_RLE_MAX_PAYLOAD
+		then
+			if not reserve(s, 1, maxBytes) then
+				headerOk = false
 			else
-				buffer.writeu8(s.buf, savedLastPayloadOff, savedLastRunCount + 1)
-				s.lastRunCount = savedLastRunCount + 1
-				bumpedRle = true
+				rleShiftedLen = savedOff - savedLastPayloadOff
+				savedTagByte = buffer.readu8(s.buf, savedLastHeaderOff)
+				if rleShiftedLen > 0 then
+					buffer.copy(s.buf, savedLastPayloadOff + 1, s.buf, savedLastPayloadOff, rleShiftedLen)
+				end
+				buffer.writeu8(s.buf, savedLastHeaderOff, if epId <= 126 then epId + 128 else BATCH_TAG_EXT_RLE)
+				buffer.writeu8(s.buf, savedLastPayloadOff, 2)
+				s.off = savedOff + 1
+				s.lastRunCount = 2
+				upgradedRle = true
 			end
 		else
 			local tagOk, hdrOff, payloadOff = writeBatchTagSingle(s, epId, maxBytes)
@@ -442,16 +461,24 @@ local function appendEncodedToBatch(
 		if hasRefs and s.refs == nil then
 			s.refs = {}
 		end
+		local buf = s.buf
+		local effCap = if s.cap <= maxBytes then s.cap else maxBytes
 		local payloadStart = s.off
-		local ok, bOrErr, newOff, newRc = writeFn(s.buf, payloadStart, s.refs, savedRc, maxBytes, ...)
+		local ok, bOrErr, newOff, newRc = writeFn(buf, payloadStart, effCap, s.refs, savedRc, maxBytes, ...)
 		if ok and newRc <= BATCH_MAX_REFS_PER_PACKET then
-			if bOrErr ~= s.buf then
-				s.buf = bOrErr :: buffer
-				s.cap = buffer.len(s.buf)
+			if bOrErr ~= buf then
+				buf = bOrErr :: buffer
+				s.buf = buf
+				s.cap = buffer.len(buf)
 			end
 			s.off = newOff
 			s.rc = newRc
 			s.msgCount += 1
+			if extendingRle then
+				local nextRun = savedLastRunCount + 1
+				s.lastRunCount = nextRun
+				buffer.writeu8(buf, savedLastPayloadOff, nextRun)
+			end
 			return true, nil, newOff - payloadStart
 		end
 
@@ -462,8 +489,6 @@ local function appendEncodedToBatch(
 				buffer.copy(s.buf, savedLastPayloadOff, s.buf, savedLastPayloadOff + 1, rleShiftedLen)
 			end
 			buffer.writeu8(s.buf, savedLastHeaderOff, savedTagByte)
-		elseif bumpedRle then
-			buffer.writeu8(s.buf, savedLastPayloadOff, savedLastRunCount)
 		end
 		s.off = savedOff
 		s.rc = savedRc
@@ -484,6 +509,7 @@ end
 local function writePreEncodedSlice(
 	buf: buffer,
 	off: number,
+	cap: number,
 	refs: { any }?,
 	rc: number,
 	maxB: number,
@@ -495,7 +521,7 @@ local function writePreEncodedSlice(
 	if rc + sliceRc > BATCH_MAX_REFS_PER_PACKET then
 		return false, "too many Instance references", off, rc
 	end
-	local nb = reserveBuf(buf, off, sliceLen, maxB)
+	local nb = reserveBuf(buf, off, cap, sliceLen, maxB)
 	if nb == nil then
 		return false, "payload exceeds max packet size", off, rc
 	end
@@ -560,6 +586,7 @@ end
 local function writeBatchedReplyOkPayload(
 	buf: buffer,
 	off: number,
+	cap: number,
 	refs: { any }?,
 	rc: number,
 	maxB: number,
@@ -569,36 +596,36 @@ local function writeBatchedReplyOkPayload(
 ): (boolean, any, number, number)
 	local afterHdr: number
 	if reqId >= 1 and reqId <= 125 then
-		local nb = reserveBuf(buf, off, 1, maxB)
+		local nb, ncap = reserveBuf(buf, off, cap, 1, maxB)
 		if nb == nil then
 			return false, "reply exceeds max packet size", off, rc
 		end
-		buf = nb
+		buf, cap = nb, ncap
 		buffer.writeu8(buf, off, 128 + reqId)
 		afterHdr = off + 1
 	elseif reqId < 65536 then
-		local nb = reserveBuf(buf, off, 4, maxB)
+		local nb, ncap = reserveBuf(buf, off, cap, 4, maxB)
 		if nb == nil then
 			return false, "reply exceeds max packet size", off, rc
 		end
-		buf = nb
+		buf, cap = nb, ncap
 		buffer.writeu8(buf, off, 254)
 		buffer.writeu16(buf, off + 1, reqId)
 		buffer.writeu8(buf, off + 3, 1)
 		afterHdr = off + 4
 	else
-		local nb = reserveBuf(buf, off, 6, maxB)
+		local nb, ncap = reserveBuf(buf, off, cap, 6, maxB)
 		if nb == nil then
 			return false, "reply exceeds max packet size", off, rc
 		end
-		buf = nb
+		buf, cap = nb, ncap
 		buffer.writeu8(buf, off, 255)
 		buffer.writeu32(buf, off + 1, reqId)
 		buffer.writeu8(buf, off + 5, 1)
 		afterHdr = off + 6
 	end
 	if writeRet ~= nil then
-		local okR, b2, noff, nrc = writeRet(buf, afterHdr, refs, rc, maxB, result)
+		local okR, b2, noff, nrc = writeRet(buf, afterHdr, cap, refs, rc, maxB, result)
 		if not okR then
 			return false, b2, off, rc
 		end
@@ -610,6 +637,7 @@ end
 local function writeBatchedReplyErrPayload(
 	buf: buffer,
 	off: number,
+	_cap: number,
 	_refs: { any }?,
 	rc: number,
 	maxB: number,
@@ -626,6 +654,7 @@ end
 local function writeBatchedReqPayload(
 	buf: buffer,
 	off: number,
+	cap: number,
 	refs: { any }?,
 	rc: number,
 	maxB: number,
@@ -635,33 +664,33 @@ local function writeBatchedReqPayload(
 ): (boolean, any, number, number)
 	local afterId: number
 	if reqId < 254 then
-		local nb = reserveBuf(buf, off, 1, maxB)
+		local nb, ncap = reserveBuf(buf, off, cap, 1, maxB)
 		if nb == nil then
 			return false, "request exceeds max packet size", off, rc
 		end
-		buf = nb
+		buf, cap = nb, ncap
 		buffer.writeu8(buf, off, reqId)
 		afterId = off + 1
 	elseif reqId < 65536 then
-		local nb = reserveBuf(buf, off, 3, maxB)
+		local nb, ncap = reserveBuf(buf, off, cap, 3, maxB)
 		if nb == nil then
 			return false, "request exceeds max packet size", off, rc
 		end
-		buf = nb
+		buf, cap = nb, ncap
 		buffer.writeu8(buf, off, 254)
 		buffer.writeu16(buf, off + 1, reqId)
 		afterId = off + 3
 	else
-		local nb = reserveBuf(buf, off, 5, maxB)
+		local nb, ncap = reserveBuf(buf, off, cap, 5, maxB)
 		if nb == nil then
 			return false, "request exceeds max packet size", off, rc
 		end
-		buf = nb
+		buf, cap = nb, ncap
 		buffer.writeu8(buf, off, 255)
 		buffer.writeu32(buf, off + 1, reqId)
 		afterId = off + 5
 	end
-	return writeFn(buf, afterId, refs, rc, maxB, ...)
+	return writeFn(buf, afterId, cap, refs, rc, maxB, ...)
 end
 
 local function flushServerDirtyPlayers()
@@ -690,7 +719,7 @@ local function flushServerDirtyPlayers()
 	end
 end
 
-function Batch.flushServerReliableBatches()
+local function flushServerReliableBatches()
 	-- Global batch ALWAYS flushes before per-player batches to preserve causal FIFO order.
 	if serverGlobalBatch.off > 0 then
 		flushServerGlobalStream(serverGlobalBatch)
@@ -700,40 +729,46 @@ function Batch.flushServerReliableBatches()
 	end
 end
 
-function Batch.flushServerAll()
-	Batch.flushServerReliableBatches()
-	if StateWire.isAnyDirty() then
+local function flushServerAll()
+	flushServerReliableBatches()
+	if isAnyStateDirty() then
 		StateWire.flushStates()
 	end
 end
 
-function Batch.flushClientBatch()
-	flushClientStream(clientBatch)
+local function flushClientBatch()
+	if clientBatch.off > 0 then
+		flushClientStream(clientBatch)
+	end
 end
+
+Batch.flushServerReliableBatches = flushServerReliableBatches
+Batch.flushServerAll = flushServerAll
+Batch.flushClientBatch = flushClientBatch
 
 --- Synchronously flushes any queued reliable events, request replies, and dirty replicated state.
 --- Useful immediately before `player:Kick()` or inside `game:BindToClose()`.
 function Batch.flush()
-	Batch.flushServerAll()
-	Batch.flushClientBatch()
+	flushServerAll()
+	flushClientBatch()
 end
 
 function Batch.flushServerIfNoHeartbeat()
 	if serverHeartbeatConnection == nil then
-		Batch.flushServerAll()
+		flushServerAll()
 	end
 end
 
 function Batch.flushClientIfNoHeartbeat()
 	if clientHeartbeatConnection == nil then
-		Batch.flushClientBatch()
+		flushClientBatch()
 	end
 end
 
 --- Embeds dirty global binary state delta directly into `serverGlobalBatch` (tag 0x00) when possible
 --- (0 refs and fits within a single packet), or falls back to `flushStates()` strictly beforehand.
 function Batch.syncStateBeforeGlobalReliable()
-	if not StateWire.isAnyDirty() then
+	if not isAnyStateDirty() then
 		return
 	end
 	if
@@ -759,7 +794,7 @@ function Batch.syncStateBeforeGlobalReliable()
 end
 
 local function syncStateBeforePlayerReliable()
-	if StateWire.isAnyDirty() then
+	if isAnyStateDirty() then
 		if StateWire.isPlayerDirty() then
 			StateWire.flushStates()
 		else
@@ -768,21 +803,33 @@ local function syncStateBeforePlayerReliable()
 	end
 end
 
-function Batch.queueClientEncoded(
+function Batch.createClientEventFire(
 	epId: number,
 	hasRefs: boolean,
 	writeFn: any,
-	...: any
-): (boolean, string?, number)
-	return appendEncodedToBatch(
-		clientBatch,
-		epId,
-		hasRefs,
-		writeFn,
-		clientMaxPacketBytes,
-		clientMaxBatchMessages,
-		...
-	)
+	remoteName: string,
+	paramCount: number?
+): (...any) -> ()
+	return function(...: any)
+		if paramCount ~= nil and select("#", ...) > paramCount then
+			rejectExtraArgs(remoteName, paramCount, ...)
+		end
+		local ok, err = appendEncodedToBatch(
+			clientBatch,
+			epId,
+			hasRefs,
+			writeFn,
+			clientMaxPacketBytes,
+			clientMaxBatchMessages,
+			...
+		)
+		if not ok then
+			error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
+		end
+		if clientHeartbeatConnection == nil then
+			flushClientStream(clientBatch)
+		end
+	end
 end
 
 function Batch.queueClientRequest(
@@ -791,8 +838,15 @@ function Batch.queueClientRequest(
 	maxReqBytes: number?,
 	requestId: number,
 	writeFn: any,
+	paramCount: number?,
 	...: any
 ): (boolean, string?, number)
+	if paramCount ~= nil and select("#", ...) > paramCount then
+		local extraErr = extraArgsError(paramCount, ...)
+		if extraErr ~= nil then
+			return false, extraErr, 0
+		end
+	end
 	local limit = if maxReqBytes ~= nil
 		then math.min(maxReqBytes, clientMaxPacketBytes)
 		else clientMaxPacketBytes
@@ -809,48 +863,79 @@ function Batch.queueClientRequest(
 	)
 end
 
-function Batch.queuePlayerEncoded(
-	player: any,
+function Batch.createServerPlayerFire(
 	epId: number,
 	hasRefs: boolean,
 	writeFn: any,
-	...: any
-): (boolean, string?, number)
-	syncStateBeforePlayerReliable()
-	local s = getOrCreatePlayerBatch(player)
-	return appendEncodedToBatch(
-		s,
-		epId,
-		hasRefs,
-		writeFn,
-		serverMaxPacketBytes,
-		BATCH_SERVER_MAX_MSGS,
-		...
-	)
+	remoteName: string,
+	onInspector: (player: any, writtenBytes: number, ...any) -> (),
+	paramCount: number?
+): (player: any, ...any) -> ()
+	return function(player: any, ...: any)
+		if paramCount ~= nil and select("#", ...) > paramCount then
+			rejectExtraArgs(remoteName, paramCount, ...)
+		end
+		syncStateBeforePlayerReliable()
+		local s = getOrCreatePlayerBatch(player)
+		local ok, err, writtenBytes = appendEncodedToBatch(
+			s,
+			epId,
+			hasRefs,
+			writeFn,
+			serverMaxPacketBytes,
+			BATCH_SERVER_MAX_MSGS,
+			...
+		)
+		if not ok then
+			error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
+		end
+		if activeInspector ~= nil then
+			onInspector(player, writtenBytes, ...)
+		end
+		if serverHeartbeatConnection == nil then
+			flushServerAll()
+		end
+	end
 end
 
-function Batch.queueGlobalEncoded(
+function Batch.createServerGlobalFire(
 	epId: number,
 	hasRefs: boolean,
 	writeFn: any,
-	...: any
-): (boolean, string?, number)
-	-- Causal FIFO fence: if per-player writes are already queued, flush them before a new global broadcast.
-	if #serverDirtyPlayers > 0 then
-		Batch.flushServerReliableBatches()
+	remoteName: string,
+	onInspector: (writtenBytes: number, ...any) -> (),
+	paramCount: number?
+): (...any) -> ()
+	return function(...: any)
+		if paramCount ~= nil and select("#", ...) > paramCount then
+			rejectExtraArgs(remoteName, paramCount, ...)
+		end
+		-- Causal FIFO fence: if per-player writes are already queued, flush them before a new global broadcast.
+		if #serverDirtyPlayers > 0 then
+			flushServerReliableBatches()
+		end
+		if isAnyStateDirty() then
+			Batch.syncStateBeforeGlobalReliable()
+		end
+		local ok, err, writtenBytes = appendEncodedToBatch(
+			serverGlobalBatch,
+			epId,
+			hasRefs,
+			writeFn,
+			serverMaxPacketBytes,
+			BATCH_SERVER_MAX_MSGS,
+			...
+		)
+		if not ok then
+			error(string.format("RoGrid: failed to encode '%s': %s", remoteName, tostring(err)), 2)
+		end
+		if activeInspector ~= nil then
+			onInspector(writtenBytes, ...)
+		end
+		if serverHeartbeatConnection == nil then
+			flushServerAll()
+		end
 	end
-	if StateWire.isAnyDirty() then
-		Batch.syncStateBeforeGlobalReliable()
-	end
-	return appendEncodedToBatch(
-		serverGlobalBatch,
-		epId,
-		hasRefs,
-		writeFn,
-		serverMaxPacketBytes,
-		BATCH_SERVER_MAX_MSGS,
-		...
-	)
 end
 
 function Batch.queuePlayersPreEncoded(
@@ -859,13 +944,21 @@ function Batch.queuePlayersPreEncoded(
 	epId: number,
 	hasRefs: boolean,
 	writeFn: any,
+	paramCount: number?,
 	...: any
 ): (boolean, string?, number, number)
+	if paramCount ~= nil and select("#", ...) > paramCount then
+		local extraErr = extraArgsError(paramCount, ...)
+		if extraErr ~= nil then
+			return false, extraErr, 0, 0
+		end
+	end
 	syncStateBeforePlayerReliable()
-	local scratch = Codec.acquireScratch()
+	local scratch, scratchCap = Codec.acquireScratch()
 	local refs: { any }? = if hasRefs then {} else nil
+	local effCap = if scratchCap <= serverMaxPacketBytes then scratchCap else serverMaxPacketBytes
 	local okEnc, bOrErr, sliceLen, sliceRc =
-		writeFn(scratch, 0, refs, 0, serverMaxPacketBytes, ...)
+		writeFn(scratch, 0, effCap, refs, 0, serverMaxPacketBytes, ...)
 	if not okEnc then
 		Codec.releaseScratch(scratch)
 		return false, tostring(bOrErr), 0, 0
@@ -952,26 +1045,12 @@ function Batch.queueReplyErr(player: any, replyId: number, requestId: number, re
 	)
 end
 
-local function onServerHeartbeat()
-	if not StateWire.isAnyDirty() and serverGlobalBatch.off == 0 and #serverDirtyPlayers == 0 then
-		return
-	end
-	Batch.flushServerAll()
-end
-
-local function onClientHeartbeat()
-	if clientBatch.off == 0 then
-		return
-	end
-	Batch.flushClientBatch()
-end
-
 function Batch.connectServerHeartbeat()
 	Env.disconnect(serverHeartbeatConnection)
 	serverHeartbeatConnection = nil
 	local hb = Env.getHeartbeat()
 	if hb ~= nil then
-		serverHeartbeatConnection = hb:Connect(onServerHeartbeat)
+		serverHeartbeatConnection = hb:Connect(flushServerAll)
 	end
 end
 
@@ -980,7 +1059,7 @@ function Batch.connectClientHeartbeat()
 	clientHeartbeatConnection = nil
 	local hb = Env.getHeartbeat()
 	if hb ~= nil then
-		clientHeartbeatConnection = hb:Connect(onClientHeartbeat)
+		clientHeartbeatConnection = hb:Connect(flushClientBatch)
 	end
 end
 
