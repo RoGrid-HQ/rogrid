@@ -436,6 +436,11 @@ fn companion_blocks_csrf_bad_host_oversized_headers_and_quadratic_logs() {
     server.shutdown();
 }
 
+fn join_rel(base: &std::path::Path, rel: &str) -> std::path::PathBuf {
+    rel.split('/')
+        .fold(base.to_path_buf(), |p, seg| p.join(seg))
+}
+
 #[test]
 fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
     // 1. Empty home -> None / empty (preserves headless Linux behavior)
@@ -448,7 +453,7 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
 
     // 2. Fresh TuxBlox (~/.tuxblox/roblox exists, Plugins/ not created yet)
     let fresh_tux_home = TempDir::new().unwrap();
-    let fresh_tux_roblox = fresh_tux_home.path().join(".tuxblox/roblox");
+    let fresh_tux_roblox = join_rel(fresh_tux_home.path(), ".tuxblox/roblox");
     fs::create_dir_all(&fresh_tux_roblox).unwrap();
     let expected_tux_plugins = fresh_tux_roblox.join("Plugins");
     assert_eq!(
@@ -466,7 +471,8 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
 
     // 3. Vinegar Flatpak (existing Plugins/, also verifies $USER is deduplicated against read_dir)
     let flatpak_home = TempDir::new().unwrap();
-    let flatpak_plugins = flatpak_home.path().join(
+    let flatpak_plugins = join_rel(
+        flatpak_home.path(),
         ".var/app/org.vinegarhq.Vinegar/data/vinegar/prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins",
     );
     fs::create_dir_all(&flatpak_plugins).unwrap();
@@ -477,9 +483,10 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
 
     // 4. Fresh Vinegar native (AppData/Local/Roblox exists without Plugins/, $USER differs)
     let native_home = TempDir::new().unwrap();
-    let native_roblox = native_home
-        .path()
-        .join(".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox");
+    let native_roblox = join_rel(
+        native_home.path(),
+        ".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox",
+    );
     fs::create_dir_all(&native_roblox).unwrap();
     assert_eq!(
         detect_linux_studio_plugins_dirs_in(native_home.path(), Some("alice")),
@@ -488,13 +495,15 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
 
     // 5. Multiple runners installed -> returns all of them
     let multi_home = TempDir::new().unwrap();
-    let multi_tux = multi_home.path().join(".tuxblox/roblox");
-    let multi_flatpak = multi_home.path().join(
+    let multi_tux = join_rel(multi_home.path(), ".tuxblox/roblox");
+    let multi_flatpak = join_rel(
+        multi_home.path(),
         ".var/app/org.vinegarhq.Vinegar/data/vinegar/prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins",
     );
-    let multi_native = multi_home
-        .path()
-        .join(".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox");
+    let multi_native = join_rel(
+        multi_home.path(),
+        ".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox",
+    );
     fs::create_dir_all(&multi_tux).unwrap();
     fs::create_dir_all(&multi_flatpak).unwrap();
     fs::create_dir_all(&multi_native).unwrap();
@@ -509,14 +518,14 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
 
     // 6. Regular file named `Plugins` disqualifies fallback
     let bad_home = TempDir::new().unwrap();
-    let bad_roblox = bad_home.path().join(".tuxblox/roblox");
+    let bad_roblox = join_rel(bad_home.path(), ".tuxblox/roblox");
     fs::create_dir_all(&bad_roblox).unwrap();
     fs::write(bad_roblox.join("Plugins"), b"not a directory").unwrap();
     assert!(detect_linux_studio_plugins_dirs_in(bad_home.path(), Some("alice")).is_empty());
 
     // 7. Dangling `Plugins` symlink disqualifies fallback
     let dangling_home = TempDir::new().unwrap();
-    let dangling_roblox = dangling_home.path().join(".tuxblox/roblox");
+    let dangling_roblox = join_rel(dangling_home.path(), ".tuxblox/roblox");
     fs::create_dir_all(&dangling_roblox).unwrap();
     let missing_target = dangling_home.path().join("does_not_exist");
     let dangling_link = dangling_roblox.join("Plugins");
@@ -526,13 +535,16 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
 
     // 8. Symlink-aliased Vinegar native -> Flatpak deduplicates to a single entry
     let alias_home = TempDir::new().unwrap();
-    let flatpak_vinegar = alias_home
-        .path()
-        .join(".var/app/org.vinegarhq.Vinegar/data/vinegar");
-    let flatpak_plugins =
-        flatpak_vinegar.join("prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins");
+    let flatpak_vinegar = join_rel(
+        alias_home.path(),
+        ".var/app/org.vinegarhq.Vinegar/data/vinegar",
+    );
+    let flatpak_plugins = join_rel(
+        &flatpak_vinegar,
+        "prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins",
+    );
     fs::create_dir_all(&flatpak_plugins).unwrap();
-    let native_share = alias_home.path().join(".local/share");
+    let native_share = join_rel(alias_home.path(), ".local/share");
     fs::create_dir_all(&native_share).unwrap();
     let native_vinegar_link = native_share.join("vinegar");
     create_dir_link(&native_vinegar_link, &flatpak_vinegar);
@@ -546,10 +558,10 @@ fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
 #[test]
 fn multi_runner_install_status_uninstall_tip_and_partial_failures() {
     let tmp = TempDir::new().unwrap();
-    let runner_a = tmp.path().join("runner_a/Plugins");
-    let runner_b = tmp.path().join("runner_b/Plugins");
+    let runner_a = tmp.path().join("runner_a").join("Plugins");
+    let runner_b = tmp.path().join("runner_b").join("Plugins");
     let symlink_target = tmp.path().join("real_target");
-    let symlink_runner = tmp.path().join("runner_link/Plugins");
+    let symlink_runner = tmp.path().join("runner_link").join("Plugins");
     fs::create_dir_all(&symlink_target).unwrap();
     fs::create_dir_all(symlink_runner.parent().unwrap()).unwrap();
     create_dir_link(&symlink_runner, &symlink_target);

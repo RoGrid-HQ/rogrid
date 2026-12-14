@@ -101,10 +101,10 @@ pub fn detect_linux_studio_plugins_dirs_in(home: &Path, username: Option<&str>) 
     for runner in LINUX_RUNNERS {
         match runner {
             LinuxRunner::RobloxDir(rel) => {
-                consider_roblox_dir(&home.join(rel), &mut seen, &mut found);
+                consider_roblox_dir(&join_rel(home, rel), &mut seen, &mut found);
             }
             LinuxRunner::WineUsersDir(rel) => {
-                let users_dir = home.join(rel);
+                let users_dir = join_rel(home, rel);
                 if let Some(user) = username.filter(|u| !u.is_empty()) {
                     let roblox_dir = users_dir
                         .join(user)
@@ -137,6 +137,11 @@ pub fn detect_linux_studio_plugins_dir_in(home: &Path, username: Option<&str>) -
     detect_linux_studio_plugins_dirs_in(home, username)
         .into_iter()
         .next()
+}
+
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(base.to_path_buf(), |p, seg| p.join(seg))
 }
 
 fn consider_roblox_dir(roblox_dir: &Path, seen: &mut BTreeSet<PathBuf>, out: &mut Vec<PathBuf>) {
