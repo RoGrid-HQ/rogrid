@@ -38,115 +38,23 @@ pub enum UninstallOutcome {
     NotInstalled(PathBuf),
 }
 
-/// Environment variable overriding the default Roblox Studio Plugins directory on any platform.
-pub const PLUGINS_DIR_ENV: &str = "ROGRID_PLUGINS_DIR";
+mod paths;
 
-/// Returns the default Roblox Studio Plugins directory:
-/// 1. `ROGRID_PLUGINS_DIR` environment variable (any platform), if set and non-empty.
-/// 2. Windows: `%LOCALAPPDATA%\Roblox\Plugins`.
-/// 3. macOS: `$HOME/Documents/Roblox/Plugins`.
-/// 4. Linux: existing Tuxblox (`~/.tuxblox/roblox/Plugins`) or Vinegar (Flatpak / native) Plugins dir.
-///
-/// Returns `None` on headless Linux environments where none of those exist.
-pub fn default_studio_plugins_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os(PLUGINS_DIR_ENV).filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(override_dir));
-    }
+pub use paths::{
+    PLUGINS_DIR_ENV, default_studio_plugins_dir, default_studio_plugins_dirs,
+    detect_linux_studio_plugins_dir_in, detect_linux_studio_plugins_dirs_in,
+};
 
-    #[cfg(windows)]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .map(|p| p.join("Roblox").join("Plugins"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .map(|p| p.join("Documents").join("Roblox").join("Plugins"))
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        detect_linux_studio_plugins_dir()
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn detect_linux_studio_plugins_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)?;
-    detect_linux_studio_plugins_dir_in(&home, std::env::var("USER").ok().as_deref())
-}
-
-pub fn detect_linux_studio_plugins_dir_in(home: &Path, username: Option<&str>) -> Option<PathBuf> {
-    // 1. Tuxblox
-    let tuxblox = home.join(".tuxblox").join("roblox").join("Plugins");
-    if tuxblox.is_dir() {
-        return Some(tuxblox);
-    }
-
-    // 2. Vinegar (Flatpak, then native XDG data dir)
-    let vinegar_roots = [
-        home.join(".var")
-            .join("app")
-            .join("org.vinegarhq.Vinegar")
-            .join("data")
-            .join("vinegar")
-            .join("prefixes")
-            .join("studio")
-            .join("drive_c")
-            .join("users"),
-        home.join(".local")
-            .join("share")
-            .join("vinegar")
-            .join("prefixes")
-            .join("studio")
-            .join("drive_c")
-            .join("users"),
-    ];
-
-    for users_dir in &vinegar_roots {
-        if let Some(user) = username.filter(|u| !u.is_empty()) {
-            let candidate = users_dir
-                .join(user)
-                .join("AppData")
-                .join("Local")
-                .join("Roblox")
-                .join("Plugins");
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
-        }
-        if let Ok(entries) = fs::read_dir(users_dir) {
-            let mut dirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            for user_dir in dirs {
-                let candidate = user_dir
-                    .join("AppData")
-                    .join("Local")
-                    .join("Roblox")
-                    .join("Plugins");
-                if candidate.is_dir() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-/// Returns `true` when we are on a platform with a default Studio Plugins folder
-/// and `RoGrid.rbxm` is not yet installed there.
+/// Returns `true` when at least one default Studio Plugins folder is detected
+/// and `RoGrid.rbxm` is not yet installed in any of them.
 pub fn should_show_plugin_install_tip() -> bool {
-    default_studio_plugins_dir().is_some_and(|dir| !dir.join(PLUGIN_FILENAME).exists())
+    let dirs = default_studio_plugins_dirs();
+    should_show_plugin_install_tip_in(&dirs)
+}
+
+/// Returns `true` when `dirs` is non-empty and none of them contain `RoGrid.rbxm`.
+pub fn should_show_plugin_install_tip_in(dirs: &[PathBuf]) -> bool {
+    !dirs.is_empty() && dirs.iter().all(|dir| !dir.join(PLUGIN_FILENAME).exists())
 }
 
 /// Builds the binary `RoGrid.rbxm` model directly in memory using `rbx_dom_weak` + `rbx_binary`.
@@ -173,30 +81,118 @@ pub fn build_plugin_rbxm_bytes() -> Result<Vec<u8>, Diagnostic> {
     Ok(bytes)
 }
 
-/// If `RoGrid.rbxm` is already installed in Studio's Plugins folder and differs from the
-/// current CLI's plugin source, reinstalls it automatically and returns the updated path.
+/// If `RoGrid.rbxm` is already installed in any detected Studio Plugins folder and differs from
+/// the current CLI's plugin source, reinstalls it automatically.
+/// Never installs into folders that do not already contain a valid RoGrid plugin.
+pub fn sync_installed_plugins_if_outdated() -> Vec<Result<PathBuf, Diagnostic>> {
+    let dirs = default_studio_plugins_dirs();
+    sync_installed_plugins_if_outdated_in(&dirs)
+}
+
+/// Updates any outdated, already-installed `RoGrid.rbxm` copies within `dirs`.
+/// Leaves up-to-date, absent, and invalid/non-RoGrid files untouched.
+pub fn sync_installed_plugins_if_outdated_in(dirs: &[PathBuf]) -> Vec<Result<PathBuf, Diagnostic>> {
+    let mut results = Vec::new();
+    let mut cached_bytes: Option<Vec<u8>> = None;
+    for dir in dirs {
+        match plugin_status(Some(dir)) {
+            Ok(PluginStatus::Outdated { .. }) => {
+                let bytes = match cached_bytes.as_deref() {
+                    Some(bytes) => bytes,
+                    None => match build_plugin_rbxm_bytes() {
+                        Ok(built) => cached_bytes.insert(built).as_slice(),
+                        Err(diag) => {
+                            results.push(Err(diag));
+                            continue;
+                        }
+                    },
+                };
+                results.push(install_plugin_bytes_to_dir(dir, bytes));
+            }
+            Ok(
+                PluginStatus::UpToDate { .. }
+                | PluginStatus::NotInstalled { .. }
+                | PluginStatus::Invalid { .. },
+            ) => {}
+            Err(diag) => results.push(Err(diag)),
+        }
+    }
+    results
+}
+
+/// If `RoGrid.rbxm` is already installed in the first detected Studio Plugins folder and differs
+/// from the current CLI's plugin source, reinstalls it automatically and returns the updated path.
 /// Returns `Ok(None)` when already up to date, not installed, or on headless platforms.
 pub fn sync_installed_plugin_if_outdated() -> Result<Option<PathBuf>, Diagnostic> {
-    if default_studio_plugins_dir().is_none() {
+    let Some(dir) = default_studio_plugins_dir() else {
         return Ok(None);
-    }
-    match plugin_status(None)? {
-        PluginStatus::Outdated { .. } => install_plugin(None).map(Some),
+    };
+    match plugin_status(Some(&dir))? {
+        PluginStatus::Outdated { .. } => install_plugin(Some(&dir)).map(Some),
         PluginStatus::UpToDate { .. }
         | PluginStatus::NotInstalled { .. }
         | PluginStatus::Invalid { .. } => Ok(None),
     }
 }
 
-/// Installs `RoGrid.rbxm` into the target Plugins folder (or default Studio Plugins folder).
+/// Installs `RoGrid.rbxm` into the target Plugins folder (or first default Studio Plugins folder).
 /// Refuses symlinks and Windows junctions and writes atomically via temp file + rename.
 pub fn install_plugin(custom_dir: Option<&Path>) -> Result<PathBuf, Diagnostic> {
     let dir = resolve_target_dir(custom_dir)?;
-    ensure_dir_not_symlink(&dir)?;
-    let dest = dir.join(PLUGIN_FILENAME);
     let bytes = build_plugin_rbxm_bytes()?;
-    write_file_atomically_no_symlink(&dest, &bytes)?;
+    install_plugin_bytes_to_dir(&dir, &bytes)
+}
+
+/// Installs `RoGrid.rbxm` into the explicit `custom_dir` or all detected default Studio Plugins folders.
+pub fn install_plugins(
+    custom_dir: Option<&Path>,
+) -> Result<Vec<Result<PathBuf, Diagnostic>>, Diagnostic> {
+    let dirs = resolve_target_dirs(custom_dir)?;
+    install_plugins_in(&dirs)
+}
+
+/// Installs `RoGrid.rbxm` into each directory in `dirs`, reporting per-directory errors individually.
+pub fn install_plugins_in(
+    dirs: &[PathBuf],
+) -> Result<Vec<Result<PathBuf, Diagnostic>>, Diagnostic> {
+    let bytes = build_plugin_rbxm_bytes()?;
+    Ok(dirs
+        .iter()
+        .map(|dir| install_plugin_bytes_to_dir(dir, &bytes))
+        .collect())
+}
+
+fn install_plugin_bytes_to_dir(dir: &Path, bytes: &[u8]) -> Result<PathBuf, Diagnostic> {
+    ensure_dir_not_symlink(dir)?;
+    let dest = dir.join(PLUGIN_FILENAME);
+    write_file_atomically_no_symlink(&dest, bytes)?;
     Ok(dest)
+}
+
+/// Removes `RoGrid.rbxm` from the explicit `custom_dir` or all detected default Studio Plugins folders.
+pub fn uninstall_plugins(
+    custom_dir: Option<&Path>,
+) -> Result<Vec<Result<UninstallOutcome, Diagnostic>>, Diagnostic> {
+    let dirs = resolve_target_dirs(custom_dir)?;
+    Ok(uninstall_plugins_in(&dirs))
+}
+
+/// Removes `RoGrid.rbxm` from each directory in `dirs`, reporting per-directory errors individually.
+pub fn uninstall_plugins_in(dirs: &[PathBuf]) -> Vec<Result<UninstallOutcome, Diagnostic>> {
+    dirs.iter().map(|dir| uninstall_plugin(Some(dir))).collect()
+}
+
+/// Reports `RoGrid.rbxm` status for the explicit `custom_dir` or all detected default Studio Plugins folders.
+pub fn plugin_statuses(
+    custom_dir: Option<&Path>,
+) -> Result<Vec<Result<PluginStatus, Diagnostic>>, Diagnostic> {
+    let dirs = resolve_target_dirs(custom_dir)?;
+    Ok(plugin_statuses_in(&dirs))
+}
+
+/// Reports `RoGrid.rbxm` status for each directory in `dirs`, reporting per-directory errors individually.
+pub fn plugin_statuses_in(dirs: &[PathBuf]) -> Vec<Result<PluginStatus, Diagnostic>> {
+    dirs.iter().map(|dir| plugin_status(Some(dir))).collect()
 }
 
 /// Removes `RoGrid.rbxm` safely from the target Plugins folder, refusing symlinks/junctions.
@@ -349,17 +345,23 @@ pub fn export_plugin(out_path: &Path) -> Result<PathBuf, Diagnostic> {
     Ok(out_path.to_path_buf())
 }
 
-fn resolve_target_dir(custom_dir: Option<&Path>) -> Result<PathBuf, Diagnostic> {
+fn resolve_target_dirs(custom_dir: Option<&Path>) -> Result<Vec<PathBuf>, Diagnostic> {
     if let Some(dir) = custom_dir {
-        return Ok(dir.to_path_buf());
+        return Ok(vec![dir.to_path_buf()]);
     }
-    default_studio_plugins_dir().ok_or_else(|| {
-        Diagnostic::error(
+    let dirs = default_studio_plugins_dirs();
+    if dirs.is_empty() {
+        return Err(Diagnostic::error(
             codes::PLUGIN_ERROR,
             "could not determine the default Roblox Studio Plugins directory on this platform",
         )
-        .with_help("pass `--path <plugins-dir>` or set the `ROGRID_PLUGINS_DIR` environment variable to your Roblox Studio Plugins folder")
-    })
+        .with_help("pass `--path <plugins-dir>` or set the `ROGRID_PLUGINS_DIR` environment variable to your Roblox Studio Plugins folder"));
+    }
+    Ok(dirs)
+}
+
+fn resolve_target_dir(custom_dir: Option<&Path>) -> Result<PathBuf, Diagnostic> {
+    resolve_target_dirs(custom_dir).map(|mut dirs| dirs.remove(0))
 }
 
 fn ensure_dir_not_symlink(dir: &Path) -> Result<(), Diagnostic> {

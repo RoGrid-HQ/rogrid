@@ -254,7 +254,7 @@ Common causes:
 **Studio Companion plugin error.**
 
 Common causes:
-- `rogrid plugin install`, `uninstall`, or `status` could not detect the default Roblox Studio Plugins directory (for example on Linux or when `LOCALAPPDATA` / `HOME` is unset).
+- `rogrid plugin install`, `uninstall`, or `status` could not detect a Roblox Studio Plugins directory (for example on Linux without a detected TuxBlox/Vinegar install, or when `LOCALAPPDATA` / `HOME` is unset).
 - Failed to serialize or open `RoGrid.rbxm`.
 
 **Fix:** Pass `--path <plugins-dir>` explicitly (or set `ROGRID_PLUGINS_DIR`, or use `rogrid plugin export RoGrid.rbxm` to save a copy and install it manually).
