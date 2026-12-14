@@ -46,7 +46,7 @@ Override with `--path <dir>` or `ROGRID_PLUGINS_DIR`.
 </TabItem>
 <TabItem label="Linux">
 
-Auto-detects existing Tuxblox (`~/.tuxblox/roblox/Plugins`), Vinegar Flatpak, or Vinegar native Plugins folders. Otherwise pass `--path <dir>` or set `ROGRID_PLUGINS_DIR`.
+Auto-detects TuxBlox (`~/.tuxblox/roblox/Plugins`), Vinegar Flatpak, and Vinegar native Studio installations (including fresh installs before `Plugins/` exists). If multiple runners are installed, `rogrid plugin install`, `uninstall`, and `status` apply to all of them, and `rogrid dev` auto-updates any copy that is already installed. Pass `--path <dir>` to override a single `rogrid plugin` command, or set `ROGRID_PLUGINS_DIR` to pin one folder for all commands including `rogrid dev` auto-updates.
 
 </TabItem>
 </Tabs>

@@ -850,21 +850,23 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
     print_cycle_outcome(&initial, &mut last_revision, true);
 
     if !options.no_plugin {
-        match plugin::sync_installed_plugin_if_outdated() {
-            Ok(Some(dest)) => {
-                println!("[rogrid] Updated Studio plugin -> {}", dest.display());
-            }
-            Ok(None) => {
-                if plugin::should_show_plugin_install_tip() {
-                    println!("{}", plugin::PLUGIN_INSTALL_TIP);
+        let mut had_error = false;
+        for result in plugin::sync_installed_plugins_if_outdated() {
+            match result {
+                Ok(dest) => {
+                    println!("[rogrid] Updated Studio plugin -> {}", dest.display());
+                }
+                Err(diag) => {
+                    had_error = true;
+                    eprintln!(
+                        "[rogrid] warning: failed to update Studio plugin: {}",
+                        diag.message
+                    );
                 }
             }
-            Err(diag) => {
-                eprintln!(
-                    "[rogrid] warning: failed to update Studio plugin: {}",
-                    diag.message
-                );
-            }
+        }
+        if !had_error && plugin::should_show_plugin_install_tip() {
+            println!("{}", plugin::PLUGIN_INSTALL_TIP);
         }
     }
 
@@ -1094,17 +1096,30 @@ pub fn run_dev(project_root: &Path, options: DevOptions) -> Result<bool> {
                 if update_plugin && !options.no_plugin {
                     let src = assets::plugin_source();
                     match full_moon::parse(src.as_ref()) {
-                        Ok(_) => match plugin::install_plugin(None) {
-                            Ok(dest) => {
-                                println!("[rogrid] Updated Studio plugin -> {}", dest.display());
-                            }
-                            Err(diag) => {
-                                eprintln!(
-                                    "[rogrid] warning: failed to update Studio plugin: {}",
-                                    diag.message
+                        Ok(_) => {
+                            let results = plugin::sync_installed_plugins_if_outdated();
+                            if results.is_empty() {
+                                println!(
+                                    "[rogrid] Studio plugin source changed (no outdated installed copy to update)"
                                 );
                             }
-                        },
+                            for result in results {
+                                match result {
+                                    Ok(dest) => {
+                                        println!(
+                                            "[rogrid] Updated Studio plugin -> {}",
+                                            dest.display()
+                                        );
+                                    }
+                                    Err(diag) => {
+                                        eprintln!(
+                                            "[rogrid] warning: failed to update Studio plugin: {}",
+                                            diag.message
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         Err(errs) => {
                             eprintln!(
                                 "[rogrid] Studio plugin syntax error (skipped install): {errs:?}"

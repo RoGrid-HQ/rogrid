@@ -18,8 +18,10 @@ use rogrid::emitter::EmitMode;
 use rogrid::emitter::bootstrap::DevBootMeta;
 use rogrid::plugin::{
     PLUGIN_FILENAME, PLUGIN_SOURCE, PluginStatus, UninstallOutcome,
-    detect_linux_studio_plugins_dir_in, export_plugin, install_plugin, plugin_status,
-    uninstall_plugin,
+    detect_linux_studio_plugins_dir_in, detect_linux_studio_plugins_dirs_in, export_plugin,
+    install_plugin, install_plugins_in, plugin_status, plugin_statuses_in,
+    should_show_plugin_install_tip_in, sync_installed_plugins_if_outdated_in, uninstall_plugin,
+    uninstall_plugins_in,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -434,44 +436,248 @@ fn companion_blocks_csrf_bad_host_oversized_headers_and_quadratic_logs() {
     server.shutdown();
 }
 
+fn join_rel(base: &std::path::Path, rel: &str) -> std::path::PathBuf {
+    rel.split('/')
+        .fold(base.to_path_buf(), |p, seg| p.join(seg))
+}
+
 #[test]
 fn linux_studio_plugins_dir_auto_detects_tuxblox_and_vinegar() {
-    // 1. Empty home -> None (preserves headless Linux behavior)
+    // 1. Empty home -> None / empty (preserves headless Linux behavior)
     let empty_home = TempDir::new().unwrap();
     assert_eq!(
         detect_linux_studio_plugins_dir_in(empty_home.path(), Some("alice")),
         None
     );
+    assert!(detect_linux_studio_plugins_dirs_in(empty_home.path(), Some("alice")).is_empty());
 
-    // 2. Tuxblox (~/.tuxblox/roblox/Plugins)
-    let tux_home = TempDir::new().unwrap();
-    let tux_plugins = tux_home.path().join(".tuxblox/roblox/Plugins");
-    fs::create_dir_all(&tux_plugins).unwrap();
+    // 2. Fresh TuxBlox (~/.tuxblox/roblox exists, Plugins/ not created yet)
+    let fresh_tux_home = TempDir::new().unwrap();
+    let fresh_tux_roblox = join_rel(fresh_tux_home.path(), ".tuxblox/roblox");
+    fs::create_dir_all(&fresh_tux_roblox).unwrap();
+    let expected_tux_plugins = fresh_tux_roblox.join("Plugins");
     assert_eq!(
-        detect_linux_studio_plugins_dir_in(tux_home.path(), Some("alice")),
-        Some(tux_plugins)
+        detect_linux_studio_plugins_dirs_in(fresh_tux_home.path(), Some("alice")),
+        vec![expected_tux_plugins.clone()]
     );
+    // Installing into the detected dir creates Plugins/ and writes RoGrid.rbxm
+    let installed = install_plugins_in(std::slice::from_ref(&expected_tux_plugins)).unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(
+        installed[0].as_ref().unwrap(),
+        &expected_tux_plugins.join(PLUGIN_FILENAME)
+    );
+    assert!(expected_tux_plugins.join(PLUGIN_FILENAME).is_file());
 
-    // 3. Vinegar Flatpak
+    // 3. Vinegar Flatpak (existing Plugins/, also verifies $USER is deduplicated against read_dir)
     let flatpak_home = TempDir::new().unwrap();
-    let flatpak_plugins = flatpak_home.path().join(
+    let flatpak_plugins = join_rel(
+        flatpak_home.path(),
         ".var/app/org.vinegarhq.Vinegar/data/vinegar/prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins",
     );
     fs::create_dir_all(&flatpak_plugins).unwrap();
     assert_eq!(
-        detect_linux_studio_plugins_dir_in(flatpak_home.path(), Some("alice")),
-        Some(flatpak_plugins)
+        detect_linux_studio_plugins_dirs_in(flatpak_home.path(), Some("alice")),
+        vec![flatpak_plugins]
     );
 
-    // 4. Vinegar native (falls back to scanning users/ when $USER differs)
+    // 4. Fresh Vinegar native (AppData/Local/Roblox exists without Plugins/, $USER differs)
     let native_home = TempDir::new().unwrap();
-    let native_plugins = native_home.path().join(
-        ".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox/Plugins",
+    let native_roblox = join_rel(
+        native_home.path(),
+        ".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox",
     );
-    fs::create_dir_all(&native_plugins).unwrap();
+    fs::create_dir_all(&native_roblox).unwrap();
     assert_eq!(
-        detect_linux_studio_plugins_dir_in(native_home.path(), Some("alice")),
-        Some(native_plugins)
+        detect_linux_studio_plugins_dirs_in(native_home.path(), Some("alice")),
+        vec![native_roblox.join("Plugins")]
+    );
+
+    // 5. Multiple runners installed -> returns all of them
+    let multi_home = TempDir::new().unwrap();
+    let multi_tux = join_rel(multi_home.path(), ".tuxblox/roblox");
+    let multi_flatpak = join_rel(
+        multi_home.path(),
+        ".var/app/org.vinegarhq.Vinegar/data/vinegar/prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins",
+    );
+    let multi_native = join_rel(
+        multi_home.path(),
+        ".local/share/vinegar/prefixes/studio/drive_c/users/steamuser/AppData/Local/Roblox",
+    );
+    fs::create_dir_all(&multi_tux).unwrap();
+    fs::create_dir_all(&multi_flatpak).unwrap();
+    fs::create_dir_all(&multi_native).unwrap();
+    assert_eq!(
+        detect_linux_studio_plugins_dirs_in(multi_home.path(), Some("alice")),
+        vec![
+            multi_tux.join("Plugins"),
+            multi_flatpak,
+            multi_native.join("Plugins"),
+        ]
+    );
+
+    // 6. Regular file named `Plugins` disqualifies fallback
+    let bad_home = TempDir::new().unwrap();
+    let bad_roblox = join_rel(bad_home.path(), ".tuxblox/roblox");
+    fs::create_dir_all(&bad_roblox).unwrap();
+    fs::write(bad_roblox.join("Plugins"), b"not a directory").unwrap();
+    assert!(detect_linux_studio_plugins_dirs_in(bad_home.path(), Some("alice")).is_empty());
+
+    // 7. Dangling `Plugins` symlink disqualifies fallback
+    let dangling_home = TempDir::new().unwrap();
+    let dangling_roblox = join_rel(dangling_home.path(), ".tuxblox/roblox");
+    fs::create_dir_all(&dangling_roblox).unwrap();
+    let missing_target = dangling_home.path().join("does_not_exist");
+    let dangling_link = dangling_roblox.join("Plugins");
+    create_dir_link(&dangling_link, &missing_target);
+    assert!(detect_linux_studio_plugins_dirs_in(dangling_home.path(), Some("alice")).is_empty());
+    remove_dir_link(&dangling_link);
+
+    // 8. Symlink-aliased Vinegar native -> Flatpak deduplicates to a single entry
+    let alias_home = TempDir::new().unwrap();
+    let flatpak_vinegar = join_rel(
+        alias_home.path(),
+        ".var/app/org.vinegarhq.Vinegar/data/vinegar",
+    );
+    let flatpak_plugins = join_rel(
+        &flatpak_vinegar,
+        "prefixes/studio/drive_c/users/alice/AppData/Local/Roblox/Plugins",
+    );
+    fs::create_dir_all(&flatpak_plugins).unwrap();
+    let native_share = join_rel(alias_home.path(), ".local/share");
+    fs::create_dir_all(&native_share).unwrap();
+    let native_vinegar_link = native_share.join("vinegar");
+    create_dir_link(&native_vinegar_link, &flatpak_vinegar);
+    assert_eq!(
+        detect_linux_studio_plugins_dirs_in(alias_home.path(), Some("alice")),
+        vec![flatpak_plugins]
+    );
+    remove_dir_link(&native_vinegar_link);
+}
+
+#[test]
+fn multi_runner_install_status_uninstall_tip_and_partial_failures() {
+    let tmp = TempDir::new().unwrap();
+    let runner_a = tmp.path().join("runner_a").join("Plugins");
+    let runner_b = tmp.path().join("runner_b").join("Plugins");
+    let symlink_target = tmp.path().join("real_target");
+    let symlink_runner = tmp.path().join("runner_link").join("Plugins");
+    fs::create_dir_all(&symlink_target).unwrap();
+    fs::create_dir_all(symlink_runner.parent().unwrap()).unwrap();
+    create_dir_link(&symlink_runner, &symlink_target);
+
+    // Tip logic: empty -> false, none installed -> true
+    assert!(!should_show_plugin_install_tip_in(&[]));
+    assert!(should_show_plugin_install_tip_in(&[
+        runner_a.clone(),
+        runner_b.clone()
+    ]));
+
+    // Partial failure: good dirs install even when one dir is a symlink
+    let install_results =
+        install_plugins_in(&[runner_a.clone(), symlink_runner.clone(), runner_b.clone()]).unwrap();
+    assert_eq!(install_results.len(), 3);
+    assert!(install_results[0].is_ok());
+    assert_eq!(
+        install_results[1].as_ref().unwrap_err().code,
+        codes::FS_UNSAFE_PATH
+    );
+    assert!(install_results[2].is_ok());
+    assert!(runner_a.join(PLUGIN_FILENAME).is_file());
+    assert!(runner_b.join(PLUGIN_FILENAME).is_file());
+
+    // Tip suppressed once installed in at least one detected dir
+    assert!(!should_show_plugin_install_tip_in(&[
+        runner_a.clone(),
+        runner_b.clone()
+    ]));
+
+    // Multi-dir status reports each independently (including error on symlink dir)
+    let statuses =
+        plugin_statuses_in(&[runner_a.clone(), symlink_runner.clone(), runner_b.clone()]);
+    assert!(matches!(statuses[0], Ok(PluginStatus::UpToDate { .. })));
+    assert_eq!(
+        statuses[1].as_ref().unwrap_err().code,
+        codes::FS_UNSAFE_PATH
+    );
+    assert!(matches!(statuses[2], Ok(PluginStatus::UpToDate { .. })));
+
+    // Sync reports symlink error without blocking other dirs
+    let sync_results =
+        sync_installed_plugins_if_outdated_in(&[runner_a.clone(), symlink_runner.clone()]);
+    assert_eq!(sync_results.len(), 1);
+    assert_eq!(
+        sync_results[0].as_ref().unwrap_err().code,
+        codes::FS_UNSAFE_PATH
+    );
+
+    // Uninstall removes from all good dirs and reports NotInstalled on second pass
+    let removed = uninstall_plugins_in(&[runner_a.clone(), runner_b.clone()]);
+    assert!(matches!(removed[0], Ok(UninstallOutcome::Removed(_))));
+    assert!(matches!(removed[1], Ok(UninstallOutcome::Removed(_))));
+    assert!(should_show_plugin_install_tip_in(&[
+        runner_a.clone(),
+        runner_b.clone()
+    ]));
+
+    remove_dir_link(&symlink_runner);
+}
+
+#[test]
+fn sync_installed_plugins_updates_only_outdated_rogrid_copies() {
+    let tmp = TempDir::new().unwrap();
+    let outdated_dir = tmp.path().join("runner_outdated/Plugins");
+    let absent_dir = tmp.path().join("runner_absent/Plugins");
+    let invalid_dir = tmp.path().join("runner_invalid/Plugins");
+    let uptodate_dir = tmp.path().join("runner_uptodate/Plugins");
+    fs::create_dir_all(&outdated_dir).unwrap();
+    fs::create_dir_all(&invalid_dir).unwrap();
+
+    // Write an older valid RoGrid plugin to outdated_dir
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let folder = dom.insert(root, InstanceBuilder::new("Folder").with_name("RoGrid"));
+    dom.insert(
+        folder,
+        InstanceBuilder::new("Script")
+            .with_name("init")
+            .with_property("Source", "-- older rogrid plugin".to_string()),
+    );
+    let mut outdated_bytes = Vec::new();
+    rbx_binary::to_writer(&mut outdated_bytes, &dom, &[folder]).unwrap();
+    fs::write(outdated_dir.join(PLUGIN_FILENAME), &outdated_bytes).unwrap();
+
+    // Write a non-RoGrid/corrupt file to invalid_dir
+    fs::write(invalid_dir.join(PLUGIN_FILENAME), b"custom invalid bytes").unwrap();
+
+    // Install current plugin to uptodate_dir
+    install_plugin(Some(&uptodate_dir)).unwrap();
+
+    let results = sync_installed_plugins_if_outdated_in(&[
+        outdated_dir.clone(),
+        absent_dir.clone(),
+        invalid_dir.clone(),
+        uptodate_dir.clone(),
+    ]);
+
+    // Only outdated_dir should have been updated
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].as_ref().unwrap(),
+        &outdated_dir.join(PLUGIN_FILENAME)
+    );
+    assert!(matches!(
+        plugin_status(Some(&outdated_dir)).unwrap(),
+        PluginStatus::UpToDate { .. }
+    ));
+
+    // Absent dir was NOT created or installed into
+    assert!(!absent_dir.exists());
+
+    // Invalid file was NOT overwritten
+    assert_eq!(
+        fs::read(invalid_dir.join(PLUGIN_FILENAME)).unwrap(),
+        b"custom invalid bytes"
     );
 }
 

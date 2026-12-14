@@ -241,11 +241,11 @@ rogrid plugin install [--path <DIR>]
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--path <DIR>` | Platform Plugins folder (or `ROGRID_PLUGINS_DIR`) | Custom Plugins directory. On Linux, existing Tuxblox and Vinegar directories are auto-detected. |
+| `--path <DIR>` | Platform Plugins folder (or `ROGRID_PLUGINS_DIR`) | Custom Plugins directory. On Linux, TuxBlox and Vinegar Studio installations are auto-detected (including fresh installs before `Plugins/` exists). |
 
 ### `rogrid plugin uninstall`
 
-Removes `RoGrid.rbxm` from Roblox Studio's Plugins folder.
+Removes `RoGrid.rbxm` from Roblox Studio's Plugins folder (or all detected Linux Studio installations).
 
 ```sh
 rogrid plugin uninstall [--path <DIR>]
@@ -253,11 +253,11 @@ rogrid plugin uninstall [--path <DIR>]
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--path <DIR>` | Platform Plugins folder | Custom Plugins directory. |
+| `--path <DIR>` | Platform Plugins folder (or `ROGRID_PLUGINS_DIR`) | Custom Plugins directory (overrides auto-detection and `ROGRID_PLUGINS_DIR`). |
 
 ### `rogrid plugin status`
 
-Checks whether `RoGrid.rbxm` is installed and matches the current CLI version (`UpToDate`, `Outdated`, `NotInstalled`, or `Invalid`). Exits non-zero if the installed file is `Invalid` or if an error occurs.
+Checks whether `RoGrid.rbxm` is installed and matches the current CLI version (`UpToDate`, `Outdated`, `NotInstalled`, or `Invalid`) across all detected Plugins folders. Exits non-zero if any detected installation is `Invalid` or if an error occurs.
 
 ```sh
 rogrid plugin status [--path <DIR>]
@@ -265,7 +265,7 @@ rogrid plugin status [--path <DIR>]
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--path <DIR>` | Platform Plugins folder | Custom Plugins directory. |
+| `--path <DIR>` | Platform Plugins folder (or `ROGRID_PLUGINS_DIR`) | Custom Plugins directory (overrides auto-detection and `ROGRID_PLUGINS_DIR`). |
 
 ### `rogrid plugin export`
 
