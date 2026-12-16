@@ -7,5 +7,5 @@ pub use packages::{
 };
 pub use sync::{
     ArgonAdapter, RojoAdapter, StudioScriptSyncAdapter, SyncBackend, SyncProcess,
-    create_sync_backend, ir_uses_content_type, parse_semver_triple,
+    create_sync_backend,
 };

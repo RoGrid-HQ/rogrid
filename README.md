@@ -282,7 +282,7 @@ package_manager = "none" # "none" | "pesde" | "wally"
 ```
 
 - **Sync backends:**
-  - **Rojo** (`sync = "rojo"`): Runs `rojo serve` / `rojo build` against `.rogrid/default.project.json` (Rojo 7.7.1+ recommended when using Roblox `Content` types).
+  - **Rojo** (`sync = "rojo"`): Runs `rojo serve` / `rojo build` against `.rogrid/default.project.json`.
   - **Argon** (`sync = "argon"`): Runs `argon serve` / `argon build` in one-way sync mode against `.rogrid/default.project.json`.
   - **Roblox Studio Script Sync** (`sync = "studio"`): Zero-plugin mode that syncs `.rogrid/out/{ReplicatedStorage,ServerScriptService,StarterPlayer/StarterPlayerScripts}/RoGrid` directly with Studio's built-in Script Sync.
 - **Package managers:**

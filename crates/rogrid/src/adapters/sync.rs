@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::SyncBackendKind;
 use crate::diagnostics::{Diagnostic, codes};
-use crate::ir::{ProjectIR, TypeIR};
+use crate::ir::ProjectIR;
 
 static BUILD_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -105,50 +105,6 @@ pub trait SyncBackend {
         sync_port: Option<u16>,
     ) -> Result<(SyncProcess, String), Diagnostic>;
 }
-
-/// Checks whether any endpoint in `ir` uses the modern Roblox `Content` DataType.
-pub fn ir_uses_content_type(ir: &ProjectIR) -> bool {
-    fn contains_content(ty: &TypeIR) -> bool {
-        match ty {
-            TypeIR::RobloxDataType(name) => name == "Content",
-            TypeIR::Optional(inner) | TypeIR::Array(inner) => contains_content(inner),
-            TypeIR::Map { key, value } => contains_content(key) || contains_content(value),
-            TypeIR::Record(fields) => fields.iter().any(|f| contains_content(&f.ty)),
-            TypeIR::Union(variants) => variants.iter().any(contains_content),
-            _ => false,
-        }
-    }
-
-    ir.modules.iter().any(|m| {
-        m.endpoints.iter().any(|ep| {
-            ep.params.iter().any(|p| contains_content(&p.ty))
-                || ep.return_type.as_ref().is_some_and(contains_content)
-        })
-    })
-}
-
-/// Parses a `MAJOR.MINOR.PATCH` semver triple out of a tool's `--version` output (e.g. `Rojo 7.7.0`).
-pub fn parse_semver_triple(version_output: &str) -> Option<(u32, u32, u32)> {
-    for token in version_output.split_whitespace() {
-        let base = token
-            .trim_start_matches('v')
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("");
-        let clean = base.trim_end_matches(|c: char| !c.is_ascii_digit());
-        let mut parts = clean.split('.');
-        if let (Some(maj), Some(min), Some(pat)) = (parts.next(), parts.next(), parts.next())
-            && let (Ok(a), Ok(b), Ok(c)) = (maj.parse(), min.parse(), pat.parse())
-        {
-            return Some((a, b, c));
-        }
-    }
-    None
-}
-
-// -----------------------------------------------------------------------------
-// Rojo Adapter
-// -----------------------------------------------------------------------------
 
 // -----------------------------------------------------------------------------
 // Shared CLI Sync Helper (Rojo & Argon)
@@ -328,14 +284,6 @@ fn spawn_cli_sync_serve(
 
 pub struct RojoAdapter;
 
-impl RojoAdapter {
-    fn detect_version() -> Option<(u32, u32, u32)> {
-        let out = Command::new("rojo").arg("--version").output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        parse_semver_triple(&text)
-    }
-}
-
 impl SyncBackend for RojoAdapter {
     fn name(&self) -> &'static str {
         "rojo"
@@ -345,26 +293,15 @@ impl SyncBackend for RojoAdapter {
         &self,
         project_json: &Path,
         output_path: &Path,
-        ir: &ProjectIR,
+        _ir: &ProjectIR,
     ) -> Result<Vec<String>, Diagnostic> {
-        let mut notices = Vec::new();
-        if ir_uses_content_type(ir)
-            && let Some(ver) = Self::detect_version()
-            && ver < (7, 7, 1)
-        {
-            notices.push(format!(
-                "note: detected Rojo {}.{}.{}; Rojo 7.7.1+ is recommended when serializing Roblox `Content` types",
-                ver.0, ver.1, ver.2
-            ));
-        }
-
         run_cli_sync_build(
             "rojo",
-            "install Rojo 7.7.1+ (e.g. `rokit add rojo-rbx/rojo`) and ensure `rojo` is on PATH",
+            "install Rojo (e.g. `rokit add rojo-rbx/rojo`) and ensure `rojo` is on PATH",
             project_json,
             output_path,
         )?;
-        Ok(notices)
+        Ok(Vec::new())
     }
 
     fn start_dev(
@@ -375,7 +312,7 @@ impl SyncBackend for RojoAdapter {
     ) -> Result<(SyncProcess, String), Diagnostic> {
         let (proc_handle, port_note) = spawn_cli_sync_serve(
             "rojo",
-            "install Rojo 7.7.1+ (`rokit add rojo-rbx/rojo`) or pass `--no-sync` to run the watcher without Rojo",
+            "install Rojo (`rokit add rojo-rbx/rojo`) or pass `--no-sync` to run the watcher without Rojo",
             project_json,
             sync_port,
         )?;
