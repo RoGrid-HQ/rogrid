@@ -299,14 +299,3 @@ During `game:BindToClose`, Roblox runs shutdown callbacks concurrently. Put crit
 
 - [Custom DataStore Adapters](/docs/building/custom-datastores/) for **ProfileService**, **DocumentService**, **DataKeep**, raw `DataStoreService`, shared multi-slice profiles, and the full server API reference.
 - [UI Framework Bindings](/docs/building/ui-bindings/) to render loaded profiles cleanly in React-Lua, Fusion 0.3, or Vide.
-
-<details>
-<summary>Migrating from v0.8 (<code>rogrid add datastore</code>) to v0.9</summary>
-
-In v0.9.0, the `rogrid add datastore` CLI scaffolder was replaced by the bundled `@rogrid/profilestore`, `@rogrid/lapis`, and `@rogrid/lyra` submodules.
-
-- **Existing projects keep working:** Any `src/server/DataStore.luau` generated in v0.8 is plain Luau and continues working as-is.
-- **To switch:** Replace `src/server/Data.luau` + `src/server/DataStore.luau` with the single `.store(...)` declaration in Step 1 above.
-- **If you called `DataStore.saveNow(player)`:** Call your session handle directly (`Data.profile.getSession(player):Save()`, `Data.profile.getSession(player):save()`, or `Data.profile.store:saveAsync(player)`).
-
-</details>

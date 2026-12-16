@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Command;
 
-use rogrid::adapters::{create_sync_backend, parse_semver_triple};
+use rogrid::adapters::create_sync_backend;
 use rogrid::config::{PackageManagerKind, RoGridConfig, SyncBackendKind};
 use rogrid::dev::{
     BuildCycleOutcome, CLIENT_ERROR_OVERLAY_REL, DevOptions, SERVER_ERROR_OVERLAY_REL,
@@ -520,7 +520,7 @@ local _ = ProfileStore
 }
 
 #[test]
-fn studio_sync_adapter_and_semver_parsing() {
+fn studio_sync_adapter_creates_realm_dirs() {
     let tmp = TempDir::new().unwrap();
     let out_dir = tmp.path().join(".rogrid/out");
     let proj_json = tmp.path().join(".rogrid/default.project.json");
@@ -533,11 +533,6 @@ fn studio_sync_adapter_and_semver_parsing() {
     assert!(out_dir.join("ReplicatedStorage").exists());
     assert!(out_dir.join("ServerScriptService").exists());
     assert!(out_dir.join("StarterPlayer/StarterPlayerScripts").exists());
-
-    assert_eq!(parse_semver_triple("Rojo 7.7.0"), Some((7, 7, 0)));
-    assert_eq!(parse_semver_triple("Rojo 7.7.1"), Some((7, 7, 1)));
-    assert_eq!(parse_semver_triple("v7.8.2-rc.1"), Some((7, 8, 2)));
-    assert_eq!(parse_semver_triple("unknown"), None);
 }
 
 #[test]
